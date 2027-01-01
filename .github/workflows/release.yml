@@ -1,0 +1,86 @@
+name: Release
+
+# A tag such as v0.0.1 builds the program for every system and makes a release of it.
+# Started by hand, it only builds.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x86_64, os: ubuntu-24.04, blood: linux-x86_64, target: x86_64-unknown-linux-musl, cpu: x86-64-v2}
+          - {name: linux-arm64, os: ubuntu-24.04-arm, blood: linux-arm64, target: aarch64-unknown-linux-musl, cpu: generic}
+          - {name: macos-arm64, os: macos-15, blood: macos-arm64, target: macos-arm64, cpu: apple-m1}
+          - {name: macos-x86_64, os: macos-15, blood: macos-arm64, target: macos-x64, cpu: x86-64-v2}
+    env:
+      BLOOD_CPU: ${{ matrix.cpu }}
+      MACOSX_DEPLOYMENT_TARGET: "14.4"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y clang lld musl-dev postgresql-client; fi
+          file="blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          mkdir -p "$HOME/.blood/bin" && cd "$RUNNER_TEMP"
+          curl -fsSLO "$url/$file" && curl -fsSLO "$url/SHA256SUMS.txt"
+          grep "  $file\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$file" -C "$HOME/.blood/bin"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test
+        if: matrix.name == 'linux-x86_64'
+        run: blood test
+      - name: Build
+        run: |
+          blood build microcyte.main --release --target ${{ matrix.target }} -o microcyte
+          file microcyte
+      - name: Try it
+        run: |
+          ./microcyte --version
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$(./microcyte --version)" = "microcyte ${GITHUB_REF_NAME#v}"; fi
+          ./microcyte --dir "$RUNNER_TEMP/data" --port 5433 & sleep 2
+          if command -v psql; then
+            psql -h 127.0.0.1 -p 5433 -U me postgres -v ON_ERROR_STOP=1 \
+              -c "create table t as select g, md5(g::text) from generate_series(1, 1000) g" \
+              -c "create database agent1 template postgres" -c "\c agent1" -c "select count(*) from t"
+          fi
+          kill %1
+      - name: Pack
+        run: tar -czf microcyte-${{ matrix.name }}.tar.gz microcyte LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: microcyte-${{ matrix.name }}
+          path: microcyte-${{ matrix.name }}.tar.gz
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum microcyte-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Microcyte ${GITHUB_REF_NAME#v}" \
+            --notes "Install it with \`curl -fsSL https://filipecabaco.github.io/microcyte/install.sh | sh\`. Linux builds need no libraries; macOS ones need macOS 14.4 or newer." \
+            microcyte-*.tar.gz SHA256SUMS
