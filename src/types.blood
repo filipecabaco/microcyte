@@ -21,7 +21,7 @@ fn unsupported(what: str, pos: u64) -> SqlError {
 @derive(Copy, Eq)
 pub enum Kind {
     Unknown, Bool, Int2, Int4, Int8, Float8, Numeric, Text, Varchar, Char, Name, Date, Timestamp, Timestamptz,
-    Uuid, Json, Jsonb, Oid, Regclass, Regtype, Regnamespace, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
+    Uuid, Json, Jsonb, Oid, Regclass, Regtype, Regnamespace, Regrole, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
     Float4, Bpchar, Bit, Varbit, Timetz, Money, Inet, Cidr, Macaddr, Point,
     /// Those that need `id` to say which one is meant. An `Opaque` one can be a column, and only null can be in it.
     Enum, Record, Range, Opaque,
@@ -48,11 +48,11 @@ fn Ty.base(t: Ty) -> Ty { Ty { kind: t.kind, array: t.array, id: t.id } }
 fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point) }
 
 /// Types of Postgres that share a kind: name, oid, oid of the array, size and category.
-const BUILT: [(str, i64, i64, i64, str); 45] = [
+const BUILT: [(str, i64, i64, i64, str); 44] = [
     ("tsvector", 3614, 3643, -1, "U"), ("tsquery", 3615, 3645, -1, "U"), ("xml", 142, 143, -1, "U"), ("jsonpath", 4072, 4073, -1, "U"), ("box", 603, 1020, 32, "G"), ("line", 628, 629, 24, "G"),
     ("lseg", 601, 1018, 32, "G"), ("path", 602, 1019, -1, "G"), ("polygon", 604, 1027, -1, "G"), ("circle", 718, 719, 24, "G"), ("macaddr8", 774, 775, 8, "U"), ("pg_lsn", 3220, 3221, 8, "U"),
     ("pg_snapshot", 5038, 5039, -1, "U"), ("txid_snapshot", 2970, 2949, -1, "U"), ("regoper", 2203, 2208, 4, "N"),
-    ("regoperator", 2204, 2209, 4, "N"), ("regrole", 4096, 4097, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("xid", 28, 1011, 4, "U"), ("cid", 29, 1012, 4, "U"), ("xid8", 5069, 271, 8, "U"),
+    ("regoperator", 2204, 2209, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("xid", 28, 1011, 4, "U"), ("cid", 29, 1012, 4, "U"), ("xid8", 5069, 271, 8, "U"),
     ("int4multirange", 4451, 6150, -1, "R"), ("nummultirange", 4532, 6151, -1, "R"), ("tsmultirange", 4533, 6152, -1, "R"), ("tstzmultirange", 4534, 6153, -1, "R"), ("datemultirange", 4535, 6155, -1, "R"),
     ("int8multirange", 4536, 6157, -1, "R"),
     ("int4range", 3904, 3905, -1, "R"), ("numrange", 3906, 3907, -1, "R"), ("tsrange", 3908, 3909, -1, "R"), ("tstzrange", 3910, 3911, -1, "R"), ("daterange", 3912, 3913, -1, "R"), ("int8range", 3926, 3927, -1, "R"),
@@ -88,6 +88,7 @@ fn info(k: Kind) -> Info {
         .Regclass => ("regclass", 2205, 2210, 4, "N"),
         .Regtype => ("regtype", 2206, 2211, 4, "N"),
         .Regnamespace => ("regnamespace", 4089, 4090, 4, "N"),
+        .Regrole => ("regrole", 4096, 4097, 4, "N"),
         .Regconfig => ("regconfig", 3734, 3735, 4, "N"),
         .Regdictionary => ("regdictionary", 3769, 3770, 4, "N"),
         .Regproc => ("regproc", 24, 1008, 4, "N"),
@@ -142,17 +143,17 @@ fn Ty.is_int(t: Ty) -> bool { !t.array && t.kind is .Int2 | .Int4 | .Int8 }
 fn Ty.is_number(t: Ty) -> bool { t.is_int() || t.is(.Float8) || t.is(.Numeric) || t.is(.Float4) }
 fn Ty.is_float(t: Ty) -> bool { t.is(.Float8) || t.is(.Float4) }
 fn Ty.is_text(t: Ty) -> bool { !t.array && t.kind is .Text | .Varchar | .Name | .Char }
-fn Ty.is_oid(t: Ty) -> bool { !t.array && t.kind is .Oid | .Regclass | .Regtype | .Regnamespace | .Regconfig | .Regdictionary | .Regproc | .Regprocedure }
+fn Ty.is_oid(t: Ty) -> bool { !t.array && t.kind is .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure }
 fn Ty.is_time(t: Ty) -> bool { !t.array && t.kind is .Date | .Timestamp | .Timestamptz }
 fn Ty.is_json(t: Ty) -> bool { !t.array && t.kind is .Json | .Jsonb }
 
-const KINDS: [Kind; 41] = [
+const KINDS: [Kind; 42] = [
     .Refcursor,
     .Regproc, .Regprocedure, .Regconfig, .Regdictionary,
     .Float4, .Bpchar, .Bit, .Varbit, .Timetz, .Money, .Inet, .Cidr, .Macaddr, .Point,
     .Bytea, .Time, .Interval, .Citext,
     .Bool, .Int2, .Int4, .Int8, .Float8, .Numeric, .Text, .Varchar, .Char, .Name, .Date, .Timestamp, .Timestamptz,
-    .Uuid, .Json, .Jsonb, .Oid, .Regclass, .Regtype, .Regnamespace, .Unknown, .Void,
+    .Uuid, .Json, .Jsonb, .Oid, .Regclass, .Regtype, .Regnamespace, .Regrole, .Unknown, .Void,
 ]
 fn type_of_oid(oid: i64) -> Option<Ty> {
     for k in KINDS {
@@ -203,6 +204,7 @@ priv fn kind_named(name: str) -> Option<Kind> {
         "regtype" => .Regtype,
         "unknown" => .Unknown,
         "regnamespace" => .Regnamespace,
+        "regrole" => .Regrole,
         "regconfig" => .Regconfig,
         "regdictionary" => .Regdictionary,
         "regproc" => .Regproc,

@@ -61,6 +61,8 @@ priv fn Parser.granted_things(mut p: Parser, mut g: GrantSpec) fails { SqlError 
         while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
         return
     }
+    // A setting with a point in its name is one of an extension, which everyone may set here.
+    if p.take("parameter") { g.sort = "P"; while true { let n = p.table_name()?; if n.schema == "" { fail unsupported("GRANT and REVOKE ON PARAMETER of a setting of Postgres", at) }; if !p.take(",") { break } }; return }
     for (w, sort) in [("function", "f"), ("procedure", "f"), ("routine", "f")] {
         if !p.take(w) { continue }
         g.sort = sort.clone()
@@ -81,7 +83,7 @@ priv fn Parser.granted_things(mut p: Parser, mut g: GrantSpec) fails { SqlError 
         while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
         return
     }
-    for w in ["foreign", "tablespace", "parameter", "large"] { if p.sees(w) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { fail unsupported("GRANT and REVOKE ON ${upper(w)}", at) } }
+    for w in ["foreign", "tablespace", "large"] { if p.sees(w) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { fail unsupported("GRANT and REVOKE ON ${upper(w)}", at) } }
     if (p.sees("type") || p.sees("domain")) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { g.word = if p.sees("type") { "type" } else { "domain" }; p.i += 1; g.sort = "T" } else if p.sees("sequence") && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { p.i += 1; g.sort = "S" } else { let _ = p.take("table") }
     g.names = p.table_names()?
 }

@@ -29,7 +29,7 @@ namespace microcyte
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
+@derive(Copy, Eq) pub enum SetFun { PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
     User(u64) }
 
@@ -37,7 +37,7 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 311] = [
+const SIGS: [(str, str, str, Fun); 312] = [
     ("to_tsvector", "t", "W", .VectorOf), ("to_tsvector", "Kt", "W", .VectorOf), ("to_tsvector", "J", "W", .VectorOf), ("to_tsvector", "j", "W", .VectorOf), ("to_tsvector", "KJ", "W", .VectorOf), ("to_tsvector", "Kj", "W", .VectorOf),
     ("json_to_tsvector", "Jj", "W", .VectorOf), ("json_to_tsvector", "KJj", "W", .VectorOf), ("jsonb_to_tsvector", "jj", "W", .VectorOf), ("jsonb_to_tsvector", "Kjj", "W", .VectorOf),
     ("to_tsquery", "t", "Q", .QueryOf), ("to_tsquery", "Kt", "Q", .QueryOf), ("plainto_tsquery", "t", "Q", .QueryPlain), ("plainto_tsquery", "Kt", "Q", .QueryPlain), ("phraseto_tsquery", "t", "Q", .QueryPhrase), ("phraseto_tsquery", "Kt", "Q", .QueryPhrase),
@@ -58,7 +58,7 @@ const SIGS: [(str, str, str, Fun); 311] = [
     ("float8_accum", "rf", "=", .FloatAccum), ("float8_avg", "r", "f", .FloatMean),
     ("getdatabaseencoding", "", "N", .OwnEncoding), ("pg_char_to_encoding", "N", "i", .EncodingNumber),
     ("pg_get_statisticsobjdef", "o", "t", .StatisticsDef), ("pg_collation_is_visible", "o", "b", .ThingVisible), ("pg_operator_is_visible", "o", "b", .ThingVisible), ("pg_statistics_obj_is_visible", "o", "b", .ThingVisible), ("pg_ts_config_is_visible", "o", "b", .ThingVisible), ("pg_ts_dict_is_visible", "o", "b", .ThingVisible), ("pg_conversion_is_visible", "o", "b", .ThingVisible), ("pg_opclass_is_visible", "o", "b", .ThingVisible), ("pg_opfamily_is_visible", "o", "b", .ThingVisible),
-    ("pg_get_functiondef", "o", "t", .FunctionDef), ("pg_get_triggerdef", "o", "t", .TriggerDef), ("pg_get_function_identity_arguments", "o", "t", .IdentityOf), ("pg_trigger_depth", "", "i", .TriggerDepth), ("to_regclass", "t", "c", .ToReg), ("to_regtype", "t", "R", .ToReg), ("to_regnamespace", "t", "A", .ToReg), ("to_regproc", "t", "F", .ToReg), ("to_regprocedure", "t", "G", .ToReg), ("pg_event_trigger_table_rewrite_oid", "", "o", .RewriteTable), ("pg_event_trigger_table_rewrite_reason", "", "i", .RewriteReason),
+    ("pg_get_functiondef", "o", "t", .FunctionDef), ("pg_get_triggerdef", "o", "t", .TriggerDef), ("pg_get_function_identity_arguments", "o", "t", .IdentityOf), ("pg_trigger_depth", "", "i", .TriggerDepth), ("to_regclass", "t", "c", .ToReg), ("to_regtype", "t", "R", .ToReg), ("to_regnamespace", "t", "A", .ToReg), ("to_regrole", "t", "9", .ToReg), ("to_regproc", "t", "F", .ToReg), ("to_regprocedure", "t", "G", .ToReg), ("pg_event_trigger_table_rewrite_oid", "", "o", .RewriteTable), ("pg_event_trigger_table_rewrite_reason", "", "i", .RewriteReason),
     ("lastval", "", "I", .Lastval),
     ("current_schemas", "b", "T", .CurrentSchemas),
     ("length", "y", "i", .ByteLength), ("octet_length", "y", "i", .ByteLength), ("octet_length", "t", "i", .ByteLength), ("encode", "yt", "t", .Encode), ("decode", "tt", "y", .Decode), ("sha256", "y", "y", .Sha256),
@@ -114,8 +114,8 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
         't' => ty(.Text), 'N' => ty(.Name), 'i' => ty(.Int4), 'I' => ty(.Int8), 'n' => ty(.Numeric), 'f' => ty(.Float8), 'b' => ty(.Bool), 'j' => ty(.Jsonb), 'J' => ty(.Json), 'd' => ty(.Date),
         'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
         'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
-        'A' => ty(.Regnamespace), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
-        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
+        'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
+        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '8' => path_type(), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
     }
 }
 /// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.

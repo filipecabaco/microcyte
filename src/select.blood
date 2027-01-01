@@ -498,6 +498,7 @@ fn Binder.source(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, Scope) f
             width += b.lift_keeps(mut q, mut scope, base)
             (.Query { query: move q, base, width }, move scope)
         }
+        .Call { call: .Call { name, args, pos: at, .. }, ordinality: false, alias, columns, .. } if name == OBJECT_ADDRESS && args.len() == 3 => b.source(db, .Query { query: address_query(args, at)?, alias: alias.clone() ?? OBJECT_ADDRESS, columns: columns.clone(), lateral: true }, base)?,
         .Call { call, ordinality, alias, columns, defs, pos, .. } => b.set_call(db, call, ordinality, alias, columns, defs, pos, base)?,
         .Rows { calls, ordinality, alias, columns, .. } => {
             let feed: Option<Feed> = .None
@@ -686,7 +687,7 @@ fn Binder.come_back(mut b: Binder, move a: Aside, height: u64) fails { SqlError 
 priv fn one(n: str, t: Ty) -> OutColumn { OutColumn { name: n.clone(), ty: t, modifier: -1 } }
 fn set_function(name: str) -> Option<SetFun> {
     .Some(match name {
-        "ts_parse" => SetFun.Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
+        "jsonb_path_query" | "jsonb_path_query_tz" => SetFun.PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
         "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys, "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped, "pg_event_trigger_ddl_commands" => .Commands,
         _ => return .None,
     })
@@ -743,6 +744,18 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
             nodes.push(.Const(.Int(if types[0].is_vector() { 0 } else { 1 })))
             nodes.push(if all.len() > 2 { convert(db, all[2].clone(), ty(.Bool), -1, false, b.me)? } else { .Const(.Bool(false)) })
             gives.push(one(shown, ty(.Int4)))
+        }
+        .PathRows => {
+            if all.len() < 2 || all.len() > 4 { fail move wrong }
+            let to = [ty(.Jsonb), path_type(), ty(.Jsonb), ty(.Bool)]
+            let i: u64 = 0
+            for a in move all { if !turns_into(a.ty, to[i]) { fail move wrong }; nodes.push(convert(db, move a, to[i], -1, false, b.me)?); i += 1 }
+            gives.push(one(shown, ty(.Jsonb)))
+        }
+        .Grants => {
+            if all.len() != 1 { fail move wrong }
+            for a in move all { if !turns_into(a.ty, array_of(.Text)) { fail move wrong }; nodes.push(convert(db, move a, array_of(.Text), -1, false, b.me)?) }
+            for (n, t) in [("grantor", ty(.Oid)), ("grantee", ty(.Oid)), ("privilege_type", ty(.Text)), ("is_grantable", ty(.Bool))] { gives.push(one(n, t)) }
         }
         .Caughts | .Splits => {
             if all.len() < 2 || all.len() > 3 { fail move wrong }

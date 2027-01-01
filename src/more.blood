@@ -20,9 +20,35 @@ namespace microcyte
     ClientEncoding, SizeBytes, ValueSize,
     // By a pattern.
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
+    PathExists, PathMatch, PathArray, PathFirst, Reload,
 }
 
-priv const MORE: [(str, str, str, Fun); 210] = [
+priv const MORE: [(str, str, str, Fun); 235] = [
+    ("jsonb_path_exists", "j8", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists", "j8j", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists", "j8jb", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8j", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8jb", "b", .Plus(.PathExists)),
+    ("jsonb_path_match", "j8", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match", "j8j", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match", "j8jb", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8j", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8jb", "b", .Plus(.PathMatch)),
+    ("jsonb_path_query_array", "j8", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array", "j8j", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array", "j8jb", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8j", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8jb", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_first", "j8", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first", "j8j", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first", "j8jb", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8j", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8jb", "j", .Plus(.PathFirst)),
+    ("pg_reload_conf", "", "b", .Plus(.Reload)),
     ("sin", "f", "f", .Plus(.Sin)), ("cos", "f", "f", .Plus(.Cos)), ("tan", "f", "f", .Plus(.Tan)), ("cot", "f", "f", .Plus(.Cot)), ("asin", "f", "f", .Plus(.Asin)), ("acos", "f", "f", .Plus(.Acos)), ("atan", "f", "f", .Plus(.Atan)),
     ("atan2", "ff", "f", .Plus(.Atan2)), ("sind", "f", "f", .Plus(.SinD)), ("cosd", "f", "f", .Plus(.CosD)), ("tand", "f", "f", .Plus(.TanD)), ("cotd", "f", "f", .Plus(.CotD)), ("asind", "f", "f", .Plus(.AsinD)),
     ("acosd", "f", "f", .Plus(.AcosD)), ("atand", "f", "f", .Plus(.AtanD)), ("atan2d", "ff", "f", .Plus(.Atan2D)), ("sinh", "f", "f", .Plus(.Sinh)), ("cosh", "f", "f", .Plus(.Cosh)), ("tanh", "f", "f", .Plus(.Tanh)),
@@ -196,7 +222,7 @@ priv fn digits_in(n: i64, k: Kind, bits: u64) -> str {
 // -- bytes -------------------------------------------------------------------
 
 priv fn raw(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
-priv fn words_of(v: Value) -> str { if v is .Text(s) | .Cased(s) | .Padded(s) { s.clone() } else { "" } }
+fn words_of(v: Value) -> str { if v is .Text(s) | .Cased(s) | .Padded(s) { s.clone() } else { "" } }
 priv fn whole_of(v: Value) -> i64 { if v is .Int(n) { n } else { 0 } }
 priv fn float_of(v: Value) -> f64 { if v is .Float(x) { x } else { 0.0 } }
 /// The bytes from a place on, counted from 1, as `substr` takes them.
@@ -732,6 +758,8 @@ priv fn size_bytes(s: str) -> i64 fails { SqlError } {
 fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
     match f {
         .Pi => .Float(PI),
+        .Reload => .Bool(true),
+        .PathExists => c.path_call("exists", vs)?, .PathMatch => c.path_call("match", vs)?, .PathArray => c.path_call("array", vs)?, .PathFirst => c.path_call("first", vs)?,
         .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma
             => .Float(of_float(f, float_of(vs[0]), if vs.len() > 1 { float_of(vs[1]) } else { 0.0 })?),
         .Log10 => match vs[0] {

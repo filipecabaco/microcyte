@@ -27,7 +27,7 @@ pub struct Bound { node: Node, ty: Ty, modifier: i64 = -1, domain: i64 = 0, coll
     items: Vec<Bound> = [], names: Vec<str> = [] }
 /// A row of values that is of no type: what it looks like as text.
 fn as_record(x: Bound) -> Node {
-    if !x.is_row() || !(x.node is .List(_) || (x.node is .Given(_) && x.items.len() > 0)) { return x.node.clone() }
+    if !x.is_row() || !(x.node is .List(_) || (x.node is .Given(_) | .Sub { .. } && x.items.len() > 0)) { return x.node.clone() }
     .Call { f: .RowText, args: [as_record(i) for i in x.items], types: x.row.clone() }
 }
 /// The type that a column has which is made of it.
@@ -120,8 +120,9 @@ fn read_reg(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
     if t.kind is .Regproc | .Regprocedure { return .Int(db.read_routine(s, t.kind is .Regprocedure, me)?) }
     let name = s.clone()
     if name.len() > 2 && name.starts_with("\"") && name.ends_with("\"") { name = name[1..name.len() - 1].clone() } else { name = lower(name) }
+    if t.kind is .Regrole && s != "-" { let n = read_name(s)?; if n.schema != "" { fail bad("42602", "invalid name syntax") }; name = n.name.clone() }
     match t.kind {
-
+        .Regrole => .Int(if s == "-" { 0 } else { db.role_named(name) ?? fail bad("42704", "role \"$name\" does not exist") }),
         .Regnamespace => .Int(db.schema(name, me) ?? fail bad("3F000", "schema \"$s\" does not exist")),
         _ => parse_value(s, t)?,
     }
@@ -340,7 +341,9 @@ fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
             if op == "and" { return bound(.And((b.condition(db, l, "AND")?), (b.condition(db, r, "AND")?)), bool_) }
             if op == "or" { return bound(.Or((b.condition(db, l, "OR")?), (b.condition(db, r, "OR")?)), bool_) }
             let x = b.expr(db, l)?
-            let y = b.expr(db, r)?
+            // `(a, b) > (select c, d from t)`
+            let y = if x.is_row() && r is .Scalar { query, .. } { b.row_query(db, query)? } else { b.expr(db, r)? }
+            if r is .Scalar { .. } && x.is_row() && x.row.len() != y.row.len() { fail bad_at("42601", "subquery has too ${if y.row.len() < x.row.len() { "few" } else { "many" }} columns", pos.at) }
             b.operator(db, op, move x, move y, pos)?
         }
         .Call { .. } => b.call(db, e)?,
@@ -523,6 +526,17 @@ fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     }
 }
 /// Compares rows of values, field by field.
+/// A query for a single row, which is a row of values.
+fn Binder.row_query(mut b: Binder, db: Db, query: Select) -> Bound fails { SqlError } {
+    let (q, correlated) = b.subquery(db, query)?
+    b.ids += 1
+    let out = bound(.Const(.Null), ty(.Record))
+    let columns = q.columns.clone()
+    out.node = .Sub { id: b.ids, query: move q, use_: .Row, x: .None, correlated }
+    let i: i64 = 0
+    for k in columns { i += 1; out.names.push(k.name.clone()); out.row.push(k.ty.base()); out.items.push(Bound { node: .Item { x: out.node.clone(), i: .Const(.Int(i)) }, ty: k.ty.base(), modifier: k.modifier, domain: k.ty.domain }) }
+    out
+}
 priv fn Binder.rows(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
     let bool_ = ty(.Bool)
     let .Some(how) = comparison(op) else { fail unsupported("the operator $op with a row of values", pos.at) }
@@ -532,7 +546,8 @@ priv fn Binder.rows(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound
         return bound(.Compare { op: how, l: convert(db, move x, t, -1, false, b.me)?, r: convert(db, move y, t, -1, false, b.me)? }, bool_)
     }
     if x.row.len() != y.row.len() { fail bad_at("42601", "unequal number of entries in row expressions", pos.at) }
-    let (.List(xs), .List(ys)) = (x.node, y.node) else { fail unsupported("comparing these rows", pos.at) }
+    if x.items.len() != x.row.len() || y.items.len() != y.row.len() { fail unsupported("comparing these rows", pos.at) }
+    let (xs, ys) = ([i.node.clone() for i in x.items], [i.node.clone() for i in y.items])
     if xs.len() == 0 { fail bad_at("0A000", "cannot compare rows of zero length", pos.at) }
     let out: Option<Node> = .None
     let i = xs.len()
@@ -605,6 +620,7 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
     let bool_ = ty(.Bool)
     if x.is_row() || y.is_row() { return b.rows(db, op, move x, move y, pos)? }
     if l.is(.Range) || r.is(.Range) { if b.ranges(db, op, x, y, pos)? is .Some(found) { return found } }
+    if op == "@@" && l.is(.Jsonb) && (r.is(.Unknown) || r.is_path()) { return bound(.Call { f: .Plus(.PathMatch), args: [move x.node, convert(db, move y, path_type(), -1, false, b.me)?, .Const(.Text("{}")), .Const(.Bool(true))], types: [l, path_type(), l, bool_] }, bool_) }
     if op is "@@" | "@@@" || l.is_words() || r.is_words() { if b.words(db, op, x, y, pos)? is .Some(found) { return found } }
     if op is "%" | "<->" && db.extra_operator(op, l, r, b.me) is .Some((f, takes, gives)) { return bound(.Call { f, args: [convert(db, move x, takes[0], -1, false, b.me)?, convert(db, move y, takes[1], -1, false, b.me)?], types: move takes }, gives) }
     if comparison(op) is .Some(how) {
@@ -701,6 +717,7 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
             if !turns_into(l, t) || !turns_into(r, t) { fail no_operator(op, l, r, pos) }
             bound(.Call { f: .ArrayOverlap, args: [convert(db, move x, t, -1, false, b.me)?, convert(db, move y, t, -1, false, b.me)?], types: [t, t] }, bool_)
         }
+        "@?" if l.is(.Jsonb) && (r.is(.Unknown) || r.is_path()) => bound(.Call { f: .Plus(.PathExists), args: [move x.node, convert(db, move y, path_type(), -1, false, b.me)?, .Const(.Text("{}")), .Const(.Bool(true))], types: [l, path_type(), l, bool_] }, bool_),
         "@>" | "<@" => {
             if op == "<@" { return b.operator(db, "@>", move y, move x, pos)? }
             let t = if l.is(.Unknown) { r } else { l }
@@ -897,6 +914,7 @@ priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } 
     if is_sum(name) || db.is_own_sum(name, b.me) { return b.sum(db, e)? }
     if window_function(name).is_some() { fail bad_at("42809", "window function $name requires an OVER clause", pos.at) }
     if b.json_row(db, name, args)? is .Some(row) { return row }
+    if name == OBJECT_ADDRESS && args.len() == 3 { return b.row_query(db, address_query(args, pos)?)? }
     if name == "row_to_json" { fail unsupported("row_to_json() of anything but a table of the query", pos.at) }
     if name == "merge_action" && args.len() == 0 {
         let level = b.scopes.len()

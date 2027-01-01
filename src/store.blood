@@ -97,6 +97,8 @@ pub struct Db {
     search: Vec<i64> = [PUBLIC],
     /// The schema of the temporary tables of that connection.
     temp: i64 = 0,
+    /// The roles by number, lent to it for as long as a statement runs.
+    roles: Vec<(i64, str)> = [],
     /// The sequences as they were before the transaction that writes.
     was: Vec<Sequence> = [],
     /// The length of the log.

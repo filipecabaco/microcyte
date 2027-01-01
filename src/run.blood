@@ -74,6 +74,10 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
                     if f.rows.len() > 1 { fail bad("21000", "more than one row returned by a subquery used as an expression") }
                     if f.rows.len() == 0 { .Null } else { f.rows[0][0].clone() }
                 }
+                .Row => {
+                    if f.rows.len() > 1 { fail bad("21000", "more than one row returned by a subquery used as an expression") }
+                    if f.rows.len() == 0 { .Null } else { .Array(f.rows[0].clone()) }
+                }
                 .Array => .Array([r[0].clone() for r in f.rows]),
                 .In | .NotIn => {
                     if f.keys.len() == 0 && !f.has_null { return .Bool(use_ is .NotIn) }
@@ -702,6 +706,12 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             if by.is_zero() { fail bad("22023", "step size cannot equal zero") }
             while if by.is_negative() { at.ge(to) } else { at.le(to) } { c.step(1)?; c.hold(1)?; out.push([.Num(at)]); at = numeric_add(at, by)? }
         }
+        .PathRows => {
+            let (found, wrong, _) = c.path_found(words_of(vs[0]), words_of(vs[1]), if vs.len() > 2 { words_of(vs[2]) } else { "" })?
+            if wrong is .Some(e) { if !(vs.len() > 3 && vs[3] is .Bool(true)) || !e.code.starts_with("22") { fail e.clone() } }
+            for j in found { out.push([.Text(j.show())]) }
+        }
+        .Grants => if vs[0] is .Array(xs) { for x in xs { for g in c.grants_in(words_of(x))? { out.push(g.clone()) } } },
         .Caughts => if vs[0] is .Text(s) && vs[1] is .Text(p) {
             let (i, all) = c.flagged(p, if vs.len() > 2 && vs[2] is .Text(w) { w } else { "" }, "regexp_matches", true)?
             for h in c.hits(i, s, 0, if all { std.u64.MAX } else { 1 })? { out.push([h.words(s)]) }

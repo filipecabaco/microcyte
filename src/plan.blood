@@ -3,7 +3,7 @@ namespace microcyte
 
 @derive(Copy, Eq) pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
 @derive(Copy, Eq) pub enum Math { Add, Sub, Mul, Div, Rem, Pow }
-@derive(Copy, Eq) pub enum Use { Scalar, Exists, In, NotIn, Array }
+@derive(Copy, Eq) pub enum Use { Scalar, Row, Exists, In, NotIn, Array }
 
 pub enum Node {
     Const(Value),

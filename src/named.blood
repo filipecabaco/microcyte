@@ -175,7 +175,7 @@ fn read_typed(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
         }
         .Record => read_record(db, s, t, me)?,
         .Range => read_range(db, s, t, me)?,
-        .Opaque => if t.is_words() { read_words(s, t)? } else { fail unsupported("a value of type ${t.name()}", 0) },
+        .Opaque => if t.is_words() { read_words(s, t)? } else if t.is_path() { .Text(jsonpath_text(s)?) } else { fail unsupported("a value of type ${t.name()}", 0) },
         _ => parse_value(s, t)?,
     }
 }
@@ -191,6 +191,7 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
         (.Int(oid), .Regproc) => if db.routine(oid, me) is .Some(r) { let s = r.shown(db, me); let near = db.routines_named(plain(r.name), me); if near.len() == 1 && near[0].oid == oid { quote_name(r.name) } else { "${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}" } } else if oid == 0 { "-" } else if handler_name(oid) is .Some(n) { move n } else { "$oid" },
         (.Int(oid), .Regprocedure) => if db.routine(oid, me) is .Some(r) { db.spelled(r.shown(db, me), me) } else if oid == 0 { "-" } else { "$oid" },
         (.Int(oid), .Regnamespace) => { let name = db.schema_name(oid); if name == "" { "$oid" } else { quote_name(name) } }
+        (.Int(oid), .Regrole) => if oid == 0 { "-" } else if db.role_name(oid) is .Some(n) { quote_name(n) } else { "$oid" },
         (.Int(oid), .Regconfig) => config_shown(db, oid, me),
         (.Int(oid), .Regdictionary) => dictionary_shown(db, oid, me),
         (.Int(oid), .Regtype) => if db.type_at(oid) is .Some(found) { db.spelled(found.name(), me) } else if oid == 0 { "-" } else { let shown = db.type_shown(oid, me); if shown == "???" { "$oid" } else { shown } },

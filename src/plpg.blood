@@ -72,11 +72,11 @@ priv const CONDITIONS: [(str, str); 92] = [
     ("no_data_found", "P0002"), ("too_many_rows", "P0003"),
 ]
 /// More of them, which hardly anyone names.
-priv const RARE: [(str, str); 21] = [
+priv const RARE: [(str, str); 22] = [
     ("invalid_function_definition", "42P13"), ("invalid_column_reference", "42P10"), ("invalid_schema_definition", "42P15"), ("ambiguous_parameter", "42P08"), ("ambiguous_alias", "42P09"), ("indeterminate_datatype", "42P18"),
     ("insufficient_resources", "53000"), ("disk_full", "53100"), ("out_of_memory", "53200"), ("too_many_connections", "53300"), ("program_limit_exceeded", "54000"), ("statement_too_complex", "54001"),
     ("object_not_in_prerequisite_state", "55000"), ("object_in_use", "55006"), ("lock_not_available", "55P03"), ("operator_intervention", "57000"), ("query_canceled", "57014"), ("assert_failure", "P0004"),
-    ("plpgsql_error", "P0000"), ("internal_error", "XX000"), ("duplicate_prepared_statement", "42P05"),
+    ("plpgsql_error", "P0000"), ("internal_error", "XX000"), ("duplicate_prepared_statement", "42P05"), ("event_trigger_protocol_violated", "39P03"),
 ]
 fn condition_code(name: str) -> Option<str> {
     for i in 0..CONDITIONS.len() { if CONDITIONS[i].0 == name { return .Some(CONDITIONS[i].1.clone()) } }

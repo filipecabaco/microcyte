@@ -726,7 +726,7 @@ priv fn rows_title(db: Db, f: SetFun, args: Vec<Node>, me: u64) -> str {
     match f {
         .User(_) => if args[0] is .User { oid, .. } && db.routine(oid, me) is .Some(r) { r.name.clone() } else { "" },
         .Series => "generate_series", .Unnest => "unnest", .Subscripts => "generate_subscripts", .JsonItems => "jsonb_array_elements", .JsonItemsText => "jsonb_array_elements_text", .JsonEach => "jsonb_each", .JsonEachText => "jsonb_each_text",
-        .JsonKeys => "jsonb_object_keys", .Pieces => "string_to_table", .Caughts => "regexp_matches", .Splits => "regexp_split_to_table", .Split => "ts_parse", .Debugged => "ts_debug", .Tokens => "ts_token_type", .Options => "pg_options_to_table", .Extensions => "pg_available_extensions", .Tree => "pg_partition_tree", .Ancestors => "pg_partition_ancestors",
+        .JsonKeys => "jsonb_object_keys", .Pieces => "string_to_table", .PathRows => "jsonb_path_query", .Grants => "aclexplode", .Caughts => "regexp_matches", .Splits => "regexp_split_to_table", .Split => "ts_parse", .Debugged => "ts_debug", .Tokens => "ts_token_type", .Options => "pg_options_to_table", .Extensions => "pg_available_extensions", .Tree => "pg_partition_tree", .Ancestors => "pg_partition_ancestors",
         .Channels => "pg_listening_channels", .InputError => "pg_input_error_info", .SequenceData => "pg_get_sequence_data", .Dropped => "pg_event_trigger_dropped_objects", .Commands => "pg_event_trigger_ddl_commands", _ => "",
     }
 }

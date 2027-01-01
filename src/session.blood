@@ -45,7 +45,7 @@ pub struct Session {
 }
 priv struct SavePoint { name: str, mark: Mark, settings: Vec<(str, str)>, kept: Option<Vec<(str, str)>>, locks: Vec<Lock>, claims: u64, put_off: u64, staged: u64, opened: u64, signals: u64, hearings: u64 }
 /// What is shared by all sessions of a thread.
-pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], users: Users, sync: std.os.SyncMode }
+pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode }
 
 const SETTINGS: [(str, str); 22] = [
     ("server_version", "18.0"), ("server_version_num", "180000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC"), ("IntervalStyle", "postgres"),
@@ -335,7 +335,9 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         if of is .Some(p) { if p.has_rows && (a.columns.len() != p.columns.len() || [i for i in 0..a.columns.len()].any({ i => a.columns[i].ty != p.columns[i].ty })) { fail bad("0A000", "cached plan must not change result type") } }
         a }
     }
-    c.leave(mut g)
+    c.leave(mut db, mut g)
+    // The rows are written later, and some say who somebody is.
+    if result is .Ok(a) { for x in a.columns { if x.ty.kind is .Regrole | .Record && db.roles.len() == 0 { db.roles = g.roles.clone() } } }
     db.claims = std.mem.take(mut c.claims)
     if result is .Err(_) { db.unclaim(s.pid, claimed) }
 
@@ -417,12 +419,15 @@ fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine
     c.users = .Some(std.mem.replace(mut g.users, Users.none("")))
     c.stage(s.staged)
     c.who = c.identify(c.user)
+    db.roles = std.mem.replace(mut g.roles, [])
+    if c.users is .Some(u) { db.lend_roles(u, c.login, s.staged.len() > 0) }
     if c.settings.find_index({ x => x.0 == "is_superuser" }) is .Some(i) { c.settings[i].1 = if c.who.limited { "off" } else { "on" } }
     c.gather(db)
     c
 }
 /// Gives back what the session shares with others.
-fn Ctx.leave(mut c: Ctx, mut g: Shared) {
+fn Ctx.leave(mut c: Ctx, mut db: Db, mut g: Shared) {
+    g.roles = std.mem.replace(mut db.roles, [])
     g.drawn = c.drawn
     g.databases = std.mem.replace(mut c.databases, [])
     let now = c.users.take()
@@ -452,6 +457,7 @@ fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fa
     if watch is .Some(w) { for n in std.mem.take(mut out.notices) { c.said.push(n.clone()) }; c.report(mut db, st, tag, w)? }
     c.claim(mut db, from)
     if turns_rights(st) || db.next_oid != from { c.gather(db) }
+    if turns_rights(st) && c.users is .Some(u) { db.lend_roles(u, c.login, true) }
     out
 }
 fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
@@ -715,7 +721,7 @@ fn Session.commit(mut s: Session, mut db: Db, mut g: Shared) needs { Machine } f
         c.drawn_from = s.drawn_from.clone()
         c.signals = []
         let held: Result<(), SqlError> = try c.settle(mut db, true)
-        c.leave(mut g)
+        c.leave(mut db, mut g)
         s.staged = c.staged.clone()
         for h in c.hearings { s.hearings.push(h.clone()) }
         for x in c.signals { if !s.signals.contains(x) { s.signals.push(x.clone()) } }

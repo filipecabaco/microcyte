@@ -1,0 +1,648 @@
+namespace microcyte
+// The type `jsonpath`, and what its functions find in a jsonb.
+//
+// A path is kept as the text that Postgres shows of it, and read again wherever it is used.
+
+const PATH: i64 = 4072
+fn path_type() -> Ty { Ty { kind: .Opaque, id: PATH } }
+fn Ty.is_path(t: Ty) -> bool { !t.array && t.kind is .Opaque && t.id == PATH }
+
+/// `Deep` goes down between two levels, where -1 is the last one. `Steps` goes on from what comes first.
+priv enum Path {
+    Root, Here, Last, Null, Bool(bool), Num(str), Str(str), Var(str),
+    Key(str), AllKeys, AllItems, Deep(i64, i64), Items(Vec<(Path, Option<Path>)>), Filter(Path), Method { name: str, args: Vec<str> },
+    Steps { from_: Path, steps: Vec<Path> },
+    Math { op: str, l: Path, r: Path }, Sign { op: str, x: Path },
+    Compare { op: str, l: Path, r: Path }, And(Path, Path), Or(Path, Path), Not(Path), Exists(Path), Unknown(Path),
+    Starts { x: Path, with_: Path }, Like { x: Path, pattern: str, flags: str },
+}
+
+// -- reading -------------------------------------------------------------------
+
+@derive(Eq) priv enum Word { Mark(str), Name(str), Quoted(str), Dollar(str), Number(str), End }
+priv struct PathReader { words: Vec<Word> = [], i: u64 = 0, inside: u64 = 0, filters: u64 = 0 }
+
+priv fn path_wrong(what: str) -> SqlError { bad("42601", if what == "" { "syntax error at end of jsonpath input" } else { "syntax error at or near \"$what\" of jsonpath input" }) }
+priv fn in_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 || c == '\\' }
+priv fn digit_in(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A number of so many hex digits at most, and where it ends.
+priv fn hex_from(b: [u8], from: u64, most: u64) -> (u32, u64) {
+    let n: u32 = 0
+    let k = from
+    while k < b.len() && k < from + most { let .Some(d) = hex_digit(b[k]) else { break }; n = n * 16 + d.to_u32(); k += 1 }
+    (n, k)
+}
+/// Reads a character after a backslash.
+priv fn path_escape(b: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { SqlError } {
+    at += 1
+    if at >= b.len() { fail path_wrong("") }
+    let c = b[at]
+    at += 1
+    match c {
+        'n' => out.push_byte(10), 't' => out.push_byte(9), 'r' => out.push_byte(13), 'b' => out.push_byte(8), 'f' => out.push_byte(12), 'v' => out.push_byte(11),
+        'x' => { let (n, k) = hex_from(b, at, 2); if k != at + 2 { fail bad("42601", "invalid hexadecimal character sequence at or near \"\\x\" of jsonpath input") }; at = k; push_utf8(mut out, n) }
+        'u' => {
+            let n: u32 = 0
+            if at < b.len() && b[at] == '{' {
+                let (m, k) = hex_from(b, at + 1, 6)
+                if k == at + 1 || k >= b.len() || b[k] != '}' { fail bad("42601", "invalid Unicode escape sequence at or near \"\\u\" of jsonpath input") }
+                n = m; at = k + 1
+            } else {
+                let (m, k) = hex_from(b, at, 4)
+                if k != at + 4 { fail bad("42601", "invalid Unicode escape sequence at or near \"\\u\" of jsonpath input") }
+                n = m; at = k
+                if n >= 0xd800 && n < 0xdc00 && at + 1 < b.len() && b[at] == '\\' && b[at + 1] == 'u' {
+                    let (low, k) = hex_from(b, at + 2, 4)
+                    if k == at + 6 && low >= 0xdc00 && low < 0xe000 { n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00); at = k }
+                }
+            }
+            if n == 0 { fail bad("22P05", "unsupported Unicode escape sequence") }
+            if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { fail bad("22P02", "invalid input syntax for type jsonpath") }
+            push_utf8(mut out, n)
+        }
+        _ => out.push_byte(c),
+    }
+}
+priv fn path_words(s: str) -> Vec<Word> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<Word> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c is ' ' | '\n' | '\t' | '\r' | 12 { at += 1; continue }
+        if c == '/' && at + 1 < b.len() && b[at + 1] == '*' {
+            at += 2
+            while at + 1 < b.len() && !(b[at] == '*' && b[at + 1] == '/') { at += 1 }
+            if at + 1 >= b.len() { fail bad("42601", "unexpected end of comment at end of jsonpath input") }
+            at += 2
+            continue
+        }
+        if c == '"' || (c == '$' && at + 1 < b.len() && b[at + 1] == '"') {
+            if c == '$' { at += 1 }
+            at += 1
+            let text = std.bytes.Bytes.new()
+            while true {
+                if at >= b.len() { fail bad("42601", "unterminated quoted string at end of jsonpath input") }
+                if b[at] == '"' { at += 1; break }
+                if b[at] == '\\' { path_escape(b, mut at, mut text)? } else { text.push_byte(b[at]); at += 1 }
+            }
+            let word = std.text.from_utf8_lossy(text.view_of())
+            out.push(if c == '$' { .Dollar(move word) } else { .Quoted(move word) })
+            continue
+        }
+        if digit_in(c) || (c == '.' && at + 1 < b.len() && digit_in(b[at + 1])) { out.push(.Number(path_number(b, mut at)?)); continue }
+        if c == '$' && !(at + 1 < b.len() && in_word(b[at + 1])) { out.push(.Mark("$$")); at += 1; continue }
+        if in_word(c) || c == '$' {
+            if c == '$' { at += 1 }
+            let text = std.bytes.Bytes.new()
+            while at < b.len() && in_word(b[at]) { if b[at] == '\\' { path_escape(b, mut at, mut text)? } else { text.push_byte(b[at]); at += 1 } }
+            let word = std.text.from_utf8_lossy(text.view_of())
+            out.push(if c == '$' { .Dollar(move word) } else { .Name(move word) })
+            continue
+        }
+        let two = if at + 1 < b.len() { std.text.from_utf8_lossy(b[at..at + 2]) } else { "" }
+        if two is "&&" | "||" | "==" | "!=" | "<>" | "<=" | ">=" | "**" { out.push(.Mark(if two == "<>" { "!=" } else { two })); at += 2; continue }
+        out.push(.Mark(std.text.from_utf8_lossy(b[at..at + 1])))
+        at += 1
+    }
+    out
+}
+priv fn path_number(b: [u8], mut at: u64) -> str fails { SqlError } {
+    let from = at
+    if b[at] == '0' && at + 2 < b.len() && b[at + 1] is 'x' | 'X' | 'o' | 'O' | 'b' | 'B' {
+        let base: i64 = if b[at + 1] is 'x' | 'X' { 16 } else if b[at + 1] is 'o' | 'O' { 8 } else { 2 }
+        at += 2
+        let n: i64 = 0
+        while at < b.len() && (b[at] == '_' || hex_digit(b[at]).is_some()) {
+            if b[at] != '_' { let d = (hex_digit(b[at]) ?? 0).to_i64(); if d >= base { break }; n = (n.checked_mul(base) ?? fail too_precise()).checked_add(d) ?? fail too_precise() }
+            at += 1
+        }
+        if at < b.len() && in_word(b[at]) { fail bad("42601", "trailing junk after numeric literal at or near \"${std.text.from_utf8_lossy(b[from..at + 1])}\" of jsonpath input") }
+        return "$n"
+    }
+    let text = std.bytes.Bytes.new()
+    let first = at
+    while at < b.len() && (digit_in(b[at]) || (b[at] == '_' && at > first && at + 1 < b.len() && digit_in(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1; if b[first] == '0' { break } }
+    if at < b.len() && b[at] == '.' { text.push_byte('.'); at += 1; while at < b.len() && (digit_in(b[at]) || (b[at] == '_' && at + 1 < b.len() && digit_in(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1 } }
+    if at < b.len() && b[at] is 'e' | 'E' {
+        let k = at + 1
+        if k < b.len() && b[k] is '+' | '-' { k += 1 }
+        if k < b.len() && digit_in(b[k]) { while at < k { text.push_byte(b[at]); at += 1 }; while at < b.len() && digit_in(b[at]) { text.push_byte(b[at]); at += 1 } }
+    }
+    if at < b.len() && in_word(b[at]) { fail bad("42601", "trailing junk after numeric literal at or near \"${std.text.from_utf8_lossy(b[from..at + 1])}\" of jsonpath input") }
+    let s = std.text.from_utf8_lossy(text.view_of())
+    if s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    numeric_text(parse_numeric(if s.starts_with(".") { "0$s" } else { s })?)
+}
+
+priv fn PathReader.now(r: PathReader) -> Word { if r.i < r.words.len() { r.words[r.i].clone() } else { .End } }
+priv fn PathReader.sees(r: PathReader, m: str) -> bool { r.now() is .Mark(x) && x == m }
+priv fn PathReader.take(mut r: PathReader, m: str) -> bool { let yes = r.sees(m); if yes { r.i += 1 }; yes }
+priv fn PathReader.says(r: PathReader, w: str) -> bool { r.now() is .Name(x) && lower(x) == w }
+priv fn PathReader.wrong(r: PathReader) -> SqlError {
+    path_wrong(match r.now() { .Mark(m) => m.clone(), .Dollar(x) => "$$$x", .Quoted(x) => "\"$x\"", .Number(x) => x.clone(), .Name(x) => if r.i + 1 >= r.words.len() { "" } else { x.clone() }, .End => "" })
+}
+priv fn PathReader.need(mut r: PathReader, m: str) fails { SqlError } { if !r.take(m) { fail r.wrong() } }
+
+priv fn is_test(p: Path) -> bool { p is .Compare { .. } | .And(_, _) | .Or(_, _) | .Not(_) | .Exists(_) | .Unknown(_) | .Starts { .. } | .Like { .. } }
+/// A condition has to stand here, or else a value.
+priv fn PathReader.test_(mut r: PathReader) -> Path fails { SqlError } { let p = r.any()?; if !is_test(p) { fail r.wrong() }; p }
+priv fn PathReader.any(mut r: PathReader) -> Path fails { SqlError } {
+    let l = r.both()?
+    while r.sees("||") { if !is_test(l) { fail r.wrong() }; r.i += 1; let n = r.both()?; if !is_test(n) { fail r.wrong() }; l = .Or(move l, move n) }
+    l
+}
+priv fn PathReader.both(mut r: PathReader) -> Path fails { SqlError } {
+    let l = r.compared()?
+    while r.sees("&&") { if !is_test(l) { fail r.wrong() }; r.i += 1; let n = r.compared()?; if !is_test(n) { fail r.wrong() }; l = .And(move l, move n) }
+    l
+}
+priv fn PathReader.compared(mut r: PathReader) -> Path fails { SqlError } {
+    if r.take("!") {
+        // It stands before something in brackets or `exists`.
+        if !(r.sees("(") || r.says("exists")) { fail r.wrong() }
+        let x = r.first()?
+        if !is_test(x) { fail r.wrong() }
+        return .Not(move x)
+    }
+    let l = r.sum()?
+    if is_test(l) { return l }
+    if r.now() is .Mark(m) && m is "==" | "!=" | "<" | "<=" | ">" | ">=" { let op = m.clone(); r.i += 1; let n = r.sum()?; if is_test(n) { fail r.wrong() }; return .Compare { op, l: move l, r: move n } }
+    if r.says("starts") {
+        r.i += 1
+        if !r.says("with") { fail r.wrong() }
+        r.i += 1
+        let with_: Path = match r.now() { .Quoted(s) => .Str(s.clone()), .Dollar(s) => .Var(s.clone()), _ => fail r.wrong() }
+        r.i += 1
+        return .Starts { x: move l, with_: move with_ }
+    }
+    if r.says("like_regex") {
+        r.i += 1
+        let .Quoted(pattern) = r.now() else { fail r.wrong() }
+        r.i += 1
+        let flags = ""
+        if r.says("flag") {
+            r.i += 1
+            let .Quoted(f) = r.now() else { fail r.wrong() }
+            r.i += 1
+            for k in 0..f.len() {
+                let c = f[k..k + 1].clone()
+                if !(c is "i" | "s" | "m" | "x" | "q") { fail SqlError { code: "42601", msg: "invalid input syntax for type jsonpath", detail: "Unrecognized flag character \"$c\" in LIKE_REGEX predicate." } }
+                if !flags.contains(c) { flags.push(c) }
+            }
+            // They are shown in this order.
+            flags = std.text.join([c.clone() for c in ["i", "s", "m", "x", "q"] if flags.contains(c)], "")
+            if flags.contains("x") && !flags.contains("q") { fail bad("0A000", "XQuery \"x\" flag (expanded regular expressions) is not implemented") }
+        }
+        return .Like { x: move l, pattern: pattern.clone(), flags: move flags }
+    }
+    l
+}
+priv fn PathReader.sum(mut r: PathReader) -> Path fails { SqlError } {
+    let l = r.product()?
+    while !is_test(l) && r.now() is .Mark(m) && m is "+" | "-" { let op = m.clone(); r.i += 1; let n = r.product()?; if is_test(n) { fail r.wrong() }; l = .Math { op, l: move l, r: move n } }
+    l
+}
+priv fn PathReader.product(mut r: PathReader) -> Path fails { SqlError } {
+    let l = r.signed()?
+    while !is_test(l) && r.now() is .Mark(m) && m is "*" | "/" | "%" { let op = m.clone(); r.i += 1; let n = r.signed()?; if is_test(n) { fail r.wrong() }; l = .Math { op, l: move l, r: move n } }
+    l
+}
+priv fn PathReader.signed(mut r: PathReader) -> Path fails { SqlError } {
+    if r.now() is .Mark(m) && m is "+" | "-" {
+        let op = m.clone()
+        r.i += 1
+        let x = r.signed()?
+        if is_test(x) { fail r.wrong() }
+        if x is .Num(n) { return .Num(if op == "+" { n.clone() } else if n.starts_with("-") { n[1..n.len()].clone() } else { "-$n" }) }
+        return .Sign { op, x: move x }
+    }
+    let from_ = r.first()?
+    let steps: Vec<Path> = []
+    while true {
+        if r.take("?") { r.need("(")?; r.filters += 1; let t = r.test_()?; r.filters -= 1; r.need(")")?; steps.push(.Filter(move t)); continue }
+        if r.sees("[") {
+            r.i += 1
+            if r.take("*") { r.need("]")?; steps.push(.AllItems); continue }
+            r.inside += 1
+            let all: Vec<(Path, Option<Path>)> = []
+            while true {
+                let a = r.sum()?
+                let b: Option<Path> = if r.says("to") { r.i += 1; .Some(r.sum()?) } else { .None }
+                all.push((move a, move b))
+                if !r.take(",") { break }
+            }
+            r.inside -= 1
+            r.need("]")?
+            steps.push(.Items(move all))
+            continue
+        }
+        if !r.take(".") { break }
+        if r.take("*") { steps.push(.AllKeys); continue }
+        if r.take("**") {
+            let (lo, hi): (i64, i64) = (0, -1)
+            if r.take("{") { lo = r.level()?; hi = lo; if r.says("to") { r.i += 1; hi = r.level()? }; r.need("}")? }
+            steps.push(.Deep(lo, hi))
+            continue
+        }
+        if r.now() is .Quoted(k) { let k = k.clone(); r.i += 1; steps.push(.Key(move k)); continue }
+        let .Name(k) = r.now() else { fail r.wrong() }
+        let k = k.clone()
+        let low = lower(k)
+        let method = low is "type" | "size" | "double" | "ceiling" | "floor" | "abs" | "keyvalue" | "datetime" | "bigint" | "boolean" | "date" | "decimal" | "integer" | "number" | "string" | "time" | "time_tz" | "timestamp" | "timestamp_tz"
+        r.i += 1
+        if !(method && r.sees("(")) { steps.push(.Key(move k)); continue }
+        r.i += 1
+        let args: Vec<str> = []
+        if !r.sees(")") {
+            if low == "datetime" { let .Quoted(t) = r.now() else { fail r.wrong() }; r.i += 1; args.push(json_quote(t)) }
+            else if low == "decimal" { while true { let minus = if r.take("-") { "-" } else { let _ = r.take("+"); "" }; let .Number(n) = r.now() else { fail r.wrong() }; r.i += 1; args.push("$minus$n"); if args.len() == 2 || !r.take(",") { break } } }
+            else if low is "time" | "time_tz" | "timestamp" | "timestamp_tz" { let .Number(n) = r.now() else { fail r.wrong() }; r.i += 1; args.push(n.clone()) }
+        }
+        r.need(")")?
+        steps.push(.Method { name: move low, args: move args })
+    }
+    if steps.len() == 0 { return from_ }
+    // `($.a).b` is the same as `$.a.b`.
+    if from_ is .Steps { from_: first, steps: some } { let all = some.clone(); for s in steps { all.push(s.clone()) }; return .Steps { from_: first.clone(), steps: move all } }
+    .Steps { from_: move from_, steps: move steps }
+}
+priv fn PathReader.level(mut r: PathReader) -> i64 fails { SqlError } {
+    if r.says("last") { r.i += 1; return -1 }
+    let .Number(n) = r.now() else { fail r.wrong() }
+    let out = std.num.parse_i64(n) ?? fail r.wrong()
+    r.i += 1
+    out
+}
+priv fn PathReader.first(mut r: PathReader) -> Path fails { SqlError } {
+    let w = r.now()
+    let was = r.i
+    r.i += 1
+    match w {
+        .Number(n) => return .Num(n.clone()),
+        .Quoted(s) => return .Str(s.clone()),
+        .Dollar(s) => return .Var(s.clone()),
+        .Mark("$$") => return .Root,
+        .Mark("@") => { if r.filters == 0 { fail bad("42601", "@ is not allowed in root expressions") }; return .Here }
+        .Mark("(") => {
+            let x = r.any()?
+            r.need(")")?
+            if is_test(x) && r.says("is") { r.i += 1; if !r.says("unknown") { fail r.wrong() }; r.i += 1; return .Unknown(move x) }
+            return x
+        }
+        .Name(k) => match lower(k) {
+            "last" => { if r.inside == 0 { fail bad("42601", "LAST is allowed only in array subscripts") }; return .Last }
+            "exists" => { r.need("(")?; let x = r.sum()?; if is_test(x) { fail r.wrong() }; r.need(")")?; return .Exists(move x) }
+            _ => match k { "true" => return .Bool(true), "false" => return .Bool(false), "null" => return .Null, _ => {} },
+        },
+        _ => {}
+    }
+    r.i = was
+    fail r.wrong()
+}
+/// A path, and whether it is a strict one.
+priv fn read_jsonpath(s: str) -> (Path, bool) fails { SqlError } {
+    let r = PathReader { words: path_words(s)? }
+    if r.words.len() == 0 { fail bad("22P02", "invalid input syntax for type jsonpath: \"$s\"") }
+    let strict = r.says("strict")
+    if strict || r.says("lax") { r.i += 1 }
+    let p = r.any()?
+    if r.i < r.words.len() { fail r.wrong() }
+    if s.contains("like_regex") || s.contains("LIKE_REGEX") { path_patterns(p)? }
+    (move p, strict)
+}
+priv fn pattern_fits(p: str) fails { SqlError } {
+    let own = own_regexp(p)?
+    let _ = try { regex.Matcher.compile("(?s)$own", regex.CompileOptions {})? } catch { e => fail bad("2201B", "invalid regular expression: ${regexp_wrong(e.why)}") }
+}
+/// Looks whether its regular expressions are ones.
+priv fn path_patterns(p: Path) fails { SqlError } {
+    match p {
+        .Like { x, pattern, flags } => { if !flags.contains("q") { pattern_fits(pattern)? }; path_patterns(x)? }
+        .Steps { from_, steps } => { path_patterns(from_)?; for s in steps { path_patterns(s)? } }
+        .Filter(x) | .Not(x) | .Exists(x) | .Unknown(x) | .Sign { x, .. } | .Starts { x, .. } => path_patterns(x)?,
+        .And(l, r) | .Or(l, r) | .Math { l, r, .. } | .Compare { l, r, .. } => { path_patterns(l)?; path_patterns(r)? }
+        _ => {}
+    }
+}
+/// The text that is kept.
+fn jsonpath_text(s: str) -> str fails { SqlError } {
+    let (p, strict) = read_jsonpath(s)?
+    let shown = p.shown(true)
+    if strict { "strict $shown" } else { shown }
+}
+
+// -- showing -------------------------------------------------------------------
+
+priv fn Path.rank(p: Path) -> u64 {
+    match p { .Or(_, _) => 0, .And(_, _) => 1, .Compare { .. } | .Starts { .. } => 2, .Math { op, .. } => if op is "+" | "-" { 3 } else { 4 }, .Sign { .. } => 5, _ => 6 }
+}
+priv fn Path.beside(p: Path, rank: u64) -> str { p.shown(p.rank() <= rank) }
+priv fn in_brackets(s: str, tight: bool) -> str { if tight { "($s)" } else { s.clone() } }
+priv fn level_word(n: i64) -> str { if n < 0 { "last" } else { "$n" } }
+/// `tight` puts brackets around what has an operator.
+priv fn Path.shown(p: Path, tight: bool) -> str {
+    match p {
+        .Root => "$$", .Here => "@", .Last => "last", .Null => "null", .Bool(b) => if b { "true" } else { "false" }, .Num(n) => n.clone(), .Str(s) => json_quote(s), .Var(s) => "$$${json_quote(s)}",
+        .Key(k) => ".${json_quote(k)}", .AllKeys => ".*", .AllItems => "[*]",
+        .Deep(lo, hi) => if lo == 0 && hi == -1 { ".**" } else { if lo == hi { ".**{${level_word(lo)}}" } else { ".**{${level_word(lo)} to ${level_word(hi)}}" } },
+        .Items(all) => "[${std.text.join([if x.1 is .Some(b) { "${x.0.shown(false)} to ${b.shown(false)}" } else { x.0.shown(false) } for x in all], ",")}]",
+        .Filter(x) => "?(${x.shown(false)})",
+        .Method { name, args } => ".$name(${std.text.join(args, ",")})",
+        .Steps { from_, steps } => {
+            let first = from_.shown(true)
+            if from_ is .Num(_) { first = "($first)" }
+            "$first${std.text.join([s.shown(true) for s in steps], "")}"
+        }
+        .Math { op, l, r } | .Compare { op, l, r } => { let k = p.rank(); in_brackets("${l.beside(k)} $op ${r.beside(k)}", tight) }
+        .And(l, r) => in_brackets("${l.beside(1)} && ${r.beside(1)}", tight),
+        .Or(l, r) => in_brackets("${l.beside(0)} || ${r.beside(0)}", tight),
+        .Sign { op, x } => in_brackets("$op${x.beside(5)}", tight),
+        .Not(x) => "!(${x.shown(false)})",
+        .Exists(x) => "exists (${x.shown(false)})",
+        .Unknown(x) => "(${x.shown(false)}) is unknown",
+        .Starts { x, with_ } => in_brackets("${x.beside(2)} starts with ${with_.shown(true)}", tight),
+        .Like { x, pattern, flags } => in_brackets("${x.beside(2)} like_regex ${json_quote(pattern)}${if flags == "" { "" } else { " flag \"$flags\"" }}", tight),
+    }
+}
+
+// -- finding -------------------------------------------------------------------
+
+/// What a path is followed in. `loose`: what is not there is no mistake, as after `**`.
+priv struct PathWalk { strict: bool, root: Json, vars: Json }
+@derive(Copy) priv struct PathSpot { size: i64 = 0, loose: bool = false }
+@derive(Copy, Eq) priv enum Truth { Yes, No, Unknown }
+
+priv fn soft(e: SqlError) -> bool { e.code.starts_with("22") }
+priv fn Json.sort_name(j: Json) -> str { match j { .Null => "null", .Bool(_) => "boolean", .Num(_) => "number", .Str(_) => "string", .List(_) => "array", .Object(_) => "object" } }
+
+priv fn Ctx.path_walk(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpot, mut out: Vec<Json>) needs { Machine } fails { SqlError } {
+    c.step(1)?
+    match p {
+        .Root => out.push(w.root.clone()),
+        .Here => out.push(here.clone()),
+        .Last => out.push(.Num("${at.size - 1}")),
+        .Null => out.push(.Null), .Bool(b) => out.push(.Bool(b)), .Num(n) => out.push(.Num(n.clone())), .Str(s) => out.push(.Str(s.clone())),
+        .Var(s) => out.push(w.vars.field(s) ?? fail bad("42704", "could not find jsonpath variable \"$s\"")),
+        .Steps { from_, steps } => {
+            let first: Vec<Json> = []
+            c.path_walk(w, from_, here, at, mut first)?
+            for x in first { c.stride(w, steps, 0, x, here, at, mut out)? }
+        }
+        .Math { op, l, r } => {
+            let a = c.path_number(w, l, here, at, "left", op)?
+            let b = c.path_number(w, r, here, at, "right", op)?
+            let n = match op {
+                "+" => numeric_add(a, b)?, "-" => numeric_add(a, b.neg())?, "*" => parse_numeric(numeric_text(decimal.Decimal.checked_mul(a, b) ?? fail too_precise()))?, "/" => numeric_divide(a, b)?,
+                _ => { if b.is_zero() { fail bad("22012", "division by zero") }; decimal.Decimal.checked_rem(a, b) ?? fail too_precise() }
+            }
+            out.push(.Num(numeric_text(n)))
+        }
+        .Sign { op, x } => {
+            let all: Vec<Json> = []
+            c.path_walk(w, x, here, at, mut all)?
+            for v in unboxed(w, all) {
+                let .Num(n) = v else { fail bad("2203B", "operand of unary jsonpath operator $op is not a numeric value") }
+                out.push(.Num(if op == "+" { n.clone() } else { numeric_text(parse_numeric(n)?.neg()) }))
+            }
+        }
+        // A condition as a value.
+        _ => out.push(match c.path_holds(w, p, here, at)? { .Yes => Json.Bool(true), .No => .Bool(false), .Unknown => .Null }),
+    }
+}
+/// Without `strict` the items of an array count, and not the array.
+priv fn unboxed(w: PathWalk, all: Vec<Json>) -> Vec<Json> {
+    if w.strict { return all.clone() }
+    let out: Vec<Json> = []
+    for v in all { if v is .List(xs) { for x in xs { out.push(x.clone()) } } else { out.push(v.clone()) } }
+    out
+}
+priv fn Ctx.path_number(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpot, side: str, op: str) -> decimal.Decimal needs { Machine } fails { SqlError } {
+    let all: Vec<Json> = []
+    c.path_walk(w, p, here, at, mut all)?
+    let all = unboxed(w, all)
+    if all.len() == 1 && all[0] is .Num(n) { return parse_numeric(n)? }
+    fail bad("22038", "$side operand of jsonpath operator $op is not a single numeric value")
+}
+/// Goes on with the steps from `i` on.
+priv fn Ctx.stride(mut c: Ctx, w: PathWalk, steps: Vec<Path>, i: u64, v: Json, here: Json, at: PathSpot, mut out: Vec<Json>) needs { Machine } fails { SqlError } {
+    c.step(1)?
+    if i == steps.len() { c.hold(1)?; out.push(v.clone()); return }
+    let strict = w.strict && !at.loose
+    match steps[i] {
+        .Key(k) => match v {
+            .Object(_) => if v.field(k) is .Some(x) { c.stride(w, steps, i + 1, x, here, at, mut out)? } else if strict { fail bad("2203A", "JSON object does not contain key ${json_quote(k)}") },
+            .List(xs) if !w.strict => for x in xs { if x is .Object(_) { c.stride(w, steps, i, x, here, at, mut out)? } },
+            _ => if strict { fail bad("2203A", "jsonpath member accessor can only be applied to an object") },
+        },
+        .AllKeys => match v {
+            .Object(fs) => for f in fs { c.stride(w, steps, i + 1, f.value, here, at, mut out)? },
+            .List(xs) if !w.strict => for x in xs { if x is .Object(_) { c.stride(w, steps, i, x, here, at, mut out)? } },
+            _ => if strict { fail bad("2203C", "jsonpath wildcard member accessor can only be applied to an object") },
+        },
+        .AllItems => match v {
+            .List(xs) => for x in xs { c.stride(w, steps, i + 1, x, here, at, mut out)? },
+            _ => if !w.strict { c.stride(w, steps, i + 1, v, here, at, mut out)? } else if strict { fail bad("22039", "jsonpath wildcard array accessor can only be applied to an array") },
+        },
+        .Items(all) => {
+            if w.strict && !(v is .List(_)) { if strict { fail bad("22039", "jsonpath array accessor can only be applied to an array") }; return }
+            let xs: Vec<Json> = if v is .List(ys) { ys.clone() } else { [v.clone()] }
+            let size = xs.len().to_i64()
+            let inner = PathSpot { size, loose: at.loose }
+            for (a, b) in all {
+                let lo = c.subscript(w, a, here, inner)?
+                let hi = if b is .Some(x) { c.subscript(w, x, here, inner)? } else { lo }
+                if strict && (lo < 0 || lo > hi || hi >= size) { fail bad("22033", "jsonpath array subscript is out of bounds") }
+                let k = std.num.max(lo, 0)
+                while k <= hi && k < size { c.stride(w, steps, i + 1, xs[k.to_u64()], here, at, mut out)?; k += 1 }
+            }
+        }
+        .Deep(lo, hi) => c.deep(w, steps, i, v, here, 0, if lo < 0 { std.i64.MAX } else { lo }, if hi < 0 { std.i64.MAX } else { hi }, PathSpot { size: at.size, loose: true }, mut out)?,
+        .Filter(t) => {
+            let some: Vec<Json> = if v is .List(xs) && !w.strict { xs.clone() } else { [v.clone()] }
+            for x in some { if c.path_holds(w, t, x, at)? == .Yes { c.stride(w, steps, i + 1, x, here, at, mut out)? } }
+        }
+        .Method { name, args } => {
+            if !(name is "type" | "size") && v is .List(xs) && !w.strict { for x in xs { let y = path_method(name, args, x, strict)?; c.stride(w, steps, i + 1, y, here, at, mut out)? }; return }
+            let y = path_method(name, args, v, strict)?
+            c.stride(w, steps, i + 1, y, here, at, mut out)?
+        }
+        _ => fail bad("XX000", "not a step of a jsonpath"),
+    }
+}
+priv fn Ctx.subscript(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpot) -> i64 needs { Machine } fails { SqlError } {
+    let all: Vec<Json> = []
+    c.path_walk(w, p, here, at, mut all)?
+    if all.len() != 1 || !(all[0] is .Num(_)) { fail bad("22033", "jsonpath array subscript is not a single numeric value") }
+    let .Num(n) = all[0] else { return 0 }
+    let k = decimal.Decimal.to_i64_trunc(parse_numeric(n)?) ?? fail bad("22033", "jsonpath array subscript is out of integer range")
+    if k > 2147483647 || k < -2147483648 { fail bad("22033", "jsonpath array subscript is out of integer range") }
+    k
+}
+/// Goes down to what is between two levels. The last level is where nothing is below.
+priv fn Ctx.deep(mut c: Ctx, w: PathWalk, steps: Vec<Path>, i: u64, v: Json, here: Json, level: i64, lo: i64, hi: i64, at: PathSpot, mut out: Vec<Json>) needs { Machine } fails { SqlError } {
+    c.step(1)?
+    let leaf = !(v is .List(_) | .Object(_))
+    if (level >= lo && level <= hi) || (lo == std.i64.MAX && leaf) { c.stride(w, steps, i + 1, v, here, at, mut out)? }
+    if level >= hi { return }
+    match v {
+        .List(xs) => for x in xs { c.deep(w, steps, i, x, here, level + 1, lo, hi, at, mut out)? },
+        .Object(fs) => for f in fs { c.deep(w, steps, i, f.value, here, level + 1, lo, hi, at, mut out)? },
+        _ => {}
+    }
+}
+priv fn method_only(name: str, what: str) -> SqlError { bad("22036", "jsonpath item method .$name() can only be applied to $what") }
+priv fn method_misfit(name: str, s: str, t: str) -> SqlError { bad("22036", "argument \"$s\" of jsonpath item method .$name() is invalid for type $t") }
+priv fn path_method(name: str, args: Vec<str>, v: Json, strict: bool) -> Json fails { SqlError } {
+    match name {
+        "type" => .Str(v.sort_name()),
+        "size" => if v is .List(xs) { .Num("${xs.len()}") } else { if strict { fail bad("22039", "jsonpath item method .size() can only be applied to an array") }; .Num("1") },
+        "abs" | "floor" | "ceiling" => {
+            let .Num(n) = v else { fail bad("22036", "jsonpath item method .$name() can only be applied to a numeric value") }
+            let d = parse_numeric(n)?
+            if name == "abs" { return .Num(if n.starts_with("-") { numeric_text(d.neg()) } else { n.clone() }) }
+            let whole = decimal.Decimal.div_rounded(d, decimal.Decimal.ONE, 0, if name == "floor" { .Floor } else { .Ceiling }) ?? fail too_precise()
+            .Num(numeric_text(whole))
+        }
+        "double" | "number" | "decimal" | "integer" | "bigint" => {
+            let kind = match name { "double" => "double precision", "number" | "decimal" => "numeric", "integer" => "integer", _ => "bigint" }
+            let text = match v { .Num(n) => n.clone(), .Str(s) => s.clone(), _ => fail method_only(name, "a string or numeric value") }
+            if name == "double" {
+                let x: Value = parse_value(text, ty(.Float8)) catch { _ => fail method_misfit(name, text, kind) }
+                let .Float(f) = x else { fail method_misfit(name, text, kind) }
+                if !f.is_finite() { fail bad("22036", "NaN or Infinity is not allowed for jsonpath item method .double()") }
+                return .Num(numeric_text(parse_numeric(show_value(x, ty(.Float8)))?))
+            }
+            let d = parse_numeric(text) catch { _ => fail method_misfit(name, text, kind) }
+            if name is "integer" | "bigint" {
+                if v is .Str(_) { let _ = parse_value(text, ty(if name == "integer" { .Int4 } else { .Int8 })) catch { _ => fail method_misfit(name, text, kind) } }
+                let k = decimal.Decimal.to_i64_trunc(numeric_round(d, 0)?) ?? fail method_misfit(name, text, kind)
+                if name == "integer" && (k > 2147483647 || k < -2147483648) { fail method_misfit(name, text, kind) }
+                return .Num("$k")
+            }
+            if args.len() > 0 {
+                let precision = std.num.parse_i64(args[0]) ?? fail bad("22036", "precision of jsonpath item method .decimal() is out of range for type integer")
+                let scale = if args.len() > 1 { std.num.parse_i64(args[1]) ?? fail bad("22036", "scale of jsonpath item method .decimal() is out of range for type integer") } else { 0 }
+                if precision < 1 || precision > 1000 { fail bad("22023", "NUMERIC precision $precision must be between 1 and 1000") }
+                let out = numeric_round(d, scale)?
+                let whole = numeric_text(out).replace("-", "")
+                let parts: Vec<str> = [x.clone() for x in whole.split(".")]
+                let digits = parts[0].clone()
+                if digits != "0" && digits.len().to_i64() > precision - scale { fail method_misfit(name, text, kind) }
+                return .Num(numeric_text(out))
+            }
+            .Num(numeric_text(d))
+        }
+        "string" => match v { .Str(_) => v.clone(), .Num(n) => .Str(n.clone()), .Bool(b) => .Str(if b { "true" } else { "false" }), _ => fail method_only(name, "a boolean, string, numeric, or datetime value") },
+        "boolean" => match v {
+            .Bool(_) => v.clone(),
+            .Str(s) => { let x = parse_value(s, ty(.Bool)) catch { _ => fail method_misfit(name, s, "boolean") }; if x is .Bool(b) { .Bool(b) } else { .Null } }
+            .Num(n) => { let k = std.num.parse_i64(n) ?? fail method_misfit(name, n, "boolean"); .Bool(k != 0) }
+            _ => fail method_only(name, "a boolean, string, or numeric value"),
+        },
+        "keyvalue" => { if !(v is .Object(_)) { fail bad("2203C", "jsonpath item method .keyvalue() can only be applied to an object") }; fail unsupported("the jsonpath item method .keyvalue()", 0) }
+        _ => { if !(v is .Str(_)) { fail method_only(name, "a string") }; fail unsupported("the jsonpath item method .$name()", 0) }
+    }
+}
+/// The two sides of a comparison: the numbers, texts and the like that they are.
+priv fn path_compared(op: str, a: Json, b: Json) -> Truth fails { SqlError } {
+    let by: i64 = match (a, b) {
+        (.Null, .Null) => 0,
+        (.Null, _) | (_, .Null) => return if op == "!=" { .Yes } else { .No },
+        (.Bool(x), .Bool(y)) => if x == y { 0 } else if x { 1 } else { -1 },
+        (.Num(x), .Num(y)) => match decimal.Decimal.cmp(parse_numeric(x)?, parse_numeric(y)?) { .Equal => 0, .Less => -1, .Greater => 1 },
+        (.Str(x), .Str(y)) => if x == y { 0 } else if x < y { -1 } else { 1 },
+        _ => return .Unknown,
+    }
+    let yes = match op { "==" => by == 0, "!=" => by != 0, "<" => by < 0, "<=" => by <= 0, ">" => by > 0, _ => by >= 0 }
+    if yes { .Yes } else { .No }
+}
+/// Follows a path for a condition, where a mistake makes it unknown.
+priv fn Ctx.seek_path(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpot) -> Option<Vec<Json>> needs { Machine } fails { SqlError } {
+    let all: Vec<Json> = []
+    let done: Result<(), SqlError> = try c.path_walk(w, p, here, at, mut all)
+    if done is .Err(e) { if !soft(e) { fail e.clone() }; return .None }
+    .Some(unboxed(w, all))
+}
+priv fn Ctx.path_holds(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpot) -> Truth needs { Machine } fails { SqlError } {
+    c.step(1)?
+    match p {
+        .And(l, r) => { let a = c.path_holds(w, l, here, at)?; if a == .No { return .No }; let b = c.path_holds(w, r, here, at)?; if b == .Yes { a } else { b } }
+        .Or(l, r) => { let a = c.path_holds(w, l, here, at)?; if a == .Yes { return .Yes }; let b = c.path_holds(w, r, here, at)?; if b == .No { a } else { b } }
+        .Not(x) => match c.path_holds(w, x, here, at)? { .Yes => .No, .No => .Yes, .Unknown => .Unknown },
+        .Unknown(x) => if c.path_holds(w, x, here, at)? == .Unknown { .Yes } else { .No },
+        .Exists(x) => {
+            let all: Vec<Json> = []
+            let done: Result<(), SqlError> = try c.path_walk(w, x, here, at, mut all)
+            if done is .Err(e) { if !soft(e) { fail e.clone() }; if w.strict || all.len() == 0 { return .Unknown } }
+            if all.len() > 0 { .Yes } else { .No }
+        }
+        .Compare { op, l, r } => {
+            let .Some(xs) = c.seek_path(w, l, here, at)? else { return .Unknown }
+            let .Some(ys) = c.seek_path(w, r, here, at)? else { return .Unknown }
+            let out: Truth = .No
+            for x in xs { for y in ys {
+                c.step(1)?
+                match path_compared(op, x, y)? { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+            } }
+            out
+        }
+        .Starts { x, with_ } => {
+            let .Some(xs) = c.seek_path(w, x, here, at)? else { return .Unknown }
+            let begin: Vec<Json> = []
+            c.path_walk(w, with_, here, at, mut begin)?
+            let out: Truth = .No
+            for v in xs {
+                let yes: Truth = if v is .Str(s) && begin[0] is .Str(b) { if s.starts_with(b) { .Yes } else { .No } } else { .Unknown }
+                match yes { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+            }
+            out
+        }
+        .Like { x, pattern, flags } => {
+            let .Some(xs) = c.seek_path(w, x, here, at)? else { return .Unknown }
+            let how = if flags.contains("q") { "q" } else if flags.contains("s") && flags.contains("m") { "w" } else if flags.contains("s") { "s" } else if flags.contains("m") { "n" } else { "p" }
+            // Without `.` and the like it is the same whether it keeps to lines.
+            if how == "p" && !pattern.contains(".") { how = "s" }
+            let (i, _) = c.flagged(pattern, if flags.contains("i") { "${how}i" } else { how }, "like_regex", false)?
+            let out: Truth = .No
+            for v in xs {
+                let yes: Truth = if v is .Str(s) { if c.hits(i, s, 0, 1)?.len() > 0 { .Yes } else { .No } } else { .Unknown }
+                match yes { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+            }
+            out
+        }
+        _ => fail bad("XX000", "not a condition of a jsonpath"),
+    }
+}
+/// All that a path finds, and the mistake that ended the search.
+fn Ctx.path_found(mut c: Ctx, j: str, path: str, vars: str) -> (Vec<Json>, Option<SqlError>, bool) needs { Machine } fails { SqlError } {
+    let (p, strict) = read_jsonpath(path)?
+    let given = if vars == "" { Json.Object([]) } else { Json.parse(vars)? }
+    if !(given is .Object(_)) { fail SqlError { code: "22023", msg: "\"vars\" argument is not an object", detail: "Jsonpath parameters should be encoded as key-value pairs of \"vars\" object." } }
+    let w = PathWalk { strict, root: Json.parse(j)?, vars: move given }
+    let out: Vec<Json> = []
+    let done: Result<(), SqlError> = try c.path_walk(w, p, w.root, PathSpot {}, mut out)
+    (move out, if done is .Err(e) { .Some(e.clone()) } else { .None }, strict)
+}
+/// The functions of jsonb that take a path: `exists`, `match`, `array` or `first`.
+fn Ctx.path_call(mut c: Ctx, what: str, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let quiet = vs.len() > 3 && vs[3] is .Bool(true)
+    let (out, wrong, strict) = c.path_found(words_of(vs[0]), words_of(vs[1]), if vs.len() > 2 { words_of(vs[2]) } else { "" })?
+    if wrong is .Some(e) {
+        // What was found before it is enough to know that there is something.
+        if what == "exists" && !strict && out.len() > 0 && soft(e) { return .Bool(true) }
+        if !quiet || !soft(e) { fail e.clone() }
+        if what == "exists" { return .Null }
+    }
+    match what {
+        "exists" => .Bool(out.len() > 0),
+        "match" => {
+            if out.len() == 1 { if out[0] is .Bool(b) { return .Bool(b) }; if out[0] is .Null { return .Null } }
+            if quiet { return .Null }
+            fail bad("22038", "single boolean result is expected")
+        }
+        "array" => .Text(Json.List(move out).show()),
+        _ => if out.len() > 0 { .Text(out[0].show()) } else { .Null },
+    }
+}

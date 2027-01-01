@@ -848,7 +848,7 @@ priv fn Ctx.act(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fai
             if into.len() > 0 { if !a.has_rows { fail bad("42601", "INTO used with a command that cannot return data") }; c.keep(db, mut f, a, into, strict)? }
         }
         .Return(x) => {
-            if f.r.many || (f.r.outs().len() == 0 && (f.r.procedure || f.gives.is(.Void))) { f.over = true; return }
+            if f.r.many || (f.r.outs().len() == 0 && (f.r.procedure || f.gives.is(.Void))) || (x.is_none() && f.gives.id == 3838) { f.over = true; return }
             if f.r.outs().len() > 0 { let v = c.from_outs(f); f.out.push(move v); f.over = true; return }
             let .Some(p) = x else { fail bad("42601", "missing expression at or near \";\"") }
             if f.r.trigger() || f.gives.id == 3838 {
@@ -1052,7 +1052,7 @@ fn Ctx.check_routine(mut c: Ctx, mut db: Db, r: Routine, within: u64) needs { Ma
                 if r.procedure { fail bad("42804", "RETURN cannot have a parameter in a procedure") }
                 if r.gives.is(.Void) { fail bad("42804", "RETURN cannot have a parameter in function returning void") }
                 if r.outs().len() > 0 { fail bad("42804", "RETURN cannot have a parameter in function with OUT parameters") }
-            } else if !(r.many || r.procedure || r.gives.is(.Void) || r.outs().len() > 0) { fail bad("42601", "missing expression at or near \";\"") }
+            } else if !(r.many || r.procedure || r.gives.is(.Void) || r.gives.id == 3838 || r.outs().len() > 0) { fail bad("42601", "missing expression at or near \";\"") }
         }
         return
     }

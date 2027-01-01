@@ -1,0 +1,27 @@
+namespace microcyte
+// What `pg_identify_object_as_address` tells, which is asked of the catalogs.
+
+const OBJECT_ADDRESS: str = "pg_identify_object_as_address"
+priv const OBJECT_ADDRESSES: str = """
+select a.type::text as type, a.object_names::text[] as object_names, a.object_args::text[] as object_args from (
+  select 1259 as class_, c.oid as oid_, 0 as part_, case c.relkind when 'r' then 'table' when 'p' then 'table' when 'i' then 'index' when 'I' then 'index' when 'S' then 'sequence' when 'v' then 'view' when 'm' then 'materialized view' when 'c' then 'composite type' when 'f' then 'foreign table' end as type, array[n.nspname::text, c.relname::text] as object_names, '{}'::text[] as object_args from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  union all select 1259, c.oid, t.attnum, case c.relkind when 'v' then 'view column' when 'm' then 'materialized view column' when 'f' then 'foreign table column' when 'c' then 'composite type column' else 'table column' end, array[n.nspname::text, c.relname::text, t.attname::text], '{}' from pg_catalog.pg_attribute t join pg_catalog.pg_class c on c.oid = t.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where t.attnum > 0
+  union all select 1255, p.oid, 0, case p.prokind when 'p' then 'procedure' when 'a' then 'aggregate' else 'function' end, array[n.nspname::text, p.proname::text], array(select case when y.typnamespace <> 11 then quote_ident(z.nspname) || '.' || quote_ident(y.typname) when y.typname in ('numeric', 'interval', 'json') or pg_catalog.format_type(y.oid, null) not in (y.typname::text, substr(y.typname::text, 2) || '[]') then pg_catalog.format_type(y.oid, null) else 'pg_catalog.' || pg_catalog.format_type(y.oid, null) end from unnest(string_to_array(p.proargtypes::text, ' ')) with ordinality u(t, i) join pg_catalog.pg_type y on y.oid = u.t::oid join pg_catalog.pg_namespace z on z.oid = y.typnamespace order by u.i) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+  union all select 1247, y.oid, 0, 'type', array[case when y.typnamespace <> 11 then quote_ident(z.nspname) || '.' || quote_ident(y.typname) else pg_catalog.format_type(y.oid, null) end], '{}' from pg_catalog.pg_type y join pg_catalog.pg_namespace z on z.oid = y.typnamespace
+  union all select 2620, t.oid, 0, 'trigger', array[n.nspname::text, c.relname::text, t.tgname::text], '{}' from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid = t.tgrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  union all select 3256, t.oid, 0, 'policy', array[n.nspname::text, c.relname::text, t.polname::text], '{}' from pg_catalog.pg_policy t join pg_catalog.pg_class c on c.oid = t.polrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  union all select 2618, t.oid, 0, 'rule', array[n.nspname::text, c.relname::text, t.rulename::text], '{}' from pg_catalog.pg_rewrite t join pg_catalog.pg_class c on c.oid = t.ev_class join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  union all select 2606, t.oid, 0, 'table constraint', array[n.nspname::text, c.relname::text, t.conname::text], '{}' from pg_catalog.pg_constraint t join pg_catalog.pg_class c on c.oid = t.conrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  union all select 2604, t.oid, 0, 'default value', array[n.nspname::text, c.relname::text, k.attname::text], '{}' from pg_catalog.pg_attrdef t join pg_catalog.pg_class c on c.oid = t.adrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_attribute k on k.attrelid = c.oid and k.attnum = t.adnum
+  union all select 2615, n.oid, 0, 'schema', array[n.nspname::text], '{}' from pg_catalog.pg_namespace n
+  union all select 6104, p.oid, 0, 'publication', array[p.pubname::text], '{}' from pg_catalog.pg_publication p
+  union all select 3079, e.oid, 0, 'extension', array[e.extname::text], '{}' from pg_catalog.pg_extension e
+  union all select 1260, r.oid, 0, 'role', array[r.rolname::text], '{}' from pg_catalog.pg_roles r
+) a where a.class_ = (
+"""
+/// The query for one object. Its three arguments see the tables around it.
+fn address_query(args: Vec<Expr>, pos: Pos) -> Select fails { SqlError } {
+    let of = [show_expr(a, 0, .Plain) for a in args]
+    let .Scalar { query, .. } = parse_expr("($OBJECT_ADDRESSES${of[0]})::oid and a.oid_ = (${of[1]})::oid and a.part_ = (${of[2]}))")? else { fail unsupported(OBJECT_ADDRESS, pos.at) }
+    query.clone()
+}

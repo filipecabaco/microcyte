@@ -95,7 +95,7 @@ fn Session.unfold(mut s: Session, mut db: Db, mut g: Shared, name: str, args: Ve
     c.params = s.params.clone()
     c.drawn_from = s.drawn_from.clone()
     let got: Result<Vec<(Ty, Value)>, SqlError> = try c.values_of(mut db, args, of.types)
-    c.leave(mut g)
+    c.leave(mut db, mut g)
     s.drawn_from = c.drawn_from.clone()
     for n in c.said { s.said.push(n.clone()) }
     if s.me != 0 { for q in c.sequences { if db.sequences.find_index({ o => o.oid == q.oid }) is .Some(i) { db.sequences[i] = q.clone() } } }

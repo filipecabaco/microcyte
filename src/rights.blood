@@ -435,7 +435,16 @@ priv fn Ctx.things(c: Ctx, db: Db, g: GrantSpec) -> Vec<Thing> fails { SqlError 
         }
         return out
     }
-    for r in g.routines { let x = c.need_routine(db, if g.word == "function" { "any function" } else { g.word }, r)?; out.push(Thing { sort: "f", oid: x.oid, name: x.name.clone() }) }
+    for r in g.routines {
+        // Everyone may call the functions that are built in, too.
+        if r.name.schema is "" | "pg_catalog" && db.routines_named(r.name, c.me).len() == 0 && r.args is .Some(given) {
+            let many = given.len()
+            let there = false
+            for i in 0..known_functions() { let f = known_function(i); if f.0 == r.name.name && f.1.len() == many { there = true } }
+            if there { if g.give { continue }; fail unsupported("REVOKE on the built-in function \"${r.name.name}\"", 0) }
+        }
+        let x = c.need_routine(db, if g.word == "function" { "any function" } else { g.word }, r)?; out.push(Thing { sort: "f", oid: x.oid, name: x.name.clone() })
+    }
     for n in g.names {
         match g.sort {
             "r" | "S" => {
@@ -465,6 +474,7 @@ fn Ctx.grant(mut c: Ctx, mut db: Db, g: GrantSpec) -> Answer fails { SqlError } 
     let to: Vec<i64> = []
     for n in g.to { to.push(if n == "public" { 0 } else { c.role_number(n)? }) }
     if g.give && g.option && to.contains(0) { fail bad("0LP01", "grant options can only be granted to roles") }
+    if g.sort == "P" { return out }
     for x in c.things(db, g)? {
         if x.sort != "S" || g.sort == "S" { let _ = g.bits(x.sort)? }
         // What can be granted on a table is more than what a sequence has, which Postgres lets pass.
@@ -564,6 +574,39 @@ priv fn Ctx.grant_database(mut c: Ctx, name: str, g: GrantSpec, bits: u64, to: V
     c.stage(acl_line(name, next))
 }
 /// Rights as Postgres writes them: `bob=r*w/ann`.
+/// The name at a place in an entry, and where it ends.
+priv fn acl_who(b: [u8], from: u64) -> (str, u64) {
+    let name = std.bytes.Bytes.new()
+    let k = from
+    let quoted = false
+    while k < b.len() && (quoted || b[k] != '=') { if b[k] == '"' { if quoted && k + 1 < b.len() && b[k + 1] == '"' { name.push_byte('"'); k += 1 } else { quoted = !quoted } } else { name.push_byte(b[k]) }; k += 1 }
+    (std.text.from_utf8_lossy(name.view_of()), k)
+}
+/// What an entry of a list of rights says, as `aclexplode` takes it apart.
+fn Ctx.grants_in(c: Ctx, s: str) -> Vec<Vec<Value>> fails { SqlError } {
+    let wrong = bad("22P02", "invalid input syntax for type aclitem: \"$s\"")
+    let at: u64 = 0
+    let b: [u8] = s
+    let (to, k) = acl_who(b, 0)
+    at = k + 1
+    let bits: Vec<(u64, bool)> = []
+    while at < b.len() && b[at] != '/' {
+        let l = std.text.from_utf8_lossy(b[at..at + 1])
+        let i: u64 = 0
+        while i < RIGHTS.len() && RIGHTS[i].1 != l { i += 1 }
+        if i == RIGHTS.len() { fail move wrong }
+        let again = at + 1 < b.len() && b[at + 1] == '*'
+        bits.push((i, again))
+        at += if again { 2 } else { 1 }
+    }
+    if at >= b.len() { fail move wrong }
+    let (by, _) = acl_who(b, at + 1)
+    let by = c.numbered_role(by)?
+    let to = if to == "" { 0 } else { c.numbered_role(to)? }
+    [[.Int(by), .Int(to), .Text(RIGHTS[x.0].2.clone()), .Bool(x.1)] for x in bits]
+}
+/// A role by its name, or by the number that stands for one that is gone.
+priv fn Ctx.numbered_role(c: Ctx, name: str) -> i64 fails { SqlError } { let n = std.num.parse_i64(name) ?? -1; if n >= 0 { return n }; if c.name_of(OWNER) == name { return OWNER }; c.role_number(name)? }
 fn Ctx.acl_texts(c: Ctx, g: Vec<Grant>) -> Vec<str> {
     [{
         let letters = ""

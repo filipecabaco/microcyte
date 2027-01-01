@@ -217,7 +217,7 @@ fn Parser.alter_thing(mut p: Parser, class: Class) -> Statement fails { SqlError
     let on = if class == .Rule { p.need("on")?; p.table_name()? } else if is_ops(class) { p.need("using")?; plain(p.name()?) } else { plain("") }
     let turn: ThingTurn = if p.take_all(["rename", "to"]) { .Rename(p.name()?) } else if !(class is .Rule | .WordParser | .WordTemplate) && p.take_all(["owner", "to"]) { .Owner(p.user_name()?) } else if p.take_all(["set", "schema"]) { .Schema(p.name()?) } else {
         match class {
-            .Extension => { if !p.take("update") { fail unsupported("this ALTER EXTENSION", at) }; .Update(if p.take("to") { p.loose()? } else { "" }) }
+            .Extension => { if p.take("add") || p.take("drop") { while !(p.words[p.i].token is .End) && !p.sees(";") { p.i += 1 }; return .AlterThing { class, name: move name, on: move on, turn: .Note("members"), if_exists } }; if !p.take("update") { fail unsupported("this ALTER EXTENSION", at) }; .Update(if p.take("to") { p.loose()? } else { "" }) }
             .Statistics => { p.need("set")?; p.need("statistics")?; let n: i64 = if p.take("default") { -1 } else { let minus = p.take("-"); let .Number(d) = p.words[p.i].token else { fail p.wrong() }; let v = std.num.parse_i64(d) ?? -1; p.i += 1; if minus { -v } else { v } }; .Target(n) }
             .Publication => if p.take("add") { .Add(p.shared()?) } else if p.take("drop") { .Take(p.shared()?) } else { p.need("set")?; if p.sees("(") { .Options(p.pairs()?) } else { .Set(p.shared()?) } },
             .Wrapper | .Server => p.alter_far(class)?,

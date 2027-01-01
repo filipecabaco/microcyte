@@ -93,7 +93,7 @@ fn Session.plan_ahead(mut s: Session, mut db: Db, mut g: Shared, sql: str, st: S
             first.planning = true
             first.params = [(t, Value.Null) for t in types]
             let tried: Result<Answer, SqlError> = try first.run(mut db, st)
-            first.leave(mut g)
+            first.leave(mut db, mut g)
             let _ = tried?
             for i in 0..first.learned.len() { if i < types.len() { if types[i].is(.Unknown) { types[i] = first.learned[i] } } else { types.push(first.learned[i]) } }
             // What nothing was asked of is text, also when the plan has no place for it.
@@ -104,7 +104,7 @@ fn Session.plan_ahead(mut s: Session, mut db: Db, mut g: Shared, sql: str, st: S
             again.planning = true
             again.params = [(t, Value.Null) for t in types]
             let planned: Result<Answer, SqlError> = try again.run(mut db, st)
-            again.leave(mut g)
+            again.leave(mut db, mut g)
             let a = planned?
 
             out.columns = a.columns.clone()
@@ -196,7 +196,7 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
                 }
             }
             .Jsonb => { out.push_byte(1); out.push_str(s) }
-            .Opaque => push_words(mut out, s, t)?,
+            .Opaque => if t.is_path() { out.push_byte(1); out.push_str(s) } else { push_words(mut out, s, t)? },
             _ => out.push_str(s),
         },
         .Array(_) | .Grid { .. } => {}
@@ -319,11 +319,11 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
     }
     if t == vector_type() { return pull_vector(d)? }
     if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque { fail unsupported("a binary value of type ${t.name()}", 0) }
-    let size: u64 = match t.kind { .Bool => 1, .Float4 => 4, .Money => 8, .Int2 => 2, .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4, .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len() }
+    let size: u64 = match t.kind { .Bool => 1, .Float4 => 4, .Money => 8, .Int2 => 2, .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4, .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len() }
     if d.len() != size { fail wrong_format() }
     match t.kind {
         .Bool => .Bool(d[0] != 0),
-        .Int2 | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => {
+        .Int2 | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => {
             let n: i64 = 0
             for b in d { n = n * 256 + b.to_i64() }
             let top: i64 = if size == 2 { 0x8000 } else { 0x8000_0000 }

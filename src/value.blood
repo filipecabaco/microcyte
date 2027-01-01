@@ -78,7 +78,7 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
         .Uuid => parse_uuid(s)?,
         .Json => { let _ = Json.parse(s)?; text(s) }
         .Jsonb => .Text(Json.parse(s)?.show()),
-        .Regclass | .Regtype | .Regnamespace | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => fail malformed(t, s),
+        .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => fail malformed(t, s),
         .Float4 => .Float(parse_real(s)?),
         .Bpchar => .Padded(s.clone()),
         .Bit | .Varbit => .Text(parse_bits(s, t)?),
@@ -95,7 +95,7 @@ fn int_fits(n: i64, k: Kind) -> bool {
     match k {
         .Int2 => n >= -32768 && n <= 32767,
         .Int4 => n >= -2147483648 && n <= 2147483647,
-        .Oid | .Regclass | .Regtype | .Regnamespace | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => n >= 0 && n <= 4294967295,
+        .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => n >= 0 && n <= 4294967295,
         _ => true,
     }
 }

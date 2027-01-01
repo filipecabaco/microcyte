@@ -213,9 +213,12 @@ fn Users.write(mut u: Users, lines: str) needs { Machine } fails { SqlError } {
         let mock = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
         "mock ${std.enc.base64_str(mock, .Standard)}\n$lines"
     } else { lines.clone() }
+    // Names that it takes away can be given again.
+    let gone: Vec<str> = []
     for l in lines.split("\n") {
         let w: Vec<str> = [x.clone() for x in l.split(" ")]
-        if w[0] == "user" && u.of.get_cloned(real_name(w[2]) ?? "") is .Some(x) && "${x.number}" != w[1] { fail bad("23505", "role \"${real_name(w[2]) ?? ""}\" was created by another transaction") }
+        if w[0] is "gone" | "rename" { gone.push(w[1].clone()) }
+        if w[0] == "user" && !gone.contains(w[2]) && u.of.get_cloned(real_name(w[2]) ?? "") is .Some(x) && "${x.number}" != w[1] { fail bad("23505", "role \"${real_name(w[2]) ?? ""}\" was created by another transaction") }
         if w[0] == "user" && u.of.get_cloned(real_name(w[2]) ?? "").is_none() && u.of.entries().any({ e => "${e.1.number}" == w[1] }) && !lines.contains("rename ") { fail bad("40001", "could not serialize access due to concurrent changes of roles") }
     }
     try { Machine.append(u.file, u.size, whole, .Stable)? } catch { e => fail disk("write down the users", e) }
@@ -250,6 +253,26 @@ fn Users.number_of(u: Users, name: str) -> Option<i64> {
     if u.of.get_cloned(name) is .Some(x) { return .Some(x.number) }
     for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].1 == name { return .Some(BUILT_ROLES[i].0) } }
     .None
+}
+/// What casts to and from `regrole` go by.
+fn Db.role_name(db: Db, number: i64) -> Option<str> {
+    for (n, name) in db.roles { if n == number { return .Some(name.clone()) } }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].0 == number { return .Some(BUILT_ROLES[i].1.clone()) } }
+    .None
+}
+fn Db.role_named(db: Db, name: str) -> Option<i64> {
+    for (n, x) in db.roles { if x == name { return .Some(n) } }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].1 == name { return .Some(BUILT_ROLES[i].0) } }
+    .None
+}
+/// Brings the list up to date when it is from another time: number 10 first, which is whoever asks while there are no superusers.
+fn Db.lend_roles(mut db: Db, u: Users, me: str, anew: bool) {
+    let stamp = if anew { -1 } else { u.size.to_i64() }
+    if db.roles.len() == 0 || stamp < 0 || db.roles[0].0 != stamp {
+        db.roles = [(stamp, ""), (OWNER, "")]
+        for (n, x) in u.of.entries() { db.roles.push((x.number, n.clone())) }
+    }
+    db.roles[1].1 = u.name_of(OWNER, me) ?? ""
 }
 /// The superuser that was there first, to whom everything belongs that has no other owner.
 fn Users.eldest(u: Users) -> str {

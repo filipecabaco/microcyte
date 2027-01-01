@@ -76,13 +76,15 @@ fn Session.limit(s: Session, name: str, usual: i64) -> i64 {
     usual
 }
 priv fn tuning_at(name: str) -> Option<u64> { for i in 0..TUNING.len() { if TUNING[i].0 == name { return .Some(i) } }; .None }
-fn quiet_setting(name: str) -> bool { let n = lower(name); tuning_at(n).is_some() || fixed_setting(n).is_some() || n == "session_replication_role" }
+fn quiet_setting(name: str) -> bool { let n = lower(name); tuning_at(n).is_some() || fixed_setting(n).is_some() || n is "session_replication_role" | "session_preload_libraries" }
 priv fn fixed_setting(name: str) -> Option<str> { for i in 0..FIXED.len() { if FIXED[i].0 == name { return .Some(FIXED[i].1.clone()) } }; .None }
 /// What `SHOW` says about a setting nobody changed.
 fn setting_default(name: str) -> Option<str> {
     let n = lower(name)
     if tuning_at(n) is .Some(i) { let (_, kind, unit, _, _, value) = TUNING[i]; return .Some(if kind == "i" && unit != "" { with_unit(std.num.parse_i64(value) ?? 0, unit) } else { value.clone() }) }
     if n == "session_replication_role" { return .Some("origin") }
+    // There are none to load.
+    if n == "session_preload_libraries" { return .Some("") }
     fixed_setting(n)
 }
 priv fn wrong_setting(name: str, value: str, hint: str) -> SqlError { SqlError { code: "22023", msg: "invalid value for parameter \"$name\": \"$value\"", hint: hint.clone() } }
@@ -97,6 +99,7 @@ fn switch_of(value: str) -> Option<bool> {
 /// A setting as Postgres would show it, once it was found to fit.
 fn fitted(name: str, value: str) -> str fails { SqlError } {
     let n = lower(name)
+    if n == "session_preload_libraries" { return value.clone() }
     if n == "session_replication_role" {
         let v = lower(value)
         if v == "" { return "" }
