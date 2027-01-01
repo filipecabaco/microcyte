@@ -16,7 +16,7 @@ pub struct Ctx {
     /// Which statements on which tables are running the rules for them.
     firing: Vec<(i64, str)> = [],
     /// Locks by number, and the one that has to be waited for. Settings that the statement made.
-    locks: Vec<Lock> = [], wants: Option<(i64, i64)> = .None, assigned: Vec<(str, str, bool)> = [],
+    locks: Vec<Lock> = [], claims: Option<Claims> = .None, wants: Option<(i64, i64)> = .None, assigned: Vec<(str, str, bool)> = [],
     /// The numbers that this connection took from sequences, the latest last.
     /// The last part says that it was taken with `nextval`.
     drawn_from: Vec<(i64, i64, bool)> = [],
@@ -123,7 +123,7 @@ fn Ctx.random(mut c: Ctx) -> [u8; 32] {
 }
 
 fn is_strict(f: Fun) -> bool {
-    match f { .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText => false, _ => true }
+    match f { .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps), .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText => false, _ => true }
 }
 priv fn str_of(v: Value) -> str { if v is .Text(s) | .Cased(s) { s.clone() } else { "" } }
 priv fn bytes_in(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
@@ -226,40 +226,22 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Chr => { let code = int_of(vs[0]); if code <= 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail bad("54000", "requested character not valid for encoding: $code") }; let out = std.bytes.Bytes.new(); push_utf8(mut out, code.to_u32()); .Text(std.text.from_utf8_lossy(out.view_of())) }
         .Ascii => { if s == "" { .Int(0) } else { let d = std.text.decode_char(s, 0); let u: u32 = d.c; .Int(u.to_i64()) } }
         .QuoteIdent => .Text(quote_name(s)),
-        .QuoteLiteral => .Text("'${s.replace("'", "''")}'"),
+        .QuoteLiteral => .Text(as_constant(s)),
         .Like => .Bool(if vs[0] is .Bytes(b) { like(b, bytes_in(vs[1]))? } else { like(s, str_of(vs[1]))? }),
         .Ilike => .Bool(like(std.text.lower(s), std.text.lower(str_of(vs[1])))?),
         .Match | .MatchAnyCase => { let i = c.pattern(str_of(vs[1]), f is .MatchAnyCase)?; .Bool(c.patterns[i].matcher.is_match_bytes_at(s, 0)) }
-        .RegexpReplace => {
-            let flags = if vs.len() > 3 { str_of(vs[3]) } else { "" }
-            for b in std.bytes.of_str(flags) { if b != 'g' && b != 'i' { fail unsupported("the flags \"$flags\" of regexp_replace", 0) } }
-            let i = c.pattern(str_of(vs[1]), flags.contains("i"))?
-            let by = str_of(vs[2])
-            if by.contains("\\") { fail unsupported("a \\ in the replacement of regexp_replace", 0) }
-            let out = ""
-            let at: u64 = 0
-            while at <= s.len() {
-                let .Some(hit) = c.patterns[i].matcher.find_bytes_at(s, at) else { break }
-                c.step(1)?
-                out.push(s[at..hit.lo])
-                out.push(by)
-                long(out.len())?
-                at = hit.hi
-                if hit.hi == hit.lo { let next = after(s, at); if at < s.len() { out.push(s[at..next]) }; at = next; if at > s.len() { break } }
-                if !flags.contains("g") { break }
-            }
-            if at < s.len() { out.push(s[at..s.len()]) }
-            .Text(move out)
-        }
+        .RegexpReplace => c.replaced(vs)?,
+        .Plus(m) => c.more_call(db, m, vs, types)?,
         .StringToArray | .ArrayToString | .ArrayNdims | .ArrayDims | .ArrayLength | .ArrayLower | .ArrayUpper | .Cardinality | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayContains | .ArrayOverlap | .ArrayRemove | .ArrayReplace | .ArrayPosition | .ArrayPositions
         | .ArrayFill | .ArrayTrim | .ArrayReverse | .ArrayShuffle | .ArraySample | .ArraySort | .ArrayBucket | .ArrayStack | .Pick | .Slice | .PutCell | .PutSlice | .PutField => c.array_call(db, f, vs, types)?,
         .SimilarTo => .Text(similar_pattern(s, if vs.len() > 1 { str_of(vs[1]) } else { "\\" })?),
         .LikeEscape => .Text(like_pattern(s, str_of(vs[1]))?),
         .RegexpSubstr => {
             let p = if vs.len() > 2 { similar_pattern(str_of(vs[1]), str_of(vs[2]))? } else { str_of(vs[1]) }
-            if p.replace("\\(", "").replace("(?:", "").contains("(") { fail unsupported("a part in brackets in the pattern of substring()", 0) }
             let i = c.pattern(p, false)?
-            if c.patterns[i].matcher.find_bytes_at(s, 0) is .Some(hit) { .Text(s[hit.lo..hit.hi].clone()) } else { .Null }
+            let found = c.hits(i, s, 0, 1)?
+            // The first part in brackets is what is wanted, when there is one.
+            if found.len() == 0 { .Null } else if found[0].words(s) is .Array(all) { all[0].clone() } else { .Null }
         }
         .InputValid => .Bool(c.input_error(db, s, str_of(vs[1]))?.is_none()),
         .BaseType => {
@@ -268,7 +250,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             while db.type_object(oid, c.me) is .Some(i) { if db.objects[i].numbers[0] != A_DOMAIN { break }; oid = (db.type_coded(db.objects[i].numbers[1], db.objects[i].numbers[2] != 0) ?? ty(.Text)).oid() }
             .Int(oid)
         }
-        .QuoteNullable => if vs[0].is_null() { text("NULL") } else { .Text("'${s.replace("'", "''")}'") },
+        .QuoteNullable => if vs[0].is_null() { text("NULL") } else { .Text(as_constant(s)) },
 
         .Neg => match vs[0] { .Int(x) => whole((0i64).checked_sub(x) ?? fail out_of_range(t), t.kind)?, .Num(d) => .Num(d.neg()), .Float(x) => .Float(-x), .Span(x) => .Span(x.neg()?), _ => .Null },
         .Abs => match vs[0] { .Int(x) => if x < 0 { whole((0i64).checked_sub(x) ?? fail out_of_range(t), t.kind)? } else { .Int(x) }, .Num(d) => .Num(d.abs()), .Float(x) => .Float(std.f64.abs(x)), _ => .Null },
@@ -534,7 +516,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Setting => { if setting_default(s) is .Some(first) { for (k, v) in c.settings { if lower(k) == lower(s) && v != "" { return text(v) } }; return text(first) }; for i in 0..c.settings.len() { if lower(c.settings[i].0) == lower(s) { return text(c.settings[i].1) } }; if vs.len() > 1 && vs[1] is .Bool(true) { return .Null }; fail bad("42704", "unrecognized configuration parameter \"$s\"") }
     }
 }
-priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 }
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 }
 fn after(s: str, at: u64) -> u64 { let i = at + 1; while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }; i }
 priv fn numeric_to_whole(d: decimal.Decimal, how: decimal.Rounding) -> decimal.Decimal fails { SqlError } { decimal.Decimal.rescale(d, 0, how) ?? fail too_precise() }
 /// Why a text is not one of a type, if it is not.
@@ -606,9 +588,10 @@ priv fn like_pattern(p: str, by: str) -> str fails { SqlError } {
     }
     out
 }
-priv fn Ctx.pattern(mut c: Ctx, p: str, any_case: bool) -> u64 fails { SqlError } {
+fn Ctx.pattern(mut c: Ctx, p: str, any_case: bool) -> u64 fails { SqlError } {
     if c.patterns.find_index({ q => q.any_case == any_case && q.text == p }) is .Some(i) { return i }
-    let m = try { regex.Matcher.compile(if any_case { "(?i)$p" } else { p }, regex.CompileOptions {})? } catch { e => fail bad("2201B", "invalid regular expression: ${e.why}") }
+    let own = own_regexp(p)?
+    let m = try { regex.Matcher.compile("(?${if any_case { "i" } else { "" }}s)$own", regex.CompileOptions {})? } catch { e => fail bad("2201B", "invalid regular expression: ${regexp_wrong(e.why)}") }
     if c.patterns.len() >= 32 { c.patterns.clear() }
     c.patterns.push(Pattern { text: p.clone(), any_case, matcher: move m })
     c.patterns.len() - 1

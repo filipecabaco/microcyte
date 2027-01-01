@@ -195,7 +195,7 @@ fn Ctx.at_cursor(mut c: Ctx, db: Db, at: u64, where_: Option<Expr>) -> (Option<E
 fn Ctx.declare_cursor(mut c: Ctx, mut db: Db, d: CursorSpec) -> Answer needs { Machine } fails { SqlError } {
     let (st, back): (Statement, bool) = match d.st {
         .Select(q) => (.Select(c.with_spots(db, q)), walks_back(q)),
-        .Locking { query, nowait } => (.Locking { query: c.with_spots(db, query), nowait }, false),
+        .Locking { query, nowait, skips } => (.Locking { query: c.with_spots(db, query), nowait, skips }, false),
         other => (other.clone(), false),
     }
     let a = c.run(mut db, st)?

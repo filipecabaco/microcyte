@@ -206,7 +206,9 @@ fn short_name(t: Ty) -> str {
 }
 
 priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Query fails { SqlError } {
+    let around = std.mem.take(mut b.keeps)
     let (feed, scope) = b.from_list(db, core.from_)?
+    let kept = std.mem.replace(mut b.keeps, move around)
     b.scopes.push(move scope)
     let top = b.scopes.len() - 1
     let where_: Vec<Node> = []
@@ -224,7 +226,7 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
             let found = false
             let from = wanted.len()
             if table is .Some(t) {
-                for i in 0..b.scopes[top].columns.len() { if b.scopes[top].columns[i].table == t { wanted.push(.Column(i)); names.push(b.scopes[top].columns[i].name.clone()); found = true } }
+                for i in 0..b.scopes[top].columns.len() { if b.scopes[top].columns[i].table == t && !b.scopes[top].columns[i].hidden { wanted.push(.Column(i)); names.push(b.scopes[top].columns[i].name.clone()); found = true } }
                 if !found { for (n, k, _) in b.scopes[top].also.clone() { if n == t { wanted.push(.Expr(.Column { parts: [n.clone(), k.clone()], pos: Pos {} })); names.push(k.clone()); found = true } } }
                 if !found && b.stored == 0 && has_name(b.vars, t) is .Some(i) { for f in b.vars[i].fields { wanted.push(.Expr(.Column { parts: [t.clone(), f.0.clone()], pos })); names.push(f.0.clone()) }; continue }
                 if !found { fail bad_at("42P01", "missing FROM-clause entry for table \"$t\"", pos.at) }
@@ -303,12 +305,14 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     for i in 0..on.len() {
         if i < sorts.len() { if !on.contains(sorts[i].i) { fail bad("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions") } } else { sorts.push(Sort { i: on[i], desc: false, nulls_first: false }) }
     }
+    if kept.len() > 0 && grouped { fail bad("0A000", "${force_name(kept[0].1)} is not allowed with aggregate functions") }
+    for i in 0..kept.len() { targets.push(.Col(kept[i].0)); kept[i].0 = targets.len() - 1 }
     let done = b.scopes.pop() ?? Scope {}
     let titles: Vec<Called> = if b.drawing { called_columns(done) } else { [] }
     let group: Option<GroupPlan> = if grouped { .Some(GroupPlan { keys: move keys, sums: done.sums.clone() }) } else { .None }
     let windows = used_windows(done.windows.clone())
     let from: Option<Feed> = match move feed { .Some(f) => .Some(hoist(move f, mut where_)), .None => .None }
-    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: move sets, windows: move windows, names: move titles }
+    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: move sets, windows: move windows, keeps: move kept, names: move titles }
     Query { columns: move columns, body: .Core(move plan), order: move sorts, limit: .None, offset: .None }
 }
 /// The answer that `ORDER BY` means: one by its place or name, or another that is computed only for it.
@@ -487,7 +491,7 @@ fn Binder.source(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, Scope) f
                     let width = found.len()
                     if how & 2 != 0 && system_number(full) is .Some(oid) {
                         let scope = scope_of(shown, columns, found, 0)?
-                        scope.columns.push(ScopeColumn { table: shown.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: 0 })
+                        scope.columns.push(ScopeColumn { table: shown.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: 0, hidden: true })
                         return (.System { name: "$oid $full", base, width: width + 1 }, move scope)
                     }
                     return (.System { name: move full, base, width }, scope_of(shown, columns, found, 0)?)
@@ -501,6 +505,7 @@ fn Binder.source(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, Scope) f
             known(db, mut q, b.me)?
             let width = q.columns.len()
             let scope = scope_of(alias, columns, q.columns, 0)?
+            width += b.lift_keeps(mut q, mut scope, base)
             (.Query { query: move q, base, width }, move scope)
         }
         .Call { call, ordinality, alias, columns, defs, pos, .. } => b.set_call(db, call, ordinality, alias, columns, defs, pos, base)?,
@@ -603,30 +608,58 @@ fn Binder.relation(mut b: Binder, db: Db, at: u64, base: u64, shown: str, column
     if how & 4 != 0 { for i in 0..width { scope.columns[i].merged = true }; scope.star = [] }
     b.who.shut(db, t, mut scope, b.me)
     if width > 0 && scope.columns.all({ k => k.shut != "" }) { fail no_right(t.titled()) }
+    let keeps = how & KEEPS != 0
+    if keeps {
+        if how & MAYBE != 0 { fail no_maybe(how, pos.at) }
+        if !b.who.may_with(db, t, [], A_UPDATE, b.me) { fail no_right(t.titled()) }
+        if t.kind == "m" { fail bad("42809", "cannot lock rows in materialized view \"${t.name}\"") }
+    }
     if t.kind != "v" {
-        let whence: u64 = if how & 2 != 0 { 1 } else if how & 8 != 0 { 2 } else { 0 }
-        let (mark, of): (str, Ty) = if whence == 2 { (SPOT.clone(), array_of(.Int8)) } else { ("tableoid", ty(.Oid)) }
-        if whence > 0 { scope.columns.push(ScopeColumn { table: shown.clone(), name: mark.clone(), ty: of, modifier: -1, from_table: t.oid }) }
-        let wide = if whence > 0 { width + 1 } else { width }
+        let whence: u64 = (if how & 2 != 0 { 1 } else { 0 }) | (if how & 8 != 0 || keeps { 2 } else { 0 }) | (if keeps { how & KEEPING } else { 0 })
+        let marks: Vec<(str, Ty)> = []
+        if whence & 1 != 0 { marks.push(("tableoid", ty(.Oid))) }
+        if whence & 2 != 0 { marks.push((if how & 8 != 0 { SPOT.clone() } else { "\u{1}kept$base" }, array_of(.Int8))) }
+        for (n, of) in marks { scope.columns.push(ScopeColumn { table: shown.clone(), name: n.clone(), ty: of, modifier: -1, from_table: t.oid, hidden: true }) }
+        let wide = width + marks.len()
+        if keeps { b.keeps.push((base + wide - 1, how & KEEPING)) }
         let alone = whence == 0 && members.len() == 1 && members[0].at == at
         let bars = b.bars(db, t, "r", false)?
-        if b.locks { for x in b.bars(db, t, "w", false)? { bars.push(x.clone()) } }
+        if keeps { for x in b.bars(db, t, "w", false)? { bars.push(x.clone()) } }
         if bars.len() == 0 { return (if alone { Feed.Table { at, base, width } } else { Feed.Family { members: move members, whence, base, width: wide } }, move scope) }
         let tests: Vec<Node> = []
         bar_nodes(bars, mut tests)
 
         let given = table_columns(t)
-        if whence > 0 { given.push(OutColumn { name: move mark, ty: of, modifier: -1 }) }
+        for (n, of) in marks { given.push(OutColumn { name: n.clone(), ty: of, modifier: -1 }) }
         let inner = if alone { Feed.Table { at, base: 0, width } } else { Feed.Family { members: move members, whence, base: 0, width: wide } }
         return (.Query { query: Query { columns: move given, order: [], limit: .None, offset: .None,
             body: .Core(CorePlan { from_: .Some(move inner), where_: move tests, group: .None, having: .None, targets: [Node.Col(i) for i in 0..wide], visible: wide, distinct: false, distinct_on: 0, names: if b.drawing { called_columns(scope) } else { [] } }) }, base, width: wide }, move scope)
     }
-    let q = b.view_query(db, t)?
+    let q = b.view_query(db, t, if keeps { how & KEEPING } else { 0 })?
+    if keeps { width += b.lift_keeps(mut q, mut scope, base) }
     (.Query { query: move q, base, width }, move scope)
 }
-/// The query of a view. It sees nothing of the one that reads it.
-fn Binder.view_query(mut b: Binder, db: Db, t: Table) -> Query fails { SqlError } {
+/// What is asked of a query outside keeps only rows that it gives in the end, so that it is done there, if this query leaves
+/// its rows as they are. Says how many columns there are more for it.
+priv fn Binder.lift_keeps(mut b: Binder, mut q: Query, mut scope: Scope, base: u64) -> u64 {
+    let .Core(k) = q.body else { return 0 }
+    if k.keeps.len() == 0 || k.keeps.any({ x => x.1 & HANDED == 0 }) || q.order.len() > 0 || q.limit.is_some() || q.offset.is_some() || k.sets.len() > 0 || k.windows.len() > 0 { return 0 }
+    let core = k.clone()
+    let n = core.keeps.len()
+    for (at, how) in std.mem.take(mut core.keeps) {
+        b.keeps.push((base + at, how))
+        let name = "\u{1}kept${base + at}"
+        scope.columns.push(ScopeColumn { table: "", name: name.clone(), ty: array_of(.Int8), modifier: -1, hidden: true })
+        q.columns.push(OutColumn { name: move name, ty: array_of(.Int8), modifier: -1 })
+    }
+    core.visible = core.targets.len()
+    q.body = .Core(move core)
+    n
+}
+/// The query of a view. It sees nothing of the one that reads it. `keeps` says how that keeps its rows.
+fn Binder.view_query(mut b: Binder, db: Db, t: Table, keeps: u64) -> Query fails { SqlError } {
     let (s, height) = read_query(t.view)?
+    if keeps != 0 { s.body = keeping(s.body, [], keeps | HANDED, 0)? }
     let aside = b.step_aside()
     // A view reads with the rights of who owns it.
     // Without anyone to ask for, as when it is only looked at what something is made of, nobody's rights count.
@@ -637,9 +670,9 @@ fn Binder.view_query(mut b: Binder, db: Db, t: Table) -> Query fails { SqlError 
     q
 }
 /// What a binder leaves for a while, to look at something that was stored.
-priv struct Aside { scopes: Vec<Scope>, named: Vec<Named>, no_sums: str, no_windows: str, lowest: u64, reach: u64, noting: bool, locks: bool, who: Who }
+priv struct Aside { scopes: Vec<Scope>, named: Vec<Named>, no_sums: str, no_windows: str, lowest: u64, reach: u64, noting: bool, who: Who }
 fn Binder.step_aside(mut b: Binder) -> Aside {
-    let a = Aside { scopes: std.mem.take(mut b.scopes), named: std.mem.take(mut b.named), no_sums: std.mem.take(mut b.no_sums), no_windows: std.mem.take(mut b.no_windows), lowest: b.lowest, reach: b.reach, noting: b.noting, locks: b.locks, who: b.who.clone() }
+    let a = Aside { scopes: std.mem.take(mut b.scopes), named: std.mem.take(mut b.named), no_sums: std.mem.take(mut b.no_sums), no_windows: std.mem.take(mut b.no_windows), lowest: b.lowest, reach: b.reach, noting: b.noting, who: b.who.clone() }
     b.reach = 0
     b.noting = false
     b.stored += 1
@@ -651,7 +684,7 @@ fn Binder.come_back(mut b: Binder, move a: Aside, height: u64) fails { SqlError 
     if height > MAX_HEIGHT { fail bad("54001", "the statement has more than $MAX_HEIGHT operations inside each other") }
     b.reach = std.num.max(a.reach, height)
     b.noting = a.noting
-    b.locks = a.locks
+
     b.lowest = a.lowest
     let Aside { scopes, named, no_sums, no_windows, who, .. } = move a
     b.scopes = move scopes

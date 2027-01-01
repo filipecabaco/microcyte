@@ -21,7 +21,7 @@ pub struct Trace { trail: str = "", ran: std.Map<str, Ran> }
 @derive(Copy) pub struct Ran { loops: u64 = 0, rows: u64 = 0, tried: u64 = 0 }
 
 pub struct PlanStep {
-    kind: str, title: str = "", strategy: str = "", operation: str = "", join: str = "", relation: str = "", schema: str = "", alias: str = "", index: str = "", cte: str = "", call: str = "", command: str = "",
+    kind: str, title: str = "", strategy: str = "", operation: str = "", join: str = "", relation: str = "", schema: str = "", alias: str = "", index: str = "", back: bool = false, cte: str = "", call: str = "", command: str = "",
     parent: str = "Outer", called: str = "", key: str = "", gave: Option<u64> = .None, rows: f64 = 1.0, width: u64 = 0, start: f64 = 0.0, total: f64 = 0.0, out: Vec<str> = [], notes: Vec<StepNote> = [], kids: Vec<PlanStep> = [],
 }
 pub struct StepNote { label: str, texts: Vec<str>, list: bool = false }
@@ -285,6 +285,8 @@ pub struct Drawer {
     rows: Vec<Called>, outers: Vec<Vec<Called>> = [], slots: Vec<str> = [], many: bool, verbose: bool, used: Vec<str> = [], ctes: Vec<(u64, str)> = [], loops: Vec<u64> = [], sources: u64 = 0,
     /// Steps of the subqueries that were met, which go below the step that they were met in. What they are called by number.
     subs: Vec<PlanStep> = [], titles: Vec<(u64, str)> = [], full: bool = false,
+    /// How the table that comes next is read in order.
+    walk: Option<InOrder> = .None,
 }
 /// The name of a table that no other has in this plan.
 priv fn Drawer.unique(mut d: Drawer, name: str) -> str {
@@ -509,6 +511,8 @@ fn Drawer.query(mut d: Drawer, c: Ctx, db: Db, q: Query, trail: str) -> PlanStep
     let key = "${trail}q"
     for (id, w) in q.with_ { d.ctes.push((id, w.name.clone())) }
     let names: Vec<str> = [quote_name(k.name) for k in q.columns]
+    d.walk = walk_of(db, q)
+    let walks = d.walk.is_some()
     let step: PlanStep = match q.body {
         .Core(p) => { let (s, texts) = d.core(c, db, p, key); names = move texts; s }
         .Values(rows) => {
@@ -552,7 +556,7 @@ fn Drawer.query(mut d: Drawer, c: Ctx, db: Db, q: Query, trail: str) -> PlanStep
         }
     }
     let sets_out = step.out.clone()
-    if q.order.len() > 0 {
+    if q.order.len() > 0 && !walks {
         let out = over("Sort", move step)
         out.start = out.kids[0].total + out.rows * 0.01
         out.total = out.start + out.rows * 0.005
@@ -727,11 +731,14 @@ priv fn Drawer.scan(mut d: Drawer, c: Ctx, db: Db, at: u64, base: u64, name: str
     let all = std.num.max(t.rows.len(), 1).to_f64()
     let out = PlanStep { kind: "Seq Scan", relation: t.name.clone(), schema: if d.verbose { db.schema_name(t.schema) } else { "" }, alias: name.clone(), width: widths([k.ty for k in t.columns]), key: move key }
     let rest = which.clone()
-    if t.index_for(base, tests, which) is .Some((n, by)) {
+    let walk = std.mem.take(mut d.walk)
+    let found: Option<(u64, Vec<u64>)> = if walk is .Some(w) { .Some((w.seek.n, w.seek.by.clone())) } else { t.index_for(base, tests, which) }
+    if found is .Some((n, by)) {
         out.kind = "Index Scan"
+        if walk is .Some(w) { out.back = w.back }
         out.index = t.indexes[n].name.clone()
         rest = [i for i in which if !by.contains(i)]
-        out.rows = if t.indexes[n].unique { 1.0 } else { fewer(all, [tests[i].clone() for i in by]) }
+        out.rows = if t.indexes[n].unique && by.len() == t.indexes[n].columns.len() && by.all({ i => tests[i] is .Compare { op: .Eq, .. } }) { 1.0 } else { fewer(all, [tests[i].clone() for i in by]) }
         out.total = 0.02 + out.rows * 0.0125
         let keys = [tests[i].clone() for i in by]
         if keys.len() > 0 { d.sift(c, db, mut out, "Index Cond", keys) }
@@ -1009,7 +1016,7 @@ priv fn PlanStep.titled(s: PlanStep, verbose: bool) -> str {
     let _ = verbose
     let out = if s.operation != "" { "${s.operation} on" } else if s.title != "" { s.title.clone() } else { s.kind.clone() }
     if s.join != "" && s.join != "Inner" { out = if s.kind == "Nested Loop" { "Nested Loop ${s.join} Join" } else { "Hash ${s.join} Join" } }
-    if s.index != "" { out.push(" using ${quote_name(s.index)}") }
+    if s.index != "" { out.push("${if s.back { " Backward" } else { "" }} using ${quote_name(s.index)}") }
     let of = if s.relation != "" { s.relation.clone() } else if s.cte != "" { s.cte.clone() } else { s.call.clone() }
     if of != "" {
         if s.operation == "" { out.push(" on") }
@@ -1058,7 +1065,7 @@ priv fn Telling.shown(t: Telling, s: PlanStep, top: bool) -> Said {
     if !top { out.push(("Parent Relationship", .Word(s.parent.clone()))); if s.called != "" { out.push(("Subplan Name", .Word(s.called.clone()))) } }
     out.push(("Parallel Aware", .Bare("false")))
     out.push(("Async Capable", .Bare("false")))
-    if s.index != "" { out.push(("Scan Direction", .Word("Forward"))); out.push(("Index Name", .Word(s.index.clone()))) }
+    if s.index != "" { out.push(("Scan Direction", .Word(if s.back { "Backward" } else { "Forward" }))); out.push(("Index Name", .Word(s.index.clone()))) }
     if s.join != "" { out.push(("Join Type", .Word(s.join.clone()))) }
     if s.command != "" { out.push(("Command", .Word(s.command.clone()))) }
     for (label, v) in [("Relation Name", s.relation.clone()), ("Function Name", s.call.clone()), ("CTE Name", s.cte.clone()), ("Schema", s.schema.clone()), ("Alias", s.alias.clone())] { if v != "" { out.push((label.clone(), .Word(v.clone()))) } }

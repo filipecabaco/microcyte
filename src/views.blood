@@ -91,7 +91,7 @@ fn Ctx.check_views(c: Ctx, db: Db, oid: i64) fails { SqlError } {
     for t in db.tables {
         if t.view == "" || !seen(t.made, t.gone, c.me) || !t.view.contains("$MARK$oid\"") { continue }
         let b = Binder { me: c.me, stored: 1 }
-        let q = b.view_query(db, t) catch { e => fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow", detail: e.msg.clone() } }
+        let q = b.view_query(db, t, 0) catch { e => fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow", detail: e.msg.clone() } }
         for i in 0..t.columns.len() { if i >= q.columns.len() || q.columns[i].ty != t.columns[i].ty { fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow", detail: "Column \"${t.columns[i].name}\" of the view would have another type." } } }
     }
 }
@@ -196,7 +196,7 @@ fn Ctx.refresh(mut c: Ctx, mut db: Db, name: Name, beside: bool, empty: bool) ->
         if !db.tables[at].indexes.any({ i => i.unique && i.whole() }) { fail SqlError { code: "55000", msg: "cannot refresh materialized view \"${db.schema_name(db.tables[at].schema)}.${db.tables[at].name}\" concurrently", hint: "Create a unique index with no WHERE clause on one or more columns of the materialized view." } }
     }
     let rows: Vec<Vec<Value>> = []
-    if !empty { let b = c.binder(); b.stored = 1; let plan = b.view_query(db, db.tables[at])?; rows = c.query(db, plan)? }
+    if !empty { let b = c.binder(); b.stored = 1; let plan = b.view_query(db, db.tables[at], 0)?; rows = c.query(db, plan)? }
     let next = db.tables[at].version(c.me)
     next.state = "${next.state.replace("p", "")}${if empty { "p" } else { "" }}"
     next.no_rows()
@@ -330,7 +330,7 @@ fn fixed_column(name: str, verb: str, shown: str) -> SqlError { SqlError { code:
 fn Aim.with_whence(mut a: Aim) {
     if a.view != 0 || a.instead { return }
     a.whence = true
-    a.scope.columns.push(ScopeColumn { table: a.scope.columns[0].table.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: a.scope.columns[0].from_table })
+    a.scope.columns.push(ScopeColumn { table: a.scope.columns[0].table.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: a.scope.columns[0].from_table, hidden: true })
 }
 /// A row of the table with what a view makes of it.
 fn Ctx.widen(mut c: Ctx, db: Db, a: Aim, mut row: Vec<Value>) needs { Machine } fails { SqlError } {

@@ -60,6 +60,11 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
         // What was held back because the client did not read goes on now.
         if before < FULL || c.outbox.len() > 0 { break }
     }
+    if here && c.outbox.len() == 0 && c.moves.take() is .Some((home, said)) {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        Machine.post(home, .Guest { fd, own: c.own.clone(), said: said.clone(), since: c.since })
+        return
+    }
     if here && !(c.closing && c.outbox.len() == 0) {
         if !c.parked { c.since_when = Machine.now() }
         s.arm(mut c)
@@ -71,6 +76,25 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
     s.part(mut c)
 }
 
+
+/// Reads what other threads have left.
+priv fn Server.open_letters(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
+    for p in Machine.letters(s.me) {
+        match p {
+            .Guest { fd, own, said, since } => {
+                let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+                if !watched { close_socket(fd); continue }
+                s.join(fd, own)
+                if s.conns.remove(fd) is .Some(c) { c.since = since; c.inbox.push_bytes(said); s.conns.insert(fd, move c) }
+                s.strangers.push((fd, since))
+                s.serve_one(mut poll, fd, false)
+            }
+            .Door { name, fd } => s.keep_door(name, fd),
+            .Shut(name) => s.close_door(name),
+            .Cancel { pid, secret } => s.cancel(pid, secret),
+        }
+    }
+}
 
 /// Closes connections that take too long to say who they are, so that they cannot use up all there may be.
 priv fn Server.show_out(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
@@ -97,19 +121,23 @@ priv fn Server.patience(s: Server) -> Option<u64> needs { Machine } {
 }
 
 /// Serves until waiting for sockets fails.
-fn Server.run(mut s: Server) needs { std.sys.Net, std.sys.Poll, Machine } fails { std.sys.IoError } {
+fn Server.run(mut s: Server, h: std.sync.Mutex<Common>) needs { std.sys.Net, std.sys.Poll, Machine } fails { std.sys.IoError } {
     let listener = s.listener
     let poll = std.sys.Poll.open()?
-    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    // Only the first thread listens to the port that all share.
+    if listener >= 0 { std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))? }
+    if s.width > 1 { let waker = poll.waker(std.sys.Token { raw: LETTER })?; let thread = s.me; h.with { mut c => c.bells.push_linear(Bell { thread, waker: move waker }) } }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let looked = Machine.now()
     while true {
         if s.strangers.len() > 0 && Machine.now() - looked > 1_000_000 { looked = Machine.now(); s.show_out(mut poll) }
+        s.open_letters(mut poll)
         for fd in std.mem.take(mut s.fresh) { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))? }
         let _ = std.sys.Poll.wait(mut poll, mut ready, s.patience())?
         for i in 0..ready.len() {
             let e = ready[i]
             if e.token.raw == LISTENER { s.accept(mut poll, listener, ""); continue }
+            if e.token.raw == LETTER { continue }
             let fd = e.token.raw.to_i32()
             if s.doors.get_cloned(fd) is .Some(name) { s.accept(mut poll, fd, name); continue }
             s.serve_one(mut poll, fd, e.readable || e.hangup)

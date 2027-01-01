@@ -1,0 +1,63 @@
+namespace microcyte
+// Several threads. Every database belongs to one of them, by its name, and so do all connections to it: nothing that has to do
+// with data is ever shared, and no statement waits for a lock of another thread. What the threads do share is small, and here:
+// which databases are open, the ports, how many connections a user has, and letters from one thread to another.
+
+/// What one thread leaves to another.
+pub enum Post {
+    /// A client that wants a database of that thread, with all that it said so far.
+    Guest { fd: i32, own: str, said: Vec<u8>, since: i64 },
+    /// The port of a database, which is listened to already, and one that no longer is.
+    Door { name: str, fd: i32 },
+    Shut(str),
+    Cancel { pid: i64, secret: i64 },
+}
+/// `taken` says that somebody has the ports, and `locked` that somebody has what only one may use at a time.
+pub linear struct Common { ports: Option<Ports> = .None, taken: bool = false, held: Map<str, bool>, counts: Map<str, i64>, boxes: Vec<Vec<Post>>, locked: bool = false, bells: Vec<Bell> }
+/// Wakes a thread that waits for its sockets.
+pub linear struct Bell { thread: u64, waker: std.sys.Waker }
+/// What is looked at for every message, without a lock: how often the users were changed, and a bit for each thread with letters.
+const MOST_THREADS: u64 = 48
+priv const CHANGE: u64 = 1u64 << MOST_THREADS
+
+fn new_hub(width: u64) -> std.sync.Mutex<Common> { std.sync.Mutex.new(Common { held: Map.new(), counts: Map.new(), boxes: [Vec.new<Post>() for _ in 0..width], bells: Vec.new_linear<Bell>() }) }
+fn end_hub(move h: std.sync.Mutex<Common>) {
+    let Common { ports: _, taken: _, held: _, counts: _, boxes: _, locked: _, bells } = std.sync.Mutex.into_inner(move h)
+    std.Vec.drain_with(move bells) { move b => let Bell { thread: _, waker } = move b; waker.release() }
+}
+/// The thread that a database belongs to.
+fn home_of(name: str, width: u64) -> u64 { if width == 1 { 0 } else { (std.hash.crc32c(name).to_u64() >> 8) % width } }
+
+fn version_in(s: std.sync.Atomic<u64>) -> u64 { s.load(.Acquire) >> MOST_THREADS }
+@overflow(wrap) fn mark_change(s: std.sync.Atomic<u64>) { let _ = s.fetch_add(CHANGE, .AcqRel) }
+
+fn post(h: std.sync.Mutex<Common>, s: std.sync.Atomic<u64>, to: u64, move what: Post) {
+    h.with { mut c =>
+        c.boxes[to].push(move what)
+        let _ = s.fetch_or(1u64 << to, .AcqRel)
+        for i in 0..c.bells.len() { if c.bells[i].thread == to { c.bells[i].waker.wake() } }
+    }
+}
+fn letters(h: std.sync.Mutex<Common>, s: std.sync.Atomic<u64>, me: u64) -> Vec<Post> {
+    let bit = 1u64 << me
+    if s.load(.Acquire) & bit == 0 { return [] }
+    h.with { mut c => let _ = s.fetch_and(~bit, .AcqRel); std.mem.take(mut c.boxes[me]) }
+}
+/// Takes what only one may use at a time, when it is free.
+fn try_lock(h: std.sync.Mutex<Common>) -> bool { h.with { mut c => if c.locked { false } else { c.locked = true; true } } }
+fn unlock(h: std.sync.Mutex<Common>) { h.with { mut c => c.locked = false } }
+fn hold_name(h: std.sync.Mutex<Common>, name: str) -> bool { h.with { mut c => if c.held.contains(name.clone()) { false } else { c.held.insert(name.clone(), true); true } } }
+fn let_name_go(h: std.sync.Mutex<Common>, name: str) { h.with { mut c => let _ = c.held.remove(name) } }
+/// Adds to a number that all threads see, and gives what it is then.
+fn add_count(h: std.sync.Mutex<Common>, what: str, by: i64) -> i64 {
+    h.with { mut c =>
+        let n = (c.counts.get(what) ?? 0) + by
+        if n == 0 { let _ = c.counts.remove(what) } else { c.counts.insert(what.clone(), n) }
+        n
+    }
+}
+/// The port of a database, or 0. `.None` while somebody changes the ports.
+fn port_in(h: std.sync.Mutex<Common>, name: str) -> Option<u64> { h.with { mut c => if c.taken { .None } else { .Some(if c.ports is .Some(p) { p.of.get(name) ?? 0 } else { 0 }) } } }
+/// Takes the ports to change them. The first `.None` says that somebody else does, the second that there are none.
+fn take_all_ports(h: std.sync.Mutex<Common>) -> Option<Option<Ports>> { h.with { mut c => if c.taken { .None } else { c.taken = c.ports.is_some(); .Some(std.mem.take(mut c.ports)) } } }
+fn put_all_ports(h: std.sync.Mutex<Common>, move p: Ports) { h.with { mut c => c.ports = .Some(move p); c.taken = false } }

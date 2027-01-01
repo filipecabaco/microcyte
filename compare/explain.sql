@@ -123,6 +123,9 @@ create table unn as select null as a, 'x' as b;
 \d unn
 create view unv as select null as a, 'x' as b;
 \d unv
+-- Without these Postgres reads a table of three rows from its start to its end.
+set enable_seqscan = off;
+set enable_bitmapscan = off;
 prepare kp(int, text) as select * from s p0 where p0.id > $1 and who = $2 limit $1;
 set plan_cache_mode = force_generic_plan;
 explain (verbose, costs off) execute kp(1, 'x');

@@ -1,0 +1,89 @@
+namespace microcyte
+// What is not used takes little memory. A connection whose client has not said anything for a while is packed into what has to
+// be remembered of it, and a database that nobody asked anything is closed, although clients are still connected to it. Both
+// come back with the next message, and nobody can tell, except by how long that one takes.
+
+/// All connections of a thread.
+pub struct Conns { priv awake: Map<i32, std.Box<Conn>>, priv resting: Map<i32, std.Box<Rest>> }
+/// A connection that rests: what is not as it is with a new one. `settings` are those that are not as they always are, and
+/// `more` those that not every connection has.
+struct Rest {
+    user: str, database: str, pid: i64, secret: i64, number: i64, since: i64, since_when: i64, slot: u64, opened: u64, unnamed: u64,
+    began_as: str, settings: Vec<(u64, str)>, more: Vec<(str, str)>, start: Vec<(str, str)>, ears: Vec<str>,
+    confined: bool, proved: bool, read_only: bool,
+}
+
+fn Conns.new() -> Conns { Conns { awake: Map.new(), resting: Map.new() } }
+/// Takes a connection out. It is awake then, and is put back with `insert`.
+fn Conns.remove(mut all: Conns, id: i32) -> Option<Conn> {
+    if all.awake.remove(id) is .Some(b) { return .Some(std.Box.into_inner(move b)) }
+    if all.resting.len() == 0 { return .None }
+    let .Some(r) = all.resting.remove(id) else { return .None }
+    .Some(unpack(id, std.Box.into_inner(move r)))
+}
+fn Conns.insert(mut all: Conns, id: i32, move c: Conn) { all.awake.insert(id, std.Box.new(move c)) }
+/// Lets one rest that can.
+fn Conns.rest(mut all: Conns, id: i32) {
+    let .Some(b) = all.awake.remove(id) else { return }
+    all.resting.insert(id, std.Box.new(pack(std.Box.into_inner(move b))))
+}
+
+/// Whether nothing is left of what the connection did, other than what `Rest` has.
+fn Conn.can_rest(c: Conn) -> bool {
+    if !(c.phase is .Ready) || c.writing || c.closing || c.parked || c.yields || c.inbox.len() + c.outbox.len() > 0 { return false }
+    if c.portals.len() + c.mail.len() > 0 || c.executing.is_some() || c.login.is_some() { return false }
+    let s = c.session
+    s.pid != 0 && s.state is .Idle && s.me == 0 && s.prepared.len() == 0 && s.cursors.len() + s.drawn_from.len() + s.waiting.len() + s.parked.len() + s.saves.len() + s.later.len() + s.put_off.len() + s.deferral.len() + s.hearings.len() + s.signals.len() + s.sent.len() + s.staged.len() == 0 && s.undone.is_none() && s.kept.is_none() && s.chained.is_none() && !s.founder
+}
+/// A list without room for more.
+priv fn tight<T: std.Clone>(all: [T]) -> Vec<T> { if all.len() == 0 { return [] }; let out: Vec<T> = Vec.with_capacity<T>(all.len()); for x in all { out.push(x.clone()) }; out }
+priv fn usual(i: u64, user: str) -> str { if SETTINGS[i].0 == "session_authorization" { user.clone() } else { SETTINGS[i].1.clone() } }
+priv fn pack(move c: Conn) -> Rest {
+    let s = c.session
+    let other: Vec<(u64, str)> = []
+    for i in 0..SETTINGS.len() { if s.settings[i].1 != usual(i, s.user) { other.push((i, s.settings[i].1.clone())) } }
+    Rest {
+        user: s.user.clone(), database: s.database.clone(), pid: s.pid, secret: c.secret, number: c.number, since: c.since, since_when: c.since_when, slot: c.slot, opened: s.opened, unnamed: s.unnamed,
+        began_as: s.began_as.clone(), settings: tight(other), more: tight(s.settings.slice(SETTINGS.len(), s.settings.len())), start: tight(s.start), ears: tight(s.ears),
+        confined: s.confined, proved: c.proved, read_only: s.read_only,
+    }
+}
+priv fn unpack(id: i32, move r: Rest) -> Conn {
+    let s = Session.new(r.user, r.database, r.pid)
+    for (i, v) in r.settings { s.settings[i].1 = v.clone() }
+    for x in r.more { s.settings.push(x.clone()) }
+    s.began_as = r.began_as.clone()
+    s.start = r.start.clone()
+    s.ears = r.ears.clone()
+    s.confined = r.confined
+    s.read_only = r.read_only
+    s.opened = r.opened
+    s.unnamed = r.unnamed
+    Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number, since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, own: if r.confined { r.database.clone() } else { "" } }
+}
+
+// -- databases ---------------------------------------------------------------
+
+/// Whether nothing is in memory that is not in the file too.
+priv fn Db.can_rest(db: Db) -> bool {
+    db.writer == 0 && db.locks.len() == 0 && !db.keeps_rows() && db.pending.len() == 0 && !db.tables.any({ t => t.temp != 0 }) && !db.sequences.any({ q => q.changed || q.temp != 0 }) && !db.objects.any({ o => o.temp })
+}
+/// Has a database in memory for what comes next.
+fn Server.rouse(mut s: Server, at: u64) needs { Machine } fails { SqlError } {
+    let now = Machine.now()
+    s.slots[at].used = now
+    if s.slots[at].asleep() { s.slots[at].db = just(Db.open(s.slots[at].name, path_of(s.dir, s.slots[at].name))?) }
+    if s.nap > 0 && !s.slots[at].timed { s.slots[at].timed = true; s.timers.push((-(now + s.nap), -1 - at.to_i32())) }
+}
+/// Closes a database when nobody asked it anything for long enough, and otherwise says when to look again.
+fn Server.lull(mut s: Server, at: u64, now: i64) {
+    s.slots[at].timed = false
+    if s.slots[at].users == 0 || s.slots[at].asleep() { return }
+    let when = s.slots[at].used + s.nap
+    if when <= now {
+        if s.slots[at].db[0].can_rest() { s.slots[at].db = []; return }
+        when = now + s.nap
+    }
+    s.slots[at].timed = true
+    s.timers.push((-when, -1 - at.to_i32()))
+}

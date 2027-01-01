@@ -51,6 +51,8 @@ pub struct CorePlan {
     /// Targets that give any number of rows for each one, by their place.
     sets: Vec<SetTarget> = [],
     windows: Vec<WindowPlan> = [],
+    /// Targets that say which rows the query keeps, and how.
+    keeps: Vec<(u64, u64)> = [],
     /// What the columns of `from_` are called, which only EXPLAIN asks for.
     names: Vec<Called> = [],
 }
@@ -61,8 +63,8 @@ pub struct Aggregate { f: Sum, args: Vec<Node>, ty: Ty, distinct: bool, order: V
 /// Where rows come from. Each part of a join fills the columns from `base` on, `width` of them.
 pub enum Feed {
     Table { at: u64, base: u64, width: u64 },
-    /// The rows of several tables. With 1 for `whence`, the last column is the number of the table that a row is from, and with 2 it is an
-    /// array of that and the number of the row.
+    /// The rows of several tables. With 1 in `whence`, a column more is the number of the table that a row is from, and with 2 the last one
+    /// is an array of that and the number of the row. From 16 on it says how the rows are kept.
     Family { members: Vec<Heir>, whence: u64, base: u64, width: u64 },
     System { name: str, base: u64, width: u64 },
     Query { query: Query, base: u64, width: u64 },

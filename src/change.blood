@@ -437,6 +437,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             c.admitted(db, at, after, changed)?
             c.sound_as(db, at, spots[s].m, spots[s].checks, new)?
             c.within(db, aim, changed)?
+            c.needs_place(db, here, p, TO_CHANGE)?
             db.remove(here, p, c.me)
             if c.rival(mut db, here, new, [])? is .Some((k, _)) { fail c.duplicate(db, here, k, new) }
             kept.push(move changed)
@@ -444,6 +445,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             from_.push(db.tables[here].oid)
             spots[s].kept.push(new.clone())
             let place = db.insert(here, new.clone(), c.me)
+            c.carries(db, here, p, here, place)
             spots[s].fresh.push(place)
             if spots[s].again.all.len() + again.all.len() > 0 { order.push((true, s, spots[s].now.len())); spots[s].was.push(was.clone()); spots[s].now.push(new.clone()) }
             for x in c.left_behind(mut db, here, [move was], .Some([move new]))? { wakes.push(x.clone()) }
@@ -749,18 +751,21 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             full.push(move wide) }
         if merged.is_some() { held.push((i, row.clone())) }
         if each && !aim.instead {
+            c.needs_place(db, here, p, TO_CHANGE)?
             db.remove(here, p, c.me)
             if c.rival(mut db, there, own, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, own) }
-            db.insert(there, own.clone(), c.me)
+            let place = db.insert(there, own.clone(), c.me)
+            c.carries(db, here, p, there, place)
         }
         moves.push(Move { from_, p, to, was: move was, now: move own })
     }
     if !each {
-        for m in moves { let here = spots[m.from_].m.at; c.untouched(db, here, m.p, "updated")?; db.remove(here, m.p, c.me) }
+        for m in moves { let here = spots[m.from_].m.at; c.untouched(db, here, m.p, "updated")?; c.needs_place(db, here, m.p, TO_CHANGE)?; db.remove(here, m.p, c.me) }
         for m in moves {
             let there = spots[m.to].m.at
             if c.rival(mut db, there, m.now, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, m.now) }
-            db.insert(there, m.now.clone(), c.me)
+            let place = db.insert(there, m.now.clone(), c.me)
+            c.carries(db, spots[m.from_].m.at, m.p, there, place)
         }
     }
     let count = moves.len()
@@ -848,7 +853,7 @@ fn Ctx.delete(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             if c.before_row(mut db, watches[s], here, .Some(was.clone()), .None)?.is_none() { continue }
             if !aim.instead { c.untouched(db, here, p, "deleted")? }
         }
-        if !aim.instead { db.remove(here, p, c.me) }
+        if !aim.instead { c.needs_place(db, here, p, TO_REMOVE)?; db.remove(here, p, c.me) }
         gone.push((s, move was))
         if merged.is_some() { held.push((i, picked[i].2.clone())) }
         if nodes.len() > 0 {
@@ -1181,16 +1186,18 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                         after.push(move row)
                     }
                 }
-                for (p, _) in hit { db.remove(i, p, c.me) }
+                for (p, _) in hit { c.needs_place(db, i, p, if gone { TO_REMOVE } else { TO_CHANGE })?; db.remove(i, p, c.me) }
                 if gone && w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: [] }) }
                 if deleted && what is .Cascade { work.push(Shift { at: i, old: move before, new: .None }); continue }
                 let checks = check_nodes(db, db.tables[i], c.me)?
                 let made = made_nodes(db, db.tables[i], c.me)?
                 for k in 0..after.len() { let row = after[k].clone(); c.make_columns(db, made, mut row)?; after[k] = move row }
-                for row in after {
+                for k in 0..after.len() {
+                    let row = after[k].clone()
                     c.sound(db, i, checks, row)?
                     if c.rival(mut db, i, row, [])? is .Some((k, _)) { fail c.duplicate(db, i, k, row) }
-                    db.insert(i, row.clone(), c.me)
+                    let place = db.insert(i, move row, c.me)
+                    c.carries(db, i, hit[k].0, i, place)
                 }
                 c.points_somewhere(db, i, after, before)?
                 if w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: after.clone() }) }

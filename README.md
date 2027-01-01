@@ -18,7 +18,8 @@ create database agent2 template agent1;   -- a copy of all its data
 select * from microcyte_ports;              -- the port of each database
 ```
 
-A database is one file. One that nobody is connected to costs almost no memory. The server listens on
+A database is one file. One that nobody is connected to costs almost no memory, and one whose connections have been
+quiet for 10 seconds (`--nap SECONDS`) is put aside too, until the next statement wakes it. The server listens on
 127.0.0.1 only. Until you create a user it asks for no password, so every program on the machine can use it.
 
 ## Users and passwords
@@ -46,7 +47,8 @@ create database ann_db owner ann;
 
 ## Limits for each database
 
-All databases share one thread, so a statement that runs makes the others wait. What one of them may use is limited:
+The databases are spread over a few threads: as many as the machine has cores, up to 8, or what `--threads N` says. Those
+on the same thread wait for each other's statements. With `--threads 1` the process takes the least memory. What a database may use is limited:
 
 | Setting | At first | |
 |---|---|---|
@@ -89,10 +91,10 @@ connect by name.
 
 Prepared statements in the extended protocol, with text and binary values. Savepoints. `SET`, `SET LOCAL`,
 `set_config`, `RESET`, `DISCARD ALL`, own settings such as `app.tenant`; all of them undone by a rollback.
-Advisory locks. `SELECT ... FOR UPDATE` and `LOCK TABLE`. READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
+Advisory locks. `SELECT ... FOR UPDATE`, also with `SKIP LOCKED` and `NOWAIT`, and `LOCK TABLE`. READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 READ ONLY transactions. Connections that wait for each other end with error 40P01.
 
-One transaction at a time writes to a database. `FOR UPDATE`, `LOCK TABLE` and the two stricter isolation
+One transaction at a time writes to a database. `FOR UPDATE` without `SKIP LOCKED`, `LOCK TABLE` and the two stricter isolation
 levels take that turn too, so they hold up every other writer of the database until they end. The exception
 is `LOCK TABLE ... IN SHARE UPDATE EXCLUSIVE MODE`, which only holds up another lock of the same kind: Ecto
 takes it on one connection while a second one runs the migration.
@@ -114,16 +116,19 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 
 | | |
 |---|---|
-| The program | one file of 6.6 MB |
-| An empty server | 1.3 MB of memory |
+| The program | one file of 7.3 MB |
+| An empty server | 4.8 MB of memory with one thread, 6.3 MB with 8 |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
 | Counting or searching 1,000,000 of them in `pg_database` | 1 s, in which the process answers nobody else, and 110 MB that it keeps afterwards |
 | 20,000 databases asleep, each listening on its port | 6.6 MB of memory, no measurable CPU |
-| An open database with a connection | about 8 KB (10,000 of them: 84 MB) |
-| The same with 1,000 rows of six columns, 150 KB of data | about 220 KB |
-| The same with 100,000 such rows, 16 MB of data | about 25 MB |
-| One more connection to an open database | about 3 KB |
+| An open database with a connection that is in use | 13 to 15 KB |
+| The same once it rests | 0.6 KB that the server counts, about 5 KB of the process with 2,000 of them |
+| Waking one and answering | 0.2 ms |
+| 100,000 rows of six columns, 16 MB of data, while open | about 23 MB |
+| 100,000 small rows, while open | 3.3 to 8.4 MB |
+| Small lookups in many databases, one thread, two, eight | 84,000, 140,000 and 147,000 a second, the last held back by the client |
+| A range, or the newest 20, of 100,000 rows by an index | 0.2 ms and 0.1 ms |
 | Connect to a sleeping one by its port, and query it | 0.16 ms median, 0.43 ms for 99% |
 | A query on an open connection | 0.04 ms median |
 | Write, `--sync ordered` | 0.34 ms median, 2.5 ms for 99% |
@@ -201,21 +206,21 @@ Something that is not supported is an error that says so, not another answer.
   joins or parallel workers, and the costs are its own guesses. `ANALYZE` counts the rows and loops of every step, but only
   has a time for the whole. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY`, `SETTINGS` and `SERIALIZE` are accepted and show nothing.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
-- `SKIP LOCKED` waits, and skips nothing.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
   during a statement: it ends after 50 million steps.
 - `sqrt`, `exp`, `ln` and `power` of a numeric give a `float8`.
+- The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.
 - Literals in views, rules and checks are shown without their `::type`.
 - `CLUSTER` does not reorder a table. GIN and GiST indexes are accepted, and searches do not use them.
 - When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other
   aggregates start over for each row, so a wide sliding frame over many rows can take too long, which is an error.
-- An index serves only `=` on all of its parts. One with a `WHERE` is used when the query has the same
-  condition. Everything else reads the whole table.
-- One statement runs at a time in the whole server, and a running one cannot be cancelled. It ends at its limits: see
-  above.
-- A database is held in memory while someone is connected to it.
+- An index serves `=`, `IN` and `= ANY` on its first parts, a range on the part after them, and `ORDER BY` with `LIMIT`. One on
+  an expression or with a `WHERE` serves only `=`, and the latter when the query has the same condition. Conditions outside of a
+  view are not looked up inside of it. Everything else reads the whole table.
+- One statement runs at a time on each thread, and a running one cannot be cancelled. It ends at its limits: see above.
+- A database is held in memory while its connections are busy. Connections with prepared statements keep a little more when they rest.
 
 ## Tests
 
@@ -230,6 +235,9 @@ elixir compare/driver.exs 5433 5432 USER     # the Postgrex driver
 elixir compare/together.exs 5433 5432 USER   # connections that wait for each other
 elixir compare/ddl.exs 5433 5432 USER all    # one statement of each kind
 elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees what
+elixir compare/ranges.exs 5433 5432 USER     # made-up questions, with and without indexes
+elixir compare/queue.exs 5433 USER           # workers that share a queue with SKIP LOCKED
+elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
 ```
 
 ## License

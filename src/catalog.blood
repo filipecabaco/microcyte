@@ -24,7 +24,7 @@ namespace microcyte
     /// Words of texts, and looking for them.
     VectorOf, VectorJoin, VectorWeigh, VectorStrip, VectorLength, VectorWords, VectorMake, VectorDrop, VectorKeep, QueryOf, QueryPlain, QueryPhrase, QueryWeb, QueryBoth, QueryEither, QueryNext, QueryNot, QueryHolds, QuerySize, QueryTree,
     Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
-    SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
+    Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some,
     /// One that the database defines.
@@ -37,7 +37,7 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-priv const SIGS: [(str, str, str, Fun); 306] = [
+const SIGS: [(str, str, str, Fun); 306] = [
     ("to_tsvector", "t", "W", .VectorOf), ("to_tsvector", "Kt", "W", .VectorOf), ("to_tsvector", "J", "W", .VectorOf), ("to_tsvector", "j", "W", .VectorOf), ("to_tsvector", "KJ", "W", .VectorOf), ("to_tsvector", "Kj", "W", .VectorOf),
     ("json_to_tsvector", "Jj", "W", .VectorOf), ("json_to_tsvector", "KJj", "W", .VectorOf), ("jsonb_to_tsvector", "jj", "W", .VectorOf), ("jsonb_to_tsvector", "Kjj", "W", .VectorOf),
     ("to_tsquery", "t", "Q", .QueryOf), ("to_tsquery", "Kt", "Q", .QueryOf), ("plainto_tsquery", "t", "Q", .QueryPlain), ("plainto_tsquery", "Kt", "Q", .QueryPlain), ("phraseto_tsquery", "t", "Q", .QueryPhrase), ("phraseto_tsquery", "Kt", "Q", .QueryPhrase),
@@ -115,15 +115,15 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
         'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
         'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
         'A' => ty(.Regnamespace), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
-        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), 'L' => first.base().list(), _ => given,
+        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
     }
 }
 /// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.
 /// One that takes them as they are goes before one that needs them changed.
 fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
     for round in 0..3 {
-        for i in 0..SIGS.len() {
-            let (n, takes, gives, f) = SIGS[i]
+        for i in 0..known_functions() {
+            let (n, takes, gives, f) = known_function(i)
             if n != name { continue }
             if fits(takes, given, round) is .Some(types) {
                 let first = if types.len() > 0 { types[0] } else { ty(.Text) }
@@ -138,8 +138,8 @@ fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
 /// What a function with so many arguments is called, for showing it.
 fn function_title(f: Fun, many: u64) -> str {
     let near = ""
-    for i in 0..SIGS.len() {
-        let (n, takes, _, g) = SIGS[i]
+    for i in 0..known_functions() {
+        let (n, takes, _, g) = known_function(i)
         if g != f { continue }
         if takes.len() == many { return n.clone() }
         if near == "" { near = n.clone() }
@@ -147,7 +147,7 @@ fn function_title(f: Fun, many: u64) -> str {
     if near != "" { return near }
     match f { .Extract => "EXTRACT", .ToJson => "to_jsonb", .AsJson => "to_json", .AtZone => "timezone", .RangePart => "range_part", .RangeMake => "range", .Slice => "slice", .Concat => "concat", .JsonBuildObject => "jsonb_build_object", .JsonBuildArray => "jsonb_build_array", .CurrentUser => "CURRENT_USER", .ToReg => "to_reg", _ => "function" }
 }
-fn has_function(name: str) -> bool { for i in 0..SIGS.len() { if SIGS[i].0 == name { return true } }; false }
+fn has_function(name: str) -> bool { for i in 0..known_functions() { if known_function(i).0 == name { return true } }; false }
 fn fits(takes: str, given: Vec<Ty>, round: u64) -> Option<Vec<Ty>> {
     let l: [u8] = takes
     let repeats = l.len() > 0 && l[l.len() - 1] == '*'

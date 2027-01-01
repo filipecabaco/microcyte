@@ -50,7 +50,7 @@ pub struct Schema { oid: i64, name: str, made: u64 = 0, gone: u64 = 0 }
 pub struct Table {
     schema: i64 = PUBLIC, oid: i64, name: str, columns: Vec<Column>, indexes: Vec<Index>, checks: Vec<Check>, foreign: Vec<Foreign>,
     /// `blocks` has the bytes of the rows, and `by` is the transaction that changed any.
-    rows: Vec<RowSpot> = [], blocks: Vec<Vec<u8>> = [], by: u64 = 0, next_row: u64 = 1, dead: u64 = 0, made: u64 = 0, gone: u64 = 0,
+    rows: RowSpots = RowSpots {}, blocks: Vec<Vec<u8>> = [], by: u64 = 0, next_row: u64 = 1, dead: u64 = 0, made: u64 = 0, gone: u64 = 0,
     /// What `COMMENT ON` said about it.
     note: str = "",
     /// The connection that a temporary table belongs to, or 0, and what the end of a transaction does: `drop`, `delete` or nothing.
@@ -80,7 +80,7 @@ pub struct Db {
     wasted: u64 = 0,
     tables: Vec<Table> = [], sequences: Vec<Sequence> = [], next_oid: i64 = FIRST_OID,
     /// The transaction that writes, or 0, and what it did.
-    writer: u64 = 0, writer_pid: i64 = 0, locks: Vec<Lock> = [], touched: Vec<(u64, u64)> = [], undone: u64 = 0, pending: Vec<u8> = [], last_tx: u64 = 0,
+    writer: u64 = 0, writer_pid: i64 = 0, locks: Vec<Lock> = [], claims: Option<Claims> = .None, touched: Vec<(u64, u64)> = [], undone: u64 = 0, pending: Vec<u8> = [], last_tx: u64 = 0,
     schemas: Vec<Schema> = [Schema { oid: PUBLIC, name: "public" }], objects: Vec<Object> = [],
     /// Something here has an owner, rights or policies.
     guarded: bool = false,
@@ -148,9 +148,9 @@ fn Table.place(t: Table, id: u64) -> Option<u64> {
     let high = t.rows.len()
     while low < high {
         let mid = (low + high) / 2
-        if t.rows[mid].id < id { low = mid + 1 } else { high = mid }
+        if t.id_of(mid) < id { low = mid + 1 } else { high = mid }
     }
-    if low < t.rows.len() && t.rows[low].id == id { .Some(low) } else { .None }
+    if low < t.rows.len() && t.id_of(low) == id { .Some(low) } else { .None }
 }
 
 // -- transactions ------------------------------------------------------------
@@ -175,7 +175,7 @@ fn Db.remove(mut db: Db, table: u64, at: u64, me: u64) {
     if db.tables[table].row_gone(at) == me { return }
     db.tables[table].take_away(at, me)
     let oid = db.tables[table].oid
-    let id = db.tables[table].rows[at].id
+    let id = db.tables[table].id_of(at)
     db.touched.push((table, at))
     if db.tables[table].temp != 0 { return }
     db.pending.push(4)
@@ -227,14 +227,14 @@ fn Db.replace_table(mut db: Db, table: u64, move t: Table, rewritten: bool, me: 
         push_number(mut db.pending, t.oid.to_u64())
     }
     push_table(mut db.pending, t)
-    if rewritten { for p in 0..t.rows.len() { push_insert(mut db.pending, t.oid, t.rows[p].id, t.raw(p)) } }
+    if rewritten { for p in 0..t.rows.len() { push_insert(mut db.pending, t.oid, t.id_of(p), t.raw(p)) } }
     db.tables.push(move t)
 }
 /// A copy of a table with the rows that `me` sees, to be changed and then put in its place.
 fn Table.version(t: Table, me: u64) -> Table {
 
     let next: Table = Table { schema: t.schema, oid: t.oid, name: t.name.clone(), columns: t.columns.clone(), indexes: t.indexes.clone(), checks: t.checks.clone(), foreign: t.foreign.clone(), next_row: t.next_row, note: t.note.clone(), temp: t.temp, ends: t.ends.clone(), state: t.state.clone(), options: t.options.clone(), kind: t.kind.clone(), view: t.view.clone(), of: t.of }
-    for p in 0..t.rows.len() { if t.sees(p, me) { let _ = next.add_raw(t.rows[p].id, t.raw(p), 0) } }
+    for p in 0..t.rows.len() { if t.sees(p, me) { let _ = next.add_raw(t.id_of(p), t.raw(p), 0) } }
     next.reindex()
     next
 }
@@ -448,10 +448,33 @@ fn Db.open(name: str, path: str) -> Db needs { Machine } fails { SqlError } {
     db.size = at
     db.drop_sequences()
     for t in db.tables { if !db.schemas.any({ s => s.oid == t.schema }) { fail move broken }; for i in t.indexes { for k in 0..i.columns.len() { if i.columns[k] == EXPRESSION && (k >= i.texts.len() || i.texts[k] == "") { fail move broken } } } }
-    for i in 0..db.tables.len() { if db.tables[i].dead > 0 { db.tables[i].tidy() }; db.tables[i].trim(); db.tables[i].reindex() }
+    for i in 0..db.tables.len() { if db.tables[i].dead > 0 { db.tables[i].tidy() }; db.tables[i].trim(); db.tables[i].reindex(); db.tables[i].tighten() }
+    db.tables = snug(std.mem.take(mut db.tables))
+    db.sequences = snug(std.mem.take(mut db.sequences))
+    db.objects = snug(std.mem.take(mut db.objects))
+    db.schemas = snug(std.mem.take(mut db.schemas))
     // Files of before these constraints had names.
     for i in 0..db.tables.len() { if db.tables[i].columns.any({ k => k.not_null && k.rule == "" }) { let t = db.tables[i].version(0); db.settle(mut t, 0); db.tables[i].columns = std.mem.take(mut t.columns) } }
     db
+}
+/// The same list without room for more. Lists that grew have room for about twice as much.
+fn snug<T>(move v: Vec<T>) -> Vec<T> {
+    if v.cap() <= v.len() + 1 { return v }
+    let out: Vec<T> = Vec.with_capacity<T>(v.len())
+    for x in move v { out.push(move x) }
+    out
+}
+priv fn Table.tighten(mut t: Table) {
+    t.columns = snug(std.mem.take(mut t.columns))
+    t.indexes = snug(std.mem.take(mut t.indexes))
+    t.checks = snug(std.mem.take(mut t.checks))
+    t.foreign = snug(std.mem.take(mut t.foreign))
+    t.blocks = snug(std.mem.take(mut t.blocks))
+    for i in 0..t.indexes.len() {
+        t.indexes[i].tree = snug(std.mem.take(mut t.indexes[i].tree))
+        let last = t.indexes[i].tree.len()
+        if last > 0 { t.indexes[i].tree[last - 1] = snug(std.mem.take(mut t.indexes[i].tree[last - 1])) }
+    }
 }
 /// Whether a transaction leaves the database within `most` kB, or adds nothing to it. What is gone does not count: the log
 /// is written anew before it has more of that than of what is there.
@@ -486,7 +509,7 @@ fn Db.shrink(mut db: Db, always: bool) needs { Machine } fails { SqlError } {
     for t in db.tables {
         if t.temp != 0 { continue }
         push_table(mut body, t)
-        for p in 0..t.rows.len() { if t.row_gone(p) == 0 { push_insert(mut body, t.oid, t.rows[p].id, t.raw(p)) }; if body.len() > AT_A_TIME { push_record(mut out, body); body = [] } }
+        for p in 0..t.rows.len() { if t.row_gone(p) == 0 { push_insert(mut body, t.oid, t.id_of(p), t.raw(p)) }; if body.len() > AT_A_TIME { push_record(mut out, body); body = [] } }
     }
     for s in db.sequences { if s.temp == 0 { push_sequence(mut body, s) } }
     for o in db.objects { if !o.temp && !(o.class is .Type) { push_object(mut body, o) } }
@@ -750,7 +773,7 @@ priv fn Db.replay(mut db: Db, b: [u8]) fails { std.Malformed } {
                 for c in t.checks { db.saw(c.oid) }
                 for f in t.foreign { db.saw(f.oid) }
                 if db.table_of(t.oid, 0) is .Some(at) {
-                    t.rows = std.mem.replace(mut db.tables[at].rows, [])
+                    t.rows = std.mem.replace(mut db.tables[at].rows, RowSpots {})
                     t.blocks = std.mem.replace(mut db.tables[at].blocks, [])
                     t.dead = db.tables[at].dead
                     t.next_row = db.tables[at].next_row

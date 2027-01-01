@@ -7,7 +7,7 @@ namespace microcyte
 
 /// Something to save. `Write` is at the end of what was saved before, and `Replace` is all there is.
 pub enum Save { Write { at: u64, data: Vec<u8> }, Replace { data: Vec<u8> }, Remove }
-pub struct Memory { files: Map<str, Vec<u8>>, saves: Vec<(str, Save)> = [], now: i64 = 0, seed: Vec<u8>, drawn: u64 = 0 }
+pub struct Memory { files: Map<str, Vec<u8>>, saves: Vec<(str, Save)> = [], now: i64 = 0, seed: Vec<u8>, drawn: u64 = 0, held: Map<str, bool>, counts: Map<str, i64> }
 
 pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
     fn exists(path: str) -> bool fails { std.sys.IoError } { m.with { mut x => x.files.contains(path.clone()) } }
@@ -33,6 +33,19 @@ pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
     fn listen(port: u64) -> i32 fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotPermitted, path: "$port" } }
     fn unlisten(_listener: i32) {}
     fn now() -> i64 { m.with { mut x => x.now } }
+    fn threads() -> u64 { 1 }
+    fn post(_to: u64, move _what: Post) {}
+    fn letters(_me: u64) -> Vec<Post> { [] }
+    fn version() -> u64 { 0 }
+    fn changed() {}
+    fn alone() {}
+    fn together() {}
+    fn hold(name: str) -> bool { m.with { mut x => if x.held.contains(name.clone()) { false } else { x.held.insert(name.clone(), true); true } } }
+    fn let_go(name: str) { m.with { mut x => let _ = x.held.remove(name) } }
+    fn count(what: str, by: i64) -> i64 { m.with { mut x => let n = (x.counts.get(what) ?? 0) + by; x.counts.insert(what.clone(), n); n } }
+    fn port_of(_name: str) -> u64 { 0 }
+    fn take_ports() -> Option<Ports> { .None }
+    fn put_ports(move _p: Ports) {}
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno } {
         m.with { mut x =>
             let out: Vec<u8> = []
@@ -62,7 +75,7 @@ pub linear struct Embedded { server: Server, memory: std.sync.Mutex<Memory> }
 
 /// `seed` is random and secret: numbers that nobody may guess are made from it.
 fn Embedded.new(seed: [u8]) -> Embedded fails { SqlError } {
-    let memory = std.sync.Mutex.new(Memory { files: Map.new(), seed: seed.to_vec() })
+    let memory = std.sync.Mutex.new(Memory { files: Map.new(), seed: seed.to_vec(), held: Map.new(), counts: Map.new() })
     memory.with { mut x => x.files.insert(path_of("", "postgres"), Vec.new<u8>()) }
     let server = provide { InMemory(memory) } { Server.new("", 0, .Stable) catch { e => { let _ = std.sync.Mutex.into_inner(move memory); fail move e } } }
     Embedded { server: move server, memory: move memory }

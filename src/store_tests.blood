@@ -21,7 +21,11 @@ priv fn rows(mut s: Session, mut db: Db, mut g: Shared, sql: str) -> str needs {
 priv fn shared() -> Shared { Shared { secret: [1, 2, 3], sync: .Ordered, users: Users.none("") } }
 
 test "a crash at any byte keeps all confirmed transactions" {
-    provide { std.sys.Host, OnFiles } {
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    provide { std.sys.Host, OnFiles(1, hub, signs) } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -57,7 +61,11 @@ test "a crash at any byte keeps all confirmed transactions" {
 }
 
 test "a changed byte is found, never read as data" {
-    provide { std.sys.Host, OnFiles } {
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    provide { std.sys.Host, OnFiles(1, hub, signs) } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -84,7 +92,11 @@ test "a changed byte is found, never read as data" {
 }
 
 test "shrinking keeps everything" {
-    provide { std.sys.Host, OnFiles } {
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    provide { std.sys.Host, OnFiles(1, hub, signs) } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -110,7 +122,11 @@ test "shrinking keeps everything" {
 }
 
 test "others see only what is committed" {
-    provide { std.sys.Host, OnFiles } {
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    provide { std.sys.Host, OnFiles(1, hub, signs) } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()

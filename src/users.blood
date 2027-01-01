@@ -28,7 +28,9 @@ pub struct Users { file: str, size: u64 = 0, of: Map<str, User>, owner: Map<str,
     /// How many can log in with a password.
     doors: u64 = 0,
     /// The file could not be read. Nobody gets in, instead of everybody.
-    damaged: bool = false }
+    damaged: bool = false,
+    /// Which thread this is for, of how many.
+    turn: i64 = 0, step: i64 = 1 }
 /// What CREATE USER and ALTER USER ask for. A password of `.Some(.None)` is one that is taken away.
 pub struct AccountChange {
     all: Option<bool> = .None, creates: Option<bool> = .None, enters: Option<bool> = .None, password: Option<Option<str>> = .None,
@@ -203,6 +205,9 @@ fn Users.note(mut u: Users, line: str) -> bool {
 /// Writes lines down, and only then goes by them. They were made from what a transaction saw, and others may have changed
 /// the same since.
 fn Users.write(mut u: Users, lines: str) needs { Machine } fails { SqlError } {
+    Machine.alone()
+    defer Machine.together()
+    u.catch_up()?
     let whole = if u.mock.len() == 0 && lines != "" {
         // The secret stays the same afterwards, or an attacker could tell which names exist.
         let mock = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
@@ -216,6 +221,26 @@ fn Users.write(mut u: Users, lines: str) needs { Machine } fails { SqlError } {
     try { Machine.append(u.file, u.size, whole, .Stable)? } catch { e => fail disk("write down the users", e) }
     u.size += whole.len()
     for l in whole.split("\n") { if l != "" { let _ = u.note(l) } }
+    Machine.changed()
+}
+/// Takes in what other threads wrote since. Only whole lines are ever written.
+fn Users.catch_up(mut u: Users) needs { Machine } fails { SqlError } {
+    if Machine.threads() == 1 { return }
+    let data = Vec.new<u8>()
+    try {
+        while Machine.exists(u.file)? {
+            let part = Machine.read_part(u.file, u.size + data.len(), 65_536)?
+            data.push_bytes(part)
+            if part.len() < 65_536 { break }
+        }
+    } catch { e => fail disk("read the users", e) }
+    let text = std.text.from_utf8_lossy(data)
+    let end = data.len()
+    while end > 0 && data[end - 1] != '\n' { end -= 1 }
+    if end == 0 { return }
+    let whole = text[0..end].clone()
+    for l in whole.split("\n") { if l != "" { let _ = u.note(l) } }
+    u.size += end
 }
 
 // -- who is who --------------------------------------------------------------
@@ -297,7 +322,8 @@ fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, s
         free_role_name(name)?
         if u.number_of(name).is_some() || (name == by.name && !(first && c.all is .Some(true))) { fail bad("42710", "role \"$name\" already exists") }
     }
-    let number = u.next
+    // Threads give out different numbers.
+    let number = u.next + (u.turn + u.step - u.next % u.step) % u.step
     // Everything that was there before belongs to number 10.
     if create && c.all == Option.Some(true) && first && !u.of.entries().any({ e => e.1.number == OWNER || e.1.all }) && c.password.is_some() && c.enters == Option.Some(true) { number = OWNER }
     let x = if create { User { number } } else { u.of.get_cloned(name) ?? fail no_role(name) }

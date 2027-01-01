@@ -62,7 +62,7 @@ pub enum Expr {
 @derive(Copy, Eq) pub enum JoinKind { Inner, Left, Right, Full }
 @derive(Eq) pub struct TypeRef { ty: Ty, modifier: i64, named: Name }
 @derive(Eq) pub enum Source {
-    /// `how` has 1 for `ONLY`, and 2 when the statement asks which table rows are from.
+    /// `how` has 1 for `ONLY`, and 2 when the statement asks which table rows are from. From 16 on, see claims.blood.
     Table { name: Vec<str>, alias: Option<str>, columns: Vec<str>, pos: Pos, how: u64 },
     /// `lateral`: it sees the tables that stand before it.
     Query { query: Select, alias: str, columns: Vec<str>, lateral: bool },
@@ -201,7 +201,8 @@ pub enum Statement {
     Comment { what: str, name: Name, part: str, text: str },
     Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     /// A query with `FOR UPDATE` or the like.
-    Locking { query: Select, nowait: bool },
+    /// `skips`: it leaves out the rows that others have, and so never waits.
+    Locking { query: Select, nowait: bool, skips: bool },
     /// `beside`: others may go on writing, and only this same lock has to wait. Tools use it to be the only one.
     /// `light`: readers and writers go on next to it, so that it only says that the tables are there.
     LockTable { names: Vec<Name>, nowait: bool, beside: bool, light: bool },

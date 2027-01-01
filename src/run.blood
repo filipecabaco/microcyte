@@ -163,7 +163,10 @@ priv fn Ctx.query_rows(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { 
     for i in 0..q.with_.len() { if !c.with_plans.contains(q.with_[i].0) { c.with_plans.insert(q.with_[i].0, q.with_[i].1.clone()) } }
     let limit = c.count(db, q.limit, "LIMIT")?
     let skip = c.count(db, q.offset, "OFFSET")? ?? 0
-    let rows = match q.body {
+    let most: Option<u64> = limit.map({ move n => n.saturating_add(skip) })
+    let first: Option<Vec<Vec<Value>>> = if most is .Some(n) && walk_of(db, q) is .Some(w) && q.body is .Core(p) { c.walk(db, p, w, n)? } else { .None }
+    let in_order = first.is_some()
+    let rows = if move first is .Some(got) { move got } else { match q.body {
         .Core(core) => c.core(db, core, if q.order.len() > 0 { .None } else { limit.map({ move n => n.saturating_add(skip) }) })?,
         .Values(lists) => {
             let out: Vec<Vec<Value>> = []
@@ -183,9 +186,9 @@ priv fn Ctx.query_rows(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { 
             c.step(x.len() + y.len())?
             combine(op, all, move x, move y)
         }
-    }
+    } }
     if c.trace.is_some() { c.note("#c", rows.len(), 0) }
-    if q.order.len() > 0 {
+    if q.order.len() > 0 && !in_order {
         c.step(rows.len() * 4)?
         let order = q.order
         rows.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
@@ -202,6 +205,7 @@ priv fn Ctx.query_rows(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { 
             rows = move kept
             if c.trace.is_some() { c.note("#u", rows.len(), 0) }
         }
+        if core.keeps.len() > 0 { c.keep_rows(db, core.keeps, rows, if limit is .Some(n) { n.saturating_add(skip) } else { rows.len() })? }
         if core.targets.len() > core.visible { for i in 0..rows.len() { rows[i].truncate(core.visible) } }
     }
     if skip > 0 { rows = if skip >= rows.len() { [] } else { rows.slice(skip, rows.len()) } }
@@ -438,7 +442,7 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
     for r in move rows { if c.passes(db, tests, mine, r)? { out.push(move r) } }
     out
 }
-priv fn Ctx.passes(mut c: Ctx, db: Db, tests: Vec<Node>, which: Vec<u64>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+fn Ctx.passes(mut c: Ctx, db: Db, tests: Vec<Node>, which: Vec<u64>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
     c.step(1)?
     c.tried += 1
     for i in which { if !c.truth(db, tests[i], row)? { return false } }
@@ -454,7 +458,7 @@ priv fn Ctx.scan(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which
 }
 /// The same for tables that come from one, with the columns of that.
 priv fn Ctx.scan_all(mut c: Ctx, db: Db, members: Vec<Heir>, whence: u64, base: u64, width: u64, tests: Vec<Node>, which: Vec<u64>, bare: bool) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
-    let own = if whence > 0 { width - 1 } else { width }
+    let own = width - (whence & 1) - (whence >> 1 & 1)
     let early = [i for i in which if reach(tests[i]).high <= base + own]
     let late = [i for i in which if !early.contains(i)]
     let out: Vec<Vec<Value>> = []
@@ -467,10 +471,15 @@ priv fn Ctx.scan_all(mut c: Ctx, db: Db, members: Vec<Heir>, whence: u64, base: 
         let straight = m.map.len() == 0
         let places: Vec<u64> = if straight { c.rows_of(db, m.at, base, tests, early)? } else { c.look_back(db); [i for i in 0..db.tables[m.at].rows.len() if c.shows(db, m.at, i)] }
         c.base = base
+        // All at once, so that no smaller lists are left behind.
+        if out.len() == 0 { out = Vec.with_capacity<Vec<Value>>(places.len()) }
         for i in places {
+            if whence >= KEEPS && straight && c.leaves_out(db, m.at, i, whence)? { continue }
             let row = m.lift(db.tables[m.at].values_at(i), own)
             if !straight && !c.passes(db, tests, early, row)? { continue }
-            if whence > 0 { row.push(if whence == 1 { .Int(oid) } else { .Array([.Int(oid), .Int(db.tables[m.at].rows[i].id.to_i64())]) }); if late.len() > 0 && !c.passes(db, tests, late, row)? { continue } }
+            if whence >= KEEPS && !straight && c.leaves_out(db, m.at, i, whence)? { continue }
+            c.mark_row(db, m.at, i, whence, mut row)
+            if whence > 0 { if late.len() > 0 && !c.passes(db, tests, late, row)? { continue } }
             if bare { out.push([]); continue }
             c.hold_row(row)?
             out.push(move row)
@@ -490,15 +499,16 @@ fn Ctx.rows_of(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: 
         for i in 0..db.tables[at].rows.len() { if c.shows(db, at, i) && c.passes(db, tests, which, db.tables[at].values_at(i))? { out.push(i) } }
         return out
     }
-    if keys is .Some(places) {
-        for i in places { if db.tables[at].sees(i, c.me) && c.passes(db, tests, which, db.tables[at].values_at(i))? { out.push(i) } }
-        return out
-    }
     // Only the columns that the conditions are about are taken out of each row.
     let (low, high) = (std.u64.MAX, 0u64)
     for i in which { let r = reach(tests[i]); if r.all { low = base; high = std.u64.MAX } else if r.high > 0 { low = std.num.min(low, r.low); high = std.num.max(high, r.high) } }
     if which.len() > 0 && high != std.u64.MAX { high = if high > base { high - base } else { 0 } }
     low = if low > base && low != std.u64.MAX { low - base } else { 0 }
+    if keys is .Some(places) {
+        for i in places { if db.tables[at].sees(i, c.me) && c.passes(db, tests, which, db.tables[at].some_values(i, low, high))? { out.push(i) } }
+        return out
+    }
+    if which.len() == 0 { out = Vec.with_capacity<u64>(db.tables[at].rows.len()) }
     for i in 0..db.tables[at].rows.len() { if db.tables[at].sees(i, c.me) && c.passes(db, tests, which, db.tables[at].some_values(i, low, high))? { out.push(i) } }
     out
 }
@@ -507,32 +517,14 @@ priv fn Ctx.index_keys(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>,
     for n in 0..db.tables[at].indexes.len() {
         if !db.tables[at].indexes[n].whole() && !db.tables[at].indexes[n].idle() && c.special_places(db, at, n, base, tests, which)? is .Some(places) { return .Some(move places) }
     }
-    // Columns that have to equal something that is known without the row.
-    let columns: Vec<u64> = []
-    let values: Vec<Node> = []
-    for i in which {
-        let .Compare { op, l, r } = tests[i] else { continue }
-        if !(op is .Eq) { continue }
-        let (x, y) = if l is .Col(_) { (l.clone(), r.clone()) } else { (r.clone(), l.clone()) }
-        let .Col(k) = x else { continue }
-        let other = reach(y)
-        if other.high == 0 && !other.all { columns.push(k - base); values.push(Node.And(y.clone(), y.clone())) }
-    }
-    if columns.len() == 0 { return .None }
-    for n in 0..db.tables[at].indexes.len() {
-        if !db.tables[at].indexes[n].whole() || db.tables[at].indexes[n].idle() { continue }
-        let covered = true
-        let row: Vec<Value> = Vec.filled<Value>(db.tables[at].columns.len(), .Null)
-        for k in db.tables[at].indexes[n].columns { if !columns.contains(k) { covered = false } }
-        if !covered { continue }
-        for k in db.tables[at].indexes[n].columns {
-            let .Some(j) = columns.find_index({ x => x == k }) else { continue }
-            if values[j] is .And(y, _) { row[k] = c.eval(db, y, [])? }
-        }
-        let .Some(key) = db.tables[at].indexes[n].key(row) else { return .Some([]) }
-        return .Some(db.tables[at].find(db.tables[at].indexes[n], key))
-    }
-    .None
+    let .Some(s) = db.tables[at].seek_for(base, tests, which) else { return .None }
+    c.sought(db, at, s)?
+}
+/// Adds to a row what tells where it is from.
+fn Ctx.mark_row(c: Ctx, db: Db, at: u64, p: u64, whence: u64, mut row: Vec<Value>) {
+    let _ = c.me
+    if whence & 1 != 0 { row.push(.Int(db.tables[at].oid)) }
+    if whence & 2 != 0 { row.push(.Array([.Int(db.tables[at].oid), .Int(db.tables[at].id_of(p).to_i64())])) }
 }
 
 priv fn Ctx.join(mut c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64, tests: Vec<Node>, mut filters: Vec<Filter>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {

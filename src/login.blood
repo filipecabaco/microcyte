@@ -131,9 +131,7 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     if known is .Some(x) {
         if open && !x.enters { fail bad("28000", "role \"$user\" is not permitted to log in") }
         if x.most >= 0 && !x.all {
-            let count: i64 = 0
-            for (_, o) in s.conns.entries() { if o.session.pid != 0 && o.session.user == user { count += 1 } }
-            if count >= x.most { fail bad("53300", "too many connections for role \"$user\"") }
+            if Machine.count(user, 0) >= x.most { fail bad("53300", "too many connections for role \"$user\"") }
         }
     }
     if !open {
@@ -146,18 +144,18 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     if s.shared.users.look_of(database, "@open") != "" { fail bad("55000", "database \"$database\" is not currently accepting connections") }
     let most = s.shared.users.look_of(database, "@limit")
     if most != "" && !s.shared.users.is_super(user) {
-        let count: i64 = 0
-        for (_, o) in s.conns.entries() { if o.session.pid != 0 && o.session.database == database { count += 1 } }
-        if count >= (std.num.parse_i64(most) ?? 0) { fail bad("53300", "too many connections for database \"$database\"") }
+        if s.users_of(database) >= (std.num.parse_i64(most) ?? 0) { fail bad("53300", "too many connections for database \"$database\"") }
     }
     c.slot = s.enter(database)?
+    let _ = Machine.count(user, 1)
     c.proved = !open
     c.session = Session.new(user, database, s.next_pid)
     c.session.confined = c.own != ""
-    if c.session.setting("port") is .Some(i) { c.session.settings[i].1 = "${if c.own == "" { s.port } else { s.port_of(c.own) }}" }
+    if c.session.setting("port") is .Some(i) { c.session.settings[i].1 = "${if c.own == "" { s.port } else { Machine.port_of(c.own) }}" }
     if c.session.setting("is_superuser") is .Some(i) { c.session.settings[i].1 = if s.shared.users.is_super(user) { "on" } else { "off" } }
     c.session.begin_with(s.shared.users.begins_with(user, database))
-    s.next_pid = if s.next_pid == 0x7fff_ffff { 1 } else { s.next_pid + 1 }
+    s.next_pid += s.width.to_i64()
+    if s.next_pid > 0x7fff_ffff { s.next_pid = s.first_pid() }
     for (k, v) in words { if k == "application_name" && c.session.setting(k) is .Some(i) { c.session.settings[i].1 = v.clone(); c.session.began_as = v.clone() } }
     let drawn = Machine.random(4) catch { _ => Vec.new<u8>() }
     for b in drawn { c.secret = c.secret * 256 + b.to_i64() }

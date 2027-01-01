@@ -13,12 +13,13 @@ fn Parser.statement(mut p: Parser) -> Statement fails { SqlError } {
 fn Parser.whole_query(mut p: Parser, move ctes: Vec<Cte>, first: u64) -> Statement fails { SqlError } {
         p.locking = false
         p.nowait = false
+        p.waits = false
         p.into = .None
         p.takes_into = true
         let query = p.query_after(move ctes, first)?
         p.takes_into = false
         if p.into.clone() is .Some((name, life)) { p.into = .None; return .CreateTableAs { name: name.clone(), names: [], query: move query, if_missing: false, empty: false, life: life.clone(), tag: "SELECT INTO" } }
-        if p.locking { Statement.Locking { query: move query, nowait: p.nowait } } else { Statement.Select(move query) }
+        if p.locking { Statement.Locking { query: move query, nowait: p.nowait, skips: !p.waits } } else { Statement.Select(move query) }
 }
 priv fn Parser.statement_of(mut p: Parser, pos: Pos) -> Statement fails { SqlError } {
     if p.take("update") { return p.update()? }

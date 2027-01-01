@@ -7,7 +7,7 @@ pub const MAX_HEIGHT: u64 = 400
 
 struct Parser { sql: str, words: Vec<Placed>, i: u64 = 0, depth: u64 = 0, excluding: bool = false, bare: bool = false,
     /// The height of the highest expression since this was last set to 0.
-    height: u64 = 0, locking: bool = false, nowait: bool = false,
+    height: u64 = 0, locking: bool = false, nowait: bool = false, waits: bool = false,
     /// The table that `SELECT INTO` makes.
     into: Option<(Name, Life)> = .None, takes_into: bool = false,
     /// What is said when a query here changes data in its `WITH`, if not that it should be at the top.
@@ -134,7 +134,7 @@ priv fn Parser.strength(p: Parser) -> u64 {
             "or" => 1, "and" => 2, "is" | "isnull" | "notnull" => 4,
             "between" | "in" | "like" | "ilike" => 6,
             "not" => if p.sees_at(1, "similar") || p.sees_at(1, "between") || p.sees_at(1, "in") || p.sees_at(1, "like") || p.sees_at(1, "ilike") { 6 } else { 0 },
-            "similar" => if p.sees_at(1, "to") { 6 } else { 0 }, "operator" => 7, "at" => 11, "collate" => 12,
+            "similar" => if p.sees_at(1, "to") { 6 } else { 0 }, "overlaps" => if p.sees_at(1, "(") { 6 } else { 0 }, "operator" => 7, "at" => 11, "collate" => 12,
             _ => 0,
         },
         .Op(o) => match o {
@@ -209,6 +209,14 @@ priv fn Parser.infix(mut p: Parser, move x: Expr, s: u64) -> Expr fails { SqlErr
         fail p.wrong()
     }
     if s == 6 {
+        if p.take("overlaps") {
+            let other = p.level(6)?
+            let .Row { items: a, .. } = x else { fail bad_at("42601", "syntax error at or near \"overlaps\"", pos.at) }
+            let .Row { items: b, .. } = other else { fail bad_at("42601", "syntax error at or near \"overlaps\"", pos.at) }
+            if a.len() != 2 { fail bad_at("42601", "wrong number of parameters on left side of OVERLAPS expression", pos.at) }
+            if b.len() != 2 { fail bad_at("42601", "wrong number of parameters on right side of OVERLAPS expression", pos.at) }
+            return call("overlaps", [a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone()], pos)
+        }
         let negated = p.take("not")
         if p.take("similar") {
             p.need("to")?
@@ -474,6 +482,13 @@ priv fn Parser.word_expr(mut p: Parser, w: str, pos: Pos) -> Expr fails { SqlErr
             p.need(")")?
             call("position", [move text, move what], pos)
         }
+        "overlay" if p.sees_at(1, "(") => {
+            p.i += 2
+            let args: Vec<Expr> = [p.expr()?]
+            if p.take("placing") { args.push(p.expr()?); p.need("from")?; args.push(p.expr()?); if p.take("for") { args.push(p.expr()?) } } else { while p.take(",") { args.push(p.expr()?) } }
+            p.need(")")?
+            call("overlay", move args, pos)
+        }
         "substring" if p.sees_at(1, "(") => {
             p.i += 2
             let args: Vec<Expr> = [p.expr()?]
@@ -707,21 +722,15 @@ fn Parser.query_after(mut p: Parser, move ctes: Vec<Cte>, first: u64) -> Select 
             if !p.take("rows") { p.need("row")? }
             p.need("only")?
         } else if p.sees("for") {
-            // Writers of a database take turns, so that this waits for its turn to write.
             let at = p.pos().at
             p.i += 1
-            if p.take("no") { p.need("key")?; p.need("update")? } else if p.take("key") { p.need("share")? } else if !p.take("share") { p.need("update")? }
-            if p.take("of") { let _ = p.name()?; while p.take(",") { let _ = p.name()? } }
-            // The rows that others have are free again when it is our turn, so none is skipped.
-            if p.take("nowait") { p.nowait = true } else { let _ = p.take_all(["skip", "locked"]) }
-            match body {
-                .Core(k) => {
-                    let what = if k.group.len() > 0 { "GROUP BY clause" } else if k.having.is_some() { "HAVING clause" } else if k.distinct || k.distinct_on.len() > 0 { "DISTINCT clause" } else { "" }
-                    if what != "" { fail bad_at("0A000", "FOR UPDATE is not allowed with $what", at) }
-                }
-                .Set { .. } => fail bad_at("0A000", "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT", at),
-                _ => {}
-            }
+            let force: u64 = TO_REMOVE
+            if p.take("no") { p.need("key")?; p.need("update")?; force = TO_CHANGE } else if p.take("key") { p.need("share")?; force = KEY_SHARE } else if p.take("share") { force = SHARE } else { p.need("update")? }
+            let of: Vec<str> = []
+            if p.take("of") { of.push(p.name()?); while p.take(",") { of.push(p.name()?) } }
+            let how = KEEPS | force * FORCE
+            if p.take("nowait") { p.nowait = true; p.waits = true; how |= HURRIES } else if p.take_all(["skip", "locked"]) { how |= SKIPS } else { p.waits = true }
+            body = keeping(body, of, how, at)?
             p.locking = true
         } else { break }
     }

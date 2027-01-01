@@ -69,8 +69,7 @@ priv fn Binder.policy_node(mut b: Binder, db: Db, t: Table, text: str) -> Node f
     let (x, scope, height) = policy_parts(t, text)?
     let aside = b.step_aside()
     b.scopes.push(move scope)
-    // Rows that a policy only looks at are not locked.
-    b.locks = false
+
     b.no_sums = "policy expressions"
     let node = b.condition(db, x, "POLICY")?
     b.come_back(move aside, height)?

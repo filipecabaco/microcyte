@@ -1,0 +1,957 @@
+namespace microcyte
+// The functions of Postgres that are only a calculation with their arguments. `SIGS` has those that the server itself leans on.
+
+@derive(Copy, Eq) pub enum More {
+    // Numbers.
+    Sin, Cos, Tan, Cot, Asin, Acos, Atan, Atan2, SinD, CosD, TanD, CotD, AsinD, AcosD, AtanD, Atan2D, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh,
+    Cbrt, Degrees, Radians, Pi, Erf, Erfc, Gamma, LnGamma, Div, Gcd, Lcm, Factorial, Scale, MinScale, TrimScale, WidthBucket, RandomIn, RandomNormal, BitCount, ToHex, ToBinary, ToOctal,
+    // Text and bytes.
+    Quoted, QuotedOrNull, Translate, Overlay, Unistr, ParseIdent, BitLength, CutBytes, FindBytes, TrimBytes, TrimBytesFront, TrimBytesBack, ReverseBytes, Md5Bytes, Sha224, Sha384, Sha512, Crc32, Crc32c,
+    GetByte, SetByte, GetBit, SetBit, TextFrom, BytesFrom, Recode, IntBytes, BytesInt,
+    RegexpMatch, RegexpCount, RegexpInstr, RegexpLike, RegexpSplit, RegexpPart,
+    // Times.
+    Age, AgeNow, MakeDate, MakeTime, MakeMoment, MakeSpan, JustifyHours, JustifyDays, JustifySpan, DateBin, DateAdd, DateTake, IsFinite, TruncSpan, TimeOfDay, Overlaps,
+    UuidNew, UuidVersion, UuidTime,
+    // JSON.
+    ArrayJson, JsonPairs, JsonbPairs, JsonPretty, JsonStrip, JsonInsert, JsonSetLax,
+    // Addresses.
+    Abbrev, Host, HostMask, NetMask, Network, Broadcast, MaskLength, SetMask, AddressFamily, NetMerge, SameFamily,
+    // The server.
+    ClientEncoding, SizeBytes, ValueSize,
+    // By a pattern.
+    NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
+}
+
+priv const MORE: [(str, str, str, Fun); 204] = [
+    ("sin", "f", "f", .Plus(.Sin)), ("cos", "f", "f", .Plus(.Cos)), ("tan", "f", "f", .Plus(.Tan)), ("cot", "f", "f", .Plus(.Cot)), ("asin", "f", "f", .Plus(.Asin)), ("acos", "f", "f", .Plus(.Acos)), ("atan", "f", "f", .Plus(.Atan)),
+    ("atan2", "ff", "f", .Plus(.Atan2)), ("sind", "f", "f", .Plus(.SinD)), ("cosd", "f", "f", .Plus(.CosD)), ("tand", "f", "f", .Plus(.TanD)), ("cotd", "f", "f", .Plus(.CotD)), ("asind", "f", "f", .Plus(.AsinD)),
+    ("acosd", "f", "f", .Plus(.AcosD)), ("atand", "f", "f", .Plus(.AtanD)), ("atan2d", "ff", "f", .Plus(.Atan2D)), ("sinh", "f", "f", .Plus(.Sinh)), ("cosh", "f", "f", .Plus(.Cosh)), ("tanh", "f", "f", .Plus(.Tanh)),
+    ("asinh", "f", "f", .Plus(.Asinh)), ("acosh", "f", "f", .Plus(.Acosh)), ("atanh", "f", "f", .Plus(.Atanh)), ("cbrt", "f", "f", .Plus(.Cbrt)), ("degrees", "f", "f", .Plus(.Degrees)), ("radians", "f", "f", .Plus(.Radians)),
+    ("pi", "", "f", .Plus(.Pi)), ("erf", "f", "f", .Plus(.Erf)), ("erfc", "f", "f", .Plus(.Erfc)), ("gamma", "f", "f", .Plus(.Gamma)), ("lgamma", "f", "f", .Plus(.LnGamma)), ("div", "nn", "n", .Plus(.Div)),
+    ("gcd", "ii", "i", .Plus(.Gcd)), ("gcd", "II", "I", .Plus(.Gcd)), ("gcd", "nn", "n", .Plus(.Gcd)), ("lcm", "ii", "i", .Plus(.Lcm)), ("lcm", "II", "I", .Plus(.Lcm)), ("lcm", "nn", "n", .Plus(.Lcm)),
+    ("factorial", "I", "n", .Plus(.Factorial)), ("scale", "n", "i", .Plus(.Scale)), ("min_scale", "n", "i", .Plus(.MinScale)), ("trim_scale", "n", "n", .Plus(.TrimScale)),
+    ("width_bucket", "fffi", "i", .Plus(.WidthBucket)), ("width_bucket", "nnni", "i", .Plus(.WidthBucket)), ("random", "ii", "i", .Plus(.RandomIn)), ("random", "II", "I", .Plus(.RandomIn)), ("random", "nn", "n", .Plus(.RandomIn)),
+    ("random_normal", "", "f", .Plus(.RandomNormal)), ("random_normal", "f", "f", .Plus(.RandomNormal)), ("random_normal", "ff", "f", .Plus(.RandomNormal)),
+    ("bit_count", "y", "I", .Plus(.BitCount)), ("bit_count", "7", "I", .Plus(.BitCount)), ("to_hex", "i", "t", .Plus(.ToHex)), ("to_hex", "I", "t", .Plus(.ToHex)), ("to_bin", "i", "t", .Plus(.ToBinary)), ("to_bin", "I", "t", .Plus(.ToBinary)),
+    ("to_oct", "i", "t", .Plus(.ToOctal)), ("to_oct", "I", "t", .Plus(.ToOctal)),
+    ("dexp", "f", "f", .Exp), ("dlog1", "f", "f", .Ln), ("dsqrt", "f", "f", .Sqrt), ("dpow", "ff", "f", .Power), ("dround", "f", "f", .Round), ("dtrunc", "f", "f", .Trunc),
+
+    ("translate", "ttt", "t", .Plus(.Translate)), ("overlay", "tti", "t", .Plus(.Overlay)), ("overlay", "ttii", "t", .Plus(.Overlay)), ("overlay", "yyi", "y", .Plus(.Overlay)), ("overlay", "yyii", "y", .Plus(.Overlay)),
+    ("unistr", "t", "t", .Plus(.Unistr)), ("casefold", "t", "t", .Lower), ("parse_ident", "t", "T", .Plus(.ParseIdent)), ("parse_ident", "tb", "T", .Plus(.ParseIdent)), ("character_length", "t", "i", .Length),
+    ("bit_length", "t", "i", .Plus(.BitLength)), ("bit_length", "y", "i", .Plus(.BitLength)), ("bit_length", "7", "i", .Length), ("length", "7", "i", .Length), ("octet_length", "7", "i", .Plus(.ValueSize)),
+    ("quote_literal", "a", "t", .Plus(.Quoted)), ("quote_nullable", "a", "t", .Plus(.QuotedOrNull)),
+    ("substr", "yi", "y", .Plus(.CutBytes)), ("substr", "yii", "y", .Plus(.CutBytes)), ("substring", "yi", "y", .Plus(.CutBytes)), ("substring", "yii", "y", .Plus(.CutBytes)), ("position", "yy", "i", .Plus(.FindBytes)),
+    ("btrim", "yy", "y", .Plus(.TrimBytes)), ("ltrim", "yy", "y", .Plus(.TrimBytesFront)), ("rtrim", "yy", "y", .Plus(.TrimBytesBack)), ("reverse", "y", "y", .Plus(.ReverseBytes)), ("md5", "y", "t", .Plus(.Md5Bytes)),
+    ("sha224", "y", "y", .Plus(.Sha224)), ("sha384", "y", "y", .Plus(.Sha384)), ("sha512", "y", "y", .Plus(.Sha512)), ("crc32", "y", "I", .Plus(.Crc32)), ("crc32c", "y", "I", .Plus(.Crc32c)),
+    ("get_byte", "yi", "i", .Plus(.GetByte)), ("set_byte", "yii", "y", .Plus(.SetByte)), ("get_bit", "yI", "i", .Plus(.GetBit)), ("get_bit", "7i", "i", .Plus(.GetBit)), ("set_bit", "yIi", "y", .Plus(.SetBit)), ("set_bit", "7ii", "=", .Plus(.SetBit)),
+    ("convert_from", "yN", "t", .Plus(.TextFrom)), ("convert_to", "tN", "y", .Plus(.BytesFrom)), ("convert", "yNN", "y", .Plus(.Recode)),
+    ("regexp_match", "tt", "T", .Plus(.RegexpMatch)), ("regexp_match", "ttt", "T", .Plus(.RegexpMatch)), ("regexp_count", "tt", "i", .Plus(.RegexpCount)), ("regexp_count", "tti", "i", .Plus(.RegexpCount)), ("regexp_count", "ttit", "i", .Plus(.RegexpCount)),
+    ("regexp_instr", "tt", "i", .Plus(.RegexpInstr)), ("regexp_instr", "tti", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttii", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttiii", "i", .Plus(.RegexpInstr)),
+    ("regexp_instr", "ttiiit", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttiiiti", "i", .Plus(.RegexpInstr)), ("regexp_like", "tt", "b", .Plus(.RegexpLike)), ("regexp_like", "ttt", "b", .Plus(.RegexpLike)),
+    ("regexp_split_to_array", "tt", "T", .Plus(.RegexpSplit)), ("regexp_split_to_array", "ttt", "T", .Plus(.RegexpSplit)), ("regexp_substr", "tt", "t", .Plus(.RegexpPart)), ("regexp_substr", "tti", "t", .Plus(.RegexpPart)),
+    ("regexp_substr", "ttii", "t", .Plus(.RegexpPart)), ("regexp_substr", "ttiit", "t", .Plus(.RegexpPart)), ("regexp_substr", "ttiiti", "t", .Plus(.RegexpPart)),
+    ("regexp_replace", "ttti", "t", .RegexpReplace), ("regexp_replace", "tttii", "t", .RegexpReplace), ("regexp_replace", "tttiit", "t", .RegexpReplace),
+
+    ("age", "pp", "S", .Plus(.Age)), ("age", "zz", "S", .Plus(.Age)), ("age", "p", "S", .Plus(.AgeNow)), ("age", "z", "S", .Plus(.AgeNow)), ("make_date", "iii", "d", .Plus(.MakeDate)), ("make_time", "iif", "m", .Plus(.MakeTime)),
+    ("make_timestamp", "iiiiif", "p", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiif", "z", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiift", "z", .Plus(.MakeMoment)), ("make_interval", "iiiiiif", "S", .Plus(.MakeSpan)),
+    ("justify_hours", "S", "S", .Plus(.JustifyHours)), ("justify_days", "S", "S", .Plus(.JustifyDays)), ("justify_interval", "S", "S", .Plus(.JustifySpan)), ("date_bin", "Spp", "p", .Plus(.DateBin)), ("date_bin", "Szz", "z", .Plus(.DateBin)),
+    ("date_add", "zS", "z", .Plus(.DateAdd)), ("date_add", "zSt", "z", .Plus(.DateAdd)), ("date_subtract", "zS", "z", .Plus(.DateTake)), ("date_subtract", "zSt", "z", .Plus(.DateTake)),
+    ("isfinite", "d", "b", .Plus(.IsFinite)), ("isfinite", "z", "b", .Plus(.IsFinite)), ("isfinite", "p", "b", .Plus(.IsFinite)), ("isfinite", "S", "b", .Plus(.IsFinite)), ("date_trunc", "tS", "S", .Plus(.TruncSpan)), ("timeofday", "", "t", .Plus(.TimeOfDay)),
+    ("overlaps", "pppp", "b", .Plus(.Overlaps)), ("overlaps", "zzzz", "b", .Plus(.Overlaps)), ("overlaps", "mmmm", "b", .Plus(.Overlaps)), ("overlaps", "pSpS", "b", .Plus(.Overlaps)), ("overlaps", "zSzS", "b", .Plus(.Overlaps)),
+    ("overlaps", "pppS", "b", .Plus(.Overlaps)), ("overlaps", "pSpp", "b", .Plus(.Overlaps)), ("overlaps", "zzzS", "b", .Plus(.Overlaps)), ("overlaps", "zSzz", "b", .Plus(.Overlaps)),
+    ("uuidv4", "", "u", .NewUuid), ("uuidv7", "", "u", .Plus(.UuidNew)), ("uuidv7", "S", "u", .Plus(.UuidNew)), ("uuid_extract_version", "u", "i", .Plus(.UuidVersion)), ("uuid_extract_timestamp", "u", "z", .Plus(.UuidTime)),
+
+    ("array_to_json", "r", "J", .AsJson), ("array_to_json", "rb", "J", .Plus(.ArrayJson)), ("json_object", "T", "J", .Plus(.JsonPairs)), ("json_object", "TT", "J", .Plus(.JsonPairs)), ("jsonb_object", "T", "j", .Plus(.JsonbPairs)), ("jsonb_object", "TT", "j", .Plus(.JsonbPairs)),
+    ("jsonb_pretty", "j", "t", .Plus(.JsonPretty)), ("jsonb_strip_nulls", "j", "j", .Plus(.JsonStrip)), ("jsonb_strip_nulls", "jb", "j", .Plus(.JsonStrip)), ("jsonb_insert", "jTj", "j", .Plus(.JsonInsert)), ("jsonb_insert", "jTjb", "j", .Plus(.JsonInsert)),
+    ("jsonb_set_lax", "jTj", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjb", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjbt", "j", .Plus(.JsonSetLax)),
+
+    ("abbrev", "5", "t", .Plus(.Abbrev)), ("abbrev", "4", "t", .Plus(.Abbrev)), ("host", "4", "t", .Plus(.Host)), ("hostmask", "4", "4", .Plus(.HostMask)), ("netmask", "4", "4", .Plus(.NetMask)), ("network", "4", "5", .Plus(.Network)),
+    ("broadcast", "4", "4", .Plus(.Broadcast)), ("masklen", "4", "i", .Plus(.MaskLength)), ("set_masklen", "4i", "4", .Plus(.SetMask)), ("set_masklen", "5i", "5", .Plus(.SetMask)), ("family", "4", "i", .Plus(.AddressFamily)),
+    ("inet_merge", "44", "5", .Plus(.NetMerge)), ("inet_same_family", "44", "b", .Plus(.SameFamily)),
+    ("to_char", "nt", "t", .Plus(.NumberText)), ("to_char", "it", "t", .Plus(.NumberText)), ("to_char", "It", "t", .Plus(.NumberText)), ("to_char", "ft", "t", .Plus(.NumberText)), ("to_char", "gt", "t", .Plus(.RealText)), ("to_char", "St", "t", .Plus(.SpanText)),
+    ("to_number", "tt", "n", .Plus(.NumberFrom)), ("to_date", "tt", "d", .Plus(.DayFrom)), ("to_timestamp", "tt", "z", .Plus(.MomentFrom)),
+    ("pg_client_encoding", "", "N", .Plus(.ClientEncoding)), ("pg_size_bytes", "t", "I", .Plus(.SizeBytes)),
+]
+
+/// Every function by its place, those of `SIGS` first.
+fn known_functions() -> u64 { SIGS.len() + MORE.len() }
+fn known_function(i: u64) -> (str, str, str, Fun) { if i < SIGS.len() { SIGS[i] } else { MORE[i - SIGS.len()] } }
+
+/// Whether it gives something else each time, or depends on the time or the settings.
+fn More.wavers(f: More) -> bool { f is .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
+
+// -- numbers -----------------------------------------------------------------
+
+const PI: f64 = 3.14159265358979323846
+priv fn outside() -> SqlError { bad("22003", "input is out of range") }
+
+/// The sine of an angle in degrees, exact where it is a round number.
+priv fn sine_d(x: f64) -> f64 {
+    let at = x % 360.0
+    if at < 0.0 { at += 360.0 }
+    if at % 180.0 == 0.0 { return 0.0 }
+    let sign: f64 = 1.0
+    if at >= 180.0 { at -= 180.0; sign = -1.0 }
+    if at > 90.0 { at = 180.0 - at }
+    sign * (if at == 0.0 { 0.0 } else if at == 30.0 { 0.5 } else if at == 90.0 { 1.0 } else if at > 45.0 { std.f64.cos((90.0 - at) * (PI / 180.0)) } else { std.f64.sin(at * (PI / 180.0)) })
+}
+priv fn cosine_d(x: f64) -> f64 { sine_d(std.f64.abs(x % 360.0) + 90.0) }
+priv fn tangent_d(x: f64) -> f64 {
+    let at = x % 180.0
+    if at < 0.0 { at += 180.0 }
+    if at == 0.0 { 0.0 } else if at == 45.0 { 1.0 } else if at == 135.0 { -1.0 } else if at == 90.0 { if x % 360.0 == 90.0 || x % 360.0 == -270.0 { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY } } else { sine_d(x) / cosine_d(x) }
+}
+/// An angle in degrees, with what stands for a round one made round.
+priv fn in_degrees(x: f64) -> f64 {
+    let d = x * (180.0 / PI)
+    let near = std.f64.round_ties_even(d / 15.0) * 15.0
+    if std.f64.abs(d - near) < 1.0e-13 { near } else { d }
+}
+/// The logarithm of the gamma function above 0, after Lanczos.
+priv fn ln_gamma(x: f64) -> f64 {
+    if x < 0.5 { return std.f64.ln(PI / std.f64.abs(std.f64.sin(PI * x))) - ln_gamma(1.0 - x) }
+    let parts: [f64; 8] = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    let y = x - 1.0
+    let sum: f64 = 0.99999999999980993
+    for i in 0..8u64 { sum += parts[i] / (y + i.to_f64() + 1.0) }
+    let t = y + 7.5
+    0.5 * std.f64.ln(2.0 * PI) + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+priv fn gamma(x: f64) -> f64 fails { SqlError } {
+    if std.f64.is_nan(x) { return x }
+    if std.f64.is_infinite(x) { if x < 0.0 { fail outside() }; return x }
+    if std.f64.trunc(x) == x {
+        if x <= 0.0 { fail bad("22003", "value out of range: overflow") }
+        if x > 171.0 { fail bad("22003", "value out of range: overflow") }
+        let out: f64 = 1.0
+        let k: f64 = 2.0
+        while k < x { out *= k; k += 1.0 }
+        return out
+    }
+    if x < 0.5 { return PI / (std.f64.sin(PI * x) * gamma(1.0 - x)?) }
+    let out = std.f64.exp(ln_gamma(x))
+    if std.f64.is_infinite(out) { fail bad("22003", "value out of range: overflow") }
+    out
+}
+priv fn of_float(f: More, x: f64, y: f64) -> f64 fails { SqlError } {
+    let sound = std.f64.is_finite(x)
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return std.f64.NAN }
+    match f {
+        .Sin | .Cos | .Tan | .Cot | .SinD | .CosD | .TanD | .CotD if !sound => fail outside(),
+        .Sin => std.f64.sin(x), .Cos => std.f64.cos(x), .Tan => std.f64.tan(x), .Cot => 1.0 / std.f64.tan(x),
+        .SinD => sine_d(x), .CosD => cosine_d(x), .TanD => tangent_d(x), .CotD => tangent_d(90.0 - x),
+        .Asin | .Acos | .AsinD | .AcosD if x < -1.0 || x > 1.0 => fail outside(),
+        .Asin => std.f64.asin(x), .Acos => std.f64.acos(x), .AsinD => in_degrees(std.f64.asin(x)), .AcosD => in_degrees(std.f64.acos(x)),
+        .Atan => std.f64.atan(x), .AtanD => in_degrees(std.f64.atan(x)), .Atan2 => std.f64.atan2(x, y), .Atan2D => in_degrees(std.f64.atan2(x, y)),
+        .Sinh => std.f64.sinh(x), .Cosh => std.f64.cosh(x), .Tanh => std.f64.tanh(x),
+        .Asinh => if !sound || x == 0.0 { x } else { let a = std.f64.abs(x); let r = std.f64.log1p(a + a * a / (1.0 + std.f64.sqrt(a * a + 1.0))); if x < 0.0 { -r } else { r } },
+        .Acosh => { if x < 1.0 { fail outside() }; if !sound { x } else { let t = x - 1.0; std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t)) } }
+        .Atanh => { if x < -1.0 || x > 1.0 { fail outside() }; if x == 1.0 { std.f64.INFINITY } else if x == -1.0 { 0.0 - std.f64.INFINITY } else { 0.5 * std.f64.log1p(2.0 * x / (1.0 - x)) } }
+        .Cbrt => std.f64.cbrt(x), .Erf => std.f64.erf(x), .Erfc => std.f64.erfc(x), .Gamma => gamma(x)?,
+        .LnGamma => if !sound { std.f64.INFINITY } else if x <= 0.0 && std.f64.trunc(x) == x { fail bad("22003", "value out of range: overflow") } else { ln_gamma(x) },
+        .Degrees => { let d = x / (PI / 180.0); if sound && std.f64.is_infinite(d) { fail bad("22003", "value out of range: overflow") }; d }
+        _ => x * (PI / 180.0),
+    }
+}
+priv fn least_scale(d: decimal.Decimal) -> decimal.Decimal {
+    let out = d
+    while out.scale() > 0 { let less = decimal.Decimal.rescale_exact(out, out.scale() - 1) catch { _ => break }; out = less }
+    out
+}
+priv fn common_part(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    let (x, y) = (a.abs(), b.abs())
+    while !y.is_zero() { let rest = decimal.Decimal.checked_rem(x, y) ?? fail too_precise(); x = y; y = rest }
+    decimal.Decimal.rescale(x, std.num.max(a.scale(), b.scale()), .TowardZero) ?? fail too_precise()
+}
+priv fn common_factor(a: i64, b: i64) -> u64 {
+    let (x, y) = (a.unsigned_abs(), b.unsigned_abs())
+    while y != 0 { let rest = x % y; x = y; y = rest }
+    x
+}
+priv fn bucket_count(n: i64) fails { SqlError } { if n <= 0 { fail bad("2201G", "count must be greater than zero") } }
+priv fn too_wide() -> SqlError { bad("22003", "integer out of range") }
+priv fn same_ends() -> SqlError { bad("2201G", "lower bound cannot equal upper bound") }
+priv fn as_unsigned(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { 18446744073709551615 - (-(n + 1)).to_u64() } }
+priv fn as_signed(u: u64) -> i64 { if u <= 9223372036854775807 { u.to_i64() } else { -((18446744073709551615 - u).to_i64()) - 1 } }
+priv fn Ctx.draw(mut c: Ctx) -> u64 { let b = c.random(); let r = std.bytes.Reader.new(b); r.u64_le() ?? 0 }
+/// A number up to `most`, each as likely.
+priv fn Ctx.draw_to(mut c: Ctx, most: u64) -> u64 {
+    if most == 18446744073709551615 { return c.draw() }
+    let size = most + 1
+    let fair = 18446744073709551615 - 18446744073709551615 % size
+    for _ in 0..64 { let x = c.draw(); if x < fair { return x % size } }
+    0
+}
+priv fn crossed() -> SqlError { bad("22023", "lower bound must be less than or equal to upper bound") }
+/// The digits of a number in base 2, 8 or 16, as if it had no sign.
+priv fn digits_in(n: i64, k: Kind, bits: u64) -> str {
+    let left: u64 = if k is .Int8 { as_unsigned(n) } else { as_unsigned(n) & 0xffffffff }
+    let out: Vec<u8> = []
+    while left > 0 || out.len() == 0 { let d = (left & ((1 << bits) - 1)).to_u8(); out.push(if d < 10 { d + '0' } else { d - 10 + 'a' }); left = left >> bits }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+// -- bytes -------------------------------------------------------------------
+
+priv fn raw(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
+priv fn words_of(v: Value) -> str { if v is .Text(s) | .Cased(s) | .Padded(s) { s.clone() } else { "" } }
+priv fn whole_of(v: Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+priv fn float_of(v: Value) -> f64 { if v is .Float(x) { x } else { 0.0 } }
+/// The bytes from a place on, counted from 1, as `substr` takes them.
+priv fn cut_bytes(b: Vec<u8>, from: i64, len: Option<i64>) -> Vec<u8> fails { SqlError } {
+    let end = b.len().to_i64()
+    if len is .Some(n) { if n < 0 { fail bad("22011", "negative substring length not allowed") }; end = std.num.min(end, from - 1 + n) }
+    let start = std.num.max(from - 1, 0)
+    if start >= end { return [] }
+    b[start.to_u64()..end.to_u64()].to_vec()
+}
+priv fn trim_bytes(b: Vec<u8>, set: Vec<u8>, front: bool, back: bool) -> Vec<u8> {
+    let from: u64 = 0
+    let to = b.len()
+    while front && from < to && set.contains(b[from]) { from += 1 }
+    while back && to > from && set.contains(b[to - 1]) { to -= 1 }
+    b[from..to].to_vec()
+}
+/// Encodings that text can come from and go to.
+priv fn encoding(name: str) -> u64 fails { SqlError } {
+    match lower(name).replace("-", "").replace("_", "") {
+        "utf8" | "unicode" => 1, "latin1" | "iso88591" => 2, "sqlascii" => 3,
+        _ => fail unsupported("the encoding \"$name\"", 0),
+    }
+}
+priv fn text_from(b: Vec<u8>, how: str) -> str fails { SqlError } {
+    let kind = encoding(how)?
+    if b.any({ x => x == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"${if kind == 2 { "LATIN1" } else { "UTF8" }}\": 0x00") }
+    if kind == 2 { let out = std.bytes.Bytes.new(); for x in b { push_utf8(mut out, x.to_u32()) }; return std.text.from_utf8_lossy(out.view_of()) }
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+}
+priv fn bytes_from(s: str, how: str) -> Vec<u8> fails { SqlError } {
+    let out: Vec<u8> = []
+    if encoding(how)? != 2 { out.push_bytes(s); return out }
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let u: u32 = d.c
+        let next = at + char_at(s[at..s.len()], 1)
+        if u > 255 { fail bad("22P05", "character with byte sequence ${std.text.join([hex_pair(x) for x in std.bytes.of_str(s[at..next])], " ")} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"") }
+        out.push(u.to_u8())
+        at = next
+    }
+    out
+}
+priv fn hex_pair(x: u8) -> str { let out: Vec<u8> = ['0', 'x']; out.push_hex(x.to_u64(), 2, .Lower); std.text.from_utf8_lossy(out) }
+/// A text as a constant that reads back as it.
+fn as_constant(s: str) -> str { let t = s.replace("'", "''"); if s.contains("\\") { "E'${t.replace("\\", "\\\\")}'" } else { "'$t'" } }
+
+priv fn four_hex(b: [u8], at: u64, many: u64) -> Option<u32> {
+    if at + many > b.len() { return .None }
+    let out: u32 = 0
+    for i in 0..many { let .Some(d) = hex_digit(b[at + i]) else { return .None }; out = out << 4 | d.to_u32() }
+    .Some(out)
+}
+/// `\0441`, `\+000441`, `\u0441` and `\U00000441` as the characters they stand for.
+priv fn unistr(s: str) -> str fails { SqlError } {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let half: u32 = 0
+    while at < b.len() {
+        if b[at] != '\\' { if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }; out.push_byte(b[at]); at += 1; continue }
+        if at + 1 < b.len() && b[at + 1] == '\\' { if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }; out.push_byte('\\'); at += 2; continue }
+        let mark = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        let (skip, many): (u64, u64) = match mark { '+' => (2, 6), 'u' => (2, 4), 'U' => (2, 8), _ => (1, 4) }
+        let .Some(u) = four_hex(b, at + skip, many) else { fail SqlError { code: "42601", msg: "invalid Unicode escape", hint: "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX." } }
+        at += skip + many
+        if half != 0 {
+            if !(u >= 0xdc00 && u < 0xe000) { fail bad("42601", "invalid Unicode surrogate pair") }
+            push_utf8(mut out, 0x10000 + ((half - 0xd800) << 10) + (u - 0xdc00))
+            half = 0
+            continue
+        }
+        if u >= 0xd800 && u < 0xdc00 { half = u; continue }
+        if u == 0 || u > 0x10ffff { fail bad("22023", "invalid Unicode code point: ${hex_wide(u)}") }
+        if u >= 0xdc00 && u < 0xe000 { fail bad("42601", "invalid Unicode surrogate pair") }
+        push_utf8(mut out, u)
+    }
+    if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn hex_wide(u: u32) -> str { let out: Vec<u8> = []; out.push_hex(u.to_u64(), 4, .Upper); std.text.from_utf8_lossy(out) }
+
+priv fn not_a_name(s: str, detail: str) -> SqlError { SqlError { code: "22023", msg: "string is not a valid identifier: \"$s\"", detail: detail.clone() } }
+/// The parts of a name that stand between dots. `strict`: nothing may come after them.
+priv fn parse_ident(s: str, strict: bool) -> Vec<Value> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    let after_dot = false
+    while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }
+    while true {
+        if at < b.len() && b[at] == '"' {
+            let name: Vec<u8> = []
+            at += 1
+            while true {
+                if at >= b.len() { fail not_a_name(s, "String has unclosed double quotes.") }
+                if b[at] == '"' { if at + 1 < b.len() && b[at + 1] == '"' { name.push('"'); at += 2; continue }; at += 1; break }
+                name.push(b[at])
+                at += 1
+            }
+            if name.len() == 0 { fail not_a_name(s, "Quoted identifier must not be empty.") }
+            out.push(.Text(std.text.from_utf8_lossy(name)))
+        } else if at < b.len() && (is_letter(b[at]) && !(b[at] >= '0' && b[at] <= '9') || b[at] == '_' || b[at] >= 128) {
+            let from = at
+            while at < b.len() && (is_letter(b[at]) || (b[at] >= '0' && b[at] <= '9') || b[at] is '_' | '$' || b[at] >= 128) { at += 1 }
+            out.push(.Text(lower(s[from..at].clone())))
+        } else {
+            if at < b.len() && b[at] == '.' { fail not_a_name(s, "No valid identifier before \".\".") }
+            if after_dot { fail not_a_name(s, "No valid identifier after \".\".") }
+            fail bad("22023", "string is not a valid identifier: \"$s\"")
+        }
+        while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }
+        if at < b.len() && b[at] == '.' { after_dot = true; at += 1; while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }; continue }
+        if at < b.len() && strict { fail bad("22023", "string is not a valid identifier: \"$s\"") }
+        break
+    }
+    out
+}
+
+// -- regular expressions -----------------------------------------------------
+
+/// The pattern as the matcher wants it: Postgres has letters of its own for the edges of words.
+fn own_regexp(p: str) -> str fails { SqlError } {
+    let b: [u8] = p
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // In brackets nothing of this counts. How often what stands before is repeated, and whether that is said already.
+    let (inside, repeated) = (false, false)
+    while at < b.len() {
+        let c = b[at]
+        if inside {
+            out.push(c)
+            if c == '\\' && at + 1 < b.len() { out.push(b[at + 1]); at += 2; continue }
+            // `[:alpha:]` has a bracket too.
+            if c == '[' && at + 1 < b.len() && b[at + 1] is ':' | '.' | '=' {
+                let end = std.bytes.find(b, at + 2, b.len(), std.text.from_utf8_lossy([b[at + 1], ']']))
+                if b[at + 1] != ':' { fail unsupported("\"[${std.text.from_utf8_lossy([b[at + 1]])}\" in a regular expression", 0) }
+                out.push_bytes(b[at + 1..std.num.min(end + 2, b.len())])
+                at = std.num.min(end + 2, b.len())
+                continue
+            }
+            if c == ']' { inside = false }
+            at += 1
+            continue
+        }
+        if c is '*' | '+' && repeated { fail bad("2201B", "invalid regular expression: quantifier operand invalid") }
+        repeated = c is '*' | '+' || (c == '?' && !repeated) || (c == '}' && at > 0 && b[at - 1] >= '0' && b[at - 1] <= '9') || (c == '}' && at > 0 && b[at - 1] == ',')
+        if c == '[' {
+            inside = true
+            out.push(c)
+            at += 1
+            if at < b.len() && b[at] == '^' { out.push('^'); at += 1 }
+            // First in the brackets it is one of them.
+            if at < b.len() && b[at] == ']' { out.push('\\'); out.push(']'); at += 1 }
+            continue
+        }
+        if c == '(' && at + 2 < b.len() && b[at + 1] == '?' && b[at + 2] is '=' | '!' | '<' { fail unsupported("looking ahead or behind in a regular expression", 0) }
+        if c == '\\' && at + 1 < b.len() {
+            let e = b[at + 1]
+            at += 2
+            match e {
+                'm' => out.push_bytes("\\b{start}"), 'M' => out.push_bytes("\\b{end}"), 'y' => out.push_bytes("\\b"), 'Y' => out.push_bytes("\\B"),
+                'A' => out.push_bytes("(?-m:^)"), 'Z' => out.push_bytes("(?-m:$$)"),
+                '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => fail unsupported("a reference back in a regular expression", 0),
+                'b' => { out.push('\\'); out.push_bytes("x08") }
+                'B' => { out.push('\\'); out.push('\\') }
+                _ => { out.push('\\'); out.push(e) }
+            }
+            continue
+        }
+        out.push(c)
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// What is wrong with a pattern in the words of Postgres.
+fn regexp_wrong(why: str) -> str {
+    for (part, said) in [("a group needs", "parentheses () not balanced"), ("unmatched `)`", "parentheses () not balanced"), ("unclosed character class", "brackets [] not balanced"), ("bound needs `}`", "braces {} not balanced"), ("nothing before it", "quantifier operand invalid"),
+        ("range needs one", "invalid character range"), ("escape", "invalid escape \\ sequence"), ("ends before it starts", "invalid repetition count(s)"), ("unknown POSIX", "invalid character class")] { if why.contains(part) { return said.clone() } }
+    why.clone()
+}
+
+/// Reads the letters that say how to match. Gives the pattern, whether all matches are asked for.
+fn Ctx.flagged(mut c: Ctx, p: str, flags: str, who: str, may_all: bool) -> (u64, bool) fails { SqlError } {
+    let all = false
+    let (any, dot, lines, loose, plain) = (false, true, false, false, false)
+    for f in std.bytes.of_str(flags) {
+        match f {
+            'g' => all = true,
+            'i' => any = true, 'c' => any = false,
+            'n' | 'm' => { dot = false; lines = true }
+            'p' => { dot = false; lines = false }
+            's' => { dot = true; lines = false }
+            'w' => { dot = true; lines = true }
+            'x' => loose = true, 't' => loose = false,
+            'q' => plain = true, 'e' => {}
+            'b' => fail unsupported("the flag \"b\" of a regular expression", 0),
+            _ => fail bad("22023", "invalid regular expression option: \"${std.text.from_utf8_lossy([f])}\""),
+        }
+    }
+    if all && !may_all { fail SqlError { code: "22023", msg: "$who() does not support the \"global\" option", hint: if who == "regexp_match" { "Use the regexp_matches function instead." } else { "" } } }
+    let text = if plain { plain_words(p) } else { p.clone() }
+    // Without any of these a `.` is any character, and `^` only the beginning of the text.
+    let how = "${if lines { "m" } else { "" }}${if loose { "x" } else { "" }}"
+    if !dot { if p.contains("[^") && !plain { fail unsupported("\"[^\" with the flag that keeps to lines", 0) }; text = lined(text) }
+    (c.pattern(if how == "" { text } else { "(?$how)$text" }, any)?, all)
+}
+priv fn plain_words(p: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(p) { if b is '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' { out.push_byte('\\') }; out.push(b) }
+    std.text.from_utf8_lossy(out)
+}
+priv fn lined(p: str) -> str { "(?-s)$p" }
+
+/// Where a pattern is found, the whole and each of its parts in brackets.
+struct Caught { lo: u64, hi: u64, parts: Vec<Option<(u64, u64)>> }
+fn Ctx.hits(mut c: Ctx, i: u64, s: str, from: u64, most: u64) -> Vec<Caught> needs { Machine } fails { SqlError } {
+    let out: Vec<Caught> = []
+    let at = from
+    while at <= s.len() && out.len() < most {
+        c.step(1)?
+        let .Some(hit) = c.patterns[i].matcher.find_bytes_at(s, at) else { break }
+        let parts: Vec<Option<(u64, u64)>> = []
+        if c.patterns[i].matcher.capture_names().len > 0 {
+            let caught = c.patterns[i].matcher.captures_at(s, hit.lo)
+            // The longest match counts, and its parts are those inside of it.
+            let same = if caught is .Some(k) { if k.group(0) is .Some(w) { w.0 == hit.lo && w.1 == hit.hi } else { false } } else { false }
+            if !same { let scratch = c.patterns[i].matcher.scratch(); caught = c.patterns[i].matcher.captures_bytes_span_scratch(s, hit, mut scratch) }
+            if caught is .Some(k) { for g in 1..k.len() { parts.push(k.group(g)) } } else { for _ in c.patterns[i].matcher.capture_names() { parts.push(.None) } }
+        }
+        out.push(Caught { lo: hit.lo, hi: hit.hi, parts: move parts })
+        c.hold(1)?
+        at = if hit.hi > hit.lo { hit.hi } else if hit.hi < s.len() { hit.hi + char_at(s[hit.hi..s.len()], 1) } else { s.len() + 1 }
+    }
+    out
+}
+priv fn part_text(s: str, p: Option<(u64, u64)>) -> Value { if p is .Some((lo, hi)) { .Text(s[lo..hi].clone()) } else { .Null } }
+/// What `regexp_match` gives: the parts in brackets, or else the whole.
+fn Caught.words(h: Caught, s: str) -> Value { if h.parts.len() == 0 { .Array([Value.Text(s[h.lo..h.hi].clone())]) } else { .Array([part_text(s, p) for p in h.parts]) } }
+/// What stands between the matches. Empty ones at either end or right after another do not count.
+fn Ctx.split_by(mut c: Ctx, s: str, p: str, flags: str, who: str) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let (i, _) = c.flagged(p, flags, who, false)?
+    let out: Vec<Value> = []
+    let from: u64 = 0
+    for h in c.hits(i, s, 0, std.u64.MAX)? {
+        if h.hi == h.lo && (h.lo == 0 || h.lo >= s.len() || h.lo == from) { continue }
+        out.push(.Text(s[from..h.lo].clone()))
+        from = h.hi
+    }
+    out.push(.Text(s[from..s.len()].clone()))
+    out
+}
+/// `regexp_replace`. `\1` to `\9` in what comes instead are parts of the match, and `\&` is all of it.
+fn Ctx.replaced(mut c: Ctx, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (s, by) = (words_of(vs[0]), words_of(vs[2]))
+    let (start, nth, flags): (i64, i64, str) = if vs.len() > 3 && vs[3] is .Int(n) { (n, if vs.len() > 4 { whole_of(vs[4]) } else { 1 }, if vs.len() > 5 { words_of(vs[5]) } else { "" }) } else { (1, 1, if vs.len() > 3 { words_of(vs[3]) } else { "" }) }
+    if start <= 0 { fail param("start", start) }
+    if nth < 0 { fail param("n", nth) }
+    let (i, all) = c.flagged(words_of(vs[1]), flags, "regexp_replace", true)?
+    if vs.len() > 4 { all = nth == 0 }
+    let found = c.hits(i, s, char_at(s, start - 1), if all { std.u64.MAX } else { nth.to_u64() })?
+    if start - 1 > std.text.char_count(s).to_i64() { return .Text(move s) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let b: [u8] = by
+    for k in 0..found.len() {
+        if !all && k.to_i64() + 1 != nth { continue }
+        let h = found[k]
+        out.push_str(s[at..h.lo])
+        let j: u64 = 0
+        while j < b.len() {
+            if b[j] != '\\' || j + 1 == b.len() { out.push_byte(b[j]); j += 1; continue }
+            let m = b[j + 1]
+            if m == '&' { out.push_str(s[h.lo..h.hi]) } else if m >= '1' && m <= '9' { let g = (m - '1').to_u64(); if g < h.parts.len() { if h.parts[g] is .Some((lo, hi)) { out.push_str(s[lo..hi]) } } } else if m == '\\' { out.push_byte('\\') } else { out.push_byte('\\'); out.push_byte(m) }
+            j += 2
+        }
+        if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
+        at = h.hi
+    }
+    out.push_str(s[at..s.len()])
+    .Text(std.text.from_utf8_lossy(out.view_of()))
+}
+priv fn param(name: str, n: i64) -> SqlError { bad("22023", "invalid value for parameter \"$name\": $n") }
+priv fn int_at(vs: Vec<Value>, i: u64, other: i64) -> i64 { if i < vs.len() { whole_of(vs[i]) } else { other } }
+priv fn word_in(vs: Vec<Value>, i: u64) -> str { if i < vs.len() { words_of(vs[i]) } else { "" } }
+priv fn Ctx.regexp_call(mut c: Ctx, f: More, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (s, p) = (words_of(vs[0]), words_of(vs[1]))
+    match f {
+        .RegexpMatch => { let (i, _) = c.flagged(p, word_in(vs, 2), "regexp_match", false)?; let h = c.hits(i, s, 0, 1)?; if h.len() > 0 { h[0].words(s) } else { .Null } }
+        .RegexpLike => { let (i, _) = c.flagged(p, word_in(vs, 2), "regexp_like", false)?; .Bool(c.patterns[i].matcher.is_match_bytes_at(s, 0)) }
+        .RegexpSplit => .Array(c.split_by(s, p, word_in(vs, 2), "regexp_split_to_array")?),
+        .RegexpCount => {
+            let start = int_at(vs, 2, 1)
+            if start <= 0 { fail param("start", start) }
+            let (i, _) = c.flagged(p, word_in(vs, 3), "regexp_count", false)?
+            if start - 1 > std.text.char_count(s).to_i64() { return .Int(0) }
+            .Int(c.hits(i, s, char_at(s, start - 1), std.u64.MAX)?.len().to_i64())
+        }
+        _ => {
+            let place = f is .RegexpInstr
+            let (start, nth, end, part) = (int_at(vs, 2, 1), int_at(vs, 3, 1), if place { int_at(vs, 4, 0) } else { 0 }, int_at(vs, if place { 6 } else { 5 }, 0))
+            if start <= 0 { fail param("start", start) }
+            if nth <= 0 { fail param("n", nth) }
+            if end != 0 && end != 1 { fail param("endoption", end) }
+            if part < 0 { fail param("subexpr", part) }
+            let (i, _) = c.flagged(p, word_in(vs, if place { 5 } else { 4 }), if place { "regexp_instr" } else { "regexp_substr" }, false)?
+            let none: Value = if place { .Int(0) } else { .Null }
+            if start - 1 > std.text.char_count(s).to_i64() { return none }
+            let found = c.hits(i, s, char_at(s, start - 1), nth.to_u64())?
+            if found.len() < nth.to_u64() { return none }
+            let h = found[nth.to_u64() - 1].clone()
+            let spot: Option<(u64, u64)> = if part == 0 { .Some((h.lo, h.hi)) } else if part.to_u64() <= h.parts.len() { h.parts[part.to_u64() - 1] } else { .None }
+            let .Some((lo, hi)) = spot else { return none }
+            if place { .Int(std.text.char_count(s[0..if end == 1 { hi } else { lo }]).to_i64() + 1) } else { .Text(s[lo..hi].clone()) }
+        }
+    }
+}
+
+// -- times -------------------------------------------------------------------
+
+priv fn month_days(y: i64, m: i64) -> i64 { (if m == 12 { days_of(y + 1, 1, 1) } else { days_of(y, m + 1, 1) }) - days_of(y, m, 1) }
+/// The years, months and days between two times, as people count them.
+priv fn age(a: i64, b: i64) -> Span {
+    if a < b { let s = age(b, a); return Span { months: -s.months, days: -s.days, us: -s.us } }
+    let (y1, m1, d1) = civil_of(floor_div(a, DAY_US))
+    let (y2, m2, d2) = civil_of(floor_div(b, DAY_US))
+    let us = floor_mod(a, DAY_US) - floor_mod(b, DAY_US)
+    let days = d1 - d2
+    let months = (y1 - y2) * 12 + m1 - m2
+    if us < 0 { us += DAY_US; days -= 1 }
+    // The month that is taken apart is the earlier one.
+    while days < 0 { days += month_days(y2, m2); months -= 1 }
+    Span { months, days, us }
+}
+priv fn make_days(y: i64, m: i64, d: i64) -> i64 fails { SqlError } {
+    let wide = bad("22008", "date field value out of range: $y-${pad(m, 2)}-${pad(d, 2)}")
+    if y < 0 || y > 9999 { fail unsupported("the year $y", 0) }
+    if y == 0 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { fail move wide }
+    days_of(y, m, d)
+}
+priv fn make_us(h: i64, m: i64, s: f64) -> i64 fails { SqlError } {
+    let shown = show_float(s)
+    if h < 0 || h > 24 || m < 0 || m > 59 || !(s >= 0.0 && s <= 60.0) || (h == 24 && (m > 0 || s > 0.0)) {
+        fail bad("22008", "time field value out of range: $h:${pad(m, 2)}:${if shown.len() < 2 { "0" } else { "" }}$shown")
+    }
+    (h * 60 + m) * 60_000_000 + std.f64.round_ties_even(s * 1000000.0).to_i64()
+}
+/// Whole days out of hours, and whole months out of days, all of them with the same sign.
+priv fn justified(s: Span, hours: bool, days: bool) -> Span fails { SqlError } {
+    let out = s
+    if hours { out.days += out.us / DAY_US; out.us = out.us % DAY_US }
+    if days { out.months += out.days / 30; out.days = out.days % 30 }
+    if days {
+        if out.months > 0 && (out.days < 0 || (hours && out.days == 0 && out.us < 0)) { out.days += 30; out.months -= 1 }
+        if out.months < 0 && (out.days > 0 || (hours && out.days == 0 && out.us > 0)) { out.days -= 30; out.months += 1 }
+    }
+    if hours {
+        if out.days > 0 && out.us < 0 { out.us += DAY_US; out.days -= 1 }
+        if out.days < 0 && out.us > 0 { out.us -= DAY_US; out.days += 1 }
+    }
+    out.add(Span {})?
+}
+priv fn truncated(s: Span, unit: str) -> Span fails { SqlError } {
+    let months: i64 = match unit { "millennium" => 12000, "century" => 1200, "decade" => 120, "year" => 12, "quarter" => 3, "month" => 1, _ => 0 }
+    if months > 0 { return Span { months: s.months / months * months } }
+    let step: i64 = match unit { "day" => DAY_US, "hour" => 3_600_000_000, "minute" => 60_000_000, "second" => 1_000_000, "milliseconds" => 1000, "microseconds" => 1, _ => 0 }
+    if unit == "week" { fail SqlError { code: "0A000", msg: "unit \"week\" not supported for type interval", detail: "Months usually have fractional weeks." } }
+    if step == 0 { fail bad("22023", "unit \"$unit\" not recognized for type interval") }
+    Span { months: s.months, days: s.days, us: if unit == "day" { 0 } else { s.us / step * step } }
+}
+priv fn only_utc(s: str) fails { SqlError } { if !(lower(s) is "utc" | "gmt" | "z" | "etc/utc") { fail unsupported("the time zone \"$s\"", 0) } }
+/// The two ends, the earlier one first. One that is null comes last.
+priv fn two_ends(a: Value, b: Value) -> Option<(i64, Value)> fails { SqlError } {
+    let .Int(from) = a else { return if b is .Int(to) { .Some((to, .Null)) } else { .None } }
+    match b {
+        .Int(to) => .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }),
+        .Span(s) => { let to = later(from, s)?; .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }) }
+        _ => .Some((from, .Null)),
+    }
+}
+/// `OVERLAPS` of SQL, where what is not known can leave the answer open.
+priv fn overlap(vs: Vec<Value>) -> Value fails { SqlError } {
+    let .Some((a, b)) = two_ends(vs[0], vs[1])? else { return .Null }
+    let .Some((x, y)) = two_ends(vs[2], vs[3])? else { return .Null }
+    if a == x { return if b.is_null() || y.is_null() { .Null } else { .Bool(true) } }
+    let (from, to, other) = if a > x { (a, b, y) } else { (x, y, b) }
+    let .Int(end) = other else { return .Null }
+    if from < end { .Bool(true) } else if to.is_null() { .Null } else { .Bool(false) }
+}
+
+// -- JSON --------------------------------------------------------------------
+
+fn Json.pretty(j: Json, mut out: std.bytes.Bytes, depth: u64) {
+    let gap = "    ".repeat(depth + 1)
+    match j {
+        .List(xs) => {
+            out.push_str("[\n")
+            for i in 0..xs.len() { out.push_str(gap); xs[i].pretty(mut out, depth + 1); if i + 1 < xs.len() { out.push_byte(',') }; out.push_byte('\n') }
+            out.push_str("    ".repeat(depth))
+            out.push_byte(']')
+        }
+        .Object(fs) => {
+            out.push_str("{\n")
+            for i in 0..fs.len() { out.push_str(gap); out.push_str(json_quote(fs[i].key)); out.push_str(": "); fs[i].value.pretty(mut out, depth + 1); if i + 1 < fs.len() { out.push_byte(',') }; out.push_byte('\n') }
+            out.push_str("    ".repeat(depth))
+            out.push_byte('}')
+        }
+        x => out.push_str(x.show()),
+    }
+}
+/// Without the fields that are null, and if asked for the items too.
+priv fn Json.stripped(j: Json, items: bool) -> Json {
+    match j {
+        .List(xs) => .List([x.stripped(items) for x in xs if !(items && x is .Null)]),
+        .Object(fs) => .Object([Field { key: f.key.clone(), value: f.value.stripped(items) } for f in fs if !(f.value is .Null)]),
+        x => x.clone(),
+    }
+}
+priv fn json_insert(j: Json, path: Vec<Value>, at: u64, new: Json, behind: bool) -> Json fails { SqlError } {
+    if at >= path.len() { return j.clone() }
+    if path[at].is_null() { fail bad("22004", "path element at position ${at + 1} is null") }
+    let key = words_of(path[at])
+    let last = at + 1 == path.len()
+    match j {
+        .Object(fs) => {
+            let all = fs.clone()
+            if all.find_index({ f => f.key == key }) is .Some(i) {
+                if last { fail SqlError { code: "22023", msg: "cannot replace existing key", hint: "Try using the function jsonb_set to replace key value." } }
+                all[i].value = json_insert(all[i].value.clone(), path, at + 1, new, behind)?
+            } else if last { all.push(Field { key: move key, value: new.clone() }) }
+            .Object(ordered(move all))
+        }
+        .List(xs) => {
+            let n: i64 = std.num.parse_i64(key) catch { _ => fail bad("22P02", "path element at position ${at + 1} is not an integer: \"$key\"") }
+            let size = xs.len().to_i64()
+            let i = if n < 0 { size + n } else { n }
+            if last {
+                let spot = if i < 0 { 0 } else if i >= size { size } else if behind { i + 1 } else { i }
+                let more: Vec<Json> = []
+                for k in 0..xs.len() { if k.to_i64() == spot { more.push(new.clone()) }; more.push(xs[k].clone()) }
+                if spot == size { more.push(new.clone()) }
+                return .List(move more)
+            }
+            let all = xs.clone()
+            if i >= 0 && i < size { all[i.to_u64()] = json_insert(all[i.to_u64()].clone(), path, at + 1, new, behind)? }
+            .List(move all)
+        }
+        x => if at == 0 { fail bad("22023", "cannot set path in scalar") } else { x.clone() },
+    }
+}
+/// The keys and values of one array with both, or rows of two, or of two arrays.
+priv fn pairs(vs: Vec<Value>) -> Vec<(str, Value)> fails { SqlError } {
+    let out: Vec<(str, Value)> = []
+    let (keys, rest): (Vec<Value>, Vec<Value>) = (cells(vs[0]), if vs.len() > 1 { cells(vs[1]) } else { [] })
+    if vs.len() > 1 {
+        if vs[0] is .Grid { sides, .. } { if sides.len() > 1 { fail bad("2202E", "wrong number of array subscripts") } }
+        if keys.len() != rest.len() { fail bad("2202E", "mismatched array dimensions") }
+    } else {
+        if vs[0] is .Grid { sides, .. } {
+            if sides.len() > 2 { fail bad("2202E", "wrong number of array subscripts") }
+            if sides.len() == 2 && sides[1].1 != 2 { fail bad("2202E", "array must have two columns") }
+        }
+        if keys.len() % 2 == 1 { fail bad("2202E", "array must have even number of elements") }
+    }
+    for i in 0..(if vs.len() > 1 { keys.len() } else { keys.len() / 2 }) {
+        let k = if vs.len() > 1 { keys[i].clone() } else { keys[2 * i].clone() }
+        if k.is_null() { fail bad("22004", "null value not allowed for object key") }
+        out.push((words_of(k), if vs.len() > 1 { rest[i].clone() } else { keys[2 * i + 1].clone() }))
+    }
+    out
+}
+
+// -- addresses ---------------------------------------------------------------
+
+/// An address whose bits after the network are all 0 or all 1. Or only the mask, or its opposite.
+priv fn masked(b: Vec<u8>, bits: u64, f: More) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        let left = if bits > i * 8 { std.num.min(bits - i * 8, 8) } else { 0 }
+        let host: u8 = (255u64 >> left).to_u8()
+        out.push(match f { .HostMask => host, .NetMask => ~host, .Broadcast => b[i] | host, _ => b[i] & ~host })
+    }
+    out
+}
+priv fn address_call(f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value fails { SqlError } {
+    let (b, bits) = address_parts(raw(vs[0]))
+    let most = b.len() * 8
+    match f {
+        .Host => { let shown = show_address(address(b, most), ty(.Inet)); .Text(move shown) }
+        .Abbrev => {
+            if types[0].is(.Inet) { return .Text(show_address(raw(vs[0]), ty(.Inet))) }
+            if most == 128 { return .Text(show_address(raw(vs[0]), ty(.Cidr)).replace("::/", "/")) }
+            let keep = std.num.max((bits + 7) / 8, 1)
+            .Text("${std.text.join(["${b[i]}" for i in 0..keep], ".")}/$bits")
+        }
+        .HostMask | .NetMask => .Bytes(address(masked(b, bits, f), most)),
+        .Broadcast | .Network => .Bytes(address(masked(b, bits, f), bits)),
+        .MaskLength => .Int(bits.to_i64()),
+        .SetMask => {
+            let n = whole_of(vs[1])
+            if n < -1 || n > most.to_i64() { fail bad("22023", "invalid mask length: $n") }
+            let to = if n == -1 { most } else { n.to_u64() }
+            .Bytes(address(if types[0].is(.Cidr) { masked(b, to, .Network) } else { b.clone() }, to))
+        }
+        .AddressFamily => .Int(if most == 32 { 4 } else { 6 }),
+        _ => {
+            let (o, more) = address_parts(raw(vs[1]))
+            if f is .SameFamily { return .Bool(o.len() == b.len()) }
+            if o.len() != b.len() { fail bad("22023", "cannot merge addresses from different families") }
+            let same = std.num.min(bits, more)
+            while masked(b, same, .Network) != masked(o, same, .Network) { same -= 1 }
+            .Bytes(address(masked(b, same, .Network), same))
+        }
+    }
+}
+
+/// `10 MB` in bytes.
+priv fn size_bytes(s: str) -> i64 fails { SqlError } {
+    let t = std.text.trim(s)
+    let at: u64 = 0
+    while at < t.len() && ((t.byte(at) >= '0' && t.byte(at) <= '9') || t.byte(at) is '.' | '-' | '+') { at += 1 }
+    let wrong = bad("22023", "invalid size: \"$s\"")
+    if at == 0 { fail move wrong }
+    let n: decimal.Decimal = try { parse_numeric(t[0..at])? } catch { _ => fail move wrong }
+    let unit = lower(std.text.trim(t[at..t.len()]))
+    let by: i64 = match unit { "" | "b" | "bytes" => 1, "kb" => 1024, "mb" => 1048576, "gb" => 1073741824, "tb" => 1099511627776, "pb" => 1125899906842624,
+        _ => fail SqlError { code: "22023", msg: "invalid size: \"$s\"", detail: "Invalid size unit: \"${std.text.trim(t[at..t.len()])}\".", hint: "Valid units are \"bytes\", \"B\", \"kB\", \"MB\", \"GB\", \"TB\", and \"PB\"." } }
+    let all = decimal.Decimal.checked_mul(n, decimal.Decimal.from_i64(by)) ?? fail bad("22003", "bigint out of range")
+    decimal.Decimal.to_i64_trunc(numeric_round(all, 0)?) ?? fail bad("22003", "bigint out of range")
+}
+
+fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    match f {
+        .Pi => .Float(PI),
+        .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma
+            => .Float(of_float(f, float_of(vs[0]), if vs.len() > 1 { float_of(vs[1]) } else { 0.0 })?),
+        .Div => { let .Num(a) = vs[0] else { return .Null }; let .Num(b) = vs[1] else { return .Null }; if b.is_zero() { fail bad("22012", "division by zero") }; .Num(try { decimal.Decimal.div_rounded(a, b, 0, .TowardZero)? } catch { _ => fail too_precise() }) }
+        .Gcd | .Lcm => {
+            if vs[0] is .Num(a) && vs[1] is .Num(b) {
+                let g = common_part(a, b)?
+                if f is .Gcd || g.is_zero() { return .Num(g) }
+                let part = numeric_divide(a.abs(), g)?
+                return .Num(decimal.Decimal.rescale(decimal.Decimal.checked_mul(decimal.Decimal.round(part) ?? fail too_precise(), b.abs()) ?? fail too_precise(), std.num.max(a.scale(), b.scale()), .TowardZero) ?? fail too_precise())
+            }
+            let (a, b) = (whole_of(vs[0]), whole_of(vs[1]))
+            let g = common_factor(a, b)
+            let wide = out_of_range(types[0])
+            if g > 9223372036854775807 { fail move wide }
+            if f is .Gcd || g == 0 { return whole(g.to_i64(), types[0].kind)? }
+            if a == 0 || b == 0 { return .Int(0) }
+            let most = (a / g.to_i64()).checked_mul(b) ?? fail move wide
+            whole(if most < 0 { (0i64).checked_sub(most) ?? fail move wide } else { most }, types[0].kind)?
+        }
+        .Factorial => {
+            let n = whole_of(vs[0])
+            if n < 0 { fail bad("22003", "factorial of a negative number is undefined") }
+            let out = decimal.Decimal.ONE
+            for i in 2..n + 1 { out = decimal.Decimal.checked_mul(out, decimal.Decimal.from_i64(i)) ?? fail too_precise() }
+            .Num(out)
+        }
+        .Scale => if vs[0] is .Num(d) { .Int(d.scale().to_i64()) } else { .Null },
+        .MinScale => if vs[0] is .Num(d) { .Int(least_scale(d).scale().to_i64()) } else { .Null },
+        .TrimScale => if vs[0] is .Num(d) { .Num(least_scale(d)) } else { .Null },
+        .WidthBucket => {
+            let count = whole_of(vs[3])
+            bucket_count(count)?
+            if vs[0] is .Num(x) && vs[1] is .Num(lo) && vs[2] is .Num(hi) {
+                if lo == hi { fail same_ends() }
+                let up = lo.lt(hi)
+                if (if up { x.lt(lo) } else { x.gt(lo) }) { return .Int(0) }
+                if (if up { x.ge(hi) } else { x.le(hi) }) { return whole(count + 1, .Int4) catch { _ => fail too_wide() } }
+                let far = decimal.Decimal.checked_sub(x, lo) ?? fail too_precise()
+                let all = decimal.Decimal.checked_sub(hi, lo) ?? fail too_precise()
+                let at = try { decimal.Decimal.div_rounded(decimal.Decimal.checked_mul(far, decimal.Decimal.from_i64(count))?, all, 0, .TowardZero)? } catch { _ => fail too_precise() }
+                return .Int((decimal.Decimal.to_i64_trunc(at) ?? fail too_wide()) + 1)
+            }
+            let (x, lo, hi) = (float_of(vs[0]), float_of(vs[1]), float_of(vs[2]))
+            if std.f64.is_nan(x) || std.f64.is_nan(lo) || std.f64.is_nan(hi) { fail bad("2201G", "operand, lower bound, and upper bound cannot be NaN") }
+            if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) { fail bad("2201G", "lower and upper bounds must be finite") }
+            if lo == hi { fail same_ends() }
+            if (if lo < hi { x < lo } else { x > lo }) { return .Int(0) }
+            if (if lo < hi { x >= hi } else { x <= hi }) { return whole(count + 1, .Int4) catch { _ => fail too_wide() } }
+            .Int(std.num.min(std.f64.floor((x - lo) / (hi - lo) * count.to_f64()).to_i64(), count - 1) + 1)
+        }
+        .RandomIn => {
+            if vs[0] is .Num(a) && vs[1] is .Num(b) {
+                if a.gt(b) { fail crossed() }
+                let scale = std.num.max(a.scale(), b.scale())
+                let (x, far) = (decimal.Decimal.rescale(a, scale, .TowardZero) ?? fail too_precise(), decimal.Decimal.checked_sub(b, a) ?? fail too_precise())
+                let unit = decimal.Decimal.from_i64_scale(1, scale) ?? fail too_precise()
+                let steps = decimal.Decimal.to_u64_trunc(try { decimal.Decimal.div_rounded(far, unit, 0, .TowardZero)? } catch { _ => fail too_precise() }) ?? fail unsupported("random() of numbers so far apart", 0)
+                let drawn = c.draw_to(steps)
+                return .Num(numeric_add(x, decimal.Decimal.checked_mul(decimal.Decimal.from_u64(drawn), unit) ?? fail too_precise())?)
+            }
+            let (a, b) = (whole_of(vs[0]), whole_of(vs[1]))
+            if a > b { fail crossed() }
+            .Int(a.wrapping_add(as_signed(c.draw_to(as_unsigned(b.wrapping_sub(a))))))
+        }
+        .RandomNormal => {
+            let (x, y) = (c.draw(), c.draw())
+            let u = ((x >> 11).to_f64() + 1.0) / 9007199254740993.0
+            let z = std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.cos(2.0 * PI * ((y >> 11).to_f64() / 9007199254740992.0))
+            .Float((if vs.len() > 0 { float_of(vs[0]) } else { 0.0 }) + z * (if vs.len() > 1 { float_of(vs[1]) } else { 1.0 }))
+        }
+        .BitCount => { let n: i64 = 0; if vs[0] is .Bytes(b) { for x in b { let y = x; while y != 0 { n += 1; y = y & (y - 1) } } } else { for x in std.bytes.of_str(words_of(vs[0])) { if x == '1' { n += 1 } } }; .Int(n) }
+        .ToHex => .Text(digits_in(whole_of(vs[0]), types[0].kind, 4)), .ToBinary => .Text(digits_in(whole_of(vs[0]), types[0].kind, 1)), .ToOctal => .Text(digits_in(whole_of(vs[0]), types[0].kind, 3)),
+
+        .Translate => {
+            let (s, from, to) = (words_of(vs[0]), words_of(vs[1]), words_of(vs[2]))
+            let old = each_letter(from)
+            let new = each_letter(to)
+            let out = std.bytes.Bytes.new()
+            for x in each_letter(s) { if old.find_index({ y => y == x }) is .Some(i) { if i < new.len() { out.push_str(new[i]) } } else { out.push_str(x) } }
+            .Text(std.text.from_utf8_lossy(out.view_of()))
+        }
+        .Overlay => {
+            let from = whole_of(vs[2])
+            let bytes = vs[0] is .Bytes(_)
+            let (b, new) = (raw(vs[0]), raw(vs[1]))
+            let (s, by) = (words_of(vs[0]), words_of(vs[1]))
+            let long = if vs.len() > 3 { whole_of(vs[3]) } else if bytes { new.len().to_i64() } else { std.text.char_count(by).to_i64() }
+            if from <= 0 { fail bad("22011", "negative substring length not allowed") }
+            if bytes {
+                let out = cut_bytes(b, 1, .Some(from - 1))?
+                out.push_bytes(new)
+                out.push_bytes(cut_bytes(b, from + long, .None)?)
+                return .Bytes(move out)
+            }
+            .Text("${s[0..char_at(s, from - 1)]}$by${s[char_at(s, from + long - 1)..s.len()]}")
+        }
+        .Unistr => .Text(unistr(words_of(vs[0]))?),
+        .Quoted | .QuotedOrNull => if vs[0].is_null() { text("NULL") } else { .Text(as_constant(if vs[0] is .Bool(b) { if b { "true" } else { "false" } } else { show_typed(db, vs[0], types[0], c.me) })) },
+        .ParseIdent => .Array(parse_ident(words_of(vs[0]), vs.len() < 2 || !(vs[1] is .Bool(false)))?),
+        .BitLength => .Int(raw(vs[0]).len().to_i64() * 8),
+        .ValueSize => .Int((words_of(vs[0]).len().to_i64() + 7) / 8),
+        .CutBytes => .Bytes(cut_bytes(raw(vs[0]), whole_of(vs[1]), if vs.len() > 2 { .Some(whole_of(vs[2])) } else { .None })?),
+        .FindBytes => { let (b, what) = (raw(vs[0]), raw(vs[1])); let at = std.bytes.find(b, 0, b.len(), what); .Int(if what.len() > 0 && at == b.len() { 0 } else { at.to_i64() + 1 }) }
+        .TrimBytes => .Bytes(trim_bytes(raw(vs[0]), raw(vs[1]), true, true)), .TrimBytesFront => .Bytes(trim_bytes(raw(vs[0]), raw(vs[1]), true, false)), .TrimBytesBack => .Bytes(trim_bytes(raw(vs[0]), raw(vs[1]), false, true)),
+        .ReverseBytes => { let b = raw(vs[0]); b.reverse(); .Bytes(move b) }
+        .Md5Bytes => { let out: Vec<u8> = []; for x in std.crypto.md5(raw(vs[0])) { out.push_hex(x.to_u64(), 2, .Lower) }; .Text(std.text.from_utf8_lossy(out)) }
+        .Sha224 => .Bytes(digest(raw(vs[0]), "sha224")?), .Sha384 => .Bytes(std.crypto.sha384(raw(vs[0])).to_vec()), .Sha512 => .Bytes(std.crypto.sha512(raw(vs[0])).to_vec()),
+        .Crc32 => .Int(std.hash.crc32(raw(vs[0])).to_i64()), .Crc32c => .Int(std.hash.crc32c(raw(vs[0])).to_i64()),
+        .GetByte | .SetByte => {
+            let (b, n) = (raw(vs[0]), whole_of(vs[1]))
+            if n < 0 || n >= b.len().to_i64() { fail bad("2202E", "index $n out of valid range, 0..${b.len().to_i64() - 1}") }
+            if f is .GetByte { return .Int(b[n.to_u64()].to_i64()) }
+            b[n.to_u64()] = (whole_of(vs[2]) & 255).to_u8()
+            .Bytes(move b)
+        }
+        .GetBit | .SetBit => {
+            let n = whole_of(vs[1])
+            let new = if vs.len() > 2 { whole_of(vs[2]) } else { 0 }
+            let (b, strings) = (raw(vs[0]), !(vs[0] is .Bytes(_)))
+            let most = if strings { b.len().to_i64() } else { b.len().to_i64() * 8 }
+            if n < 0 || n >= most { fail bad("2202E", if strings { "bit index $n out of valid range (0..${most - 1})" } else { "index $n out of valid range, 0..${most - 1}" }) }
+            if new != 0 && new != 1 { fail bad("22023", "new bit must be 0 or 1") }
+            if strings {
+                if f is .GetBit { return .Int((b[n.to_u64()] - '0').to_i64()) }
+                b[n.to_u64()] = '0' + new.to_u8()
+                return .Text(std.text.from_utf8_lossy(b))
+            }
+            let (at, mask): (u64, u8) = ((n / 8).to_u64(), (1u64 << (n % 8).to_u64()).to_u8())
+            if f is .GetBit { return .Int(if b[at] & mask != 0 { 1 } else { 0 }) }
+            b[at] = if new == 1 { b[at] | mask } else { b[at] & ~mask }
+            .Bytes(move b)
+        }
+        .TextFrom => .Text(text_from(raw(vs[0]), words_of(vs[1]))?),
+        .BytesFrom => .Bytes(bytes_from(words_of(vs[0]), words_of(vs[1]))?),
+        .Recode => .Bytes(bytes_from(text_from(raw(vs[0]), words_of(vs[1]))?, words_of(vs[2]))?),
+        .IntBytes | .BytesInt => .Null,
+        .RegexpMatch | .RegexpCount | .RegexpInstr | .RegexpLike | .RegexpSplit | .RegexpPart => c.regexp_call(f, vs)?,
+
+        .Age => .Span(age(whole_of(vs[0]), whole_of(vs[1]))),
+        .AgeNow => .Span(age(floor_div(c.now, DAY_US) * DAY_US, whole_of(vs[0]))),
+        .MakeDate => .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))?),
+        .MakeTime => .Int(make_us(whole_of(vs[0]), whole_of(vs[1]), float_of(vs[2]))?),
+        .MakeMoment => { if vs.len() > 6 { only_utc(words_of(vs[6]))? }; .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))? * DAY_US + make_us(whole_of(vs[3]), whole_of(vs[4]), float_of(vs[5]))?) }
+        .MakeSpan => {
+            let n = [whole_of(vs[i]) for i in 0..6]
+            let s = float_of(vs[6])
+            if !(std.f64.abs(s) < 9.0e12) { fail span_range() }
+            .Span(Span { months: n[0] * 12 + n[1], days: n[2] * 7 + n[3], us: (n[4] * 60 + n[5]) * 60_000_000 + std.f64.round_ties_even(s * 1000000.0).to_i64() }.add(Span {})?)
+        }
+        .JustifyHours | .JustifyDays | .JustifySpan => if vs[0] is .Span(s) { .Span(justified(s, !(f is .JustifyDays), !(f is .JustifyHours))?) } else { .Null },
+        .DateBin => {
+            let .Span(s) = vs[0] else { return .Null }
+            if s.months != 0 { fail bad("0A000", "timestamps cannot be binned into intervals containing months or years") }
+            let step = s.us.checked_add(s.days.checked_mul(DAY_US) ?? fail span_range()) ?? fail span_range()
+            if step <= 0 { fail bad("22008", "stride must be greater than zero") }
+            let (at, from) = (whole_of(vs[1]), whole_of(vs[2]))
+            .Int(from + floor_div(at - from, step) * step)
+        }
+        .DateAdd | .DateTake => { if vs.len() > 2 { only_utc(words_of(vs[2]))? }; if vs[1] is .Span(s) { .Int(later(whole_of(vs[0]), if f is .DateAdd { s } else { s.neg()? })?) } else { .Null } }
+        .IsFinite => .Bool(true),
+        .TruncSpan => if vs[1] is .Span(s) { .Span(truncated(s, lower(words_of(vs[0])))?) } else { .Null },
+        .TimeOfDay => { let now = Machine.now(); .Text("${time_text(now, "Dy Mon DD HH24:MI:SS.US YYYY")?} UTC") }
+        .Overlaps => overlap(vs)?,
+        .UuidNew => {
+            let drawn = c.random()
+            // The clock itself, and its microseconds where they keep those of one connection in order.
+            let now = Machine.now()
+            let at = if vs.len() > 0 && vs[0] is .Span(s) { later(now, s)? } else { now }
+            let b: Vec<u8> = []
+            for i in 0..6u64 { b.push((at / 1000 >> (40 - 8 * i.to_i64()) & 255).to_u8()) }
+            b.push(0x70 | ((at % 1000 * 4) >> 8).to_u8())
+            b.push((at % 1000 * 4 & 255).to_u8())
+            for i in 0..8 { b.push(drawn[i]) }
+            b[8] = b[8] & 0x3f | 0x80
+            .Text(uuid_text(b))
+        }
+        .UuidVersion | .UuidTime => {
+            let b = bytes_of_hex(words_of(vs[0]).replace("-", ""))?
+            if b.len() != 16 || b[8] & 0xc0 != 0x80 { return .Null }
+            let version = (b[6] >> 4).to_i64()
+            if f is .UuidVersion { return .Int(version) }
+            let n: i64 = 0
+            if version == 7 { for i in 0..6 { n = n << 8 | b[i].to_i64() }; return .Int(n * 1000) }
+            if version != 1 { return .Null }
+            for x in [b[6] & 0x0f, b[7], b[4], b[5], b[0], b[1], b[2], b[3]] { n = n << 8 | x.to_i64() }
+            .Int(n / 10 - 12_219_292_800_000_000)
+        }
+
+        .ArrayJson => {
+            let s = json_text_of(db, vs[0], types[0], c.me)?
+            if vs[1] is .Bool(true) { let xs = Json.parse(s)?; if xs is .List(all) { if !(vs[0] is .Grid { .. }) { return .Text("[${std.text.join([x.show() for x in all], ",\n ")}]") } }; fail unsupported("array_to_json of more than one dimension with lines", 0) }
+            .Text(move s)
+        }
+        .JsonPairs => { let ps = pairs(vs)?; .Text("{${std.text.join(["${json_quote(p.0)} : ${if p.1.is_null() { "null" } else { json_quote(words_of(p.1)) }}" for p in ps], ", ")}}") }
+        .JsonbPairs => { let ps = pairs(vs)?; .Text(Json.Object(ordered([Field { key: p.0.clone(), value: if p.1.is_null() { .Null } else { .Str(words_of(p.1)) } } for p in ps])).show()) }
+        .JsonPretty => { let out = std.bytes.Bytes.new(); Json.parse(words_of(vs[0]))?.pretty(mut out, 0); .Text(std.text.from_utf8_lossy(out.view_of())) }
+        .JsonStrip => .Text(Json.parse(words_of(vs[0]))?.stripped(vs.len() > 1 && vs[1] is .Bool(true)).show()),
+        .JsonInsert => .Text(json_insert(Json.parse(words_of(vs[0]))?, cells(vs[1]), 0, Json.parse(words_of(vs[2]))?, vs.len() > 3 && vs[3] is .Bool(true))?.show()),
+        .JsonSetLax => {
+            if vs[0].is_null() || vs[1].is_null() || (vs.len() > 3 && vs[3].is_null()) { return .Null }
+            let how = if vs.len() > 4 { words_of(vs[4]) } else { "use_json_null" }
+            if !(how is "raise_exception" | "use_json_null" | "delete_key" | "return_target") { fail bad("22023", "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"") }
+            let args: Vec<Value> = [vs[0].clone(), vs[1].clone(), vs[2].clone(), if vs.len() > 3 { vs[3].clone() } else { .Bool(true) }]
+            if vs[2].is_null() {
+                match how {
+                    "raise_exception" => fail SqlError { code: "22004", msg: "JSON value must not be null", detail: "Exception was raised because null_value_treatment is \"raise_exception\".", hint: "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed." },
+                    "return_target" => return vs[0].clone(),
+                    "delete_key" => fail unsupported("\"delete_key\" in jsonb_set_lax", 0),
+                    _ => args[2] = text("null"),
+                }
+            }
+            call_function(mut c, db, .JsonSet, args, types)?
+        }
+        .Abbrev | .Host | .HostMask | .NetMask | .Network | .Broadcast | .MaskLength | .SetMask | .AddressFamily | .NetMerge | .SameFamily => address_call(f, vs, types)?,
+        .NumberText => .Text(number_text(vs[0], words_of(vs[1]), 15)?), .RealText => .Text(number_text(vs[0], words_of(vs[1]), 6)?),
+        .SpanText => if vs[0] is .Span(s) { .Text(moment_text(0, .Some(s), words_of(vs[1]))?) } else { .Null },
+        .NumberFrom => .Num(number_from(words_of(vs[0]), words_of(vs[1]))?),
+        .DayFrom | .MomentFrom => .Int(moment_from(words_of(vs[0]), words_of(vs[1]), f is .DayFrom)?),
+        .ClientEncoding => text("UTF8"),
+        .SizeBytes => .Int(size_bytes(words_of(vs[0]))?),
+    }
+}
+/// The characters of a text, one by one.
+priv fn each_letter(s: str) -> Vec<str> { let out: Vec<str> = []; let at: u64 = 0; while at < s.len() { let next = at + char_at(s[at..s.len()], 1); out.push(s[at..next].clone()); at = next }; out }

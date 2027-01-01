@@ -397,7 +397,7 @@ fn Ctx.still_read(c: Ctx, db: Db, what: str) fails { SqlError } {
     for t in db.tables {
         if !seen(t.made, t.gone, c.me) { continue }
         let good = try {
-            if t.view != "" { let b = Binder { me: c.me, stored: 1 }; let _ = b.view_query(db, t)? } else {
+            if t.view != "" { let b = Binder { me: c.me, stored: 1 }; let _ = b.view_query(db, t, 0)? } else {
                 let _ = check_nodes(db, t, c.me)?
                 let _ = made_nodes(db, t, c.me)?
                 for k in t.columns { let _ = default_node(db, t.oid, k, c.me)? }

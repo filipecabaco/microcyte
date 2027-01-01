@@ -6,7 +6,9 @@ pub struct ScopeColumn { table: str, name: str, ty: Ty, modifier: i64, from_tabl
     /// What it belongs to, when the one who asks may not read it.
     shut: str = "",
     /// For one that stands for both sides of a full join: where else it can be, when it is null here.
-    others: Vec<u64> = [] }
+    others: Vec<u64> = [],
+    /// It is only there by its name.
+    hidden: bool = false }
 /// The columns that a query can name. `star` lists those that `*` means. Once `grouped`, only `keys` are left of them.
 pub struct Scope {
     columns: Vec<ScopeColumn> = [], star: Vec<u64> = [],
@@ -56,7 +58,7 @@ pub struct Binder { me: u64, scopes: Vec<Scope> = [], lowest: u64 = std.u64.MAX,
     naturals: Vec<(u64, Vec<str>)> = [],
     /// Whose rights count, and those of the owners of views. The tables whose policies are being read. Whether these may leave out rows.
     /// `reads` are the tables of which a column was read, and `locks` says that the query locks what it reads.
-    who: Who = Who {}, crew: Vec<Who> = [], policing: Vec<i64> = [], secure: bool = true, reads: Vec<i64> = [], locks: bool = false }
+    who: Who = Who {}, crew: Vec<Who> = [], policing: Vec<i64> = [], secure: bool = true, reads: Vec<i64> = [], keeps: Vec<(u64, u64)> = [] }
 
 priv fn no_operator(op: str, l: Ty, r: Ty, pos: Pos) -> SqlError {
     let shown = match op { "~~" => "~~", _ => op }
@@ -168,7 +170,7 @@ priv fn Binder.whole_of(mut b: Binder, db: Db, name: str, pos: Pos) -> Option<Bo
     let level = b.scopes.len()
     while level > 0 {
         level -= 1
-        let which: Vec<u64> = [i for i in 0..b.scopes[level].columns.len() if (b.scopes[level].columns[i].table == name || b.scopes[level].columns[i].table == "$LATE$name") && !(b.scopes[level].columns[i].name == "tableoid" && b.scopes[level].columns[i].number == 0)]
+        let which: Vec<u64> = [i for i in 0..b.scopes[level].columns.len() if (b.scopes[level].columns[i].table == name || b.scopes[level].columns[i].table == "$LATE$name") && !b.scopes[level].columns[i].hidden]
         if which.len() == 0 {
             let all = [x.clone() for x in b.scopes[level].also if x.0 == name]
             if all.len() == 0 { continue }
@@ -868,6 +870,17 @@ priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } 
     let all: Vec<Bound> = []
     let names: Vec<str> = []
     for a in args { if a is .Named { name: n, x, .. } { names.push(n.clone()); all.push(b.expr(db, x)?) } else { all.push(b.expr(db, a)?) } }
+    if name == "make_interval" && !names.contains("VARIADIC") && all.len() < 7 {
+        let places = ["years", "months", "weeks", "days", "hours", "mins", "secs"]
+        let filled: Vec<Bound> = [bound(.Const(if i == 6 { .Float(0.0) } else { .Int(0) }), ty(if i == 6 { .Float8 } else { .Int4 })) for i in 0..7]
+        let good = true
+        let plain = all.len() - names.len()
+        for i in 0..all.len() {
+            if i < plain { filled[i] = all[i].clone(); continue }
+            if places.find_index({ w => w == names[i - plain] }) is .Some(k) { filled[k] = all[i].clone() } else { good = false }
+        }
+        if good { all = move filled; names.clear() }
+    }
     let n = called_name(name)
     if n.schema != "" && db.schema(n.schema, b.me).is_none() { fail bad_at("3F000", "schema \"${n.schema}\" does not exist", pos.at) }
     if db.has_routine(n, b.me) {

@@ -355,33 +355,48 @@ fn compare(a: Value, b: Value) -> std.Ordering {
     }
 }
 
-/// Bytes that are equal exactly when two values of one type are. Used to find rows and groups.
+/// Bytes that are equal exactly when two values of one type are. Used to find rows and groups. For all but arrays they also
+/// come in the order of the values, and none is the beginning of another.
 fn push_key(mut out: Vec<u8>, v: Value) {
     match v {
         .Null => out.push(0),
         .Bool(b) => out.push(if b { 2 } else { 1 }),
         // In such a way that smaller numbers come first.
         .Int(n) => { out.push(3); out.push_u64_be(n.to_u64() ^ 0x8000000000000000) }
-        .Float(f) => { out.push(4); out.push_u64_le(if f == 0.0 { 0 } else { std.f64.to_bits(f) }) }
+        .Float(f) => {
+            out.push(4)
+            let bits = if f == 0.0 { 0 } else { std.f64.to_bits(f) }
+            out.push_u64_be(if std.f64.is_nan(f) { std.u64.MAX } else if bits >> 63 != 0 { ~bits } else { bits | 0x8000000000000000 })
+        }
         // `1.50` and `1.5` are the same number.
         .Num(d) => {
-            let s = d.to_str()
-            let end = s.len()
-            if d.scale() > 0 {
-                while s.byte(end - 1) == '0' { end -= 1 }
-                if s.byte(end - 1) == '.' { end -= 1 }
+            // The sign, how many digits stand before the point, and the digits that count. All of it is turned around below zero.
+            let digits: Vec<u8> = []
+            let (whole, seen, less) = (0i64, false, false)
+            for ch in std.bytes.of_str(d.to_str()) {
+                if ch == '-' { less = true; continue }
+                if ch == '.' { seen = true; continue }
+                if digits.len() == 0 && ch == '0' { if seen { whole -= 1 }; continue }
+                if !seen { whole += 1 }
+                digits.push(ch)
             }
+            while digits.len() > 0 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
             out.push(5)
-            out.push_u32_le(end.to_u32())
-            out.push_bytes(s[0..end])
+            if digits.len() == 0 { out.push(1); return }
+            out.push(if less { 0 } else { 2 })
+            let size = (whole + 0x40000000).to_u32()
+            out.push_u32_be(if less { ~size } else { size })
+            for ch in digits { out.push(if less { ~ch } else { ch }) }
+            out.push(if less { 255 } else { 0 })
         }
-        .Text(s) => { out.push(6); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
-        .Padded(s) => { let l = unpadded(s); out.push(6); out.push_u32_le(l.len().to_u32()); out.push_bytes(l) }
+        // A text has no zero in it, so that one ends it, and shorter ones come first.
+        .Text(s) => { out.push(6); out.push_bytes(s); out.push(0) }
+        .Padded(s) => { out.push(6); out.push_bytes(unpadded(s)); out.push(0) }
         .Array(vs) => { out.push(7); out.push_u32_le(vs.len().to_u32()); for x in vs { push_key(mut out, x) } }
         .Grid { sides, items } => { out.push(12); out.push_u32_le(sides.len().to_u32()); for s in sides { out.push_u64_le(s.0.to_u64()); out.push_u64_le(s.1.to_u64()) }; for x in items { push_key(mut out, x) } }
-        .Bytes(b) => { out.push(8); out.push_u32_le(b.len().to_u32()); out.push_bytes(b) }
-        .Cased(s) => { let l = std.text.lower(s); out.push(9); out.push_u32_le(l.len().to_u32()); out.push_bytes(l) }
-        .Span(s) => { let (a, r) = s.days_and_rest(); out.push(10); out.push_u64_le(a.to_u64()); out.push_u64_le(r.to_u64()) }
+        .Bytes(b) => { out.push(8); for x in b { out.push(x); if x == 0 { out.push(255) } }; out.push(0); out.push(0) }
+        .Cased(s) => { out.push(9); out.push_bytes(std.text.lower(s)); out.push(0) }
+        .Span(s) => { let (a, r) = s.days_and_rest(); out.push(10); out.push_u64_be(a.to_u64() ^ 0x8000000000000000); out.push_u64_be(r.to_u64()) }
     }
 }
 fn key_of(vs: [Value]) -> Vec<u8> { let out: Vec<u8> = []; for v in vs { push_key(mut out, v) }; out }

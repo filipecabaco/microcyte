@@ -10,7 +10,7 @@ pub struct Var {
     of: str = "",
 }
 /// A handler, and what there was when its block began.
-priv struct Attempt { at: u64, vars: u64, loops: u64, caught: u64, assigned: u64, waiting: u64, settings: Vec<(str, str)>, mark: Mark, who: Who, login: str, staged: u64, opened: u64, signals: u64, hearings: u64 }
+priv struct Attempt { at: u64, vars: u64, loops: u64, caught: u64, assigned: u64, waiting: u64, settings: Vec<(str, str)>, mark: Mark, claims: u64, who: Who, login: str, staged: u64, opened: u64, signals: u64, hearings: u64 }
 priv enum Walk {
     Bare, Count { at: i64, to: i64, by: i64, var_: u64 }, Rows { into: Vec<Goal>, columns: Vec<OutColumn>, left: Vec<Vec<Value>> }, Each { into: Goal, ty: Ty, left: Vec<Value> },
     /// A cursor by its name, the place of its variable, whether that had no name before, and the row.
@@ -309,6 +309,7 @@ priv fn Ctx.rescue(mut c: Ctx, mut f: Frame, e: SqlError) -> Mark fails { SqlErr
     c.vars.truncate(t.vars)
     c.assigned.truncate(t.assigned)
     c.waiting.truncate(t.waiting)
+    c.claims = without_claims(std.mem.take(mut c.claims), c.pid, t.claims)
     c.settings = t.settings.clone()
     c.unstage(t.staged)
     c.cursors.retain({ k => k.number <= t.opened })
@@ -918,7 +919,7 @@ priv fn Ctx.act(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fai
             }
             c.store(db, mut f, to, v, if v is .Int(_) { ty(.Int8) } else { ty(.Text) })?
         },
-        .Try(at) => f.tries.push(Attempt { at, vars: c.vars.len(), loops: f.loops.len(), caught: f.caught.len(), assigned: c.assigned.len(), waiting: c.waiting.len(), settings: c.settings.clone(), mark: db.mark(c.me), who: c.who.clone(), login: c.login.clone(), staged: c.staged.len(), opened: c.opened, signals: c.signals.len(), hearings: c.hearings.len() }),
+        .Try(at) => f.tries.push(Attempt { at, vars: c.vars.len(), loops: f.loops.len(), caught: f.caught.len(), assigned: c.assigned.len(), waiting: c.waiting.len(), settings: c.settings.clone(), mark: db.mark(c.me), claims: next_claim(c.claims), who: c.who.clone(), login: c.login.clone(), staged: c.staged.len(), opened: c.opened, signals: c.signals.len(), hearings: c.hearings.len() }),
         .Leave => { f.tries.truncate(f.tries.len() - 1) }
         .Catch { codes, next } => {
             let code = f.caught[f.caught.len() - 1].code.clone()
