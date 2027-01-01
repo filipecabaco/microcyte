@@ -81,7 +81,7 @@ fn Session.prepare(mut s: Session, mut db: Db, mut g: Shared, sql: str, move typ
     if all.len() == 1 { db.has_collations(strange, 0, s.me)? }
     if all.len() > 1 { fail bad("42601", "cannot insert multiple commands into a prepared statement") }
     let w = lower(sql)
-    let out = Prepared { sql: sql.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: w.contains("nextval") || w.contains("setval"), called: deeds_of(sql).1 }
+    let out = Prepared { sql: sql.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(sql).1 }
     if all.len() == 0 { return out }
     s.plan_ahead(mut db, mut g, sql, all[0], move types, move out)?
 }
@@ -147,7 +147,7 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
     }
     match (v, t.kind) {
         (.Int(_), .Enum) => { out.push_str(show_typed(db, v, t, me)); return }
-        (.Int(n), .Money) => { push_i64(mut out, n); return }
+        (.Int(n), .Money | .Xid8 | .Lsn) => { push_i64(mut out, n); return }
         (.Float(f), .Float4) => { out.push_u32_be(std.f32.to_bits(f.to_f32())); return }
         (.Text(s), .Bit | .Varbit) => { push_i32(mut out, s.len().to_i64()); let byte: u8 = 0; for i in 0..(s.len() + 7) / 8 * 8 { byte = byte << 1; if i < s.len() && s.byte(i) == '1' { byte = byte | 1 }; if i % 8 == 7 { out.push_byte(byte); byte = 0 } }; return }
         (.Bytes(b), .Inet | .Cidr) => { let (bytes, bits) = address_parts(b); out.push_byte(if bytes.len() == 4 { 2 } else { 3 }); out.push_byte(bits.to_u8()); out.push_byte(if t.is(.Cidr) { 1 } else { 0 }); out.push_byte(bytes.len().to_u8()); out.push_bytes(bytes); return }
@@ -319,16 +319,16 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
         return .Text(move out)
     }
     if t == vector_type() { return pull_vector(d)? }
-    if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque { fail unsupported("a binary value of type ${t.name()}", 0) }
-    let size: u64 = match t.kind { .Bool => 1, .Float4 => 4, .Money => 8, .Int2 => 2, .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4, .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len() }
+    if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque | .Snapshot { fail unsupported("a binary value of type ${t.name()}", 0) }
+    let size: u64 = match t.kind { .Bool => 1, .Float4 => 4, .Money | .Xid8 | .Lsn => 8, .Int2 => 2, .Xid | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4, .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len() }
     if d.len() != size { fail wrong_format() }
     match t.kind {
         .Bool => .Bool(d[0] != 0),
-        .Int2 | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => {
+        .Int2 | .Int4 | .Xid | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => {
             let n: i64 = 0
             for b in d { n = n * 256 + b.to_i64() }
             let top: i64 = if size == 2 { 0x8000 } else { 0x8000_0000 }
-            if !t.is_oid() && n >= top { n -= top * 2 }
+            if !t.is_oid() && !t.is(.Xid) && n >= top { n -= top * 2 }
             if t.is(.Date) && n is 2147483647 | -2147483648 { return .Int(if n > 0 { NEVER } else { ALWAYS }) }
             if t.is(.Date) { n += EPOCH_DAYS; check_time(n, 3_652_059, t)? }
             .Int(n)
@@ -341,7 +341,7 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
             let months = (r.u32_be() ?? 0).to_i64()
             .Span(Span { months: if months >= 0x8000_0000 { months - 0x1_0000_0000 } else { months }, days: if days >= 0x8000_0000 { days - 0x1_0000_0000 } else { days }, us })
         }
-        .Int8 | .Money => .Int(signed(r.u64_be() ?? 0)),
+        .Int8 | .Money | .Xid8 | .Lsn => .Int(signed(r.u64_be() ?? 0)),
         .Float4 => .Float(std.f32.from_bits(r.u32_be() ?? 0).to_f64()),
         .Timestamp | .Timestamptz => {
             let n = signed(r.u64_be() ?? 0).checked_add(EPOCH_US) ?? fail out_of_range(t)
@@ -383,7 +383,7 @@ priv fn read_numeric(d: [u8]) -> Value fails { SqlError } {
     if part.len() > scale { part = part[0..scale].clone() } else { part = "$part${"0".repeat(scale - part.len())}" }
     .Num(parse_numeric("${if sign == 0 { "" } else { "-" }}$whole${if scale > 0 { "." } else { "" }}$part")?)
 }
-priv fn push_i64(mut out: std.bytes.Bytes, n: i64) { push_i32(mut out, n >> 32); push_i32(mut out, n) }
+fn push_i64(mut out: std.bytes.Bytes, n: i64) { push_i32(mut out, n >> 32); push_i32(mut out, n) }
 fn signed(n: u64) -> i64 {
     let high = (n >> 32).to_i64()
     (if high >= 0x8000_0000 { high - 0x1_0000_0000 } else { high }) * 0x1_0000_0000 + (n & 0xffff_ffff).to_i64()

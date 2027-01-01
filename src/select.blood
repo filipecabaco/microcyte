@@ -328,7 +328,7 @@ priv fn Binder.group_key(mut b: Binder, db: Db, g: Expr, wanted: Vec<Wanted>, na
         match wanted[i] { .Expr(w) => b.expr(db, w)?, .Column(c) => b.found(top, c, Pos {})? }
     } else { b.expr(db, g)? }
     if x.is_row() { fail unsupported("a row of values in GROUP BY", place(g).at) }
-    if !x.ty.sorts() && !x.ty.is_words() { fail SqlError { code: "42883", msg: "could not identify an equality operator for type ${x.ty.name()}", pos: place(g).at } }
+    if !x.ty.sorts() && !x.ty.is_words() && !x.ty.is(.Xid) { fail SqlError { code: "42883", msg: "could not identify an equality operator for type ${x.ty.name()}", pos: place(g).at } }
     b.add_key(move e, x)
     move x.node
 }
@@ -686,6 +686,7 @@ fn Binder.come_back(mut b: Binder, move a: Aside, height: u64) fails { SqlError 
 }
 priv fn one(n: str, t: Ty) -> OutColumn { OutColumn { name: n.clone(), ty: t, modifier: -1 } }
 fn set_function(name: str) -> Option<SetFun> {
+    if name.starts_with("pg_") && slot_function(name) is .Some(f) { return .Some(.Slots(f)) }
     .Some(match name {
         "jsonb_path_query" | "jsonb_path_query_tz" => SetFun.PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
         "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys, "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped, "pg_event_trigger_ddl_commands" => .Commands,
@@ -698,7 +699,8 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
     let nodes: Vec<Node> = []
     let gives: Vec<OutColumn> = []
     let all: Vec<Bound> = []
-    for a in args { all.push(b.expr(db, a)?) }
+    if !(f is .Slots(_)) { for a in args { all.push(b.expr(db, a)?) } }
+    if f is .Slots(k) { return b.slot_args(db, k, args, name, shown, own, pos)? }
     let types = [a.ty for a in all]
     let wrong = SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
     match f {
@@ -844,6 +846,7 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
     let .Call { name, .. } = call else { fail bad("XX000", "not a call") }
     let shown = alias ?? called_name(name).name
     b.scopes.push(Scope {})
+    let of: i64 = 0
     let f: SetFun = if db.has_routine(called_name(name), b.me) && set_function(name).is_none() { .One } else { set_function(name) ?? .One }
     let (nodes, gives): (Vec<Node>, Vec<OutColumn>) = if f is .One {
         let x = b.expr(db, call)?
@@ -857,6 +860,7 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
                 let node = x.node.clone()
                 if node is .User { oid, args, types, strict, writes, many, .. } { x.node = .User { oid, args: args.clone(), types: types.clone(), ty: gives, strict, writes, many, shape: [(k.name.clone(), k.ty, k.modifier) for k in fields] } }
             }
+            if gives.is(.Record) && !gives.array && defs.len() == 0 { of = gives.id }
             if fields.len() == 0 { fail bad_at("42601", "a column definition list is required for functions returning \"record\"", pos.at) }
             f = .User(fields.len())
             ([x.node.clone()], move fields)
@@ -865,7 +869,8 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
         let (nodes, one_) = b.set_args(db, call, f, shown, alias.is_some())?
         // Rows of a type that has fields come apart.
         if f is .Unnest && one_.len() == 1 && one_[0].ty.is(.Record) && !one_[0].ty.array && one_[0].ty.id != 0 {
-            let fields = db.fields(one_[0].ty.id, b.me)
+            of = one_[0].ty.id
+            let fields = db.fields(of, b.me)
             one_ = [OutColumn { name: x.0.clone(), ty: x.1, modifier: x.2 } for x in fields]
             f = .Members(fields.len())
         }
@@ -875,5 +880,6 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
     if numbered { gives.push(one("ordinality", ty(.Int8))) }
     let width = gives.len()
     let scope = scope_of(shown, columns, gives, 0)?
+    for i in 0..scope.columns.len() { scope.columns[i].of_type = of }
     (.Call { f, args: move nodes, numbered, base, width }, move scope)
 }

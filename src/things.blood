@@ -331,7 +331,6 @@ fn Ctx.make_thing(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer needs { Machin
             o.numbers.push(if s.texts.len() > 0 { 1 } else { 0 }); o.numbers.push(15); o.numbers.push(0); o.numbers.push(0)
             publication_options(mut o, s.options)?
             c.share_all(mut db, o, s.shared, false)?
-            out.notices.push("WARNING:\"wal_level\" is insufficient to publish logical changes\nHINT:Set \"wal_level\" to \"logical\" before creating subscriptions.")
         }
         .Collation => {
             let how = "c"
@@ -724,7 +723,7 @@ fn rule_text(c: Ctx, db: Db, oid: i64, pretty: bool) -> Option<str> {
     .Some("CREATE RULE ${quote_name(o.name)} AS\n    ON ${match o.texts[0] { "3" => "INSERT", "2" => "UPDATE", _ => "DELETE" }} TO $on$test_ DO${if o.texts[1] == "" { "" } else { " INSTEAD" }}${if what.starts_with("\n") { "" } else { " " }}$what;")
 }
 /// The tables of a publication, with what is said about each. Partitions stand for the table that they are parts of, or the other way around.
-priv fn published(db: Db, p: Object, me: u64) -> Vec<(u64, Vec<str>)> {
+fn published(db: Db, p: Object, me: u64) -> Vec<(u64, Vec<str>)> {
     let out: Vec<(u64, Vec<str>)> = []
     let members = [o.clone() for o in db.objects if o.class is .Published && o.numbers[0] == p.oid && seen(o.made, o.gone, me)]
     for i in 0..db.tables.len() {

@@ -268,6 +268,12 @@ priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer 
             return done("SET")
         }
         .Nothing(tag) => return done(tag),
+        .Prepare { name, types, st: inner, text } => { c.prepare_within(mut db, name, types, inner, text)?; return done("PREPARE") }
+        .Forget(name) => { c.forget_within(name)?; return done(if name.is_none() { "DEALLOCATE ALL" } else { "DEALLOCATE" }) }
+        .Execute { name, args, into, .. } => {
+            let (inner, params) = c.unfold_within(mut db, name, args, into)?
+            return c.nested(mut db, r, .Dynamic { st: move inner, params: move params })?
+        }
         .SetTransaction(m) => {
             if !c.first { fail bad("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
             if m.level != "" && c.settings.find_index({ x => x.0 == "transaction_isolation" }) is .Some(i) { c.settings[i].1 = m.level.clone() }
@@ -1252,7 +1258,7 @@ fn Ctx.query_writing(mut c: Ctx, mut db: Db, query: Query) -> Vec<Vec<Value>> ne
         .Values(rows) => { let out: Vec<Vec<Node>> = []; for r in rows { let row: Vec<Node> = []; for x in r { row.push(.Const(c.compute(mut db, x, [])?)) }; out.push(move row) }; q.body = .Values(move out) }
         .Core(core) => {
             let p = move core
-            if p.from_.take() is .Some(f) { p.from_ = .Some(c.feed_writing(mut db, f)?) }
+            if p.from_.take() is .Some(f) { p.from_ = .Some(c.feed_writing(mut db, f, [n.clone() for n in p.where_ if !node_writes(n)])?) }
             if p.targets.any({ x => node_writes(x) }) || p.sets.any({ s => s.args.any({ x => node_writes(x) }) }) {
                 let targets = std.mem.take(mut p.targets)
                 let sets = std.mem.take(mut p.sets)
@@ -1326,12 +1332,14 @@ priv fn Ctx.kept_rows(mut c: Ctx, move rows: Vec<Vec<Value>>, columns: Vec<OutCo
     let core = CorePlan { from_: .Some(.With { id, base: 0, width }), where_: [], group: .None, having: .None, targets: [.Col(i) for i in 0..width], visible: width, distinct: false, distinct_on: 0 }
     Query { columns: columns.clone(), body: .Core(move core), order: [], limit: .None, offset: .None }
 }
-priv fn Ctx.feed_writing(mut c: Ctx, mut db: Db, f: Feed) -> Feed needs { Machine } fails { SqlError } {
+/// `tests`: what the rows have to pass later. Those of the left side of a join that do not are left out before anything is called for them.
+priv fn Ctx.feed_writing(mut c: Ctx, mut db: Db, f: Feed, tests: Vec<Node>) -> Feed needs { Machine } fails { SqlError } {
     if !feed_writes(f) { return f.clone() }
     match f {
         .Query { query, base, width } => { let rows = c.query_writing(mut db, query)?; let id = c.fresh_rows(move rows); .With { id, base, width } }
-        .Beside { .. } => fail unsupported("a function that changes the database in FROM, for each row of another table", 0),
-        .Join { kind, l, r, on, base, width } => { let left = c.feed_writing(mut db, l)?; let right = c.feed_writing(mut db, r)?; .Join { kind, l: move left, r: move right, on: on.clone(), base, width } }
+        .Beside { feed } => c.feed_writing(mut db, feed, [])?,
+        .Join { kind, l, r, on, base, width } if r is .Beside { .. } && feed_writes(r) => c.beside_writing(mut db, kind, l, r, on, base, width, tests)?,
+        .Join { kind, l, r, on, base, width } => { let left = c.feed_writing(mut db, l, if kind is .Inner | .Left { tests.clone() } else { [] })?; let right = c.feed_writing(mut db, r, [])?; .Join { kind, l: move left, r: move right, on: on.clone(), base, width } }
         .Call { args, numbered, base, width, .. } => {
             let own = if numbered { width - 1 } else { width }
             let rows: Vec<Vec<Value>> = []
@@ -1348,6 +1356,41 @@ priv fn Ctx.feed_writing(mut c: Ctx, mut db: Db, f: Feed) -> Feed needs { Machin
         }
         o => o.clone(),
     }
+}
+/// A join whose right side is made anew for each row of the left one, and changes something then.
+priv fn Ctx.beside_writing(mut c: Ctx, mut db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64, tests: Vec<Node>) -> Feed needs { Machine } fails { SqlError } {
+    let first = c.feed_writing(mut db, l, tests)?
+    let filters = [Filter { reach: reach(n), done: false } for n in tests]
+    let left = c.feed(db, first, tests, mut filters)?
+    let (lb, _) = l.span()
+    let (_, rw) = r.span()
+    let no_filters: Vec<Filter> = []
+    let out: Vec<Vec<Value>> = []
+    for x in left {
+        let here: Vec<Value> = Vec.filled<Value>(lb, .Null)
+        for v in x { here.push(v.clone()) }
+        c.outer.push(move here)
+        let made = c.feed_writing(mut db, r, [])?
+        let found = c.feed(db, made, [], mut no_filters)?
+        c.outer.truncate(c.outer.len() - 1)
+        if made is .With { id, .. } { let _ = c.with_rows.remove(id) }
+        c.base = base
+        c.step(found.len() + 1)?
+        let hit = false
+        for y in found {
+            let row = x.clone()
+            for v in y { row.push(v.clone()) }
+            let good = true
+            for n in on { if !c.truth(db, n, row)? { good = false; break } }
+            if !good { continue }
+            hit = true
+            c.hold_row(row)?
+            out.push(move row)
+        }
+        if !hit && kind is .Left { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+    }
+    let id = c.fresh_rows(move out)
+    .With { id, base, width }
 }
 /// What a function gave as rows of columns.
 fn spread(vs: Vec<Value>, gives: Ty, width: u64) -> Vec<Vec<Value>> {

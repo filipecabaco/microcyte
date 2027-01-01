@@ -3,7 +3,7 @@ namespace microcyte
 
 /// All that running a statement needs besides the database.
 pub struct Ctx {
-    me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], settings: Vec<(str, str)> = [], pid: i64 = 0,
+    me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], settings: Vec<(str, str)> = [], pid: i64 = 0,
     with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, patterns: Vec<Pattern> = [], sequences: Vec<Sequence> = [],
     /// What the functions that give rows gave for the row at hand.
     spreads: Vec<Value> = [],
@@ -53,6 +53,8 @@ pub struct Ctx {
     /// What EXPLAIN draws and counts. `tried` are the rows that were looked at.
     /// Which of the databases are looked at, and whether rows are only counted.
     first_base: u64 = 0, last_base: u64 = 0xffffffff, bare: bool = false,
+    /// The replication slots, lent to the statement, and messages of no transaction.
+    news: Vec<News> = [], loose: Vec<Signal> = [],
     sketch: Option<Sketch> = .None, trace: Option<Trace> = .None, tried: u64 = 0, generic: bool = false,
     shape: Vec<(str, Ty, i64)> = [], around: Vec<Db> = [], inside: u64 = 0, fired: u64 = 0, said: Vec<str> = [], codes: Vec<(i64, Code)> = [], read_only: bool = false,
     /// Whose rights count, and those of whoever owns something. Who the session is, and who connected.

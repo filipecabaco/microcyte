@@ -902,10 +902,11 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
         if calls.len() == 1 && calls[0] is .Call { call, defs, pos: at, alias: none, .. } { if defs.len() == 0 && none.is_none() { return .Call { call: call.clone(), ordinality, alias: move alias, columns: move columns, defs: [], pos: at, lateral } } }
         return .Rows { calls: move calls, ordinality, alias: move alias, columns: move columns, lateral }
     }
+    let first = p.i
     let name: Vec<str> = [p.name()?]
     while p.take(".") { name.push(p.label()?) }
     if p.sees("(") {
-        p.i -= 1
+        p.i = first
         let call = p.column_or_call()?
         let ordinality = p.take_all(["with", "ordinality"])
         // Of several arrays at once, each is a call of its own.

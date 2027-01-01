@@ -62,6 +62,10 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
             }
         }
         .Numeric => .Num(parse_numeric(s)?),
+        .Xid => { let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail bad("22003", "value \"$s\" is out of range for type xid") }; if n < -2147483648 || n > 4294967295 { fail bad("22003", "value \"$s\" is out of range for type xid") }; .Int(n & 0xffff_ffff) }
+        .Xid8 => { let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail unsupported("an xid8 above 9223372036854775807", 0) }; if n < 0 { fail unsupported("an xid8 above 9223372036854775807", 0) }; .Int(n) }
+        .Lsn => .Int(read_lsn(s) ?? fail malformed(t, s)),
+        .Snapshot => .Text(read_snapshot(s) ?? fail malformed(t, s)),
         .Date => {
             if parse_moment(s) is .Some((us, _)) { return .Int(floor_div(us, DAY_US)) }
             let m = read_moment(s, t, 0)?
@@ -143,6 +147,7 @@ fn show_value(v: Value, t: Ty) -> str {
             .Timestamptz => show_when(n, " ", "+00"),
             .Time => show_time(n),
             .Money => show_money(n),
+            .Lsn => show_lsn(n),
             .Regtype => if type_of_oid(n) is .Some(found) { found.name() } else if n == 0 { "-" } else { "$n" },
             _ => "$n",
         },

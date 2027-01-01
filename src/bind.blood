@@ -3,6 +3,8 @@ namespace microcyte
 // before a row is read is found here, also when there are no rows.
 
 pub struct ScopeColumn { table: str, name: str, ty: Ty, modifier: i64, from_table: i64 = 0, number: i64 = 0, merged: bool = false, coll: i64 = 0,
+    /// The type of the whole row that it is from, when that is not a table and has one.
+    of_type: i64 = 0,
     /// What it belongs to, when the one who asks may not read it.
     shut: str = "",
     /// For one that stands for both sides of a full join: where else it can be, when it is null here.
@@ -188,13 +190,14 @@ priv fn Binder.whole_of(mut b: Binder, db: Db, name: str, pos: Pos) -> Option<Bo
         let out = bound(.List([]), ty(.Record))
         let nodes: Vec<Node> = []
         let of = b.scopes[level].columns[which[0]].from_table
-        b.note_whole(pos, name, of)
+        b.note_whole(pos, name, of, if of != 0 { of } else { b.scopes[level].columns[which[0]].of_type })
         // It is the table that it depends on, and none of its columns.
         let noting = std.mem.replace(mut b.noting, false)
         let got: Result<(), SqlError> = try { for i in which { let x = b.found(level, i, pos)?; nodes.push(x.node.clone()); out.row.push(x.ty); out.names.push(b.scopes[level].columns[i].name.clone()); out.items.push(move x) } }
         b.noting = noting
         got?
         // A table that is only being made has no type yet.
+        if of == 0 { of = b.scopes[level].columns[which[0]].of_type }
         if of != 0 && db.fields(of, b.me).len() != which.len() { of = 0 }
         // Next to another table there may be no such row at all, which nothing here tells apart from one of nulls.
         if which.len() < b.scopes[level].columns.len() { let gone: Node = .Const(.Bool(true)); for n in nodes { gone = .And(move gone, .IsNull { x: n.clone(), negated: false }) }; if of != 0 { return .Some(bound(.Case { arms: [(move gone, Node.Const(.Null))], other: .List(move nodes) }, Ty { kind: .Record, id: of })) } }
@@ -204,7 +207,7 @@ priv fn Binder.whole_of(mut b: Binder, db: Db, name: str, pos: Pos) -> Option<Bo
     }
     .None
 }
-priv fn Binder.note_whole(mut b: Binder, pos: Pos, name: str, of: i64) { if b.noting { b.used(of, 0); b.wholes.push((pos.at, name.clone(), of)) } }
+priv fn Binder.note_whole(mut b: Binder, pos: Pos, name: str, of: i64, kind: i64) { if b.noting { b.used(of, 0); b.wholes.push((pos.at, name.clone(), kind)) } }
 /// `t.*` where any number of values can stand. Everything else stays as it is.
 fn Binder.spread_stars(mut b: Binder, db: Db, xs: Vec<Expr>) -> Vec<Expr> fails { SqlError } {
     if !xs.any({ x => x is .Star { .. } | .Field { name: "*", .. } }) { return xs.clone() }
@@ -429,7 +432,21 @@ fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
         .InQuery { x, query, negated, pos } => {
             let v = b.expr(db, x)?
             let (q, correlated) = b.subquery(db, query)?
-            if q.columns.len() != 1 { fail bad_at("42601", "subquery has too many columns", pos.at) }
+            let wide: u64 = if v.is_row() { v.row.len() } else { 1 }
+            if q.columns.len() != wide { fail bad_at("42601", "subquery has too ${if q.columns.len() > wide { "many" } else { "few" }} columns", pos.at) }
+            if v.is_row() {
+                let all: Vec<Ty> = []
+                let left: Vec<Node> = []
+                for i in 0..wide {
+                    let t = q.columns[i].ty.base()
+                    let .Some(both) = common_type([v.row[i], t]) else { fail no_operator("=", v.row[i], t, pos) }
+                    left.push(convert(db, v.items[i].clone(), both, -1, false, b.me)?)
+                    all.push(both)
+                }
+                retype(db, mut q, all, b.me)?
+                b.ids += 1
+                return bound(.Sub { id: b.ids, query: move q, use_: if negated { .NotIn } else { .In }, x: .Some(.List(move left)), correlated }, bool_)
+            }
             let t = q.columns[0].ty.base()
             let .Some(both) = common_type([v.ty, t]) else { fail no_operator("=", v.ty, t, pos) }
             let left = convert(db, move v, both, -1, false, b.me)?
@@ -587,7 +604,7 @@ fn Binder.sides(b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: P
     let .Some(t) = common_type([l, r]) else { fail no_operator(op, l, r, pos) }
     // A `real` with a number of another type is compared as a `double precision`.
     if t.is(.Float4) && !(l.is(.Unknown) || r.is(.Unknown)) && l != r { t = ty(.Float8) }
-    if !t.sorts() || (t.is(.Jsonb) && op != "=" && op != "<>") { fail if t.is(.Opaque) { unsupported("comparing values of type ${t.name()}", pos.at) } else { no_operator(op, l, r, pos) } }
+    if t.is(.Xid) && op is "=" | "<>" {} else if !t.sorts() || (t.is(.Jsonb) && op != "=" && op != "<>") { fail if t.is(.Opaque) { unsupported("comparing values of type ${t.name()}", pos.at) } else { no_operator(op, l, r, pos) } }
     let a = convert(db, move x, t, -1, false, b.me) catch { e => fail placed(move e, pos) }
     (move a, convert(db, move y, t, -1, false, b.me) catch { e => fail placed(move e, pos) })
 }
@@ -623,6 +640,7 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
     if op == "@@" && l.is(.Jsonb) && (r.is(.Unknown) || r.is_path()) { return bound(.Call { f: .Plus(.PathMatch), args: [move x.node, convert(db, move y, path_type(), -1, false, b.me)?, .Const(.Text("{}")), .Const(.Bool(true))], types: [l, path_type(), l, bool_] }, bool_) }
     if op is "@@" | "@@@" || l.is_words() || r.is_words() { if b.words(db, op, x, y, pos)? is .Some(found) { return found } }
     if op is "%" | "<->" && db.extra_operator(op, l, r, b.me) is .Some((f, takes, gives)) { return bound(.Call { f, args: [convert(db, move x, takes[0], -1, false, b.me)?, convert(db, move y, takes[1], -1, false, b.me)?], types: move takes }, gives) }
+    if l.is(.Lsn) || r.is(.Lsn) { if b.places(db, op, x, y)? is .Some(found) { return found } }
     if comparison(op) is .Some(how) {
         let (a, c) = b.sides(db, op, move x, move y, pos)?
         return bound(.Compare { op: how, l: move a, r: move c }, bool_)
@@ -657,8 +675,13 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
         }
         "||" => {
             if l.array || r.array {
+                let .Some(alike) = of_one_item([l, r]) else { fail no_operator(op, l, r, pos) }
+                if alike[0] != l { x = bound(convert(db, move x, alike[0], -1, false, b.me)?, alike[0]) }
+                if alike[1] != r { y = bound(convert(db, move y, alike[1], -1, false, b.me)?, alike[1]) }
+                l = alike[0]
+                r = alike[1]
                 let t = if l.array { l } else { r }
-                if l.array && r.array { if l != r { fail no_operator(op, l, r, pos) }; return bound(.Call { f: .ArrayJoin, args: [move x.node, move y.node], types: [l, r] }, t) }
+                if l.array && r.array { return bound(.Call { f: .ArrayJoin, args: [move x.node, move y.node], types: [l, r] }, t) }
                 if l.array { let item = convert(db, move y, if r.is(.Unknown) { t } else { t.item() }, -1, false, b.me)?; return bound(.Call { f: if r.is(.Unknown) { .ArrayJoin } else { .ArrayAppend }, args: [move x.node, move item], types: [t, t] }, t) }
                 if l.is(.Unknown) { return bound(.Call { f: .ArrayJoin, args: [convert(db, move x, t, -1, false, b.me)?, move y.node], types: [t, t] }, t) }
                 return bound(.Call { f: .ArrayPrepend, args: [convert(db, move x, t.item(), -1, false, b.me)?, move y.node], types: [t.item(), t] }, t)
@@ -810,7 +833,7 @@ priv fn Binder.whole_row(mut b: Binder, db: Db, name: str, args: Vec<Expr>) -> O
             out.push(move x)
         }
         if out.len() > 0 {
-            b.note_whole(pos, parts[0], of)
+            b.note_whole(pos, parts[0], of, of)
             let n = out.len() / 2
             let call: Expr = .Call { name: if name.contains("jsonb") { "jsonb_build_object" } else { "row_json" }, args: move out, star: false, distinct: false, order: [], filter: .None, pos }
             // Next to another table there may be no such row at all.

@@ -18,6 +18,8 @@ fn Db.undo(mut db: Db, m: Mark) {
         if db.tables[table].row_gone(at) == me { db.tables[table].bring_back(at) } else { db.tables[table].remove_row(at) }
     }
     db.pending.truncate(m.pending)
+    while db.pairs.len() > 0 && db.pairs[db.pairs.len() - 1].0 >= m.touched { db.pairs.truncate(db.pairs.len() - 1) }
+    db.cut.retain({ x => x.1.all({ t => t < m.tables }) })
     db.schemas = m.schemas.clone()
     db.restore_sequences(m.sequences)
     // Every change of a table made another version of it, and those come last.

@@ -297,6 +297,8 @@ priv fn Users.above(u: Users, from: Vec<i64>, inherit: bool) -> Vec<i64> {
     out
 }
 priv fn Users.owns(u: Users, name: str, database: str) -> bool { u.owner.get_cloned(database) is .Some(o) && o == name }
+/// Whether a role may use replication slots.
+fn Users.copies(u: Users, name: str) -> bool { if u.of.get_cloned(name) is .Some(x) { x.all || x.copies } else { false } }
 fn Users.who(u: Users, name: str, database: str) -> Who {
     let found = u.of.get_cloned(name)
     let .Some(x) = found else {
@@ -347,8 +349,8 @@ fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, s
     }
     // Threads give out different numbers.
     let number = u.next + (u.turn + u.step - u.next % u.step) % u.step
-    // Everything that was there before belongs to number 10.
-    if create && c.all == Option.Some(true) && first && !u.of.entries().any({ e => e.1.number == OWNER || e.1.all }) && c.password.is_some() && c.enters == Option.Some(true) { number = OWNER }
+    // Everything that was there before belongs to number 10, which whoever asked was until now.
+    if create && c.all == Option.Some(true) && first && !u.of.entries().any({ e => e.1.number == OWNER || e.1.all }) && (name == by.name || (c.password.is_some() && c.enters == Option.Some(true))) { number = OWNER }
     let x = if create { User { number } } else { u.of.get_cloned(name) ?? fail no_role(name) }
     if by.limited {
         let verb = if create { "create" } else { "alter" }

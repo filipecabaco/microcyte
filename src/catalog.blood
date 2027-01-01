@@ -29,7 +29,7 @@ namespace microcyte
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { Members(u64), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
+@derive(Copy, Eq) pub enum SetFun { Members(u64), Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
     User(u64) }
 
@@ -115,12 +115,24 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
         'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
         'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
         'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
-        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '8' => path_type(), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
+        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '8' => path_type(), '0' => ty(.Lsn), '6' => ty(.Int2), '1' => ty(.Xid), '2' => ty(.Xid8), '3' => ty(.Snapshot), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
     }
 }
 /// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.
 /// One that takes them as they are goes before one that needs them changed.
+/// Arrays and items of them in types that go together: the same with all of them of one type, or `.None` if there is none.
+fn of_one_item(given: Vec<Ty>) -> Option<Vec<Ty>> {
+    if !given.any({ t => t.array }) { return .Some(given.clone()) }
+    let whole = common_type([if t.array { t.item() } else { t } for t in given if !t.is(.Unknown)]) ?? return .None
+    .Some([if t.is(.Unknown) { t } else if t.array { if t.item() == whole { t } else { whole.list() } } else { whole } for t in given])
+}
 fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
+    if name is "array_append" | "array_prepend" | "array_cat" | "array_position" | "array_positions" | "array_remove" | "array_replace" {
+        let some: Vec<Ty> = if name == "array_position" && given.len() == 3 { [given[0], given[1]] } else { given.clone() }
+        let .Some(alike) = of_one_item(some) else { return .None }
+        if some.len() < given.len() { alike.push(given[2]) }
+        if alike != given { return find_function(name, alike) }
+    }
     // With one `numeric` among integers all of them are, as long as there is a function for that.
     if given.any({ t => t.is(.Numeric) }) && given.any({ t => t.is_int() }) && !given.any({ t => t.is(.Float8) || t.is(.Float4) }) {
         let alike = [if t.is_int() { ty(.Numeric) } else { t } for t in given]
@@ -222,11 +234,19 @@ fn casts_into(from: Ty, to: Ty) -> bool {
     if a.is_number() && b.is_number() { return true }
     if a.is_oid() && (b.is_int() || b.is_oid()) { return true }
     match (a.kind, b.kind) {
-        (.Int4 | .Int8, .Bit) | (.Bit, .Int4 | .Int8) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
+        (.Xid8, .Xid) | (.Int4 | .Int8, .Bit) | (.Bit, .Int4 | .Int8) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
         (.Json, .Jsonb) | (.Jsonb, .Json) | (.Timestamptz, .Timestamp | .Date) | (.Timestamp, .Date) | (.Int4, .Bool) | (.Bool, .Int4)
         | (.Jsonb, .Int2 | .Int4 | .Int8 | .Numeric | .Float8 | .Bool) | (.Timestamptz | .Timestamp, .Time) | (.Interval, .Time) => true,
         _ => false,
     }
+}
+/// Whether lists of the one can stand for lists of the other. Those of texts all can.
+priv fn list_turns(a: Ty, b: Ty) -> bool {
+    if !a.array || !b.array { return false }
+    let (x, y) = (a.item(), b.item())
+    let texts = [Kind.Text, .Varchar, .Bpchar, .Name]
+    if x.is(.Name) && y.is(.Varchar) { return false }
+    (texts.any({ k => x.is(k) }) && texts.any({ k => y.is(k) })) || turns_into(x, y)
 }
 /// The type that values of all these types can be shown in, or `.None`.
 fn common_type(ts: Vec<Ty>) -> Option<Ty> {
@@ -234,7 +254,7 @@ fn common_type(ts: Vec<Ty>) -> Option<Ty> {
     if ts.len() > 0 && ts[0].domain != 0 && !ts.any({ t => t != ts[0] }) { return .Some(ts[0]) }
     for whole in ts {
         let t = whole.base()
-        if out.is(.Unknown) { out = t } else if t == out || t.is(.Unknown) || (turns_into(t, out) && !(t.is_text() && out.is(.Name))) {} else if turns_into(out, t) { out = t } else { return .None }
+        if out.is(.Unknown) { out = t } else if t == out || t.is(.Unknown) || (turns_into(t, out) && !(t.is_text() && out.is(.Name))) || list_turns(t, out) {} else if turns_into(out, t) || list_turns(out, t) { out = t } else { return .None }
     }
     .Some(if out.is(.Unknown) { ty(.Text) } else { out })
 }

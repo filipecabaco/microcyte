@@ -64,7 +64,7 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
                 c.base = base
                 c.outer.truncate(c.outer.len() - 1)
                 let f = Found { rows: [], keys: std.Set.new<Vec<u8>>(), has_null: false }
-                if use_ is .In | .NotIn { for r in rows { if r[0].is_null() { f.has_null = true } else { let _ = f.keys.insert(key_of(r)) } } } else { f.rows = move rows }
+                if use_ is .In | .NotIn && query.columns.len() > 1 { for r in rows { if !r.any({ v => v.is_null() }) { let _ = f.keys.insert(key_of(r)) } else { f.has_null = true } }; f.rows = move rows } else if use_ is .In | .NotIn { for r in rows { if r[0].is_null() { f.has_null = true } else { let _ = f.keys.insert(key_of(r)) } } } else { f.rows = move rows }
                 c.found.insert(id, move f)
             }
             let .Some(f) = c.found.get_view(id) else { return .Null }
@@ -81,6 +81,14 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
                 .Array => .Array([r[0].clone() for r in f.rows]),
                 .In | .NotIn => {
                     if f.keys.len() == 0 && !f.has_null { return .Bool(use_ is .NotIn) }
+                    if query.columns.len() > 1 {
+                        let .Array(vs) = left else { return .Null }
+                        let whole = !vs.any({ v => v.is_null() })
+                        if whole && f.keys.contains(key_of(vs)) { return .Bool(use_ is .In) }
+                        // With nulls on either side a row may be the same, unless something else in it is not.
+                        if !whole || f.has_null { for r in f.rows { let apart = false; for i in 0..vs.len() { if !vs[i].is_null() && !r[i].is_null() && key_of([vs[i].clone()]) != key_of([r[i].clone()]) { apart = true; break } }; if !apart { return .Null } } }
+                        return .Bool(use_ is .NotIn)
+                    }
                     if left.is_null() { return .Null }
                     if f.keys.contains(key_of([left])) { .Bool(use_ is .In) } else if f.has_null { .Null } else { .Bool(use_ is .NotIn) }
                 }
@@ -425,6 +433,7 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
         let at = from
         while at < to {
             c.first_base = at; c.last_base = std.num.min(at + AT_ONCE, to)
+            c.may_see(name)?
             let rows = system_rows(c, db, name)
             // Another query inside of this one sees all of them.
             c.first_base = 0; c.last_base = 0xffffffff
@@ -440,6 +449,7 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
             // With its own number at the end of each row.
             let parts = name.split_once(" ") catch { _ => std.text.Pair { before: "", after: "" } }
             let oid = std.num.parse_i64(parts.before) ?? 0
+            c.may_see(name)?
             let rows = system_rows(c, db, if oid == 0 { name.clone() } else { parts.after.clone() })
             if oid != 0 { for r in 0..rows.len() { rows[r].push(.Int(oid)) } }
             rows
@@ -690,6 +700,7 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
     let vs: Vec<Value> = []
     for a in args { vs.push(c.eval(db, a, row)?) }
     if f is .One { return [[vs[0].clone()]] }
+    if f is .Slots(k) { return if c.planning { [] } else { c.slot_call(db, k, vs)? } }
     for v in vs { if v.is_null() { return [] } }
     let out: Vec<Vec<Value>> = []
     match f {

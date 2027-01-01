@@ -1,0 +1,124 @@
+namespace microcyte
+// Who is connected to a database, and ending what they do. A statement that asks for it gets a list from the server, and the server ends
+// connections after the statement. Only those of its own database are seen: others can be on another thread.
+
+/// A connection as others see it. `mood` is what it does: `i` idle, `o` in a transaction, `f` in one that failed, `w` waits for a lock,
+/// `a` is at work, or `s` is sent changes, and then `sent`, `kept` and `heard` say how far.
+pub struct Busy { pid: i64, user: str, number: i64 = 10, all: bool = false, app: str, mood: u8, since: i64, changed: i64, began: i64 = 0, asked: i64 = 0, sql: str = "", sent: i64 = 0, kept: i64 = 0, heard: i64 = 0 }
+
+/// Whether a text may ask who is connected.
+fn asks_busy(sql: str) -> bool { let w = lower(sql); ["pg_stat_activity", "pg_stat_replication", "pg_stat_ssl", "pg_terminate_backend", "pg_cancel_backend"].any({ x => w.contains(x) }) }
+
+fn Conn.busy(c: Conn) -> Busy {
+    let s = c.session
+    let mood: u8 = if c.phase is .Streaming { 's' } else if c.parked { 'w' } else if c.phase is .Running { 'a' } else { match s.state { .Idle => 'i', .Open => 'o', .Failed => 'f' } }
+    let b = Busy { pid: s.pid, user: s.login(), app: if s.setting("application_name") is .Some(i) { s.settings[i].1.clone() } else { "" }, mood, since: c.since, changed: c.since_when, began: if s.state is .Open { s.began } else { 0 }, asked: if s.asked != 0 { s.asked } else { c.since_when }, sql: c.sql.clone() }
+    if mood == 's' { b.sent = c.wal[0].sent; b.kept = c.wal[0].kept; b.heard = c.wal[0].heard; b.sql = "START_REPLICATION" }
+    b
+}
+/// All that are connected to the database of a connection, and itself.
+fn Server.busy(s: Server, c: Conn) -> Vec<Busy> needs { Machine } {
+    let me = c.busy()
+    me.mood = 'a'
+    me.changed = Machine.now()
+    me.asked = me.changed
+    let all = s.conns.busy(c.slot)
+    all.push(move me)
+    for i in 0..all.len() {
+        all[i].number = s.shared.users.number_of(all[i].user) ?? 10
+        all[i].all = s.shared.users.is_super(all[i].user)
+    }
+    all.sort_by({ (a: Busy, b: Busy) -> std.Ordering => if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal } })
+    all
+}
+/// Ends connections, or what they do. An error is for the connection that asked.
+fn Server.kill(mut s: Server, me: i64, all: Vec<(i64, bool)>) -> Option<SqlError> {
+    let mine: Option<SqlError> = .None
+    for (pid, whole) in all {
+        let e = if whole { bad("57P01", "terminating connection due to administrator command") } else { bad("57014", "canceling statement due to user request") }
+        if pid == me { if !(mine is .Some(was) && was.code == "57P01") { mine = .Some(move e) }; continue }
+        let .Some(fd) = s.by_pid.get_cloned(pid) else { continue }
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        if whole { if !c.closing { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) } } else if c.parked || (c.yields && c.phase is .Running) { s.give_up(mut c, e) }
+        s.conns.insert(fd, move c)
+    }
+    mine
+}
+
+/// Whether the role at work has the rights of another.
+priv fn Ctx.reads(c: Ctx, b: Busy, also: i64) -> bool { !c.who.limited || c.who.roles.contains(b.number) || c.who.roles.contains(also) }
+fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
+    let .Some(all) = c.busy else { fail unsupported("$name inside of a function", 0) }
+    let out: Vec<Vec<Value>> = []
+    let none: Value = .Null
+    for b in all {
+        // 3375 is pg_read_all_stats.
+        let open = c.reads(b, 3375)
+        if name == "pg_stat_ssl" {
+            let row: Vec<Value> = [.Int(b.pid), if open { .Bool(false) } else { .Null }]
+            for _ in 2..8 { row.push(.Null) }
+            out.push(move row)
+            continue
+        }
+        let who: Vec<Value> = [.Int(b.pid), .Int(b.number), text(b.user), text(b.app)]
+        if name == "pg_stat_replication" {
+            if b.mood != 's' { continue }
+            let row = who.clone()
+            if !open { for _ in 4..20 { row.push(.Null) }; out.push(move row); continue }
+            for _ in 0..3 { row.push(.Null) }
+            row.push(time_or_none(b.since))
+            row.push(.Null)
+            row.push(text("streaming"))
+            row.push(.Int(b.sent))
+            for _ in 0..3 { row.push(time_or_none(b.kept)) }
+            for _ in 0..3 { row.push(.Null) }
+            row.push(.Int(0))
+            row.push(text("async"))
+            row.push(time_or_none(b.heard))
+            out.push(move row)
+            continue
+        }
+        let home: i64 = 5 + (c.databases.find_index({ d => d.0 == c.database }) ?? 0).to_i64()
+        let row: Vec<Value> = [.Int(home), text(c.database), .Int(b.pid), .Null, .Int(b.number), text(b.user), text(b.app)]
+        if !open {
+            for _ in 7..20 { row.push(.Null) }
+            row.push(text("<insufficient privilege>"))
+            row.push(.Null)
+            out.push(move row)
+            continue
+        }
+        for _ in 0..3 { row.push(.Null) }
+        row.push(time_or_none(b.since))
+        row.push(time_or_none(if b.pid == c.pid { c.now } else { b.began }))
+        row.push(time_or_none(b.asked))
+        row.push(time_or_none(b.changed))
+        let (kind, event, state): (str, str, str) = match b.mood { 'i' => ("Client", "ClientRead", "idle"), 'o' => ("Client", "ClientRead", "idle in transaction"), 'f' => ("Client", "ClientRead", "idle in transaction (aborted)"), 'w' => ("Lock", "transactionid", "active"), 's' => ("Activity", "WalSenderMain", "active"), _ => ("", "", "active") }
+        row.push(if kind == "" { .Null } else { text(kind) })
+        row.push(if event == "" { .Null } else { text(event) })
+        row.push(text(state))
+        for _ in 0..3 { row.push(.Null) }
+        row.push(text(b.sql))
+        row.push(text(if b.mood == 's' { "walsender" } else { "client backend" }))
+        out.push(move row)
+    }
+    out
+}
+/// `pg_terminate_backend` and `pg_cancel_backend`.
+fn Ctx.kill(mut c: Ctx, whole: bool, vs: Vec<Value>) -> Value fails { SqlError } {
+    let pid = whole_of(vs[0])
+    if vs.len() > 1 && whole_of(vs[1]) < 0 { fail bad("22003", "\"timeout\" must not be negative") }
+    let .Some(all) = c.busy else { fail unsupported("${if whole { "pg_terminate_backend" } else { "pg_cancel_backend" }} inside of a function", 0) }
+    let .Some(i) = all.find_index({ b => b.pid == pid }) else { c.said.push("WARNING:PID $pid is not a PostgreSQL backend process"); return .Bool(false) }
+    let b = all[i].clone()
+    if c.who.limited {
+        let (title, what, one, many) = if whole { ("terminate process", "terminate this process", "process is being terminated", "terminate processes") } else { ("cancel query", "cancel this query", "query is being canceled", "cancel queries") }
+        if b.all { fail denied("permission denied to $title", "Only roles with the SUPERUSER attribute may $many of roles with the SUPERUSER attribute.") }
+        // 4200 is pg_signal_backend.
+        if !c.reads(b, 4200) { fail denied("permission denied to $title", "Only roles with privileges of the role whose $one or with privileges of the \"pg_signal_backend\" role may $what.") }
+    }
+    c.kills.push((pid, whole))
+    .Bool(true)
+}
+/// The server only makes the list when it sees that the statement asks for it.
+fn Ctx.may_see(c: Ctx, name: str) fails { SqlError } { if c.busy.is_none() && !c.planning && asks_busy(name) { fail unsupported("$name inside of a function", 0) } }
+priv fn time_or_none(us: i64) -> Value { if us == 0 { .Null } else { .Int(us) } }

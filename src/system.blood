@@ -44,6 +44,10 @@ priv fn system_layout(name: str) -> str {
         "pg_indexes" => "schemaname:N tablename:N indexname:N tablespace:N indexdef:t",
         "pg_settings" => "name:t setting:t unit:t",
         "pg_prepared_statements" => "name:t statement:t prepare_time:z parameter_types:R result_types:R from_sql:b generic_plans:I custom_plans:I",
+        "pg_replication_slots" => "slot_name:N plugin:N slot_type:t datoid:o database:N temporary:b active:b active_pid:i xmin:u catalog_xmin:u restart_lsn:l confirmed_flush_lsn:l wal_status:t safe_wal_size:I two_phase:b two_phase_at:l inactive_since:z conflicting:b invalidation_reason:t failover:b synced:b",
+        "pg_stat_activity" => "datid:o datname:N pid:i leader_pid:i usesysid:o usename:N application_name:t client_addr:a client_hostname:t client_port:i backend_start:z xact_start:z query_start:z state_change:z wait_event_type:t wait_event:t state:t backend_xid:u backend_xmin:u query_id:I query:t backend_type:t",
+        "pg_stat_replication" => "pid:i usesysid:o usename:N application_name:t client_addr:a client_hostname:t client_port:i backend_start:z backend_xmin:u state:t sent_lsn:l write_lsn:l flush_lsn:l replay_lsn:l write_lag:v flush_lag:v replay_lag:v sync_priority:i sync_state:t reply_time:z",
+        "pg_stat_ssl" => "pid:i ssl:b version:t cipher:t bits:i client_dn:t client_serial:m issuer_dn:t",
         "pg_cursors" => "name:t statement:t is_holdable:b is_binary:b is_scrollable:b creation_time:z",
         "pg_collation" => "oid:o collname:N collnamespace:o collowner:o collprovider:c collisdeterministic:b collencoding:i collcollate:t collctype:t colllocale:t collicurules:t collversion:t",
         "information_schema.tables" => "table_catalog:N table_schema:N table_name:N table_type:t is_insertable_into:t",
@@ -115,7 +119,7 @@ fn system_columns(name: str) -> Option<Vec<OutColumn>> {
     for word in layout.split(" ") {
         let at = std.bytes.find_byte(word, 0, word.len(), ':')
         let t = match word.byte(at + 1) {
-            'o' => ty(.Oid), 'p' => ty(.Regproc), 'N' => ty(.Name), 'i' => ty(.Int4), 's' => ty(.Int2), 'I' => ty(.Int8), 'f' => ty(.Float8), 'b' => ty(.Bool), 'c' => ty(.Char), 'n' => array_of(.Int2), 'x' => vector_of(.Int2), 'X' => vector_of(.Oid), 'O' => array_of(.Oid), 'T' => array_of(.Text), 'M' => array_of(.Name), 'R' => array_of(.Regtype), 'z' => ty(.Timestamptz), _ => ty(.Text),
+            'o' => ty(.Oid), 'p' => ty(.Regproc), 'N' => ty(.Name), 'i' => ty(.Int4), 's' => ty(.Int2), 'I' => ty(.Int8), 'f' => ty(.Float8), 'b' => ty(.Bool), 'c' => ty(.Char), 'n' => array_of(.Int2), 'x' => vector_of(.Int2), 'X' => vector_of(.Oid), 'O' => array_of(.Oid), 'T' => array_of(.Text), 'M' => array_of(.Name), 'R' => array_of(.Regtype), 'z' => ty(.Timestamptz), 'l' => ty(.Lsn), 'u' => ty(.Xid), 'a' => ty(.Inet), 'v' => ty(.Interval), 'm' => ty(.Numeric), _ => ty(.Text),
         }
         out.push(OutColumn { name: word[0..at].clone(), ty: t, modifier: -1 })
     }
@@ -220,7 +224,7 @@ fn Db.looks(db: Db, oid: Value) -> (str, str, bool) {
     let size = u.size()
     let align = match u.kind {
         .Enum => "i", .Record => "d", .Bool | .Char | .Name | .Uuid => "c", .Int2 => "s",
-        .Int8 | .Float8 | .Money | .Time | .Timetz | .Timestamp | .Timestamptz | .Interval | .Point => "d",
+        .Int8 | .Xid8 | .Lsn | .Float8 | .Money | .Time | .Timetz | .Timestamp | .Timestamptz | .Interval | .Point => "d",
         .Range => { let inner = db.range_of(u.id); if inner.kind is .Int8 | .Timestamp | .Timestamptz | .Float8 | .Time | .Interval { "d" } else { "i" } }
         _ => if built(u.id) is .Some(i) && BUILT[i].0 is "box" | "circle" | "line" | "lseg" | "path" | "polygon" | "pg_lsn" { "d" } else { "i" },
     }
@@ -299,7 +303,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             let i = info(k)
             let short = short_name(ty(k))
             // Drivers choose how to read a type by the names of its functions.
-            let stem = if k is .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void { "${short}_" } else { short.clone() }
+            let stem = if k is .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void | .Lsn | .Snapshot { "${short}_" } else { short.clone() }
             let collation = kind_collation(k)
             out.push([n(i.oid), t(short), n(CATALOG), n(OWNER), n(i.size), b(i.size > 0), t(if k is .Unknown | .Void { "p" } else { "b" }), t(i.category), b(k is .Text | .Bool | .Float8 | .Timestamptz | .Oid), b(true), t(","), n(0), n(0), n(i.array), t("${stem}in"), t("${stem}out"), t("${stem}recv"), t("${stem}send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
             if i.array != 0 { out.push([n(i.array), t("_$short"), n(CATALOG), n(OWNER), n(-1), b(false), t("b"), t("A"), b(false), b(true), t(","), n(0), n(i.oid), n(0), t("array_in"), t("array_out"), t("array_recv"), t("array_send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")]) }
@@ -497,6 +501,8 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             out.push([t(c.database), .Text(db.schema_name(r.schema)), t("${r.name}_${r.oid}"), n(i.to_i64() + 1), t(match a.mode { "o" | "t" => "OUT", "b" => "INOUT", _ => "IN" }), t("NO"), t("NO"), some(a.name), t(standard_name(a.ty)), t(c.database), .Text(db.home_name(a.ty.id, c.me)), t("${if a.ty.array { "_" } else { "" }}${db.bare_name(a.ty, c.me)}"), some(a.default)])
         } },
         "pg_indexes" => for i in mine { for k in db.tables[i].indexes { out.push([.Text(db.schema_name(db.tables[i].schema)), t(db.tables[i].name), t(k.name), NO, t(index_definition(db, k.oid, 0, false, c.me))]) } },
+        "pg_replication_slots" => return c.slot_rows(db),
+        "pg_stat_activity" | "pg_stat_replication" | "pg_stat_ssl" => return c.busy_rows(name) catch { _ => [] },
         "pg_cursors" | "pg_prepared_statements" => for row in c.held_rows(name) { out.push(row.clone()) },
         "pg_settings" => { for i in 0..c.settings.len() { if !(c.settings[i].0 is "role" | "session_authorization") && !quiet_setting(c.settings[i].0) { out.push([t(c.settings[i].0), t(c.settings[i].1), NO]) } }; for name in tuning_names() { let v = ""; for (k, w) in c.settings { if k == name { v = w.clone() } }; let (raw, unit) = bare_setting(name, v); out.push([t(name), .Text(raw), if unit == "" { NO } else { .Text(unit) }]) } },
 

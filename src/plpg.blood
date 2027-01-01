@@ -112,8 +112,8 @@ priv fn Maker.land(mut m: Maker, at: u64, to: u64) {
         other => move other,
     }
 }
-/// What stands from one word up to another, as an expression or else as the rest of a `SELECT`.
-priv fn Maker.phrase(m: Maker, from: u64, to: u64) -> Phrase fails { SqlError } {
+/// What stands from one word up to another, as an expression or else as the rest of a `SELECT`. With `rows` it can also be a query in parentheses.
+priv fn Maker.phrase(m: Maker, from: u64, to: u64, rows: bool) -> Phrase fails { SqlError } {
     if to <= from { fail Parser.wrong(m.p) }
     let words: Vec<Placed> = [w.clone() for w in m.p.words.view_of()[from..to]]
     let end = m.p.words[to - 1].to
@@ -121,7 +121,7 @@ priv fn Maker.phrase(m: Maker, from: u64, to: u64) -> Phrase fails { SqlError } 
     words.push(Placed { token: .End, from_: end, to: end })
     let text = m.p.sql[m.p.words[from].from_..end].clone()
     let p = Parser { sql: m.p.sql.clone(), words: words.clone() }
-    if !(p.sees("select") || p.sees("with") || p.sees("values")) {
+    if !(p.sees("select") || p.sees("with") || p.sees("values") || (rows && p.sees("("))) {
         let x: Result<Expr, SqlError> = try p.expr()
         if x is .Ok(e) && p.words[p.i].token == .End { return Phrase { text: move text, at, x: .Some(e.clone()) } }
         // `count(*) from t` is a query without its first word.
@@ -152,7 +152,7 @@ priv fn Maker.changing(m: Maker, from: u64, to: u64) -> Option<Phrase> fails { S
 priv fn Maker.until(mut m: Maker, ends: [str]) -> Phrase fails { SqlError } {
     let from = m.p.i
     m.skip_to(ends)?
-    m.phrase(from, m.p.i)?
+    m.phrase(from, m.p.i, false)?
 }
 priv fn Maker.skip_to(mut m: Maker, ends: [str]) fails { SqlError } {
     let depth: u64 = 0
@@ -461,7 +461,7 @@ priv fn Maker.declared_cursor(mut m: Maker, name: str, block: str) fails { SqlEr
     let wrong = ""
     for w in ["insert", "update", "delete", "merge"] { if m.p.sees(w) { wrong = upper(w) } }
     let x = Phrase {}
-    if wrong == "" { x = m.until([";"])? } else { m.skip_to([";"])? }
+    if wrong == "" { let from = m.p.i; m.skip_to([";"])?; x = m.phrase(from, m.p.i, true)? } else { m.skip_to([";"])? }
     m.p.need(";")?
     m.names.push(Naming { name: name.clone(), block: block.clone(), sort: "bound", real: name.clone(), args: move args, from_: move x, wrong: move wrong, scroll })
     let _ = m.add(.Declare { name: name.clone(), block: block.clone(), ty: ty(.Refcursor), named: plain(""), modifier: -1, like: [], whole: false, array: false, constant: false, not_null: false, default: .None }, "")
@@ -630,7 +630,7 @@ priv fn Maker.statement(mut m: Maker) fails { SqlError } {
     if m.p.take("perform") {
         let from = m.p.i
         m.skip_to([";"])?
-        let x = m.phrase(from, m.p.i)?
+        let x = m.phrase(from, m.p.i, false)?
         m.p.need(";")?
         let st: Statement = if x.query is .Some(q) { .Select(q.clone()) } else if x.x is .Some(e) { .Select(only(e)) } else { fail m.p.wrong() }
         let _ = m.add(.Run { st: move st, text: "SELECT ${x.text}", at: if x.at > 7 { x.at - 7 } else { 0 }, into: [], strict: false, quiet: true }, "PERFORM")
@@ -688,7 +688,7 @@ priv fn Maker.rows_from(mut m: Maker, ends: [str]) -> Source2 fails { SqlError }
         let changes = m.p.sees("insert") || m.p.sees("update") || m.p.sees("delete") || m.p.sees("merge") || m.p.sees("with") || m.p.sees("explain")
         m.skip_to(ends)?
         if changes && m.changing(from, m.p.i)? is .Some(x) { return .Query(x.clone()) }
-        return .Query(m.phrase(from, m.p.i)?)
+        return .Query(m.phrase(from, m.p.i, true)?)
     }
     let all: Vec<str> = ["using"]
     for e in ends { all.push(e.clone()) }

@@ -5,7 +5,9 @@ namespace microcyte
 /// What to do with a channel: listen to it, or not any more. Without a channel it is about all of them.
 @derive(Eq) pub struct Hearing { on: bool, channel: Option<str> }
 /// Something that is sent.
-@derive(Eq) pub struct Signal { channel: str, payload: str, pid: i64 = 0 }
+@derive(Eq) pub struct Signal { channel: str, payload: str, pid: i64 = 0,
+    /// A message for replication slots and not for connections, and how many changes came before it.
+    told: bool = false, at: u64 = 0, bytes: Vec<u8> = [] }
 
 fn Parser.signal(mut p: Parser) -> Option<Statement> fails { SqlError } {
     if p.take("listen") { return .Some(.Listen(Hearing { on: true, channel: .Some(p.name()?) })) }
@@ -36,11 +38,12 @@ fn Session.heed(mut s: Session) {
     for h in std.mem.take(mut s.hearings) {
         if h.channel is .Some(n) { if h.on { if !s.ears.contains(n) { s.ears.push(n.clone()) } } else { s.ears.retain({ e => e != n }) } } else { s.ears = [] }
     }
-    for x in std.mem.take(mut s.signals) { s.sent.push(x.clone()) }
+    for x in std.mem.take(mut s.signals) { if !x.told { s.sent.push(x.clone()) } }
 }
 /// Gives what a connection has sent to those that listen, and to itself.
 fn Server.hand_round(mut s: Server, mut c: Conn) {
     let fd = c.fd
+    s.pass_on(c.slot)
     let known = s.slots[c.slot].ears.contains(fd)
     if c.session.ears.len() > 0 && !known { s.slots[c.slot].ears.push(fd) }
     if c.session.ears.len() == 0 && known { s.slots[c.slot].ears.retain({ e => e != fd }) }

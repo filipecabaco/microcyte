@@ -52,7 +52,9 @@ const TUNING: [(str, str, str, str, str, str); 138] = [
     ("wal_sender_timeout", "i", "ms", "0", "2147483647", "60000"), ("wal_skip_threshold", "i", "kB", "0", "2147483647", "2048"), ("work_mem", "i", "kB", "64", "2147483647", "4096"),
 ]
 /// Those that have only one value here, because another one would have to change something.
-const FIXED: [(str, str); 12] = [
+const FIXED: [(str, str); 18] = [
+    ("max_connections", "10000"),
+    ("wal_level", "logical"), ("max_slot_wal_keep_size", "64MB"), ("max_replication_slots", "10"), ("max_wal_senders", "10"), ("synchronous_standby_names", ""),
     ("bytea_output", "hex"), ("array_nulls", "on"), ("lc_messages", "C"), ("lc_monetary", "C"), ("lc_numeric", "C"), ("lc_time", "C"), ("xmloption", "content"), ("quote_all_identifiers", "off"),
     ("transform_null_equals", "off"), ("default_table_access_method", "heap"), ("default_tablespace", ""), ("temp_tablespaces", ""),
 ]

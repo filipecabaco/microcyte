@@ -203,6 +203,7 @@ priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { Sql
         for c in std.bytes.of_str(s) { n = (n << 1) | (if c == '1' { 1 } else { 0 }) }
         return .Int(if most == 32 { (n << 32) >> 32 } else { n })
     }
+    if to.is(.Xid) { return match v { .Int(n) => .Int(n & 0xffff_ffff), _ => v.clone() } }
     if to.is(.Money) { return match v { .Int(n) => .Int(n.checked_mul(100) ?? fail out_of_range(to)), .Num(d) => .Int(cents(d, false)?), _ => v.clone() } }
     if from.is(.Money) && v is .Int(n) { return .Num(decimal.Decimal.rescale(numeric_divide(decimal.Decimal.from_i64(n), decimal.Decimal.from_i64(100))?, 2, .HalfAwayFromZero) ?? fail too_precise()) }
     if v is .Array(vs) {
@@ -330,7 +331,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
             for i in 0..std.num.min(vs.len(), fields.len()) { out.push(Field { key: fields[i].0.clone(), value: json_of(db, vs[i], fields[i].1.base(), me)? }) }
             return .Object(move out)
         }
-        if t.is_oid() || t.kind is .Enum | .Range | .Timetz | .Money | .Point | .Bpchar { return .Str(show_typed(db, v, t, me)) }
+        if t.is_oid() || t.kind is .Xid | .Xid8 | .Lsn | .Enum | .Range | .Timetz | .Money | .Point | .Bpchar { return .Str(show_typed(db, v, t, me)) }
         if t.is(.Float4) && v is .Float(f) { return if std.f64.is_finite(f) { .Num(parse_numeric(show_real(f))?.to_str()) } else { .Str(show_real(f)) } }
     }
     match v {

@@ -491,7 +491,7 @@ fn Parser.index_parts(mut p: Parser) -> Vec<IndexPart> fails { SqlError } {
             p.need(")")?
             // A column stays one in brackets.
             if x is .Column { parts, .. } && parts.len() == 1 { part.column = parts[0].clone() } else { part.x = .Some(move x); part.text = move text }
-        } else if p.sees_at(1, "(") {
+        } else if p.sees_at(1, "(") || (p.sees_at(1, ".") && p.sees_at(3, "(")) {
             let x = p.level(50)?
             part.x = .Some(move x)
             part.text = p.default_text(from)

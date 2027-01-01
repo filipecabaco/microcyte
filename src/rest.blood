@@ -28,10 +28,24 @@ fn Conns.rest(mut all: Conns, id: i32) {
     all.resting.insert(id, std.Box.new(pack(std.Box.into_inner(move b))))
 }
 
+/// Who is connected to a database, other than connections that are taken out.
+fn Conns.busy(all: Conns, slot: u64) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    for (_, held) in all.awake.entries() { let c = std.Box.view(held); if c.session.pid != 0 && c.slot == slot && !c.closing { out.push(c.busy()) } }
+    for (_, held) in all.resting.entries() {
+        let r = std.Box.view(held)
+        if r.slot != slot { continue }
+        let app = ""
+        for (i, v) in r.settings { if SETTINGS[i].0 == "application_name" { app = v.clone() } }
+        out.push(Busy { pid: r.pid, user: r.user.clone(), app: move app, mood: 'i', since: r.since, changed: r.since_when, asked: r.since_when })
+    }
+    out
+}
+
 /// Whether nothing is left of what the connection did, other than what `Rest` has.
 fn Conn.can_rest(c: Conn) -> bool {
     if !(c.phase is .Ready) || c.writing || c.closing || c.parked || c.yields || c.inbox.len() + c.outbox.len() > 0 { return false }
-    if c.portals.len() + c.mail.len() > 0 || c.executing.is_some() || c.login.is_some() { return false }
+    if c.portals.len() + c.mail.len() > 0 || c.executing.is_some() || c.login.is_some() || c.wal.len() > 0 { return false }
     let s = c.session
     s.pid != 0 && s.state is .Idle && s.me == 0 && s.prepared.len() == 0 && s.cursors.len() + s.drawn_from.len() + s.waiting.len() + s.parked.len() + s.saves.len() + s.later.len() + s.put_off.len() + s.deferral.len() + s.hearings.len() + s.signals.len() + s.sent.len() + s.staged.len() == 0 && s.undone.is_none() && s.kept.is_none() && s.chained.is_none() && !s.founder
 }
@@ -66,7 +80,7 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
 
 /// Whether nothing is in memory that is not in the file too.
 priv fn Db.can_rest(db: Db) -> bool {
-    db.writer == 0 && db.locks.len() == 0 && !db.keeps_rows() && db.pending.len() == 0 && !db.tables.any({ t => t.temp != 0 }) && !db.sequences.any({ q => q.changed || q.temp != 0 }) && !db.objects.any({ o => o.temp })
+    db.writer == 0 && db.news.len() == 0 && db.locks.len() == 0 && !db.keeps_rows() && db.pending.len() == 0 && !db.tables.any({ t => t.temp != 0 }) && !db.sequences.any({ q => q.changed || q.temp != 0 }) && !db.objects.any({ o => o.temp })
 }
 /// Has a database in memory for what comes next.
 fn Server.rouse(mut s: Server, at: u64) needs { Machine } fails { SqlError } {

@@ -251,7 +251,14 @@ fn parse_bytes(s: str) -> Vec<u8> fails { SqlError } {
 priv const SIX: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 fn encode_bytes(b: [u8], how: str) -> str fails { SqlError } {
     if how == "hex" { let s = show_bytes(b); return s[2..s.len()].clone() }
-    if how != "base64" { if how == "escape" { fail unsupported("the encoding \"escape\"", 0) }; fail bad("22023", "unrecognized encoding: \"$how\"") }
+    if how == "escape" {
+        let out: Vec<u8> = []
+        for x in b {
+            if x == 0 || x > 127 { out.push_bytes(['\\', '0' + (x >> 6), '0' + (x >> 3 & 7), '0' + (x & 7)]) } else { if x == '\\' { out.push('\\') }; out.push(x) }
+        }
+        return std.text.from_utf8_lossy(out)
+    }
+    if how != "base64" { fail bad("22023", "unrecognized encoding: \"$how\"") }
     let out = ""
     let i: u64 = 0
     while i < b.len() {
@@ -266,7 +273,7 @@ fn encode_bytes(b: [u8], how: str) -> str fails { SqlError } {
 }
 fn decode_text(s: str, how: str) -> Vec<u8> fails { SqlError } {
     if how == "hex" { return bytes_of_hex(s)? }
-    if how != "base64" { if how == "escape" { return parse_bytes(s)? }; fail bad("22023", "unrecognized encoding: \"$how\"") }
+    if how != "base64" { if how == "escape" { if s.starts_with("\\x") { fail bad("22P02", "invalid input syntax for type bytea") }; return parse_bytes(s)? }; fail bad("22023", "unrecognized encoding: \"$how\"") }
     let out: Vec<u8> = []
     let held: u64 = 0
     let count: u64 = 0

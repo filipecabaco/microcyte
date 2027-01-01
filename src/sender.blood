@@ -1,0 +1,281 @@
+namespace microcyte
+// Connections for replication: what a client can ask for besides SQL, and the changes that are sent to it as they happen.
+
+/// What a connection for replication has to remember. `next` is the transaction to send next, `sent` the place in the log that the client
+/// has been told of, and `heard` when it last said something. `asked`: it has to say that it is still there.
+/// `tag` is what the answer to a command ends with, and `mute` that it has no rows.
+pub struct Flow { slot: str = "", teller: Option<Teller> = .None, next: u64 = 0, sent: i64 = 0, heard: i64 = 0, kept: i64 = 0, asked: bool = false, tag: str = "", mute: bool = false }
+
+/// Whether the client wants replication, by what it said at first.
+fn wants_flow(words: Vec<(str, str)>) -> bool fails { SqlError } {
+    let .Some(i) = words.find_index({ w => w.0 == "replication" }) else { return false }
+    match lower(words[i].1) {
+        "database" => true,
+        "false" | "off" | "no" | "0" | "f" | "n" => false,
+        "true" | "on" | "yes" | "1" | "t" | "y" => fail SqlError { code: "0A000", msg: "microcyte does not support physical replication", hint: "Connect with replication=database for logical replication." },
+        _ => fail SqlError { code: "22023", msg: "invalid value for parameter \"replication\": \"${words[i].1}\"", hint: "Valid values are: \"false\", 0, \"true\", 1, \"database\"." },
+    }
+}
+
+// -- commands ----------------------------------------------------------------
+
+/// A word with what it is: `w` a word, `q` a name in quotes, `t` a text, or `p` another sign.
+priv struct Bit { kind: u8, text: str }
+priv fn no_sense() -> SqlError { bad("42601", "syntax error") }
+priv fn bits(s: str) -> Vec<Bit> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<Bit> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c is ' ' | '\n' | '\t' | '\r' { i += 1; continue }
+        if c is '\'' | '"' {
+            let w: Vec<u8> = []
+            i += 1
+            while true {
+                if i >= b.len() { fail no_sense() }
+                if b[i] == c { if i + 1 < b.len() && b[i + 1] == c { i += 1 } else { break } }
+                w.push(b[i])
+                i += 1
+            }
+            i += 1
+            out.push(Bit { kind: if c == '"' { 'q' } else { 't' }, text: std.text.from_utf8_lossy(w) })
+            continue
+        }
+        let from = i
+        while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '0' && b[i] <= '9') || b[i] is '_' | '/' || b[i] > 127) { i += 1 }
+        if i == from { i += 1; out.push(Bit { kind: 'p', text: std.text.from_utf8_lossy(b[from..i]) }) } else { out.push(Bit { kind: 'w', text: std.text.from_utf8_lossy(b[from..i]) }) }
+    }
+    if out.len() > 0 && out[out.len() - 1].kind == 'p' && out[out.len() - 1].text == ";" { let _ = out.pop() ?? fail no_sense() }
+    out
+}
+priv struct Asked { all: Vec<Bit>, i: u64 = 0 }
+priv fn Asked.take(mut o: Asked, word: str) -> bool { if o.i < o.all.len() && o.all[o.i].kind is 'w' | 'p' && o.all[o.i].text == word { o.i += 1; true } else { false } }
+priv fn Asked.need(mut o: Asked, word: str) fails { SqlError } { if !o.take(word) { fail no_sense() } }
+priv fn Asked.ends(o: Asked) fails { SqlError } { if o.i < o.all.len() { fail no_sense() } }
+priv fn Asked.name(mut o: Asked) -> str fails { SqlError } {
+    if o.i >= o.all.len() || !(o.all[o.i].kind is 'w' | 'q') { fail no_sense() }
+    o.i += 1
+    let b = o.all[o.i - 1].clone()
+    if b.kind == 'q' { b.text.clone() } else { lower(b.text) }
+}
+/// Options in parentheses, if there are any.
+priv fn Asked.options(mut o: Asked) -> Vec<(str, Option<str>)> fails { SqlError } {
+    let out: Vec<(str, Option<str>)> = []
+    if !o.take("(") { return out }
+    while true {
+        let name = o.name()?
+        if o.i < o.all.len() && o.all[o.i].kind is 't' | 'w' { out.push((move name, .Some(o.all[o.i].text.clone()))); o.i += 1 } else { out.push((move name, .None)) }
+        if o.take(")") { return out }
+        o.need(",")?
+    }
+    out
+}
+priv fn option_on(v: Option<str>) -> bool { if v is .Some(w) { lower(w) is "true" | "on" | "1" } else { true } }
+
+/// Whether this is a command for replication. They are written in capitals, and everything else is SQL.
+fn flow_command(sql: str) -> bool {
+    let w = sql.trim()
+    ["IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY", "BASE_BACKUP", "UPLOAD_MANIFEST"].any({ x => w.starts_with(x) && (w.len() == x.len() || w[x.len()..x.len() + 1] is " " | ";" | "\n" | "\t" | "(") })
+}
+/// Does a command, or says with which SQL it is done.
+fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine } fails { SqlError } {
+    let o = Asked { all: bits(sql)? }
+    let word = o.all[0].text.clone()
+    o.i = 1
+    c.wal[0].tag = word.clone()
+    match word {
+        "IDENTIFY_SYSTEM" => {
+            o.ends()?
+            "select '${7_000_000_000_000_000_000 + std.hash.crc32c(s.dir).to_i64()}'::text as systemid, 1::int8 as timeline, pg_current_wal_lsn()::text as xlogpos, current_database()::text as dbname"
+        }
+        "CREATE_REPLICATION_SLOT" => {
+            let name = o.name()?
+            let lasts = !o.take("TEMPORARY")
+            if o.take("PHYSICAL") { fail unsupported("a physical replication slot", 0) }
+            o.need("LOGICAL")?
+            let plugin = o.name()?
+            let snapshot = "export"
+            let two = false
+            if o.i < o.all.len() && o.all[o.i].text == "(" {
+                for (k, v) in o.options()? {
+                    match k {
+                        "snapshot" => { snapshot = v ?? ""; if !(snapshot is "export" | "use" | "nothing") { fail bad("22023", "unrecognized value for CREATE_REPLICATION_SLOT option \"snapshot\": \"$snapshot\"") } }
+                        "two_phase" | "failover" => if option_on(v) { two = true },
+                        _ => fail bad("XX000", "unrecognized option: $k"),
+                    }
+                }
+            } else {
+                while o.i < o.all.len() { if o.take("EXPORT_SNAPSHOT") { snapshot = "export" } else if o.take("NOEXPORT_SNAPSHOT") { snapshot = "nothing" } else if o.take("USE_SNAPSHOT") { snapshot = "use" } else if o.take("TWO_PHASE") { two = true } else { fail no_sense() } }
+            }
+            o.ends()?
+            let within = c.session.state is .Open
+            if snapshot == "export" && within { fail bad("XX000", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export') must not be called inside a transaction") }
+            if snapshot == "use" {
+                if !within { fail bad("XX000", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called inside a transaction") }
+                if !c.session.strict { fail bad("XX000", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called in REPEATABLE READ isolation mode transaction") }
+                if c.session.ran { fail bad("XX000", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called before any query") }
+            }
+            let shown = if snapshot == "export" { "lpad(upper(to_hex(pg_current_xact_id()::text::int8)), 8, '0') || '-00000001-1'" } else { "null" }
+            "select slot_name::text, lsn::text as consistent_point, ($shown)::text as snapshot_name, ${in_quotes(plugin)}::text as output_plugin from pg_create_logical_replication_slot(${in_quotes(name)}, ${in_quotes(plugin)}, ${!lasts}, $two)"
+        }
+        "DROP_REPLICATION_SLOT" => {
+            let name = o.name()?
+            let _ = o.take("WAIT")
+            o.ends()?
+            c.wal[0].mute = true
+            "select pg_drop_replication_slot(${in_quotes(name)})"
+        }
+        "READ_REPLICATION_SLOT" => {
+            let name = o.name()?
+            o.ends()?
+            let db = s.slots[c.slot].db[0]
+            if db.news.len() > 0 && db.news[0].slots.any({ x => x.name == name }) { fail bad("0A000", "cannot use READ_REPLICATION_SLOT with a logical replication slot") }
+            "select null::text as slot_type, null::text as restart_lsn, null::int8 as restart_tli"
+        }
+        "TIMELINE_HISTORY" => fail bad("58P01", "could not open file \"pg_wal/${if o.i < o.all.len() { lpad_zero(o.all[o.i].text, 8) } else { "" }}.history\": No such file or directory"),
+        "START_REPLICATION" => { s.start_flow(mut c, mut o)?; "" }
+        _ => fail unsupported(word, 0),
+    }
+}
+priv fn lpad_zero(s: str, n: u64) -> str { let out = s.clone(); while out.len() < n { out = "0$out" }; out }
+priv fn in_quotes(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+// -- sending -----------------------------------------------------------------
+
+priv fn Server.start_flow(mut s: Server, mut c: Conn, mut o: Asked) needs { Machine } fails { SqlError } {
+    let name = if o.take("SLOT") { o.name()? } else { "" }
+    if name == "" || !o.take("LOGICAL") { if name != "" && !o.take("PHYSICAL") && !(o.i < o.all.len() && o.all[o.i].text.contains("/")) { fail no_sense() }; fail unsupported("physical replication", 0) }
+    if o.i >= o.all.len() { fail no_sense() }
+    let from = read_lsn(o.all[o.i].text) ?? fail no_sense()
+    o.i += 1
+    let asked = o.options()?
+    o.ends()?
+    if c.session.state is .Open { fail bad("25001", "START_REPLICATION cannot run inside a transaction block") }
+    let at = c.slot
+    if s.slots[at].db[0].news.len() == 0 { fail no_slot(name) }
+    let k = s.slots[at].db[0].news[0].slots.find_index({ x => x.name == name }) ?? fail no_slot(name)
+    let t = s.slots[at].db[0].news[0].slots[k].clone()
+    if t.pid != c.session.pid { fail bad("55006", "replication slot \"$name\" is active for PID ${t.pid}") }
+    if t.lost { fail lost_slot(name) }
+    let asks = read_asks(t.plugin, asked)?
+    while t.next < s.slots[at].db[0].news[0].end() && s.slots[at].db[0].news[0].deed(t.next).to <= from { t.next += 1 }
+    t.streams = true
+    c.wal[0] = Flow { slot: move name, teller: .Some(Teller { asks: move asks }), next: t.next, heard: Machine.now() }
+    s.slots[at].db[0].news[0].slots[k] = move t
+    let m = open_message(mut c.outbox, 'W')
+    c.outbox.push_byte(0)
+    push_i16(mut c.outbox, 0)
+    close_message(mut c.outbox, m)
+    c.sql = ""
+    c.phase = .Streaming
+}
+/// Sends a client what happened since. True when there is more, and others go first.
+fn Server.pump(mut s: Server, mut c: Conn) -> bool needs { Machine } {
+    let at = c.slot
+    if s.slots[at].db[0].news.len() == 0 { s.stop_flow(mut c); s.failed(mut c, no_slot(c.wal[0].slot)); return false }
+    let (pid, last, now) = (c.session.pid, s.slots[at].db[0].lsn(), Machine.now())
+    if s.slots[at].db[0].news[0].slots.any({ x => x.pid == pid && x.streams && x.lost }) { let e = lost_slot(c.wal[0].slot); s.failed(mut c, e); return false }
+    if c.wal[0].sent >= last { return false }
+    let more = false
+    if c.wal[0].next < s.slots[at].db[0].news[0].end() {
+        let got: Result<(), SqlError> = try {
+            let x = c.session.context(mut s.slots[at].db[0], mut s.shared)
+            let n = std.mem.take(mut s.slots[at].db[0].news)
+            let teller = c.wal[0].teller.take() ?? Teller { asks: read_asks("pgoutput", [])? }
+            defer { x.leave(mut s.slots[at].db[0], mut s.shared); s.slots[at].db[0].news = move n; c.wal[0].teller = .Some(move teller) }
+            while c.wal[0].next < n[0].end() {
+                if c.outbox.len() >= FULL || Machine.now() - now > TURN_TIME { more = true; break }
+                let d = n[0].deed(c.wal[0].next)
+                for (lsn, data) in teller.tell(mut x, s.slots[at].db[0], n[0], d)? {
+                    let m = open_message(mut c.outbox, 'd')
+                    c.outbox.push_byte('w')
+                    push_i64(mut c.outbox, lsn)
+                    push_i64(mut c.outbox, lsn)
+                    push_i64(mut c.outbox, Machine.now() - EPOCH_US)
+                    c.outbox.push_bytes(data)
+                    close_message(mut c.outbox, m)
+                }
+                c.wal[0].next += 1
+            }
+        }
+        if got is .Err(e) { s.failed(mut c, e); return false }
+    }
+    if !more { c.beat(last, false) }
+    more
+}
+/// Tells a client how far the log goes, and asks whether it is still there.
+priv fn Conn.beat(mut c: Conn, last: i64, ask: bool) needs { Machine } {
+    let m = open_message(mut c.outbox, 'd')
+    c.outbox.push_byte('k')
+    push_i64(mut c.outbox, last)
+    push_i64(mut c.outbox, Machine.now() - EPOCH_US)
+    c.outbox.push_byte(if ask { 1 } else { 0 })
+    close_message(mut c.outbox, m)
+    c.wal[0].sent = last
+}
+/// Asks a client that was quiet for long whether it is still there.
+fn Server.poke(mut s: Server, mut c: Conn) needs { Machine } { c.wal[0].asked = true; c.beat(c.wal[0].sent, true); s.woken.push(c.fd) }
+/// What a client says while it is sent changes.
+fn Server.hears(mut s: Server, mut c: Conn, tag: u8, body: Vec<u8>) needs { Machine } {
+    match tag {
+        'd' => {
+            let p = Parts { data: body.clone() }
+            let got: Result<(), SqlError> = try {
+                c.wal[0].heard = Machine.now()
+                c.wal[0].asked = false
+                match p.number(1)?.to_u8() {
+                    'r' => {
+                        let _ = p.number(8)?
+                        let kept = std.num.min(p.number(8)?, std.i64.MAX.to_u64()).to_i64()
+                        let _ = p.number(8)?
+                        let _ = p.number(8)?
+                        if kept > 0 { c.wal[0].kept = std.num.min(kept, s.slots[c.slot].db[0].lsn()); s.slots[c.slot].db[0].has_kept(c.session.pid, c.wal[0].slot, kept) }
+                        if p.number(1)? == 1 { c.beat(c.wal[0].sent, false) }
+                    }
+                    'h' => {}
+                    t => fail bad("08P01", "unexpected message type \"${std.text.from_utf8_lossy([t])}\""),
+                }
+            }
+            if got is .Err(e) { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true }
+        }
+        'c' => {
+            s.stop_flow(mut c)
+            say_plain(mut c.outbox, 'c')
+            say_tag(mut c.outbox, "COPY 0")
+            say_tag(mut c.outbox, "START_REPLICATION")
+            c.phase = .Ready
+            say_ready(mut c.outbox, c.session)
+        }
+        'X' => { c.closing = true }
+        _ => { say_error(mut c.outbox, "FATAL", bad("08P01", "invalid standby message type \"${std.text.from_utf8_lossy([tag])}\""), ""); c.closing = true }
+    }
+}
+priv fn Server.stop_flow(mut s: Server, mut c: Conn) {
+    let (pid, name) = (c.session.pid, c.wal[0].slot.clone())
+    s.slots[c.slot].db[0].stops(pid, name)
+    c.wal[0].teller = .None
+}
+priv fn Db.stops(mut db: Db, pid: i64, name: str) { if db.news.len() > 0 { for i in 0..db.news[0].slots.len() { if db.news[0].slots[i].pid == pid && db.news[0].slots[i].name == name { db.news[0].slots[i].streams = false } } } }
+/// A client has kept everything up to a place in the log.
+priv fn Db.has_kept(mut db: Db, pid: i64, name: str, to: i64) {
+    if db.news.len() == 0 { return }
+    let i = db.news[0].slots.find_index({ x => x.pid == pid && x.name == name }) ?? return
+    let t = db.news[0].slots[i].clone()
+    while t.next < db.news[0].end() && db.news[0].deed(t.next).to <= to { t.next += 1 }
+    t.confirmed = std.num.max(t.confirmed, std.num.min(to, db.lsn()))
+    db.news[0].slots[i] = move t
+    db.mind()
+}
+/// When a client that is sent changes has been quiet for too long.
+fn Conn.quiet(c: Conn) -> Option<(i64, SqlError)> {
+    let wait = c.session.limit("wal_sender_timeout", 60_000)
+    if wait == 0 { return .None }
+    .Some((c.wal[0].heard + (if c.wal[0].asked { wait } else { wait / 2 }) * 1000, bad("57P01", "terminating walsender process due to replication timeout")))
+}
+/// Has everyone who is sent changes look at what is new.
+fn Server.pass_on(mut s: Server, at: u64) {
+    if s.slots[at].asleep() || s.slots[at].db[0].news.len() == 0 { return }
+    let to = [x.pid for x in s.slots[at].db[0].news[0].slots if x.streams]
+    for pid in to { if s.by_pid.get_cloned(pid) is .Some(fd) { if !s.woken.contains(fd) { s.woken.push(fd) } } }
+}

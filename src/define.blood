@@ -485,6 +485,7 @@ fn Ctx.create_table_as(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { M
         let q = plan.columns[i]
         let title = if i < names.len() { names[i].clone() } else { q.name.clone() }
         if t.column(title).is_some() { fail bad("42701", "column \"$title\" specified more than once") }
+        if q.ty.is(.Record) && q.ty.id == 0 { fail bad("42P16", "column \"$title\" has pseudo-type record") }
         t.columns.push(Column { name: move title, ty: q.ty, modifier: q.modifier, not_null: false, default: "", identity: "", looks: db.taken_collation(q.ty, q.coll, c.me) })
     }
     db.add_table(move t, c.me)
@@ -585,6 +586,9 @@ fn Ctx.truncate(mut c: Ctx, mut db: Db, names: Vec<Name>, restart: bool, cascade
         db.replace_table(i, move next, true, c.me)
         if restart { for q in c.sequences.clone() { if q.table == oid { let next = q.clone(); next.last = next.start; next.called = false; c.keep_sequence(mut db, move next) } } }
     }
+    let bare: Vec<u64> = []
+    for oid in oids { if db.table_of(oid, c.me) is .Some(i) { bare.push(i) } }
+    db.emptied(bare, (if cascade { 1 } else { 0 }) + (if restart { 2 } else { 0 }))
     for oid in oids { if db.table_of(oid, c.me) is .Some(i) { let w = c.watch(db, i, ON_TRUNCATE, []); c.for_statement(mut db, w, i, 1, [], [])? } }
     out
 }

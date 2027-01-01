@@ -1,9 +1,11 @@
 namespace microcyte
 
+const VERSION: str = "0.0.1"
 const USAGE: str = """
 microcyte: many small databases that speak Postgres
 
   microcyte [--dir DIR] [--port PORT] [--ports FIRST-LAST|none] [--sync stable|ordered] [--threads N] [--nap SECONDS]
+  microcyte --version | --help
 
   --dir   where the databases are kept (default: ./microcyte-data)
   --port  the port on 127.0.0.1 for all databases, by name (default: 5433)
@@ -19,9 +21,12 @@ microcyte: many small databases that speak Postgres
 Then: psql -h 127.0.0.1 -p 5433 postgres
 """
 
+priv fn print(s: str) -> u8 needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)?; 0 } catch { _ => 1 } }
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] is "--version" | "-V" { return print("microcyte $VERSION\n") }
+        if args.len() == 1 && args[0] is "--help" | "-h" { return print(USAGE) }
         let dir = "microcyte-data"
         let port: u64 = 5433
         let sync: std.os.SyncMode = .Stable

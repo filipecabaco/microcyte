@@ -105,6 +105,11 @@ pub struct Db {
     was: Vec<Sequence> = [],
     /// The length of the log.
     size: u64 = 0,
+    /// How much longer the log was before it was written anew, and both numbers as the log has them.
+    base: i64 = 0, told: u64 = 0, told_base: i64 = 0,
+    /// The replication slots with what they have not read, if there are any. `pairs` says which rows of `touched` took the place of which,
+    /// and `cut` which tables were emptied in between.
+    news: Vec<News> = [], watched: bool = false, pairs: Vec<(u64, u64, u64)> = [], cut: Vec<(u64, Vec<u64>, i64)> = [],
 }
 
 fn seen(made: u64, gone: u64, me: u64) -> bool { (made == 0 || made == me) && (gone == 0 || (gone != me && gone != REMOVED)) }
@@ -280,6 +285,8 @@ fn Db.end_temporary(mut db: Db, pid: i64) {
 }
 priv fn Db.finish(mut db: Db) {
     db.touched.clear()
+    db.pairs = []
+    db.cut = []
     db.pending.clear()
     db.writer = 0
     db.was = []
@@ -296,12 +303,15 @@ fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails
         if db.sequences[i].temp != 0 { db.sequences[i].changed = false; continue }
         if db.sequences[i].gone == me { db.pending.push(12); let oid = db.sequences[i].oid; push_number(mut db.pending, oid.to_u64()) } else if db.sequences[i].changed { push_sequence(mut db.pending, db.sequences[i]); db.sequences[i].changed = false }
     }
+    let from_ = db.lsn()
     if db.pending.len() > 0 {
+        db.count(me)
         try { db.append(sync)? } catch { e => {
             db.rollback(me)
             fail bad("58030", "could not write database \"${db.name}\": ${e.kind}")
         } }
     }
+    if db.news.len() > 0 && (db.lsn() != from_ || db.news[0].said.len() > 0) { if db.lsn() == from_ { db.base += 8 }; db.note_down(me, from_, Machine.now()) }
     for i in 0..db.touched.len() {
         let (table, at) = db.touched[i]
         if db.tables[table].row_gone(at) == me { if db.tables[table].temp == 0 { db.wasted += db.tables[table].raw(at).len() }; db.tables[table].remove_row(at) }
@@ -321,6 +331,13 @@ fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails
     for i in 0..db.sequences.len() { if db.sequences[i].made == me { db.sequences[i].made = 0 } }
     db.finish()
 }
+/// Notes the number of the transaction, and the place in the log, when they are not what whoever reads the log would think.
+priv fn Db.count(mut db: Db, me: u64) {
+    if db.told + 1 != me || db.told_base != db.base { push_count(mut db.pending, me, db.base) }
+    db.told = me
+    db.told_base = db.base
+}
+priv fn push_count(mut out: Vec<u8>, last: u64, base: i64) { out.push(15); push_number(mut out, last); push_number(mut out, base.to_u64()) }
 priv fn Db.append(mut db: Db, sync: std.os.SyncMode) needs { Machine } fails { std.sys.IoError } {
     let out: Vec<u8> = []
     if db.size == 0 { out.push_bytes(MAGIC) }
@@ -430,6 +447,7 @@ fn Db.open(name: str, path: str) -> Db needs { Machine } fails { SqlError } {
         }
         if pos < end || sum != crc { break }
         pos = from
+        db.last_tx += 1
         let wide = AT_A_TIME
         while pos < end {
             let n = std.num.min(wide, end - pos)
@@ -450,6 +468,8 @@ fn Db.open(name: str, path: str) -> Db needs { Machine } fails { SqlError } {
     }
     p.data = []
     db.size = at
+    db.told = db.last_tx
+    db.told_base = db.base
     db.drop_sequences()
     for t in db.tables { if !db.schemas.any({ s => s.oid == t.schema }) { fail move broken }; for i in t.indexes { for k in 0..i.columns.len() { if i.columns[k] == EXPRESSION && (k >= i.texts.len() || i.texts[k] == "") { fail move broken } } } }
     for i in 0..db.tables.len() { if db.tables[i].dead > 0 { db.tables[i].tidy() }; db.tables[i].trim(); db.tables[i].reindex(); db.tables[i].tighten() }
@@ -518,10 +538,15 @@ fn Db.shrink(mut db: Db, always: bool) needs { Machine } fails { SqlError } {
     for s in db.sequences { if s.temp == 0 { push_sequence(mut body, s) } }
     for o in db.objects { if !o.temp && !(o.class is .Type) { push_object(mut body, o) } }
     if !always && (out.len() + body.len()) * 2 > db.size { return }
+    let base = db.base + db.size.to_i64()
+    push_count(mut body, db.last_tx, base)
     push_record(mut out, body)
     let size = out.len()
     try { Machine.replace(db.path, out)? } catch { e => fail bad("58030", "could not write database \"${db.name}\": ${e.kind}") }
     db.size = size
+    db.base = base
+    db.told = db.last_tx
+    db.told_base = base
     db.wasted = 0
 }
 
@@ -791,7 +816,7 @@ priv fn Db.replay(mut db: Db, b: [u8]) fails { std.Malformed } {
                     let kind = s.byte(b)?
                     let i = s.number(b)?
                     let note = s.text(b)?
-                    let limit = match kind { 0 | 6 | 7 | 16 | 18 | 20 => std.u64.MAX, 1 | 14 | 15 | 19 | 21 => db.tables[at].columns.len(), 5 | 10 => db.tables[at].foreign.len(), 9 => db.tables[at].checks.len(), 2 | 3 | 4 | 8 | 11 | 12 | 13 | 17 => db.tables[at].indexes.len(), _ => 0 }
+                    let limit = match kind { 0 | 6 | 7 | 16 | 18 | 20 => std.u64.MAX, 1 | 14 | 15 | 19 | 21 => db.tables[at].columns.len(), 5 | 10 => db.tables[at].foreign.len(), 9 => db.tables[at].checks.len(), 2 | 3 | 4 | 8 | 11 | 12 | 13 | 17 | 22 => db.tables[at].indexes.len(), _ => 0 }
                     if i >= limit { fail std.Malformed { at: s.at } }
                     // Two kinds name a column.
                     let column = db.tables[at].column(note) ?? 0
@@ -870,6 +895,7 @@ priv fn Db.replay(mut db: Db, b: [u8]) fails { std.Malformed } {
                 let oid = q.oid
                 if db.sequences.find_index({ o => o.oid == oid }) is .Some(at) { db.sequences[at] = move q } else { db.sequences.push(move q) }
             }
+            15 => { db.last_tx = s.number(b)?; db.base = s.number(b)?.to_i64() }
             13 => db.replay_object(mut s, b)?,
             14 => db.replay_drop_object(mut s, b)?,
             12 => { let oid = s.oid(b)?; db.sequences.retain({ q => q.oid != oid }) }

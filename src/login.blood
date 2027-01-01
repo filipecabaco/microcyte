@@ -106,7 +106,8 @@ fn Server.prove(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         let body = Vec.new<u8>()
         body.push_bytes(c.inbox.view_range(5, len + 1))
         c.inbox.consume(len + 1)
-        let .Some(l) = std.mem.take(mut c.login) else { fail bad("XX000", "no login") }
+        let .Some(held) = std.mem.take(mut c.login) else { fail bad("XX000", "no login") }
+        let l = std.Box.into_inner(move held)
         if l.said == "" {
             let p = Parts { data: move body }
             let how = p.name()?
@@ -114,7 +115,7 @@ fn Server.prove(mut s: Server, mut c: Conn) -> bool needs { Machine } {
             let .Some((from, to)) = p.sized()? else { fail malformed_scram("The first message is empty.") }
             let answer = l.begin(readable(p.data[from..to])?)?
             say_auth(mut c.outbox, 11, answer)
-            c.login = .Some(move l)
+            c.login = .Some(std.Box.new(move l))
         } else {
             say_auth(mut c.outbox, 12, l.finish(readable(body)?)?)
             s.welcome(mut c, l.user, l.database, l.words)?
@@ -127,6 +128,7 @@ priv fn readable(data: [u8]) -> str fails { SqlError } { std.bytes.to_str(data) 
 /// Lets a connection in that is who it says.
 fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: Vec<(str, str)>) needs { Machine } fails { SqlError } {
     let open = s.shared.users.open()
+    let flows = wants_flow(words)?
     let known = s.shared.users.of.get_cloned(user)
     if known is .Some(x) {
         if open && !x.enters { fail bad("28000", "role \"$user\" is not permitted to log in") }
@@ -146,7 +148,9 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     if most != "" && !s.shared.users.is_super(user) {
         if s.users_of(database) >= (std.num.parse_i64(most) ?? 0) { fail bad("53300", "too many connections for database \"$database\"") }
     }
+    if flows && known.is_some() && !s.shared.users.copies(user) { fail SqlError { code: "42501", msg: "permission denied to start WAL sender", detail: "Only roles with the REPLICATION attribute may start a WAL sender process." } }
     c.slot = s.enter(database)?
+    if flows { c.wal = [Flow {}] }
     let _ = Machine.count(user, 1)
     c.proved = !open
     c.session = Session.new(user, database, s.next_pid)

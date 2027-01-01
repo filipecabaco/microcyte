@@ -21,9 +21,35 @@ namespace microcyte
     // By a pattern.
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
     PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
+    // Replication.
+    LsnNow, LsnDiff, LsnPlus, LsnMinus, SlotDrop, Emit, XidNow, XidHad, SnapNow, SnapMin, SnapMax, SnapSees, XidAge, EndBackend, CancelBackend,
+    /// A value as it goes over the wire in binary.
+    Sent,
 }
 
-priv const MORE: [(str, str, str, Fun); 271] = [
+priv const MORE: [(str, str, str, Fun); 313] = [
+    ("boolsend", "b", "y", .Plus(.Sent)), ("int2send", "6", "y", .Plus(.Sent)), ("int4send", "i", "y", .Plus(.Sent)), ("int8send", "I", "y", .Plus(.Sent)), ("textsend", "t", "y", .Plus(.Sent)), ("varcharsend", "t", "y", .Plus(.Sent)), ("byteasend", "y", "y", .Plus(.Sent)), ("float4send", "g", "y", .Plus(.Sent)), ("float8send", "f", "y", .Plus(.Sent)), ("numeric_send", "n", "y", .Plus(.Sent)), ("uuid_send", "u", "y", .Plus(.Sent)), ("date_send", "d", "y", .Plus(.Sent)), ("time_send", "m", "y", .Plus(.Sent)), ("timestamp_send", "p", "y", .Plus(.Sent)), ("timestamptz_send", "z", "y", .Plus(.Sent)), ("interval_send", "S", "y", .Plus(.Sent)), ("oidsend", "o", "y", .Plus(.Sent)), ("json_send", "J", "y", .Plus(.Sent)), ("jsonb_send", "j", "y", .Plus(.Sent)), ("array_send", "a", "y", .Plus(.Sent)), ("record_send", "a", "y", .Plus(.Sent)),
+    ("pg_terminate_backend", "i", "b", .Plus(.EndBackend)),
+    ("pg_terminate_backend", "iI", "b", .Plus(.EndBackend)),
+    ("pg_cancel_backend", "i", "b", .Plus(.CancelBackend)),
+    ("pg_current_wal_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_current_wal_flush_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_current_wal_insert_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_wal_lsn_diff", "00", "n", .Plus(.LsnDiff)),
+    ("pg_drop_replication_slot", "N", "v", .Plus(.SlotDrop)),
+    ("pg_logical_emit_message", "btt", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "bty", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "bttb", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "btyb", "0", .Plus(.Emit)),
+    ("pg_current_xact_id", "", "2", .Plus(.XidNow)),
+    ("txid_current", "", "I", .Plus(.XidNow)),
+    ("pg_current_xact_id_if_assigned", "", "2", .Plus(.XidHad)),
+    ("txid_current_if_assigned", "", "I", .Plus(.XidHad)),
+    ("pg_current_snapshot", "", "3", .Plus(.SnapNow)),
+    ("pg_snapshot_xmin", "3", "2", .Plus(.SnapMin)),
+    ("pg_snapshot_xmax", "3", "2", .Plus(.SnapMax)),
+    ("pg_visible_in_snapshot", "23", "b", .Plus(.SnapSees)),
+    ("age", "1", "i", .Plus(.XidAge)),
     ("hashtext", "t", "i", .Plus(.Hashed(0))), ("hashtextextended", "tI", "I", .Plus(.Hashed(1))),
     ("hashint4", "i", "i", .Plus(.Hashed(2))), ("hashint4extended", "iI", "I", .Plus(.Hashed(3))),
     ("hashint8", "I", "i", .Plus(.Hashed(4))), ("hashint8extended", "II", "I", .Plus(.Hashed(5))),
@@ -123,7 +149,7 @@ fn known_functions() -> u64 { SIGS.len() + MORE.len() }
 fn known_function(i: u64) -> (str, str, str, Fun) { if i < SIGS.len() { SIGS[i] } else { MORE[i - SIGS.len()] } }
 
 /// Whether it gives something else each time, or depends on the time or the settings.
-fn More.wavers(f: More) -> bool { f is .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
+fn More.wavers(f: More) -> bool { f is .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
 
 // -- numbers -----------------------------------------------------------------
 
@@ -778,6 +804,9 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
     match f {
         .Pi => .Float(PI),
         .Reload => .Bool(true),
+        .Sent => { let o = std.bytes.Bytes.new(); push_binary(mut o, db, vs[0], types[0].base(), c.me)?; .Bytes(o.view_of().to_vec()) }
+        .EndBackend => c.kill(true, vs)?, .CancelBackend => c.kill(false, vs)?,
+        .LsnNow | .LsnDiff | .LsnPlus | .LsnMinus | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .SnapMin | .SnapMax | .SnapSees | .XidAge => c.slot_value(db, f, vs, types)?,
         .Hashed(_) => { let n = hash_value(db, vs[0], types[0].base(), if vs.len() > 1 { bits_of(whole_of(vs[1])) } else { 0 }, c.me)?; .Int(if vs.len() > 1 { signed(n) } else { signed_word(n) }) }
         .PathExists => c.path_call("exists", vs)?, .PathMatch => c.path_call("match", vs)?, .PathArray => c.path_call("array", vs)?, .PathFirst => c.path_call("first", vs)?,
         .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma

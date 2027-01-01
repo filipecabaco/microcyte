@@ -445,6 +445,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             from_.push(db.tables[here].oid)
             spots[s].kept.push(new.clone())
             let place = db.insert(here, new.clone(), c.me)
+            db.follows(here, p)
             c.carries(db, here, p, here, place)
             spots[s].fresh.push(place)
             if spots[s].again.all.len() + again.all.len() > 0 { order.push((true, s, spots[s].now.len())); spots[s].was.push(was.clone()); spots[s].now.push(new.clone()) }
@@ -755,6 +756,7 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             db.remove(here, p, c.me)
             if c.rival(mut db, there, own, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, own) }
             let place = db.insert(there, own.clone(), c.me)
+            if here == there { db.follows(here, p) }
             c.carries(db, here, p, there, place)
         }
         moves.push(Move { from_, p, to, was: move was, now: move own })
@@ -765,6 +767,7 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             let there = spots[m.to].m.at
             if c.rival(mut db, there, m.now, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, m.now) }
             let place = db.insert(there, m.now.clone(), c.me)
+            if spots[m.from_].m.at == there { db.follows(there, m.p) }
             c.carries(db, spots[m.from_].m.at, m.p, there, place)
         }
     }
@@ -1197,6 +1200,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                     c.sound(db, i, checks, row)?
                     if c.rival(mut db, i, row, [])? is .Some((k, _)) { fail c.duplicate(db, i, k, row) }
                     let place = db.insert(i, move row, c.me)
+                    db.follows(i, hit[k].0)
                     c.carries(db, i, hit[k].0, i, place)
                 }
                 c.points_somewhere(db, i, after, before)?

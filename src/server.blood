@@ -10,7 +10,7 @@ const FULL: u64 = 4_194_304
 /// A connection with more to do than this, in microseconds, lets the others go first after each statement.
 const TURN_TIME: i64 = 20_000
 
-enum Phase { Hello, Proving, Ready, Running, Skipping, Copying }
+enum Phase { Hello, Proving, Ready, Running, Skipping, Copying, Streaming }
 struct Conn {
     fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, phase: Phase = .Hello, writing: bool = false, closing: bool = false,
     session: Session, secret: i64 = 0, slot: u64 = 0, sql: str = "",
@@ -27,18 +27,22 @@ struct Conn {
     extended: bool = false,
     /// What its statement asks of the databases around.
     around: Around = .Nothing,
+    /// Whether it asks who is connected.
+    nosy: bool = false,
     /// What others sent to it.
     mail: Vec<Signal> = [],
     /// The database whose port it came in through. Empty for the port that all share.
     own: str = "",
     /// It has shown a password, or is about to.
-    proved: bool = false, login: Option<Login> = .None,
+    proved: bool = false, login: Option<std.Box<Login>> = .None,
     /// The number of its user. A later user with the same name has another one.
     number: i64 = 0,
     /// When it came.
     since: i64 = 0,
     /// It belongs to another thread, which has to be told all that it said.
     moves: Option<(u64, Vec<u8>)> = .None,
+    /// There is one if it is for replication.
+    wal: Vec<Flow> = [],
 }
 /// A database in memory, and how many are connected to it.
 /// `ears` are the connections that listen to something.
@@ -49,7 +53,7 @@ fn Slot.asleep(s: Slot) -> bool { s.db.len() == 0 }
 /// A list with one, and no room for more.
 fn just(move db: Db) -> Vec<Db> { let out = Vec.with_capacity<Db>(1); out.push(move db); out }
 pub struct Server {
-    dir: str, shared: Shared, slots: Vec<Slot> = [], priv spare: Vec<u64> = [], priv open: Map<str, u64>, conns: Conns, priv by_pid: Map<i64, i32>, priv next_pid: i64 = 1,
+    dir: str, shared: Shared, slots: Vec<Slot> = [], priv spare: Vec<u64> = [], priv open: Map<str, u64>, conns: Conns, by_pid: Map<i64, i32>, priv next_pid: i64 = 1,
     /// Connections that wait, in the order in which they came.
     priv parked: Vec<i32> = [],
     /// Connections with something to send that nothing arrived on.
@@ -184,10 +188,12 @@ priv fn around(sql: str) -> Around {
 /// `execute x` asks for what x does.
 priv fn Conn.looks(mut c: Conn, sql: str) {
     c.around = around(sql)
+    c.nosy = asks_busy(sql) || (lower(sql).contains("execute") && c.session.prepared.entries().any({ x => x.1.named && asks_busy(x.1.sql) }))
     if !(c.around is .All) && lower(sql).contains("execute") { for (_, x) in c.session.prepared.entries() { if x.named { let more = around(x.sql); if more is .All || c.around is .Nothing { c.around = move more } } } }
 }
 /// Finds what the next statement can ask for of the databases that its connection sees.
 priv fn Server.look_around(mut s: Server, c: Conn) needs { Machine } fails { SqlError } {
+    s.shared.busy = if c.nosy { .Some(s.busy(c)) } else { .None }
     if c.around is .Nothing { return }
     let by = c.session.acting()
     let names: Vec<str> = [c.own.clone()]
@@ -256,7 +262,7 @@ fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
     let version = Machine.version()
     if version != s.seen { try { s.shared.users.catch_up()?; s.seen = version } catch { _ => () } }
     while !c.closing && c.outbox.len() < FULL {
-        if c.phase is .Ready | .Running | .Skipping && Machine.now() - from > TURN_TIME { if !c.yields { c.yields = true; s.later.push(c.fd) }; return }
+        if c.phase is .Ready | .Running | .Skipping | .Streaming && Machine.now() - from > TURN_TIME { if !c.yields { c.yields = true; s.later.push(c.fd) }; return }
         if c.session.founder {
             // Whoever made up the first password has it. All other connections did not have to show one, and end.
             c.session.founder = false
@@ -285,6 +291,7 @@ fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
                 }
                 if c.executing is .Some((name, most)) { s.execute(mut c, name.clone(), most) } else { s.statement(mut c) }
             }
+            .Streaming => { if !s.awakes(mut c) { return }; let more = s.pump(mut c); if c.phase is .Streaming && !s.message(mut c) && !more { return } }
             _ => { c.deliver(); if !s.message(mut c) { return } }
         }
     }
@@ -341,7 +348,7 @@ priv fn Server.greet(mut s: Server, mut c: Conn) -> bool needs { Machine } {
             let home = home_of(database, s.width)
             if home != s.me { c.moves = .Some((home, move said)); return false }
             if !s.shared.users.open() {
-                c.login = .Some(s.shared.users.login(user, database, words, Machine.now()))
+                c.login = .Some(std.Box.new(s.shared.users.login(user, database, words, Machine.now())))
                 c.phase = .Proving
                 say_auth(mut c.outbox, 10, "SCRAM-SHA-256\0\0")
                 return true
@@ -380,6 +387,7 @@ priv fn Server.message(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         }
         return true
     }
+    if c.phase is .Streaming { s.hears(mut c, tag, body); return true }
     c.extended = tag is 'P' | 'B' | 'D' | 'E' | 'C'
     match tag {
         'Q' => s.query(mut c, body),
@@ -400,6 +408,7 @@ priv fn Server.message(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         'H' => {}
         'P' | 'B' | 'D' | 'E' | 'C' => {
             c.sql = ""
+            if c.wal.len() > 0 { s.failed(mut c, bad("08P01", "extended query protocol not supported in a replication connection")); return true }
             let got: Result<(), SqlError> = try s.extended(mut c, tag, Parts { data: move body })
             if got is .Err(e) { s.failed(mut c, e) }
         }
@@ -521,6 +530,11 @@ priv fn Server.query(mut s: Server, mut c: Conn, body: Vec<u8>) needs { Machine 
         let end = body.view_of().find_byte(0, body.len(), 0)
         if end + 1 != body.len() { fail bad("08P01", "invalid string in message") }
         c.sql = std.bytes.to_str(body[0..end]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+        if c.wal.len() > 0 {
+            c.wal[0].tag = ""
+            c.wal[0].mute = false
+            if flow_command(c.sql) { let sql = s.command(mut c, c.sql.clone())?; if c.phase is .Streaming { return }; c.sql = move sql }
+        }
         c.looks(c.sql.clone())
         c.session.take(c.sql)?
     }
@@ -531,12 +545,13 @@ priv fn Server.query(mut s: Server, mut c: Conn, body: Vec<u8>) needs { Machine 
 }
 /// The next step of what a connection waits for.
 priv fn Server.step(mut s: Server, mut c: Conn) -> (Answer, Errand) needs { Machine } fails { SqlError } {
-    defer s.shared.databases = []
+    defer { s.shared.databases = []; s.shared.busy = .None }
     let from = Machine.now()
     let got: Result<(Answer, Errand), SqlError> = try c.session.step(mut s.slots[c.slot].db[0], mut s.shared, from)
     c.session.used += std.num.max(Machine.now() - from, 1)
     // The next one has its own time.
     if !(got is .Ok((_, e)) && e is .Wait | .Again) { c.session.asked = 0; c.session.used = 0 }
+    if s.shared.kills.len() > 0 { if s.kill(c.session.pid, std.mem.take(mut s.shared.kills)) is .Some(e) { if got is .Ok(_) || e.code == "57P01" { got = .Err(e.clone()) } } }
     got?
 }
 priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
@@ -549,6 +564,7 @@ priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
         c.forget(errand)?
         say_notices(mut c.outbox, a)
         if c.awaits(a) { return }
+        if c.wal.len() > 0 && c.wal[0].tag != "" { a.tag = c.wal[0].tag.clone(); if c.wal[0].mute { a.has_rows = false } }
         say_copied(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)?
         say_rows(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)
         // The last one is confirmed only when it is on disk.
@@ -566,9 +582,10 @@ priv fn Conn.awaits(mut c: Conn, a: Answer) -> bool {
     c.phase = .Copying
     true
 }
-priv fn Server.failed(mut s: Server, mut c: Conn, e: SqlError) {
+fn Server.failed(mut s: Server, mut c: Conn, e: SqlError) {
     if s.slots[c.slot].asleep() { let none = Db { name: "", path: "" }; c.session.failed(mut none) } else { c.session.failed(mut s.slots[c.slot].db[0]) }
     say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
+    if e.code == "57P01" { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; return }
     say_error(mut c.outbox, "ERROR", e, c.sql)
     if c.extended { c.executing = .None; c.sql = ""; c.phase = .Skipping } else { s.done(mut c) }
 }
@@ -580,7 +597,7 @@ priv fn Server.done(mut s: Server, mut c: Conn) {
     say_ready(mut c.outbox, c.session)
 }
 /// Ends what a connection waits for, with an error.
-priv fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {
+fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {
     let fd = c.fd
     c.parked = false
     s.parked.retain({ p => p != fd })
@@ -600,6 +617,7 @@ fn Server.cancel(mut s: Server, pid: i64, secret: i64) {
 priv fn Conn.due(c: Conn) -> Option<(i64, SqlError)> {
     let s = c.session
     if s.pid == 0 { return .None }
+    if c.phase is .Streaming { return c.quiet() }
     if c.parked {
         let (whole, lock) = (s.limit("statement_timeout", 0), s.limit("lock_timeout", 0))
         let (a, b) = (s.asked + whole * 1000, c.since_when + lock * 1000)
@@ -620,7 +638,7 @@ fn Server.arm(mut s: Server, mut c: Conn) {
     s.timers.push((-at, c.fd))
 }
 /// Ends all waits that took too long, and lets rest what was not used.
-fn Server.expire(mut s: Server, now: i64) {
+fn Server.expire(mut s: Server, now: i64) needs { Machine } {
     while s.timers.peek_cloned() is .Some((at, fd)) {
         if -at > now { return }
         let _ = s.timers.pop()
@@ -631,7 +649,7 @@ fn Server.expire(mut s: Server, now: i64) {
         if c.timer == -at {
             c.timer = 0
             if c.due() is .Some((when, e)) {
-                if when > now { s.arm(mut c) } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
+                if when > now { s.arm(mut c) } else if c.phase is .Streaming && !c.wal[0].asked { s.poke(mut c); s.arm(mut c) } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
             } else if s.nap > 0 && c.can_rest() { rests = c.since_when + s.nap <= now; if !rests { s.arm(mut c) } }
         }
         s.conns.insert(fd, move c)
@@ -656,6 +674,7 @@ fn Server.part(mut s: Server, mut c: Conn) needs { Machine } {
         s.slots[c.slot].db[0].locks.retain({ l => l.pid != me })
         s.slots[c.slot].db[0].unclaim(me, 0)
         s.slots[c.slot].db[0].end_temporary(me)
+        s.slots[c.slot].db[0].drop_slots(me)
     }
     s.slots[c.slot].ears.retain({ e => e != id })
     s.leave(c.slot)

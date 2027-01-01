@@ -22,7 +22,7 @@ fn unsupported(what: str, pos: u64) -> SqlError {
 pub enum Kind {
     Unknown, Bool, Int2, Int4, Int8, Float8, Numeric, Text, Varchar, Char, Name, Date, Timestamp, Timestamptz,
     Uuid, Json, Jsonb, Oid, Regclass, Regtype, Regnamespace, Regrole, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
-    Float4, Bpchar, Bit, Varbit, Timetz, Money, Inet, Cidr, Macaddr, Point,
+    Float4, Bpchar, Bit, Varbit, Timetz, Money, Inet, Cidr, Macaddr, Point, Xid, Xid8, Lsn, Snapshot,
     /// Those that need `id` to say which one is meant. An `Opaque` one can be a column, and only null can be in it.
     Enum, Record, Range, Opaque,
     /// A name that nobody looked up yet.
@@ -48,11 +48,11 @@ fn Ty.base(t: Ty) -> Ty { Ty { kind: t.kind, array: t.array, id: t.id } }
 fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point) }
 
 /// Types of Postgres that share a kind: name, oid, oid of the array, size and category.
-const BUILT: [(str, i64, i64, i64, str); 44] = [
+const BUILT: [(str, i64, i64, i64, str); 40] = [
     ("tsvector", 3614, 3643, -1, "U"), ("tsquery", 3615, 3645, -1, "U"), ("xml", 142, 143, -1, "U"), ("jsonpath", 4072, 4073, -1, "U"), ("box", 603, 1020, 32, "G"), ("line", 628, 629, 24, "G"),
-    ("lseg", 601, 1018, 32, "G"), ("path", 602, 1019, -1, "G"), ("polygon", 604, 1027, -1, "G"), ("circle", 718, 719, 24, "G"), ("macaddr8", 774, 775, 8, "U"), ("pg_lsn", 3220, 3221, 8, "U"),
-    ("pg_snapshot", 5038, 5039, -1, "U"), ("txid_snapshot", 2970, 2949, -1, "U"), ("regoper", 2203, 2208, 4, "N"),
-    ("regoperator", 2204, 2209, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("xid", 28, 1011, 4, "U"), ("cid", 29, 1012, 4, "U"), ("xid8", 5069, 271, 8, "U"),
+    ("lseg", 601, 1018, 32, "G"), ("path", 602, 1019, -1, "G"), ("polygon", 604, 1027, -1, "G"), ("circle", 718, 719, 24, "G"), ("macaddr8", 774, 775, 8, "U"),
+    ("txid_snapshot", 2970, 2949, -1, "U"), ("regoper", 2203, 2208, 4, "N"),
+    ("regoperator", 2204, 2209, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("cid", 29, 1012, 4, "U"),
     ("int4multirange", 4451, 6150, -1, "R"), ("nummultirange", 4532, 6151, -1, "R"), ("tsmultirange", 4533, 6152, -1, "R"), ("tstzmultirange", 4534, 6153, -1, "R"), ("datemultirange", 4535, 6155, -1, "R"),
     ("int8multirange", 4536, 6157, -1, "R"),
     ("int4range", 3904, 3905, -1, "R"), ("numrange", 3906, 3907, -1, "R"), ("tsrange", 3908, 3909, -1, "R"), ("tstzrange", 3910, 3911, -1, "R"), ("daterange", 3912, 3913, -1, "R"), ("int8range", 3926, 3927, -1, "R"),
@@ -109,6 +109,10 @@ fn info(k: Kind) -> Info {
         .Cidr => ("cidr", 650, 651, -1, "I"),
         .Macaddr => ("macaddr", 829, 1040, 6, "U"),
         .Point => ("point", 600, 1017, 16, "G"),
+        .Xid => ("xid", 28, 1011, 4, "U"),
+        .Xid8 => ("xid8", 5069, 271, 8, "U"),
+        .Lsn => ("pg_lsn", 3220, 3221, 8, "U"),
+        .Snapshot => ("pg_snapshot", 5038, 5039, -1, "U"),
         .Record => ("record", 2249, 2287, -1, "P"),
         .Enum => ("anyenum", 3500, 0, 4, "E"),
         .Range => ("anyrange", 3831, 0, -1, "R"),
@@ -137,7 +141,7 @@ fn Ty.oid(t: Ty) -> i64 {
 }
 fn Ty.size(t: Ty) -> i64 { if t.array { -1 } else if built(t.id) is .Some(i) { BUILT[i].3 } else { info(t.kind).size } }
 /// Whether values of a type can be put in an order, and be told apart.
-fn Ty.sorts(t: Ty) -> bool { !(t.kind is .Json | .Point | .Opaque | .Refcursor) && !(t.kind is .Record && t.id == 0) }
+fn Ty.sorts(t: Ty) -> bool { !(t.kind is .Json | .Point | .Opaque | .Refcursor | .Xid | .Snapshot) && !(t.kind is .Record && t.id == 0) }
 fn Ty.is(t: Ty, kind: Kind) -> bool { !t.array && t.kind == kind }
 fn Ty.is_int(t: Ty) -> bool { !t.array && t.kind is .Int2 | .Int4 | .Int8 }
 fn Ty.is_number(t: Ty) -> bool { t.is_int() || t.is(.Float8) || t.is(.Numeric) || t.is(.Float4) }
@@ -147,8 +151,8 @@ fn Ty.is_oid(t: Ty) -> bool { !t.array && t.kind is .Oid | .Regclass | .Regtype 
 fn Ty.is_time(t: Ty) -> bool { !t.array && t.kind is .Date | .Timestamp | .Timestamptz }
 fn Ty.is_json(t: Ty) -> bool { !t.array && t.kind is .Json | .Jsonb }
 
-const KINDS: [Kind; 42] = [
-    .Refcursor,
+const KINDS: [Kind; 46] = [
+    .Refcursor, .Xid, .Xid8, .Lsn, .Snapshot,
     .Regproc, .Regprocedure, .Regconfig, .Regdictionary,
     .Float4, .Bpchar, .Bit, .Varbit, .Timetz, .Money, .Inet, .Cidr, .Macaddr, .Point,
     .Bytea, .Time, .Interval, .Citext,
@@ -178,7 +182,7 @@ fn type_named(name: str) -> Option<Ty> {
 priv fn kind_named(name: str) -> Option<Kind> {
     .Some(match name {
         "real" | "float4" => Kind.Float4, "bpchar" | "character" => .Bpchar, "bit" => .Bit, "varbit" | "bit varying" => .Varbit, "timetz" | "time with time zone" => .Timetz, "money" => .Money,
-        "inet" => .Inet, "cidr" => .Cidr, "macaddr" => .Macaddr, "point" => .Point,
+        "inet" => .Inet, "cidr" => .Cidr, "macaddr" => .Macaddr, "point" => .Point, "xid" => .Xid, "xid8" => .Xid8, "pg_lsn" => .Lsn, "pg_snapshot" => .Snapshot,
         "bool" | "boolean" => Kind.Bool,
         "int2" | "smallint" => .Int2,
         "int4" | "int" | "integer" => .Int4,

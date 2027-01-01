@@ -134,6 +134,7 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
         let q = plan.columns[i]
         let title = if i < columns.len() { columns[i].clone() } else { q.name.clone() }
         if t.column(title).is_some() { fail bad("42701", "column \"$title\" specified more than once") }
+        if q.ty.is(.Record) && q.ty.id == 0 { fail bad("42P16", "column \"$title\" has pseudo-type record") }
         t.columns.push(Column { name: move title, ty: q.ty, modifier: q.modifier, not_null: false, default: "", identity: "", looks: db.taken_collation(q.ty, q.coll, c.me) })
     }
     // What it reads for a while only, it can only be there as long as.

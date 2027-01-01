@@ -196,6 +196,8 @@ fn Ctx.merge(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } f
     if adds { whose = c.change_as(db, at, added, A_INSERT, false)? }
     if changes { whose = c.change_as(db, at, changed, A_UPDATE, false)? }
     if drops { whose = c.change_as(db, at, [], A_DELETE, false)? }
+    if changes { db.can_follow(at, 2, c.me)? }
+    if drops { db.can_follow(at, 4, c.me)? }
     let over_old: Vec<Bar> = if changes { c.bars(db, whose, at, "w", false)? } else { [] }
     let over_gone: Vec<Bar> = if drops { c.bars(db, whose, at, "d", false)? } else { [] }
 

@@ -45,7 +45,7 @@ pub struct Session {
 }
 priv struct SavePoint { name: str, mark: Mark, settings: Vec<(str, str)>, kept: Option<Vec<(str, str)>>, locks: Vec<Lock>, claims: u64, put_off: u64, staged: u64, opened: u64, signals: u64, hearings: u64 }
 /// What is shared by all sessions of a thread.
-pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode }
+pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode }
 
 const SETTINGS: [(str, str); 22] = [
     ("server_version", "18.0"), ("server_version_num", "180000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC"), ("IntervalStyle", "postgres"),
@@ -113,7 +113,7 @@ fn Session.take(mut s: Session, sql: str) fails { SqlError } {
     s.strange = [(all.len() - i, name.clone(), at) for (i, name, at) in strange]
     s.waiting = move all
     let w = lower(sql)
-    s.writes_all = w.contains("nextval") || w.contains("setval")
+    s.writes_all = takes_numbers(w)
     s.called = deeds_of(sql).1
 }
 /// Whether the next statement has to wait until another connection ends its transaction.
@@ -206,6 +206,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
             s.cursors = []
             s.ears = []
             db.end_temporary(me)
+            db.drop_slots(me)
             db.locks.retain({ l => l.pid != me })
             db.unclaim(me, 0)
             return (done("DISCARD ALL"), .ForgetAll)
@@ -314,6 +315,8 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     c.deferral = s.deferral.clone()
     c.locks = db.locks.clone()
     c.claims = std.mem.take(mut db.claims)
+    let held_slots: Vec<Tap> = if db.news.len() > 0 { db.news[0].slots.clone() } else { [] }
+    c.news = std.mem.take(mut db.news)
     let claimed = next_claim(c.claims)
     c.read_only = s.read_only
     let waited = c.waiting.len()
@@ -340,6 +343,9 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     // The rows are written later, and some say who somebody is.
     if result is .Ok(a) { for x in a.columns { if x.ty.kind is .Regrole | .Record && db.roles.len() == 0 { db.roles = g.roles.clone() } } }
     db.claims = std.mem.take(mut c.claims)
+    db.news = std.mem.take(mut c.news)
+    if result is .Err(e) && e.code == WAIT { if db.news.len() > 0 { db.news[0].slots = move held_slots } } else if c.loose.len() > 0 { for x in c.loose { db.tell([x.clone()], true, c.from) } }
+    db.mind()
     if result is .Err(_) { db.unclaim(s.pid, claimed) }
 
     // What it did is confirmed or undone before it goes on.
@@ -418,6 +424,7 @@ fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine
     if s.used > 0 { c.look_at = 0 }
     c.room = s.limit("microcyte.max_statement_memory", STATEMENT_MEMORY).to_u64() * 1024 / VALUE_SIZE
     c.databases = std.mem.replace(mut g.databases, [])
+    c.busy = g.busy.take()
     c.users = .Some(std.mem.replace(mut g.users, Users.none("")))
     c.stage(s.staged)
     c.who = c.identify(c.user)
@@ -432,6 +439,8 @@ fn Ctx.leave(mut c: Ctx, mut db: Db, mut g: Shared) {
     g.roles = std.mem.replace(mut db.roles, [])
     g.drawn = c.drawn
     g.databases = std.mem.replace(mut c.databases, [])
+    g.busy = c.busy.take()
+    for k in std.mem.take(mut c.kills) { g.kills.push(k) }
     let now = c.users.take()
     let was = c.pristine.take()
     if was is .Some(u) { g.users = u.clone() } else if now is .Some(u) { g.users = u.clone() }
@@ -736,11 +745,14 @@ fn Session.commit(mut s: Session, mut db: Db, mut g: Shared) needs { Machine } f
             fail move named
         }
     }
+    let told: Vec<Signal> = [x.clone() for x in s.signals if x.told]
+    if me != 0 && db.news.len() > 0 { db.news[0].said = told.clone() }
     let written: Result<(), SqlError> = try {
         if s.staged != "" { let open = g.users.open(); g.users.write(s.staged)?; if open && !g.users.open() { s.founder = true } }
         if me != 0 { db.commit(me, g.sync)? }
     }
     if written is .Err(_) && me != 0 && db.writer == me { db.rollback(me) }
+    if me == 0 && told.len() > 0 && written is .Ok(_) { db.tell(told, false, Machine.now()) }
     if me != 0 { db.slim() }
     s.over(mut db, if written is .Ok(_) { s.kept.clone() } else { s.undone.clone() }, written is .Ok(_))
     written?
@@ -758,6 +770,7 @@ fn Session.failed(mut s: Session, mut db: Db) {
     s.chained = .None
     s.copied = []
     s.wants = .None
+    db.drop_slots(s.pid)
     if s.implicit || s.state is .Idle { s.rollback(mut db); return }
     s.state = .Failed
     // Without a savepoint nothing of it can come back, and nobody has to wait for it to say so.

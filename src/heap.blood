@@ -124,6 +124,8 @@ fn Table.some_values(t: Table, p: u64, low: u64, high: u64) -> Vec<Value> {
     let s = Scan { at: place_in(b, spot) }
     values_from(mut s, b, low, high) catch { std.Malformed { .. } => [] }
 }
+/// All values of a row from its bytes.
+fn values_of_row(b: [u8]) -> Vec<Value> { let s = Scan { at: 0 }; values_from(mut s, b, 0, std.u64.MAX) catch { std.Malformed { .. } => [] } }
 priv fn values_from(mut s: Scan, b: [u8], low: u64, high: u64) -> Vec<Value> fails { std.Malformed } {
     let n = std.num.min(s.count(b)?, high)
     let out: Vec<Value> = Vec.with_capacity<Value>(n)
