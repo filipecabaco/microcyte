@@ -109,6 +109,7 @@ fn command(st: Statement) -> str {
 fn Session.take(mut s: Session, sql: str) fails { SqlError } {
     s.text = sql.clone()
     let (all, strange) = parse_all(sql)?
+    for n in cuts(sql) { s.said.push(n.clone()) }
     s.strange = [(all.len() - i, name.clone(), at) for (i, name, at) in strange]
     s.waiting = move all
     let w = lower(sql)
@@ -405,6 +406,7 @@ priv fn Ctx.heard(c: Ctx, db: Db, said: Vec<str>) -> Vec<str> {
 fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine } {
     db.search = s.path(db)
     db.temp = -s.pid
+    db.now = s.began
     let c = Ctx { me: s.me, now: s.began, database: s.database.clone(), settings: s.settings.clone(), pid: s.pid,
         found: std.Map.new<u64, Found>(), with_plans: std.Map.new(), with_rows: std.Map.new(), sequences: if db.writer != 0 && db.writer != s.me { db.was.clone() } else { db.sequences.clone() }, secret: g.secret.clone(), drawn: g.drawn,
         user: s.acting(), login: s.login(), entered: s.user.clone(), confined: s.confined }

@@ -207,7 +207,7 @@ Something that is not supported is an error that says so, not another answer.
   has a time for the whole. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY`, `SETTINGS` and `SERIALIZE` are accepted and show nothing.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
-  during a statement: it ends after 50 million steps.
+  during a statement: it ends after 20 million steps.
 - The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.

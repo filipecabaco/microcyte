@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Microcyte: a million databases in one drop</title>
+<meta name="description" content="Microcyte runs many small databases that speak Postgres in one process. Written in pure Blood. Try a real one in this page.">
+<meta name="theme-color" content="#FBF3EC" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#2B0A11" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://filipecabaco.github.io/microcyte/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Microcyte: a million databases in one drop">
+<meta property="og:description" content="Many small databases that speak Postgres, in one process. Try a real one in the page.">
+<meta property="og:url" content="https://filipecabaco.github.io/microcyte/">
+<meta property="og:image" content="https://filipecabaco.github.io/microcyte/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Microcyte logo beside a drop full of red cells, one of them yellow">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<noscript><style>.console-place, .bench { display: none; }</style></noscript>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="top">
+  <a class="brand" href="#main"><picture><source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg"><img src="logo.svg" alt="Microcyte" width="151" height="36"></picture></a>
+  <nav aria-label="Page">
+    <a href="#many">Start a thousand</a>
+    <a href="#how">How it works</a>
+    <a href="#run">Run it</a>
+    <a href="#works">What works</a>
+    <a href="#supabase">Supabase</a>
+    <a class="code" href="https://github.com/filipecabaco/microcyte">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+  <canvas class="smear" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <h1>A million databases in one drop.</h1>
+    <p class="lead">Microcyte gives each agent a small database of its own. One process holds them all. Each speaks Postgres, has its own port, and takes about half a kilobyte of memory while it rests.</p>
+  </div>
+  <div class="wrap">
+    <div class="intro"><h2>This one runs in your browser</h2><p>The real engine, as WebAssembly. Nothing leaves the page.</p></div>
+    <div id="first" class="console-place"></div>
+    <noscript><p class="plain">The console needs JavaScript. Everything else on this page works without it, and <a href="#run">so does the program</a>.</p></noscript>
+  </div>
+</section>
+
+<section id="many" class="scope">
+  <div class="wrap">
+    <h2>Start a thousand more</h2>
+    <p class="lead">Each cell is a database with its own table and its own row. They all live in the engine above. Pick one to wake it and ask it something.</p>
+    <div class="bench">
+      <div class="eye">
+        <canvas id="field" tabindex="0" role="img" aria-label="No databases yet" aria-describedby="field-help"></canvas>
+        <p id="field-empty">No cells yet</p>
+      </div>
+      <div class="side">
+        <div class="acts" id="field-acts">
+          <button class="do" data-make="100">Start 100</button>
+          <button class="do" data-make="1000">Start 1,000</button>
+          <button class="do" data-make="10000">Start 10,000</button>
+          <button id="ask-all" disabled>Ask all of them</button>
+          <button id="field-stop" hidden>Stop</button>
+        </div>
+        <p class="status" id="field-status" role="status">Nothing is running. The first button starts the engine too, if it is not there yet.</p>
+        <dl class="measured" id="measured">
+          <div><dt>Databases</dt><dd id="m-count">0</dd></div>
+          <div><dt>Time to make them</dt><dd id="m-made">–</dd></div>
+          <div><dt>Time to ask them all</dt><dd id="m-asked">–</dd></div>
+          <div><dt>Memory of the engine</dt><dd id="m-memory">–</dd></div>
+        </dl>
+        <p class="note">Measured here, on your device. To ask one means to wake it, connect, count its rows, and let it rest again. The memory is all the engine has, files included, and grows in steps.</p>
+        <form id="pick" class="pick">
+          <label for="pick-n">Open cell</label>
+          <input id="pick-n" type="number" inputmode="numeric" min="1" max="1" value="1" disabled>
+          <button disabled>Open</button>
+        </form>
+        <p class="note" id="field-help">Click a cell, or move with the arrow keys and press Enter.</p>
+      </div>
+    </div>
+    <div id="opened" hidden>
+      <h3 id="opened-name" tabindex="-1"></h3>
+      <div id="second"></div>
+    </div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <h2>How it works</h2>
+    <p class="lead">A database is one file. It is in memory only while somebody uses it.</p>
+    <ol class="life">
+      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests</h3><p>What remains in memory is its name, its port and its place on disk: about 0.6 KB in the engine.</p></li>
+      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-wake"/><circle cx="32" cy="32" r="10" class="c-wakecore"/></svg><h3>A message wakes it</h3><p>The engine reads the file and answers. Both together take 0.2 ms for a small one.</p></li>
+      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests again</h3><p>After 10 seconds without a message it leaves memory. Clients stay connected and do not notice.</p></li>
+    </ol>
+    <div class="pair">
+      <div><h3>One port for each</h3><p>A client on the port of a database reaches that one and sees no other. A router only has to pass bytes on. Port 5433 reaches all of them by name.</p></div>
+      <div><h3>Copies for new agents</h3><p>Prepare one database, then give each new agent a copy with <code>create database agent2 template agent1</code>.</p></div>
+      <div><h3>Limits for each</h3><p>A statement may run for 5 seconds and hold 512 MB, unless you say otherwise. You can also limit the size of a database and its connections.</p></div>
+      <div><h3>Users and rights</h3><p>Passwords with SCRAM-SHA-256, roles, grants and row level security. Until you create the first user, it asks for no password.</p></div>
+    </div>
+
+    <h3 id="measures">Measured</h3>
+    <div class="scroll" tabindex="0" role="region" aria-labelledby="measures">
+    <table class="facts">
+      <tr><th scope="row">A resting database, in the engine</th><td>0.6 KB</td></tr>
+      <tr><th scope="row">The same in memory of the process, with an idle connection, 2,000 of them</th><td>5 KB each</td></tr>
+      <tr><th scope="row">The empty process, one thread</th><td>4.8 MB</td></tr>
+      <tr><th scope="row">Wake a database and get an answer</th><td>0.2 ms</td></tr>
+      <tr><th scope="row">A range of rows by index, out of 100,000</th><td>0.23 ms</td></tr>
+      <tr><th scope="row">The newest 20 rows by index, out of 100,000</th><td>0.11 ms</td></tr>
+      <tr><th scope="row">Small lookups, one thread</th><td>84,000 a second</td></tr>
+      <tr><th scope="row">Small lookups, two threads</th><td>140,000 a second</td></tr>
+    </table>
+    </div>
+    <p class="note">The native program on an Apple laptop, 1 January 2027. The console above shows what your own browser takes.</p>
+  </div>
+</section>
+
+<section id="run">
+  <div class="wrap">
+    <h2>Run it</h2>
+    <p class="lead">You need <a href="https://blood-lang.org">Blood</a> to build it. There is no ready-made download yet.</p>
+    <div class="steps">
+      <div class="step"><h3>Build and start</h3>
+<pre tabindex="0"><code>git clone https://github.com/filipecabaco/microcyte
+cd microcyte
+blood build microcyte.main -o microcyte
+./microcyte --dir ./data --port 5433</code></pre></div>
+      <div class="step"><h3>Connect with psql</h3>
+<pre tabindex="0"><code>psql -h 127.0.0.1 -p 5433 postgres</code></pre></div>
+      <div class="step"><h3>Make a database for each agent</h3>
+<pre tabindex="0"><code>create database agent1;
+create database agent2 template agent1;
+select * from microcyte_ports;</code></pre>
+<p>The last line lists the port of each. Drivers and ORMs for Postgres connect to it as usual.</p></div>
+    </div>
+    <p class="warn"><strong>Two things to know.</strong> It listens on 127.0.0.1 only, and until you create a user, every program on that machine can use it. Connections are not encrypted.</p>
+  </div>
+</section>
+
+<section id="works">
+  <div class="wrap">
+    <h2>What works, and what does not</h2>
+    <p class="lead">Microcyte is young. Do not put data in it that you cannot lose. It is not Postgres: it answers a part of the same SQL, and refuses the rest with an error.</p>
+    <div class="lists">
+      <div>
+        <h3>Works</h3>
+        <ul class="yes">
+          <li>Joins, <code>LATERAL</code>, recursive <code>WITH</code>, window functions, grouping sets, <code>MERGE</code>, <code>ON CONFLICT</code></li>
+          <li><code>json</code>, <code>jsonb</code> and <code>jsonpath</code>, arrays, ranges, enums, domains, composite types, full text search</li>
+          <li>Keys and constraints, generated columns, partitions, views, triggers, rules</li>
+          <li>Functions and procedures in SQL and PL/pgSQL</li>
+          <li>Row level security, roles, rights down to columns</li>
+          <li>Transactions, savepoints, prepared statements, cursors, <code>COPY</code>, <code>FOR UPDATE SKIP LOCKED</code>, <code>LISTEN</code> and <code>NOTIFY</code></li>
+          <li>The extensions <code>citext</code>, <code>pgcrypto</code>, <code>uuid-ossp</code>, <code>pg_trgm</code>, <code>unaccent</code>, <code>fuzzystrmatch</code>, <code>btree_gin</code> and <code>btree_gist</code></li>
+          <li><code>psql</code> and <code>pg_dump</code>. The tests of a generated Phoenix app pass.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Does not</h3>
+        <ul class="no">
+          <li>Encrypted connections (TLS)</li>
+          <li>Other extensions, and functions in C</li>
+          <li>Time zones other than UTC, and sorting other than by bytes</li>
+          <li><code>xml</code>, multiranges, and shapes other than <code>point</code></li>
+          <li>Logical replication, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
+          <li>Numbers with more than 28 digits</li>
+          <li>Two writers at once in the same database: they take turns</li>
+          <li>GIN and GiST indexes are accepted, but searches do not use them</li>
+        </ul>
+      </div>
+    </div>
+    <p>In the browser there are also no files, no ports and no clock during a statement: <code>explain analyze</code> counts rows but shows no times. Reload the page and everything is gone. The <a href="https://github.com/filipecabaco/microcyte#readme">README</a> has the full list.</p>
+  </div>
+</section>
+
+<section id="supabase">
+  <div class="wrap">
+    <h2>On the way to Supabase</h2>
+    <p class="lead">The goal is that the services of Supabase run on Microcyte as they do on Postgres. We start with their own SQL, run on both, and compare what each one answers.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Migrations of Supabase">
+    <table class="facts">
+      <tr><th scope="row">Auth, 78 migrations</th><td>same as Postgres 18</td></tr>
+      <tr><th scope="row">Storage, 83 migrations</th><td>same as Postgres 18</td></tr>
+      <tr><th scope="row">Realtime, 101 migrations</th><td>94 run</td></tr>
+    </table>
+    </div>
+    <p class="note">Checked on 1 January 2027. This is the schema of each service, not the service itself: those come next. Most of what Realtime still lacks is logical replication.</p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><a href="https://github.com/filipecabaco/microcyte">Source on GitHub</a>, under the MIT license. Written in <a href="https://blood-lang.org">Blood</a>.</p>
+    <p>Microcyte is not part of the PostgreSQL project, nor of Blood. This page loads nothing from other sites and counts no visitors.</p>
+  </div>
+</footer>
+
+<template id="console">
+  <div class="console">
+    <div class="bar">
+      <p class="who"><span class="dot"></span><b class="db"></b> <span class="state"></span></p>
+      <div class="lines" role="group" aria-label="Connection">
+        <button type="button" data-line="0" aria-pressed="true">Connection 1</button><button type="button" data-line="1" aria-pressed="false">Connection 2</button>
+      </div>
+    </div>
+    <div class="examples" role="group" aria-label="Examples"></div>
+    <div class="halves">
+      <div class="edit">
+        <textarea spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="SQL"></textarea>
+        <div class="acts">
+          <button type="button" class="do run">Run</button>
+          <button type="button" class="stop" hidden>Stop</button>
+          <kbd class="keys"></kbd>
+          <button type="button" class="quiet over">Start over</button>
+        </div>
+      </div>
+      <div class="out" tabindex="0" role="region" aria-label="Results"></div>
+    </div>
+    <p class="sr" role="status"></p>
+  </div>
+</template>
+<script src="site.js" defer></script>
+</body>
+</html>

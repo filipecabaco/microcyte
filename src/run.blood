@@ -429,11 +429,12 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
             // Another query inside of this one sees all of them.
             c.first_base = 0; c.last_base = 0xffffffff
             c.base = base
-            for r in move rows { if c.passes(db, tests, mine, r)? { if bare { out.push([]) } else { c.hold(width)?; out.push(move r) } } }
+            for r in move rows { if c.passes(db, tests, mine, r)? { if bare { out.push([]) } else { c.hold(width + ROW_COST)?; out.push(move r) } } }
             at += AT_ONCE
         }
         return out
     }
+    let before = c.held
     let rows: Vec<Vec<Value>> = match f {
         .System { name, .. } => {
             // With its own number at the end of each row.
@@ -453,7 +454,6 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
                 c.with_rows.insert(id, move rows)
             }
             let rows = c.with_rows.get_cloned(id) ?? fail bad("XX000", "a WITH query without rows")
-            c.hold(rows.len() * width)?
             c.step(rows.len())?
             rows
         }
@@ -464,7 +464,10 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
         }
         _ => [],
     }
-    c.hold(rows.len() * width)?
+    // A row takes memory too, apart from its values. What was counted while they were made does not count twice.
+    let all = rows.len() * (width + ROW_COST)
+    let counted = c.held - std.num.min(before, c.held)
+    if all > counted { c.hold(all - counted)? }
     if mine.len() == 0 { return rows }
     c.base = base
     let out: Vec<Vec<Value>> = []
@@ -589,7 +592,7 @@ priv fn Ctx.join(mut c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<N
                 c.hold_row(row)?
                 out.push(move row)
             }
-            if !hit && kind is .Left { c.hold(width)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+            if !hit && kind is .Left { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
         }
         return out
     }
@@ -645,11 +648,11 @@ priv fn Ctx.join(mut c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<N
             c.hold_row(row)?
             out.push(move row)
         }
-        if !hit && kind is .Left | .Full { c.hold(width)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+        if !hit && kind is .Left | .Full { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
     }
     for j in 0..used.len() {
         if used[j] { continue }
-        c.hold(width)?
+        c.hold(width + ROW_COST)?
         let row: Vec<Value> = Vec.filled<Value>(lw, .Null)
         for v in right[j] { row.push(v.clone()) }
         out.push(move row)
@@ -697,14 +700,14 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             let (days, rest) = by.days_and_rest()
             if days == 0 && rest == 0 { fail bad("22023", "step size cannot equal zero") }
             let at = from
-            while (days >= 0 && at <= to) || (days < 0 && at >= to) { c.step(1)?; c.hold(1)?; out.push([.Int(at)]); at = later(at, by)? }
+            while (days >= 0 && at <= to) || (days < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = later(at, by)? }
         }
         .Series if vs[0] is .Num(_) => {
             let .Num(at) = vs[0] else { return [] }
             let .Num(to) = vs[1] else { return [] }
             let by = if vs.len() > 2 && vs[2] is .Num(d) { d } else { decimal.Decimal.ONE }
             if by.is_zero() { fail bad("22023", "step size cannot equal zero") }
-            while if by.is_negative() { at.ge(to) } else { at.le(to) } { c.step(1)?; c.hold(1)?; out.push([.Num(at)]); at = numeric_add(at, by)? }
+            while if by.is_negative() { at.ge(to) } else { at.le(to) } { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Num(at)]); at = numeric_add(at, by)? }
         }
         .PathRows => {
             let (found, wrong, _) = c.path_found(words_of(vs[0]), words_of(vs[1]), if vs.len() > 2 { words_of(vs[2]) } else { "" })?
@@ -723,7 +726,7 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             let by: i64 = if vs.len() > 2 && vs[2] is .Int(n) { n } else { 1 }
             if by == 0 { fail bad("22023", "step size cannot equal zero") }
             let at = from
-            while (by > 0 && at <= to) || (by < 0 && at >= to) { c.step(1)?; c.hold(1)?; out.push([.Int(at)]); at = at.checked_add(by) ?? break }
+            while (by > 0 && at <= to) || (by < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = at.checked_add(by) ?? break }
         }
         .Unnest if vs[0] is .Text(_) => if vs[0] is .Text(s) {
             for x in read_vector(s)? {
@@ -747,6 +750,7 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
                 out.push([.Text(TOKENS[k].0.clone()), .Text(TOKENS[k].1.clone()), .Text(word.clone()), .Array([Value.Int(d) for d in used]), move by, move gives])
             }
         },
+        .Members(n) => for x in cells(vs[0]) { out.push(if x is .Array(fs) { [if i < fs.len() { fs[i].clone() } else { Value.Null } for i in 0..n] } else { Vec.filled<Value>(n, .Null) }) },
         .Unnest => for x in cells(vs[0]) { out.push([x.clone()]) },
         .Pieces => if call_function(mut c, db, .StringToArray, vs, [ty(.Text)])? is .Array(xs) { for x in xs { out.push([x.clone()]) } },
         .Channels => for e in c.ears { out.push([.Text(e.clone())]) },

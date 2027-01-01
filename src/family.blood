@@ -317,6 +317,7 @@ priv fn hash_row(key: Vec<Value>, types: Vec<Ty>) -> u64 fails { SqlError } {
         let h: u64 = match key[i] {
             .Null => continue,
             // Postgres counts days and microseconds from the year 2000.
+            .Int(n) if t.is_time() && is_endless(n) => if t.is(.Date) { hash_word(if n > 0 { 0x7fffffff } else { 0x80000000 }) } else { hash_long(n) },
             .Int(n) if t.is(.Date) => hash_word((bits_of(n - 10957) & 0xffff_ffff).to_u32()),
             .Int(n) if t.is(.Timestamp) || t.is(.Timestamptz) => hash_long(n - 946684800000000),
             .Int(n) => if t.is(.Int2) || t.is(.Int4) || t.is(.Date) || t.is(.Oid) || t.is(.Enum) { hash_word((bits_of(n) & 0xffff_ffff).to_u32()) } else if t.is(.Int8) || t.is(.Timestamp) || t.is(.Timestamptz) || t.is(.Time) { hash_long(n) } else { fail unhashed(t) },

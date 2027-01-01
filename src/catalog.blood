@@ -29,7 +29,7 @@ namespace microcyte
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
+@derive(Copy, Eq) pub enum SetFun { Members(u64), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
     User(u64) }
 

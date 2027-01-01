@@ -350,6 +350,7 @@ priv fn Ctx.told(c: Ctx, mut f: Frame, e: SqlError) -> SqlError {
 
 /// Goes from step to step until the routine is over.
 priv fn Ctx.play(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails { SqlError } {
+    let before = c.held
     while !f.over && f.at < f.code.steps.len() {
         c.step(1)?
         let at = f.at
@@ -364,6 +365,9 @@ priv fn Ctx.play(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails { Sql
         f.code.steps[at] = move s
         if ran is .Err(e) { f.at = at; fail e.clone() }
         if f.got.len() > 0 { f.got = []; f.got_at = [] }
+        // What a step held is gone, but for what it gives and what loops go through.
+        c.held = before + f.out.len() * std.num.max(f.shape.len(), 1)
+        for w in f.loops { if w is .Rows { columns, left, .. } { c.held += left.len() * (columns.len() + ROW_COST) } }
         if c.found.len() > 0 { c.found = std.Map.new() }
         // The rows that a trigger can read by name are there until its end.
         if c.with_plans.len() > 0 { c.with_plans = std.Map.new() }

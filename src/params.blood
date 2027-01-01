@@ -77,6 +77,7 @@ pub struct Portal { name: str, of: Prepared, values: Vec<Value>, formats: Vec<bo
 
 fn Session.prepare(mut s: Session, mut db: Db, mut g: Shared, sql: str, move types: Vec<Ty>) -> Prepared needs { Machine } fails { SqlError } {
     let (all, strange) = parse_all(sql)?
+    for n in cuts(sql) { s.said.push(n.clone()) }
     if all.len() == 1 { db.has_collations(strange, 0, s.me)? }
     if all.len() > 1 { fail bad("42601", "cannot insert multiple commands into a prepared statement") }
     let w = lower(sql)
@@ -174,8 +175,8 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
         .Int(n) => match t.kind {
             .Int2 => push_i16(mut out, n),
             .Int8 | .Time => push_i64(mut out, n),
-            .Date => push_i32(mut out, n - EPOCH_DAYS),
-            .Timestamp | .Timestamptz => push_i64(mut out, n.checked_sub(EPOCH_US) ?? fail out_of_range(t)),
+            .Date => push_i32(mut out, if is_endless(n) { if n > 0 { 2147483647 } else { -2147483648 } } else { n - EPOCH_DAYS }),
+            .Timestamp | .Timestamptz => push_i64(mut out, if is_endless(n) { n } else { n.checked_sub(EPOCH_US) ?? fail out_of_range(t) }),
             _ => push_i32(mut out, n),
         },
         .Float(f) => out.push_u64_be(std.f64.to_bits(f)),
@@ -328,6 +329,7 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
             for b in d { n = n * 256 + b.to_i64() }
             let top: i64 = if size == 2 { 0x8000 } else { 0x8000_0000 }
             if !t.is_oid() && n >= top { n -= top * 2 }
+            if t.is(.Date) && n is 2147483647 | -2147483648 { return .Int(if n > 0 { NEVER } else { ALWAYS }) }
             if t.is(.Date) { n += EPOCH_DAYS; check_time(n, 3_652_059, t)? }
             .Int(n)
         }

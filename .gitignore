@@ -2,3 +2,4 @@
 /microcyte-data/
 /data/
 *.wasm
+!docs/microcyte.wasm

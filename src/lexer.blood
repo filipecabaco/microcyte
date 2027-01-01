@@ -33,7 +33,7 @@ fn lex(sql: str) -> Vec<Placed> fails { SqlError } {
             at += 1
             let name = quoted(sql, b, mut at, '"', from)?
             if name.len() == 0 { fail bad_at("42601", "zero-length delimited identifier at or near \"\"\"\"", from + 1) }
-            .Name(move name)
+            .Name(cut_name(name))
         } else if c is 'b' | 'B' | 'x' | 'X' && at + 1 < n && b[at + 1] == '\'' {
             // As if it said `"bit" '...'`, with the letter in front of the digits.
             at += 2
@@ -43,7 +43,7 @@ fn lex(sql: str) -> Vec<Placed> fails { SqlError } {
         } else if (c == 'e' || c == 'E') && at + 1 < n && b[at + 1] == '\'' { at += 2; .Text(escaped(sql, b, mut at, from)?) } else if starts_name(c) {
             while at < n && (starts_name(b[at]) || is_digit(b[at]) || b[at] == '$') { at += 1 }
             let piece = sql[from..at].clone()
-            .Word(lower(piece))
+            .Word(cut_name(lower(piece)))
         } else if is_digit(c) || (c == '.' && at + 1 < n && is_digit(b[at + 1]) && !(at > 0 && b[at - 1] == '.')) {
             while at < n && is_digit(b[at]) { at += 1 }
             // `1..10` are two numbers.
@@ -131,6 +131,33 @@ priv fn escaped(sql: str, b: [u8], mut at: u64, from: u64) -> str fails { SqlErr
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+/// As much of a name as is kept: 63 bytes, or fewer when a letter would be cut in two.
+fn cut_name(s: str) -> str {
+    if s.len() <= 63 { return s.clone() }
+    let to: u64 = 63
+    while to > 0 && s.byte(to) >= 128 && s.byte(to) < 192 { to -= 1 }
+    s[0..to].clone()
+}
+/// What there is to say about names that were cut.
+fn cuts(sql: str) -> Vec<str> {
+    let (run, since): (u64, u64) = (0, 0)
+    let (long, inside) = (false, false)
+    for c in std.bytes.of_str(sql) {
+        if starts_name(c) || is_digit(c) { run += 1 } else { run = 0 }
+        since += 1
+        if run > 63 || (c == '"' && inside && since > 64) { long = true; break }
+        if c == '"' { since = 0; inside = !inside }
+    }
+    if !long { return [] }
+    let out: Vec<str> = []
+    for w in lex(sql) catch { _ => return [] } {
+        if w.to - w.from_ <= 63 { continue }
+        let whole: str = match w.token { .Word(_) => lower(sql[w.from_..w.to].clone()), .Name(_) => sql[w.from_ + 1..w.to - 1].clone().replace("\"\"", "\""), _ => continue }
+        let kept = cut_name(whole)
+        if kept != whole { out.push("NOTICE${SAID}42622${SAID}identifier \"$whole\" will be truncated to \"$kept\"${SAID}${SAID}${SAID}") }
+    }
+    out
 }
 test "words" {
     let sql = "SELECT \"A\"\"b\", 'it''s', 1.5e3 -- x\n->>$$1<=-2 /* a /* b */ */ E'\\n' $$$$q$$$$ a!=b"

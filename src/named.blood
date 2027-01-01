@@ -169,6 +169,8 @@ fn read_typed(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
     if t.array && !t.is_vector() && (t.id != 0 || t.item().is_oid()) { let (sides, words) = split_array(s)?; let out: Vec<Value> = []; for w in words { out.push(if w is .Some(x) { read_typed(db, x, t.item(), me)? } else { Value.Null }) }; return grid(move sides, move out) }
     if t.is_oid() { return read_reg(db, s, t, me)? }
     match t.kind {
+        .Date | .Timestamp | .Timestamptz if !t.array && depends_on_day(s) => read_moment(s, t, db.now)?.as_value(s, t)?,
+        .Time if !t.array && depends_on_day(s) => .Int(read_moment(s, t, db.now)?.us),
         .Enum => {
             if db.type_object(t.id, me) is .Some(i) { if db.objects[i].texts.find_index({ x => x == s }) is .Some(k) { return .Int(db.objects[i].numbers[1 + 2 * k]) } }
             fail bad("22P02", "invalid input value for enum ${t.name()}: \"$s\"")

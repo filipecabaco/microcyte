@@ -116,11 +116,11 @@ fn names_in(s: str, between: u8) -> Option<Vec<str>> {
                 }
                 at += 1
             }
-            out.push(move name)
+            out.push(cut_name(name))
         } else {
             while at < b.len() && b[at] != between && !(b[at] is ' ' | '\t' | '\n' | '"') { at += 1 }
             if at == from { return .None }
-            out.push(lower(s[from..at].clone()))
+            out.push(cut_name(lower(s[from..at].clone())))
         }
         while at < b.len() && b[at] is ' ' | '\t' | '\n' { at += 1 }
         if at == b.len() { return .Some(move out) }

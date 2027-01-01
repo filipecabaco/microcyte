@@ -37,6 +37,7 @@ fn Span.scale(s: Span, by: f64, divide: bool) -> Span fails { SqlError } {
 }
 /// A time later by an interval. The 31st of a shorter month is its last day.
 fn later(at: i64, s: Span) -> i64 fails { SqlError } {
+    if is_endless(at) { return at }
     let wide = bad("22008", "timestamp out of range")
     let days = floor_div(at, DAY_US)
     let rest = floor_mod(at, DAY_US)
@@ -51,9 +52,7 @@ fn later(at: i64, s: Span) -> i64 fails { SqlError } {
     let us = (days + s.days).checked_mul(DAY_US) ?? fail move wide
     let out = us.checked_add(rest + floor_mod(s.us, DAY_US)) ?? fail move wide
     out = out.checked_add(floor_div(s.us, DAY_US) * DAY_US) ?? fail move wide
-    // Years that this server can write: 1 to 9999.
-    let (y, _, _) = civil_of(floor_div(out, DAY_US))
-    if y < 1 || y > 9999 { fail move wide }
+    if out < -JULIAN * DAY_US || out > 106_751_000 * DAY_US { fail move wide }
     out
 }
 

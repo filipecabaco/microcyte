@@ -546,8 +546,9 @@ priv fn Ctx.regexp_call(mut c: Ctx, f: More, vs: Vec<Value>) -> Value needs { Ma
 
 priv fn month_days(y: i64, m: i64) -> i64 { (if m == 12 { days_of(y + 1, 1, 1) } else { days_of(y, m + 1, 1) }) - days_of(y, m, 1) }
 /// The years, months and days between two times, as people count them.
-priv fn age(a: i64, b: i64) -> Span {
-    if a < b { let s = age(b, a); return Span { months: -s.months, days: -s.days, us: -s.us } }
+priv fn age(a: i64, b: i64) -> Span fails { SqlError } {
+    if is_endless(a) || is_endless(b) { if a == b { fail span_range() }; fail unsupported("an infinite interval", 0) }
+    if a < b { let s = age(b, a)?; return Span { months: -s.months, days: -s.days, us: -s.us } }
     let (y1, m1, d1) = civil_of(floor_div(a, DAY_US))
     let (y2, m2, d2) = civil_of(floor_div(b, DAY_US))
     let us = floor_mod(a, DAY_US) - floor_mod(b, DAY_US)
@@ -904,8 +905,8 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .IntBytes | .BytesInt => .Null,
         .RegexpMatch | .RegexpCount | .RegexpInstr | .RegexpLike | .RegexpSplit | .RegexpPart => c.regexp_call(f, vs)?,
 
-        .Age => .Span(age(whole_of(vs[0]), whole_of(vs[1]))),
-        .AgeNow => .Span(age(floor_div(c.now, DAY_US) * DAY_US, whole_of(vs[0]))),
+        .Age => .Span(age(whole_of(vs[0]), whole_of(vs[1]))?),
+        .AgeNow => .Span(age(floor_div(c.now, DAY_US) * DAY_US, whole_of(vs[0]))?),
         .MakeDate => .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))?),
         .MakeTime => .Int(make_us(whole_of(vs[0]), whole_of(vs[1]), float_of(vs[2]))?),
         .MakeMoment => { if vs.len() > 6 { only_utc(words_of(vs[6]))? }; .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))? * DAY_US + make_us(whole_of(vs[3]), whole_of(vs[4]), float_of(vs[5]))?) }
@@ -922,10 +923,12 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
             let step = s.us.checked_add(s.days.checked_mul(DAY_US) ?? fail span_range()) ?? fail span_range()
             if step <= 0 { fail bad("22008", "stride must be greater than zero") }
             let (at, from) = (whole_of(vs[1]), whole_of(vs[2]))
+            if is_endless(at) { return .Int(at) }
+            if is_endless(from) { fail bad("22008", "origin out of range") }
             .Int(from + floor_div(at - from, step) * step)
         }
         .DateAdd | .DateTake => { if vs.len() > 2 { only_utc(words_of(vs[2]))? }; if vs[1] is .Span(s) { .Int(later(whole_of(vs[0]), if f is .DateAdd { s } else { s.neg()? })?) } else { .Null } }
-        .IsFinite => .Bool(true),
+        .IsFinite => .Bool(!(vs[0] is .Int(n) && is_endless(n))),
         .TruncSpan => if vs[1] is .Span(s) { .Span(truncated(s, lower(words_of(vs[0])))?) } else { .Null },
         .TimeOfDay => { let now = Machine.now(); .Text("${time_text(now, "Dy Mon DD HH24:MI:SS.US YYYY")?} UTC") }
         .Overlaps => overlap(vs)?,

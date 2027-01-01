@@ -68,11 +68,13 @@ pub struct Found { rows: Vec<Vec<Value>>, keys: std.Set<Vec<u8>>, has_null: bool
 pub struct Pattern { text: str, any_case: bool, matcher: regex.Matcher }
 
 /// Where no time passes, as in WebAssembly, a statement is stopped after as many steps, since others wait for this thread.
-const MAX_STEPS: u64 = 50_000_000
+const MAX_STEPS: u64 = 20_000_000
 /// How often a statement looks at the clock, in steps.
 const LOOK: u64 = 256
 /// The memory that a value takes, besides that of a long text.
 const VALUE_SIZE: u64 = 88
+/// As much as how many values a row takes, apart from its own.
+const ROW_COST: u64 = 2
 /// The longest text that a function makes.
 const MAX_TEXT: u64 = 50_000_000
 
@@ -106,7 +108,7 @@ fn Ctx.hold_row(mut c: Ctx, row: Vec<Value>) needs { Machine } fails { SqlError 
     let long: u64 = 0
     for v in row { long += length(v) }
     if long > 0 { c.step(long)? }
-    c.hold(row.len() + long)?
+    c.hold(row.len() + ROW_COST + long)?
 }
 /// How many values would take as much memory as the texts in one.
 priv fn length(v: Value) -> u64 {
@@ -299,12 +301,13 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .DateTrunc => .Int(truncate_time(lower(s), int_of(vs[1]))?),
         .Extract | .DatePart => {
             let us = int_of(vs[1])
-            if types[1].is(.Date) { us = us * DAY_US }
+            if types[1].is(.Date) { us = day_start(us)? }
+            if is_endless(us) && !(vs[1] is .Span(_)) { return endless_part(lower(s), us > 0, types[1], f is .DatePart)? }
             if types[1].is(.Time) && !(lower(s) is "hour" | "minute" | "second" | "epoch") { fail SqlError { code: "0A000", msg: "unit \"$s\" not supported for type time without time zone" } }
             let d = if vs[1] is .Span(x) { span_field(lower(s), x)? } else { extract(lower(s), us, types[1])? }
             if f is .DatePart && d is .Num(x) { .Float(x.to_f64()) } else { d }
         }
-        .ToTimestamp => if vs[0] is .Float(x) { if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range") }; .Int(std.f64.round_ties_even(x * 1000000.0).to_i64()) } else { .Null },
+        .ToTimestamp => if vs[0] is .Float(x) { if std.f64.is_infinite(x) { return .Int(if x > 0.0 { NEVER } else { ALWAYS }) }; if std.f64.is_nan(x) { fail bad("22008", "timestamp cannot be NaN") }; if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range: \"${show_float(x)}\"") }; .Int(std.f64.round_ties_even(x * 1000000.0).to_i64()) } else { .Null },
         .AtZone => { if !(lower(s) is "utc" | "gmt" | "z" | "etc/utc") { fail unsupported("the time zone \"$s\"", 0) }; vs[1].clone() }
 
         .Digest => .Bytes(digest(bytes_in(vs[0]), str_of(vs[1]))?),
@@ -634,6 +637,7 @@ priv fn json_set(j: Json, path: Vec<Value>, at: u64, new: Json, create: bool) ->
 
 priv fn truncate_time(unit: str, us: i64) -> i64 fails { SqlError } {
     let step: i64 = match unit { "microseconds" => 1, "milliseconds" => 1000, "second" => 1_000_000, "minute" => 60_000_000, "hour" => 3_600_000_000, "day" => DAY_US, _ => 0 }
+    if is_endless(us) && (step > 0 || unit is "week" | "month" | "quarter" | "year" | "decade" | "century" | "millennium") { return us }
     if step > 0 { return us - floor_mod(us, step) }
     let days = floor_div(us, DAY_US)
     let (y, m, _) = civil_of(days)
@@ -643,16 +647,25 @@ priv fn truncate_time(unit: str, us: i64) -> i64 fails { SqlError } {
         "quarter" => days_of(y, (m - 1) / 3 * 3 + 1, 1),
         "year" => days_of(y, 1, 1),
         "decade" => days_of(floor_div(y, 10) * 10, 1, 1),
+        "century" => days_of(floor_div(y - 1, 100) * 100 + 1, 1, 1),
+        "millennium" => days_of(floor_div(y - 1, 1000) * 1000 + 1, 1, 1),
         _ => fail bad("22023", "unit \"$unit\" not recognized for type timestamp with time zone"),
     }
     start * DAY_US
+}
+/// A part of a moment before or after all others: those that only grow have no end either, and the others are unknown.
+priv fn endless_part(unit: str, after: bool, t: Ty, real: bool) -> Value fails { SqlError } {
+    let _ = extract(unit, 0, t)?
+    if !(unit is "year" | "decade" | "century" | "millennium" | "epoch" | "julian" | "isoyear") { return .Null }
+    if !real { fail unsupported("infinity as a numeric", 0) }
+    .Float(if after { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY })
 }
 priv fn extract(unit: str, us: i64, t: Ty) -> Value fails { SqlError } {
     let days = floor_div(us, DAY_US)
     let (y, m, d) = civil_of(days)
     let rest = floor_mod(us, DAY_US)
     let n: i64 = match unit {
-        "year" => y, "month" => m, "day" => d, "hour" => rest / 3_600_000_000, "minute" => rest / 60_000_000 % 60,
+        "year" => if y > 0 { y } else { y - 1 }, "month" => m, "day" => d, "hour" => rest / 3_600_000_000, "minute" => rest / 60_000_000 % 60,
         "dow" => floor_mod(days + 4, 7), "isodow" => floor_mod(days + 3, 7) + 1, "doy" => days - days_of(y, 1, 1) + 1, "quarter" => (m - 1) / 3 + 1,
         "week" => { let thursday = days - floor_mod(days + 3, 7) + 3; let (ty_, _, _) = civil_of(thursday); (thursday - days_of(ty_, 1, 1)) / 7 + 1 }
         "decade" => floor_div(y, 10), "century" => floor_div(y + 99, 100),

@@ -76,7 +76,6 @@ fn is_reserved(w: str) -> bool {
 fn Parser.name(mut p: Parser) -> str fails { SqlError } {
     let found = match p.words[p.i].token { .Name(n) => n.clone(), .Word(w) => if is_reserved(w) { fail p.wrong() } else { w.clone() }, _ => fail p.wrong() }
     p.i += 1
-    if found.len() > 63 { fail bad_at("42622", "identifier \"$found\" is longer than 63 bytes", p.words[p.i - 1].from_ + 1) }
     found
 }
 /// After `AS`, and after a point, any word is a name.
@@ -932,5 +931,6 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
     if lateral { fail p.wrong() }
     if !p.sees_at(1, "(") { let _ = p.take("*") }
     let (alias, columns) = p.alias()?
+    if p.sees("tablesample") { fail unsupported("TABLESAMPLE", p.pos().at) }
     .Table { name: move name, alias: move alias, columns: move columns, pos, how }
 }

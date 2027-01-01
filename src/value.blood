@@ -63,12 +63,13 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
         }
         .Numeric => .Num(parse_numeric(s)?),
         .Date => {
-            let (us, _) = parse_moment(s, t)?
-            .Int(floor_div(us, DAY_US))
+            if parse_moment(s) is .Some((us, _)) { return .Int(floor_div(us, DAY_US)) }
+            let m = read_moment(s, t, 0)?
+            m.as_value(s, t)?
         }
         .Timestamp | .Timestamptz => {
-            let (us, offset) = parse_moment(s, t)?
-            .Int(if t.kind is .Timestamptz { us - offset } else { us })
+            if parse_moment(s) is .Some((us, offset)) { return .Int(if t.kind is .Timestamptz { us - offset } else { us }) }
+            read_moment(s, t, 0)?.as_value(s, t)?
         }
         .Bytea => .Bytes(parse_bytes(s)?),
         .Time => .Int(parse_time(s)?),
@@ -138,8 +139,8 @@ fn show_value(v: Value, t: Ty) -> str {
         .Bool(b) => if b { "t" } else { "f" },
         .Int(n) => match t.kind {
             .Date => show_date(n),
-            .Timestamp => show_moment(n),
-            .Timestamptz => "${show_moment(n)}+00",
+            .Timestamp => show_when(n, " ", ""),
+            .Timestamptz => show_when(n, " ", "+00"),
             .Time => show_time(n),
             .Money => show_money(n),
             .Regtype => if type_of_oid(n) is .Some(found) { found.name() } else if n == 0 { "-" } else { "$n" },
@@ -238,95 +239,46 @@ fn civil_of(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
 }
 fn pad(n: i64, width: u64) -> str { let s = "$n"; if s.len() >= width { s } else { "${"0".repeat(width - s.len())}$s" } }
-fn show_date(days: i64) -> str { let (y, m, d) = civil_of(days); "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}" }
-fn show_moment(us: i64) -> str {
-    let of_day = floor_mod(us, DAY_US)
-    let s = of_day / 1_000_000
-    let out = "${show_date(floor_div(us, DAY_US))} ${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}"
-    let part = of_day % 1_000_000
-    if part > 0 {
-        let digits = pad(part, 6)
-        let end = digits.len()
-        while digits.byte(end - 1) == '0' { end -= 1 }
-        out.push(".${digits[0..end]}")
-    }
-    out
+fn show_date(days: i64) -> str {
+    if is_endless(days) { return if days > 0 { "infinity" } else { "-infinity" } }
+    let (y, m, d) = civil_of(days)
+    "${pad(if y > 0 { y } else { 1 - y }, 4)}-${pad(m, 2)}-${pad(d, 2)}${if y > 0 { "" } else { " BC" }}"
 }
-
-/// Reads `2026-01-02`, with ` 03:04:05.6` or `T03:04`, and `Z` or `+01:30`. Answers microseconds, and those
-/// of the offset. Other ways of writing dates are refused.
-priv fn parse_moment(s: str, t: Ty) -> (i64, i64) fails { SqlError } {
-    if lower(s.trim()) == "epoch" { return (0, 0) }
-    let w = s.trim()
+/// Reads `2026-01-02`, with ` 03:04:05.6` or `T03:04`, and `Z` or `+01:30`, which is how programs write it. Answers
+/// microseconds, and those of the offset. Everything else is for `read_moment`.
+priv fn parse_moment(w: str) -> Option<(i64, i64)> {
     let b: [u8] = w
-    let at: u64 = 0
-    let year = digits_at(b, mut at, 4, s, t)?
-    mark_at(b, mut at, '-', s, t)?
-    let month = digits_at(b, mut at, 2, s, t)?
-    mark_at(b, mut at, '-', s, t)?
-    let day = digits_at(b, mut at, 2, s, t)?
-    let range = bad("22008", "date/time field value out of range: \"$s\"")
-    if month < 1 || month > 12 || day < 1 || year == 0 { fail move range }
-    let days = days_of(year, month, day)
-    let (_, back, _) = civil_of(days)
-    if back != month { fail move range }
-    let us = days * DAY_US
-    if at == b.len() { return (us, 0) }
-    if (b[at] == '+' || b[at] == 'Z') { return (us, offset_at(b, at, s, t)?) }
-    if b[at] != ' ' && b[at] != 'T' { fail malformed(t, s) }
-    at += 1
-    let hour = digits_at(b, mut at, 2, s, t)?
-    mark_at(b, mut at, ':', s, t)?
-    let minute = digits_at(b, mut at, 2, s, t)?
-    let second: i64 = 0
-    let part: i64 = 0
-    if at < b.len() && b[at] == ':' {
-        at += 1
-        second = digits_at(b, mut at, 2, s, t)?
-        if at < b.len() && b[at] == '.' {
+    let n = b.len()
+    if n < 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let day = days_of(two_digits(b, 0)? * 100 + two_digits(b, 2)?, two_digits(b, 5)?, two_digits(b, 8)?)
+    let (y, m, d) = civil_of(day)
+    if y < 1 || m != two_digits(b, 5)? || d != two_digits(b, 8)? { return .None }
+    let us = day * DAY_US
+    if n == 10 { return .Some((us, 0)) }
+    if n < 16 || !(b[10] is ' ' | 'T') || b[13] != ':' { return .None }
+    let (hour, minute, second) = (two_digits(b, 11)?, two_digits(b, 14)?, 0i64)
+    let at: u64 = 16
+    if at < n && b[at] == ':' {
+        second = two_digits(b, 17)?
+        at = 19
+        if at < n && b[at] == '.' {
             at += 1
             let scale: i64 = 100_000
-            while at < b.len() && b[at] >= '0' && b[at] <= '9' {
-                part += (b[at] - '0').to_i64() * scale
-                scale = scale / 10
-                at += 1
-            }
+            while at < n && is_digit(b[at]) { if scale == 0 { return .None }; us += (b[at] - '0').to_i64() * scale; scale = scale / 10; at += 1 }
         }
     }
-    if hour > 23 || minute > 59 || second > 59 { fail move range }
-    us += ((hour * 60 + minute) * 60 + second) * 1_000_000 + part
-    (us, offset_at(b, at, s, t)?)
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    us += ((hour * 60 + minute) * 60 + second) * 1_000_000
+    if at == n || (b[at] == 'Z' && at + 1 == n) { return .Some((us, 0)) }
+    if !(b[at] is '+' | '-') || !(n - at is 3 | 6) { return .None }
+    let ahead = two_digits(b, at + 1)? * 60
+    if n - at == 6 { if b[at + 3] != ':' { return .None }; ahead += two_digits(b, at + 4)? }
+    if ahead > 900 { return .None }
+    .Some((us, ahead * 60_000_000 * (if b[at] == '-' { -1 } else { 1 })))
 }
-/// How many microseconds the time zone is ahead that stands at the end.
-priv fn offset_at(b: [u8], from: u64, s: str, t: Ty) -> i64 fails { SqlError } {
-    let at = from
-    while at < b.len() && b[at] == ' ' { at += 1 }
-    if at == b.len() { return 0 }
-    if (b[at] == 'Z' || b[at] == 'z') && at + 1 == b.len() { return 0 }
-    if b[at] != '+' && b[at] != '-' { fail malformed(t, s) }
-    let sign: i64 = if b[at] == '-' { -1 } else { 1 }
-    at += 1
-    let offset = digits_at(b, mut at, 2, s, t)? * 60
-    if at < b.len() {
-        if b[at] == ':' { at += 1 }
-        offset += digits_at(b, mut at, 2, s, t)?
-    }
-    if at != b.len() { fail malformed(t, s) }
-    sign * offset * 60_000_000
-}
-priv fn digits_at(b: [u8], mut at: u64, most: u64, s: str, t: Ty) -> i64 fails { SqlError } {
-    let n: i64 = 0
-    let from = at
-    while at < b.len() && at - from < most && b[at] >= '0' && b[at] <= '9' {
-        n = n * 10 + (b[at] - '0').to_i64()
-        at += 1
-    }
-    if at == from { fail malformed(t, s) }
-    n
-}
-priv fn mark_at(b: [u8], mut at: u64, mark: u8, s: str, t: Ty) fails { SqlError } {
-    if at >= b.len() || b[at] != mark { fail malformed(t, s) }
-    at += 1
+priv fn two_digits(b: [u8], at: u64) -> Option<i64> {
+    if at + 1 >= b.len() || !is_digit(b[at]) || !is_digit(b[at + 1]) { return .None }
+    .Some((b[at] - '0').to_i64() * 10 + (b[at + 1] - '0').to_i64())
 }
 
 // -- comparing ---------------------------------------------------------------

@@ -862,7 +862,14 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
             ([x.node.clone()], move fields)
         } else { if defs.len() > 0 { fail bad_at("42601", "a column definition list is only allowed for functions returning \"record\"", pos.at) }; ([x.node.clone()], [OutColumn { name: shown.clone(), ty: x.ty, modifier: x.modifier }]) }
     } else {
-        b.set_args(db, call, f, shown, alias.is_some())?
+        let (nodes, one_) = b.set_args(db, call, f, shown, alias.is_some())?
+        // Rows of a type that has fields come apart.
+        if f is .Unnest && one_.len() == 1 && one_[0].ty.is(.Record) && !one_[0].ty.array && one_[0].ty.id != 0 {
+            let fields = db.fields(one_[0].ty.id, b.me)
+            one_ = [OutColumn { name: x.0.clone(), ty: x.1, modifier: x.2 } for x in fields]
+            f = .Members(fields.len())
+        }
+        (move nodes, move one_)
     }
     b.leave()
     if numbered { gives.push(one("ordinality", ty(.Int8))) }
