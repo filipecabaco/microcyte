@@ -272,6 +272,7 @@ priv fn parse_moment(s: str, t: Ty) -> (i64, i64) fails { SqlError } {
     if back != month { fail move range }
     let us = days * DAY_US
     if at == b.len() { return (us, 0) }
+    if (b[at] == '+' || b[at] == 'Z') { return (us, offset_at(b, at, s, t)?) }
     if b[at] != ' ' && b[at] != 'T' { fail malformed(t, s) }
     at += 1
     let hour = digits_at(b, mut at, 2, s, t)?
@@ -294,9 +295,14 @@ priv fn parse_moment(s: str, t: Ty) -> (i64, i64) fails { SqlError } {
     }
     if hour > 23 || minute > 59 || second > 59 { fail move range }
     us += ((hour * 60 + minute) * 60 + second) * 1_000_000 + part
+    (us, offset_at(b, at, s, t)?)
+}
+/// How many microseconds the time zone is ahead that stands at the end.
+priv fn offset_at(b: [u8], from: u64, s: str, t: Ty) -> i64 fails { SqlError } {
+    let at = from
     while at < b.len() && b[at] == ' ' { at += 1 }
-    if at == b.len() { return (us, 0) }
-    if (b[at] == 'Z' || b[at] == 'z') && at + 1 == b.len() { return (us, 0) }
+    if at == b.len() { return 0 }
+    if (b[at] == 'Z' || b[at] == 'z') && at + 1 == b.len() { return 0 }
     if b[at] != '+' && b[at] != '-' { fail malformed(t, s) }
     let sign: i64 = if b[at] == '-' { -1 } else { 1 }
     at += 1
@@ -306,7 +312,7 @@ priv fn parse_moment(s: str, t: Ty) -> (i64, i64) fails { SqlError } {
         offset += digits_at(b, mut at, 2, s, t)?
     }
     if at != b.len() { fail malformed(t, s) }
-    (us, sign * offset * 60_000_000)
+    sign * offset * 60_000_000
 }
 priv fn digits_at(b: [u8], mut at: u64, most: u64, s: str, t: Ty) -> i64 fails { SqlError } {
     let n: i64 = 0

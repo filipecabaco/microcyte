@@ -26,10 +26,10 @@ namespace microcyte
     Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
     Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
-@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some,
+@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
+@derive(Copy, Eq) pub enum SetFun { Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
     User(u64) }
 
@@ -37,7 +37,7 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 306] = [
+const SIGS: [(str, str, str, Fun); 311] = [
     ("to_tsvector", "t", "W", .VectorOf), ("to_tsvector", "Kt", "W", .VectorOf), ("to_tsvector", "J", "W", .VectorOf), ("to_tsvector", "j", "W", .VectorOf), ("to_tsvector", "KJ", "W", .VectorOf), ("to_tsvector", "Kj", "W", .VectorOf),
     ("json_to_tsvector", "Jj", "W", .VectorOf), ("json_to_tsvector", "KJj", "W", .VectorOf), ("jsonb_to_tsvector", "jj", "W", .VectorOf), ("jsonb_to_tsvector", "Kjj", "W", .VectorOf),
     ("to_tsquery", "t", "Q", .QueryOf), ("to_tsquery", "Kt", "Q", .QueryOf), ("plainto_tsquery", "t", "Q", .QueryPlain), ("plainto_tsquery", "Kt", "Q", .QueryPlain), ("phraseto_tsquery", "t", "Q", .QueryPhrase), ("phraseto_tsquery", "Kt", "Q", .QueryPhrase),
@@ -79,7 +79,7 @@ const SIGS: [(str, str, str, Fun); 306] = [
     ("regexp_replace", "ttt", "t", .RegexpReplace), ("regexp_replace", "tttt", "t", .RegexpReplace), ("string_to_array", "tt", "T", .StringToArray),
     ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round), ("round", "ni", "n", .RoundTo),
     ("ceil", "n", "n", .Ceil), ("ceil", "f", "f", .Ceil), ("ceiling", "n", "n", .Ceil), ("ceiling", "f", "f", .Ceil), ("floor", "n", "n", .Floor), ("floor", "f", "f", .Floor), ("trunc", "n", "n", .Trunc), ("trunc", "f", "f", .Trunc),
-    ("sqrt", "f", "f", .Sqrt), ("power", "ff", "f", .Power), ("pow", "ff", "f", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
+    ("sqrt", "f", "f", .Sqrt), ("sqrt", "n", "n", .Sqrt), ("power", "ff", "f", .Power), ("power", "nn", "n", .Power), ("pow", "ff", "f", .Power), ("pow", "nn", "n", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("ln", "n", "n", .Ln), ("exp", "n", "n", .Exp), ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
     ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Now), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
     ("date_trunc", "tz", "z", .DateTrunc), ("date_trunc", "tp", "p", .DateTrunc), ("extract", "tz", "n", .Extract), ("extract", "tp", "n", .Extract), ("extract", "td", "n", .Extract), ("date_part", "tz", "f", .DatePart),
     ("date_part", "tp", "f", .DatePart), ("to_timestamp", "f", "z", .ToTimestamp), ("timezone", "tz", "p", .AtZone), ("timezone", "tp", "z", .AtZone),
@@ -121,6 +121,14 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
 /// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.
 /// One that takes them as they are goes before one that needs them changed.
 fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
+    // With one `numeric` among integers all of them are, as long as there is a function for that.
+    if given.any({ t => t.is(.Numeric) }) && given.any({ t => t.is_int() }) && !given.any({ t => t.is(.Float8) || t.is(.Float4) }) {
+        let alike = [if t.is_int() { ty(.Numeric) } else { t } for t in given]
+        for i in 0..known_functions() {
+            let (n, takes, gives, f) = known_function(i)
+            if n == name && !takes.contains("a") { if fits(takes, alike, 0) is .Some(types) { return .Some((f, move types, type_for(gives.byte(0), ty(.Text), types[0]))) } }
+        }
+    }
     for round in 0..3 {
         for i in 0..known_functions() {
             let (n, takes, gives, f) = known_function(i)
@@ -237,7 +245,10 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
         return match name {
             "string_agg" => .Some((.StringAgg, [ty(.Text), ty(.Text)], ty(.Text))),
             "jsonb_object_agg" | "json_object_agg" => .Some((.JsonObjectAgg, given.clone(), ty(if name == "jsonb_object_agg" { .Jsonb } else { .Json }))),
-            _ => .None,
+            _ => if stat_named(name) is .Some(s) {
+                let f = ty(.Float8)
+                if s.of_two() && turns_into(given[0], f) && turns_into(given[1], f) { .Some((.Stats(s), [f, f], if s is .Count { ty(.Int8) } else { f })) } else { .None }
+            } else { .None },
         }
     }
     if given.len() != 1 { return .None }
@@ -246,6 +257,9 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
         "count" => .Some((.Count, [t], ty(.Int8))),
         "min" | "max" => if t.is(.Bool) || !t.sorts() || t.is(.Jsonb) || t.is(.Uuid) || t.is(.Bit) || t.is(.Varbit) || t.is(.Macaddr) || t.is(.Range) { .None } else { .Some((if name == "min" { .Min } else { .Max }, [t], if t.is(.Varchar) { ty(.Text) } else { t })) },
         "sum" | "avg" if t.is(.Float4) => .Some((if name == "sum" { .SumFloat } else { .AvgFloat }, [ty(.Float8)], ty(if name == "sum" { .Float4 } else { .Float8 }))),
+        "any_value" => .Some((.Any, [t], t)),
+        "bit_and" | "bit_or" | "bit_xor" => if t.is_int() || t.is(.Bit) || t.is(.Varbit) { .Some((match name { "bit_and" => .BitAnd, "bit_or" => .BitOr, _ => .BitXor }, [t], t)) } else { .None },
+        "sum" | "avg" if t.is(.Interval) || t.is(.Time) => .Some((if name == "sum" { .SumSpan } else { .AvgSpan }, [ty(.Interval)], ty(.Interval))),
         "sum" => if t.is(.Int2) || t.is(.Int4) { .Some((.SumInt, [t], ty(.Int8))) } else if t.is(.Int8) || t.is(.Numeric) { .Some((.SumNumeric, [ty(.Numeric)], ty(.Numeric))) } else if t.is(.Float8) { .Some((.SumFloat, [t], t)) } else { .None },
         "avg" => if t.is(.Float8) { .Some((.AvgFloat, [t], t)) } else if t.is_number() { .Some((.AvgNumeric, [ty(.Numeric)], ty(.Numeric))) } else { .None },
         "array_agg" => .Some((if t.array { .ArraysAgg } else { .ArrayAgg }, [t], t.item().list())),
@@ -253,9 +267,11 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
         "jsonb_agg" => .Some((.JsonAgg, [t], ty(.Jsonb))),
         "bool_and" | "every" => if t.is(.Bool) { .Some((.Every, [t], t)) } else { .None },
         "bool_or" => if t.is(.Bool) { .Some((.Some, [t], t)) } else { .None },
-        _ => .None,
+        _ => if stat_named(name) is .Some(s) {
+            if s.of_two() { .None } else if t.is(.Float4) || t.is(.Float8) { .Some((.Stats(s), [ty(.Float8)], ty(.Float8))) } else if t.is_number() { .Some((.Stats(s), [ty(.Numeric)], ty(.Numeric))) } else { .None }
+        } else { .None },
     }
 }
 fn is_sum(name: str) -> bool {
-    match name { "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" => true, _ => false }
+    match name { "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => true, _ => stat_named(name).is_some() }
 }

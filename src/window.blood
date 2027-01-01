@@ -136,7 +136,9 @@ fn Binder.over(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
         WindowCall { f: .Sum, args: [], sum: .Some(move s), slot }
     }
     b.scopes[top].inside_window = false
+    let sets = std.mem.replace(mut b.scopes[top].takes_sets, false)
     let at = b.window(db, window)?
+    b.scopes[top].takes_sets = sets
     b.scopes[top].windows[at].calls.push(move made)
     b.scopes[top].window_exprs.push(e.clone())
     b.scopes[top].window_types.push(gives)

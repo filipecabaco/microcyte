@@ -5,7 +5,7 @@ namespace microcyte
 fn Ctx.learn(mut c: Ctx, n: Node) {
     match n {
         .Param { n: at, ty: t } => c.learn_type(at, t),
-        .Const(_) | .Col(_) | .Outer { .. } | .Window(_) => {}
+        .Const(_) | .Col(_) | .Outer { .. } | .Window(_) | .Given(_) => {}
         .And(a, b) | .Or(a, b) => { c.learn(a); c.learn(b) }
         .Not(x) => c.learn(x),
         .Compare { l, r, .. } => { c.learn(l); c.learn(r) }

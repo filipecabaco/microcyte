@@ -77,7 +77,7 @@ fn compute(op: Math, k: Kind, a: Value, b: Value) -> Value fails { SqlError } {
             .Mul => { let s = x.scale() + y.scale(); if s > 28 { fail too_precise() }; exact(decimal.Decimal.checked_mul(x, y) ?? fail too_precise(), s)? }
             .Div => numeric_divide(x, y)?,
             .Rem => decimal.Decimal.checked_rem(x, y) ?? fail bad("22012", "division by zero"),
-            .Pow => fail unsupported("^ on numeric", 0),
+            .Pow => numeric_power(x, y)?,
         }),
         (.Float(x), .Float(y)) => {
             let sound = std.f64.is_finite(x) && std.f64.is_finite(y)

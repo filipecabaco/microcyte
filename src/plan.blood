@@ -35,6 +35,8 @@ pub enum Node {
         shape: Vec<(str, Ty, i64)> },
     /// The value of a window function, counted from the end of the row.
     Window(u64),
+    /// What a function that gives rows gave for the row at hand, by its place in `CorePlan.sets`.
+    Given(u64),
 }
 pub struct OutColumn { name: str, ty: Ty, modifier: i64, table: i64 = 0, number: i64 = 0, coll: i64 = 0 }
 pub struct Sort { i: u64, desc: bool, nulls_first: bool }
@@ -48,7 +50,7 @@ pub enum Rows { Core(CorePlan), Values(Vec<Vec<Node>>), Nested(Query), Set { op:
 pub struct CorePlan {
     from_: Option<Feed>, where_: Vec<Node>, group: Option<GroupPlan>, having: Option<Node>,
     targets: Vec<Node>, visible: u64, distinct: bool, distinct_on: u64,
-    /// Targets that give any number of rows for each one, by their place.
+    /// The functions in the targets that give any number of rows for each one. Targets read them as `Given`.
     sets: Vec<SetTarget> = [],
     windows: Vec<WindowPlan> = [],
     /// Targets that say which rows the query keeps, and how.
@@ -56,7 +58,8 @@ pub struct CorePlan {
     /// What the columns of `from_` are called, which only EXPLAIN asks for.
     names: Vec<Called> = [],
 }
-pub struct SetTarget { at: u64, f: SetFun, args: Vec<Node> }
+/// Those of a higher `level` are called once for each row that the lower ones gave. `deep`: something is made of what it gives.
+pub struct SetTarget { f: SetFun, args: Vec<Node>, ty: Ty, level: u64 = 0, deep: bool = false }
 pub struct GroupPlan { keys: Vec<Node>, sums: Vec<Aggregate> }
 pub struct Aggregate { f: Sum, args: Vec<Node>, ty: Ty, distinct: bool, order: Vec<(Node, bool, bool)>, filter: Option<Node>, own: Option<OwnSum> = .None }
 
@@ -79,10 +82,15 @@ fn Feed.span(f: Feed) -> (u64, u64) {
     match f { .Beside { feed } => feed.span(), .Table { base, width, .. } => (base, width), .Family { base, width, .. } => (base, width), .System { base, width, .. } => (base, width), .Query { base, width, .. } => (base, width), .With { base, width, .. } => (base, width), .Call { base, width, .. } => (base, width), .Join { base, width, .. } => (base, width) }
 }
 
+/// Above all columns, for `reads_given`.
+const GIVEN: u64 = 1 << 40
+/// Whether an expression has in it what this function of `CorePlan.sets` gives.
+fn reads_given(n: Node, k: u64) -> bool { names_column(n, GIVEN + k) }
 /// Whether an expression has this very column in it.
 fn names_column(n: Node, k: u64) -> bool {
     match n {
         .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) => false,
+        .Given(i) => GIVEN + i == k,
         .Col(i) => i == k,
         .And(a, b) | .Or(a, b) => names_column(a, k) || names_column(b, k),
         .Not(x) => names_column(x, k),
@@ -93,7 +101,7 @@ fn names_column(n: Node, k: u64) -> bool {
         .Case { arms, other } => arms.any({ a => names_column(a.0, k) || names_column(a.1, k) }) || names_column(other, k),
         .Coalesce(xs) | .List(xs) => xs.any({ x => names_column(x, k) }),
         .In { x, list, .. } => names_column(x, k) || list.any({ y => names_column(y, k) }),
-        .Sub { x, correlated, .. } => correlated || (if x is .Some(y) { names_column(y, k) } else { false }),
+        .Sub { x, correlated, .. } => (correlated && k < GIVEN) || (if x is .Some(y) { names_column(y, k) } else { false }),
         .Quantified { x, array, .. } | .Each { x, array, .. } => names_column(x, k) || names_column(array, k),
         .IsNull { x, .. } => names_column(x, k),
         .IsBool { x, .. } => names_column(x, k),
@@ -110,7 +118,7 @@ priv fn look(n: Node, mut r: Reach) {
     match n {
         .Const(_) | .Param { .. } | .Outer { .. } => {}
         .Col(i) => { r.low = std.num.min(r.low, i); r.high = std.num.max(r.high, i + 1) }
-        .Window(_) => r.all = true,
+        .Window(_) | .Given(_) => r.all = true,
         .And(a, b) | .Or(a, b) => { look(a, mut r); look(b, mut r) }
         .Not(x) => look(x, mut r),
         .Compare { l, r: right, .. } => { look(l, mut r); look(right, mut r) }

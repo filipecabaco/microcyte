@@ -208,7 +208,6 @@ Something that is not supported is an error that says so, not another answer.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
   during a statement: it ends after 50 million steps.
-- `sqrt`, `exp`, `ln` and `power` of a numeric give a `float8`.
 - The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.

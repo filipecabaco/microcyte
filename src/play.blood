@@ -1171,7 +1171,7 @@ fn called_name(name: str) -> Name {
 fn node_writes(n: Node) -> bool {
     match n {
         .User { args, writes: w, .. } => w || args.any({ x => node_writes(x) }),
-        .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) | .Col(_) => false,
+        .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) | .Given(_) | .Col(_) => false,
         .And(a, b) | .Or(a, b) => node_writes(a) || node_writes(b),
         .Not(x) => node_writes(x),
         .Compare { l, r, .. } => node_writes(l) || node_writes(r),
@@ -1260,21 +1260,7 @@ fn Ctx.query_writing(mut c: Ctx, mut db: Db, query: Query) -> Vec<Vec<Value>> ne
                 for r in rows {
                     if early is .Some(n) && out.len() >= n { break }
                     c.step(1)?
-                    let row: Vec<Value> = []
-                    for t in targets { c.base = 0; row.push(c.compute(mut db, t, r)?) }
-                    if sets.len() == 0 { out.push(move row); continue }
-                    let given: Vec<Vec<Value>> = []
-                    for s in sets {
-                        c.base = 0
-                        if s.args.len() == 1 && s.args[0] is .User { oid, args, types, ty: gives, strict, writes: true, .. } {
-                            let vs: Vec<Value> = []
-                            for a in args { c.base = 0; vs.push(c.compute(mut db, a, r)?) }
-                            given.push(if strict && vs.any({ v => v.is_null() }) { [] } else { c.call_writing(mut db, oid, vs, types, gives)? })
-                        } else { given.push([x[0].clone() for x in c.set_rows(db, s.f, s.args, r)?]) }
-                    }
-                    let most: u64 = 0
-                    for g in given { most = std.num.max(most, g.len()) }
-                    for i in 0..most { let copy = row.clone(); for k in 0..given.len() { if i < given[k].len() { copy[sets[k].at] = given[k][i].clone() } }; out.push(move copy) }
+                    c.spread_writing(mut db, sets, targets, r, mut out)?
                 }
                 let width = targets.len()
                 p.targets = [.Col(i) for i in 0..width]
@@ -1289,6 +1275,38 @@ fn Ctx.query_writing(mut c: Ctx, mut db: Db, query: Query) -> Vec<Vec<Value>> ne
         }
     }
     c.query(db, q)?
+}
+/// The rows that one becomes, like `spread_row`, with functions that change something.
+priv fn Ctx.spread_writing(mut c: Ctx, mut db: Db, sets: Vec<SetTarget>, targets: Vec<Node>, r: Vec<Value>, mut out: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
+    let around = std.mem.take(mut c.spreads)
+    defer { c.spreads = around.clone() }
+    let most: u64 = 0
+    for s in sets { most = std.num.max(most, s.level + 1) }
+    let rounds: Vec<Vec<Value>> = [Vec.filled<Value>(sets.len(), .Null)]
+    for level in 0..most {
+        let next: Vec<Vec<Value>> = []
+        for g in rounds {
+            let some: Vec<Vec<Vec<Value>>> = []
+            for s in sets {
+                if s.level != level { some.push([]); continue }
+                c.spreads = g.clone()
+                c.base = 0
+                if s.args.len() == 1 && s.args[0] is .User { oid, args, types, ty: gives, strict, writes: true, .. } {
+                    let vs: Vec<Value> = []
+                    for a in args { c.base = 0; vs.push(c.compute(mut db, a, r)?) }
+                    some.push(if strict && vs.any({ v => v.is_null() }) { [] } else { [[v.clone()] for v in c.call_writing(mut db, oid, vs, types, gives)?] })
+                } else { some.push(c.set_rows(db, s.f, s.args, r)?) }
+            }
+            in_step(sets, level, g, some, mut next)
+        }
+        rounds = move next
+    }
+    for g in rounds {
+        c.spreads = g.clone()
+        let row: Vec<Value> = []
+        for t in targets { c.base = 0; row.push(c.compute(mut db, t, r)?) }
+        out.push(move row)
+    }
 }
 /// Rows that are there already, under a number of their own.
 fn Ctx.fresh_rows(mut c: Ctx, move rows: Vec<Vec<Value>>) -> u64 {

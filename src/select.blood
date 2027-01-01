@@ -236,7 +236,11 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
             continue
         }
         if item.x is .Field { x, name: "*", pos } {
+            // It is read only for the names, and again for each part.
+            b.scopes[top].takes_sets = true
             let parts = b.part_names(db, x, pos)?
+            b.scopes[top].takes_sets = false
+            b.scopes[top].sets.clear()
             for n in parts { wanted.push(.Expr(.Field { x: x.clone(), name: n.clone(), pos })); names.push(n.clone()) }
             if b.noting { let all: Vec<(str, str)> = [("", n.clone()) for n in parts]; b.stars.push((pos.at, move all)) }
             continue
@@ -261,28 +265,12 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
 
     let targets: Vec<Node> = []
     let columns: Vec<OutColumn> = []
-    let sets: Vec<SetTarget> = []
+    b.scopes[top].takes_sets = true
     let i: u64 = 0
     for w in wanted {
-        if w is .Expr(e) && e is .Call { name, pos, .. } && set_function(name) is .Some(f) {
-            let (args, gives) = b.set_args(db, e, f, names[i], true)?
-            if gives.len() != 1 { fail unsupported("$name outside of FROM", pos.at) }
-            columns.push(OutColumn { name: names[i].clone(), ty: gives[0].ty, modifier: -1 })
-            sets.push(SetTarget { at: i, f, args: move args })
-            targets.push(.Const(.Null))
-            i += 1
-            continue
-        }
+        let before = b.scopes[top].sets.len()
         let x: Bound = match w { .Expr(e) => b.expr(db, e)?, .Column(c) => b.found(top, c, Pos {})? }
-        // A routine that gives any number of rows makes that many of this one.
-        if x.node is .User { many: true, .. } {
-            if grouped { fail unsupported("a function that gives rows, in a query with groups,", if w is .Expr(e) { place(e).at } else { 0 }) }
-            columns.push(OutColumn { name: names[i].clone(), ty: x.whole(), modifier: x.modifier })
-            sets.push(SetTarget { at: i, f: .User(0), args: [move x.node] })
-            targets.push(.Const(.Null))
-            i += 1
-            continue
-        }
+        if !(x.node is .Given(_)) { for k in before..b.scopes[top].sets.len() { b.scopes[top].sets[k].deep = true } }
         if x.is_row() { x = bound(as_record(x), ty(.Record)) }
         columns.push(OutColumn { name: names[i].clone(), ty: x.whole(), modifier: x.modifier, coll: x.coll })
         targets.push(move x.node)
@@ -290,8 +278,10 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     }
     let visible = targets.len()
     b.no_windows = "HAVING"
+    b.scopes[top].takes_sets = false
     let having: Option<Node> = if core.having is .Some(e) { .Some(b.condition(db, e, "HAVING")?) } else { .None }
     b.no_windows = ""
+    b.scopes[top].takes_sets = true
 
     let sorts: Vec<Sort> = []
     for o in order {
@@ -312,7 +302,7 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     let group: Option<GroupPlan> = if grouped { .Some(GroupPlan { keys: move keys, sums: done.sums.clone() }) } else { .None }
     let windows = used_windows(done.windows.clone())
     let from: Option<Feed> = match move feed { .Some(f) => .Some(hoist(move f, mut where_)), .None => .None }
-    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: move sets, windows: move windows, keeps: move kept, names: move titles }
+    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: done.sets.clone(), windows: move windows, keeps: move kept, names: move titles }
     Query { columns: move columns, body: .Core(move plan), order: move sorts, limit: .None, offset: .None }
 }
 /// The answer that `ORDER BY` means: one by its place or name, or another that is computed only for it.
@@ -696,13 +686,13 @@ fn Binder.come_back(mut b: Binder, move a: Aside, height: u64) fails { SqlError 
 priv fn one(n: str, t: Ty) -> OutColumn { OutColumn { name: n.clone(), ty: t, modifier: -1 } }
 fn set_function(name: str) -> Option<SetFun> {
     .Some(match name {
-        "ts_parse" => SetFun.Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
+        "ts_parse" => SetFun.Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
         "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys, "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped, "pg_event_trigger_ddl_commands" => .Commands,
         _ => return .None,
     })
 }
 /// What a function that gives rows takes and gives. `own`: its columns are called `shown`, whatever it calls them.
-priv fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own: bool) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
+fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own: bool) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
     let .Call { name, args, pos, .. } = call else { fail bad("XX000", "not a call") }
     let nodes: Vec<Node> = []
     let gives: Vec<OutColumn> = []
@@ -712,11 +702,20 @@ priv fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str
     let wrong = SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
     match f {
         .Series => {
-            if all.len() < 2 || all.len() > 3 { fail move wrong }
+            if all.len() < 2 || all.len() > 4 { fail move wrong }
+            let apart = [types[0], types[1]]
+            if apart.any({ t => t.is_time() }) || (all.len() > 2 && types[2].is(.Interval)) {
+                // Days are counted as moments, in the time zone unless one of them has none.
+                let t = ty(if apart.any({ t => t.is(.Timestamp) }) && !apart.any({ t => t.is(.Timestamptz) }) { .Timestamp } else { .Timestamptz })
+                if all.len() < 3 || !(types[2].is(.Interval) || types[2].is(.Unknown)) || (all.len() > 3 && !t.is(.Timestamptz)) { fail move wrong }
+                for i in 0..all.len() { let to = if i < 2 { t } else if i == 2 { ty(.Interval) } else { ty(.Text) }; if !turns_into(types[i], to) { fail move wrong }; nodes.push(convert(db, all[i].clone(), to, -1, false, b.me)?) }
+                gives.push(one(shown, t))
+                return (move nodes, move gives)
+            }
+            if all.len() > 3 { fail move wrong }
             let t = common_type(types) ?? fail move wrong
             if t.is(.Text) && types.any({ t => t.is(.Unknown) }) { t = ty(.Int4) }
-            if t.is_time() { fail unsupported("generate_series of times", pos.at) }
-            if !t.is_int() { fail move wrong }
+            if !t.is_int() && !t.is(.Numeric) { fail move wrong }
             for a in move all { nodes.push(convert(db, move a, t, -1, false, b.me)?) }
             gives.push(one(shown, t))
         }
@@ -744,6 +743,11 @@ priv fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str
             nodes.push(.Const(.Int(if types[0].is_vector() { 0 } else { 1 })))
             nodes.push(if all.len() > 2 { convert(db, all[2].clone(), ty(.Bool), -1, false, b.me)? } else { .Const(.Bool(false)) })
             gives.push(one(shown, ty(.Int4)))
+        }
+        .Caughts | .Splits => {
+            if all.len() < 2 || all.len() > 3 { fail move wrong }
+            for a in move all { if !a.ty.is_text() && !a.ty.is(.Unknown) { fail move wrong }; nodes.push(convert(db, move a, ty(.Text), -1, false, b.me)?) }
+            gives.push(one(shown, if f is .Caughts { array_of(.Text) } else { ty(.Text) }))
         }
         .Pieces => {
             if all.len() < 2 || all.len() > 3 { fail move wrong }

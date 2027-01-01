@@ -68,7 +68,7 @@ priv fn index_filter(db: Db, t: Table, e: Expr, me: u64) -> Node fails { SqlErro
 priv fn lasting(n: Node, what: str) fails { SqlError } {
     let good = true
     match n {
-        .Const(_) | .Param { .. } | .Outer { .. } | .Col(_) | .Window(_) => {}
+        .Const(_) | .Param { .. } | .Outer { .. } | .Col(_) | .Window(_) | .Given(_) => {}
         .And(a, b) | .Or(a, b) => { lasting(a, what)?; lasting(b, what)? }
         .Not(x) => lasting(x, what)?,
         .Compare { l, r, .. } => { lasting(l, what)?; lasting(r, what)? }
@@ -148,7 +148,7 @@ fn same(a: Node, b: Node, base: u64) -> bool {
         .Item { x, i } => if b is .Item { x: y, i: j } { same(x, y, base) && same(i, j, base) } else { false },
         .Call { f, args, types } => if b is .Call { f: g, args: ys, types: ts } { f == g && types == ts && all_same(args, ys, base) } else { false },
         .User { oid, args, .. } => if b is .User { oid: other, args: ys, .. } { oid == other && all_same(args, ys, base) } else { false },
-        .Param { .. } | .Outer { .. } | .Sub { .. } | .Window(_) => false,
+        .Param { .. } | .Outer { .. } | .Sub { .. } | .Window(_) | .Given(_) => false,
     }
 }
 priv fn all_same(xs: Vec<Node>, ys: Vec<Node>, base: u64) -> bool {

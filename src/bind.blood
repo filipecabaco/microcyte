@@ -18,6 +18,8 @@ pub struct Scope {
     /// Window functions stand in what a query answers and orders by. `window_exprs` are those that were found, each once.
     takes_windows: bool = false, inside_window: bool = false, named_windows: Vec<NamedWindow> = [], window_specs: Vec<WindowSpec> = [], windows: Vec<WindowPlan> = [],
     window_exprs: Vec<Expr> = [], window_types: Vec<Ty> = [], window_refs: Vec<Expr> = [],
+    /// Functions that give rows, which only what a query answers and orders by can have, and not inside of what `no_sets` says.
+    takes_sets: bool = false, no_sets: str = "", sets: Vec<SetTarget> = [],
 }
 /// `domain` is that of the column that it is, and `coll` its collation if that is not the one of its type. `row` has the types of a row of values, which is not of a type itself.
 pub struct Bound { node: Node, ty: Ty, modifier: i64 = -1, domain: i64 = 0, coll: i64 = 0, row: Vec<Ty> = [],
@@ -25,7 +27,7 @@ pub struct Bound { node: Node, ty: Ty, modifier: i64 = -1, domain: i64 = 0, coll
     items: Vec<Bound> = [], names: Vec<str> = [] }
 /// A row of values that is of no type: what it looks like as text.
 fn as_record(x: Bound) -> Node {
-    if !x.is_row() || !(x.node is .List(_)) { return x.node.clone() }
+    if !x.is_row() || !(x.node is .List(_) || (x.node is .Given(_) && x.items.len() > 0)) { return x.node.clone() }
     .Call { f: .RowText, args: [as_record(i) for i in x.items], types: x.row.clone() }
 }
 /// The type that a column has which is made of it.
@@ -392,11 +394,13 @@ fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
         .Case { on, arms, other } => {
             let results: Vec<Bound> = []
             let tests: Vec<Node> = []
+            let around = b.no_sets("CASE")
             for a in arms {
                 tests.push(if on is .Some(x) { let same = b.expr(db, .Binary { op: "=", l: x.clone(), r: (a.when.clone()), pos: place(a.when) })?; move same.node } else { b.condition(db, a.when, "CASE/WHEN")? })
                 results.push(b.expr(db, a.then)?)
             }
             results.push(if other is .Some(x) { b.expr(db, x)? } else { bound(.Const(.Null), ty(.Unknown)) })
+            let _ = b.no_sets(around)
             let (nodes, t) = b.alike(db, move results, "CASE", Pos {})?
             let last = nodes.pop() ?? Node.Const(.Null)
             let pairs: Vec<(Node, Node)> = []
@@ -827,6 +831,42 @@ fn Match.given(m: Match) -> Vec<Ty> {
     out.push(m.types[n - 1].list())
     out
 }
+/// Whether a function that gives rows can stand here. If not it is one of a source, or something that cannot have any.
+priv fn Binder.may_spread(b: Binder, pos: Pos) -> bool fails { SqlError } {
+    if b.scopes.len() == 0 { return false }
+    let s = b.scopes[b.scopes.len() - 1]
+    if !s.takes_sets { return false }
+    let hint = "You might be able to move the set-returning function into a LATERAL FROM item."
+    if s.no_sets != "" { fail SqlError { code: "0A000", msg: "set-returning functions are not allowed in ${s.no_sets}", pos: pos.at, hint } }
+    if s.inside_sum { fail SqlError { code: "0A000", msg: "aggregate function calls cannot contain set-returning function calls", pos: pos.at, hint } }
+    if s.inside_window { fail SqlError { code: "0A000", msg: "window function calls cannot contain set-returning function calls", pos: pos.at, hint } }
+    true
+}
+/// Puts a function that gives rows among those of the query. What stands in its place is the value of the row at hand.
+priv fn Binder.spread(mut b: Binder, was: Bound, f: SetFun, args: Vec<Node>, reads: Vec<Node>) -> Bound {
+    let top = b.scopes.len() - 1
+    // It is called for each row of those that its arguments read.
+    let level: u64 = 0
+    for k in 0..b.scopes[top].sets.len() { if reads.any({ n => reads_given(n, k) }) { level = std.num.max(level, b.scopes[top].sets[k].level + 1) } }
+    let k = b.scopes[top].sets.len()
+    b.scopes[top].sets.push(SetTarget { f, args: args.clone(), ty: was.ty, level })
+    let out = was.clone()
+    out.node = .Given(k)
+    for i in 0..out.items.len() { out.items[i].node = .Item { x: .Given(k), i: .Const(.Int(i.to_i64() + 1)) } }
+    out
+}
+/// A function of ours that gives rows, where values stand.
+priv fn Binder.spread_call(mut b: Binder, db: Db, e: Expr, f: SetFun, name: str, pos: Pos) -> Bound fails { SqlError } {
+    if b.no_sums != "" { fail bad_at("0A000", "set-returning functions are not allowed in ${b.no_sums}", pos.at) }
+    if !b.may_spread(pos)? { fail unsupported("$name outside of FROM", pos.at) }
+    let (args, gives) = b.set_args(db, e, f, name, true)?
+    let was = bound(.Const(.Null), gives[0].ty)
+    if gives.len() != 1 {
+        was = bound(.Const(.Null), ty(.Record))
+        for g in gives { was.names.push(g.name.clone()); was.row.push(g.ty); was.items.push(bound(.Const(.Null), g.ty)) }
+    }
+    b.spread(was, f, args, args)
+}
 /// A call of a routine that somebody made. `names` are those that the last arguments were given by.
 priv fn Binder.user_call(mut b: Binder, db: Db, n: Name, all: Vec<Bound>, names: Vec<str>, pos: Pos) -> Option<Bound> fails { SqlError } {
     let types = [a.ty for a in all]
@@ -847,8 +887,11 @@ priv fn Binder.user_call(mut b: Binder, db: Db, n: Name, all: Vec<Bound>, names:
         for (name, t, size) in m.r.columns(db, b.me) { i += 1; out.names.push(name.clone()); out.row.push(t.base()); out.items.push(Bound { node: .Item { x: node.clone(), i: .Const(.Int(i)) }, ty: t.base(), modifier: size }) }
     }
     out.domain = gives.domain
+    if m.r.many && b.may_spread(pos)? { let was = move out; return .Some(b.spread(was, .User(0), [was.node.clone()], [x.node.clone() for x in all])) }
     .Some(move out)
 }
+/// Says what functions that give rows cannot stand in, and gives what was said before.
+priv fn Binder.no_sets(mut b: Binder, what: str) -> str { if b.scopes.len() == 0 { return "" }; let top = b.scopes.len() - 1; std.mem.replace(mut b.scopes[top].no_sets, what.clone()) }
 priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     let .Call { name, args, star, distinct, order, filter, pos } = e else { fail bad("XX000", "not a call") }
     if is_sum(name) || db.is_own_sum(name, b.me) { return b.sum(db, e)? }
@@ -867,9 +910,12 @@ priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } 
         if has_function(name) { fail bad_at("42809", "$name is not an aggregate function", pos.at) }
         fail SqlError { code: "42883", msg: "function $name() does not exist", pos: pos.at }
     }
+    if set_function(name) is .Some(f) && !db.has_routine(called_name(name), b.me) { return b.spread_call(db, e, f, name, pos)? }
     let all: Vec<Bound> = []
     let names: Vec<str> = []
+    let around = if name == "coalesce" { b.no_sets("COALESCE") } else { "" }
     for a in args { if a is .Named { name: n, x, .. } { names.push(n.clone()); all.push(b.expr(db, x)?) } else { all.push(b.expr(db, a)?) } }
+    if name == "coalesce" { let _ = b.no_sets(around) }
     if name == "make_interval" && !names.contains("VARIADIC") && all.len() < 7 {
         let places = ["years", "months", "weeks", "days", "hours", "mins", "secs"]
         let filled: Vec<Bound> = [bound(.Const(if i == 6 { .Float(0.0) } else { .Int(0) }), ty(if i == 6 { .Float8 } else { .Int4 })) for i in 0..7]

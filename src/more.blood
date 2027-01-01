@@ -4,7 +4,7 @@ namespace microcyte
 @derive(Copy, Eq) pub enum More {
     // Numbers.
     Sin, Cos, Tan, Cot, Asin, Acos, Atan, Atan2, SinD, CosD, TanD, CotD, AsinD, AcosD, AtanD, Atan2D, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh,
-    Cbrt, Degrees, Radians, Pi, Erf, Erfc, Gamma, LnGamma, Div, Gcd, Lcm, Factorial, Scale, MinScale, TrimScale, WidthBucket, RandomIn, RandomNormal, BitCount, ToHex, ToBinary, ToOctal,
+    Cbrt, Degrees, Radians, Pi, Erf, Erfc, Gamma, LnGamma, Log10, LogBase, Div, Gcd, Lcm, Factorial, Scale, MinScale, TrimScale, WidthBucket, RandomIn, RandomNormal, BitCount, ToHex, ToBinary, ToOctal,
     // Text and bytes.
     Quoted, QuotedOrNull, Translate, Overlay, Unistr, ParseIdent, BitLength, CutBytes, FindBytes, TrimBytes, TrimBytesFront, TrimBytesBack, ReverseBytes, Md5Bytes, Sha224, Sha384, Sha512, Crc32, Crc32c,
     GetByte, SetByte, GetBit, SetBit, TextFrom, BytesFrom, Recode, IntBytes, BytesInt,
@@ -22,7 +22,7 @@ namespace microcyte
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
 }
 
-priv const MORE: [(str, str, str, Fun); 204] = [
+priv const MORE: [(str, str, str, Fun); 210] = [
     ("sin", "f", "f", .Plus(.Sin)), ("cos", "f", "f", .Plus(.Cos)), ("tan", "f", "f", .Plus(.Tan)), ("cot", "f", "f", .Plus(.Cot)), ("asin", "f", "f", .Plus(.Asin)), ("acos", "f", "f", .Plus(.Acos)), ("atan", "f", "f", .Plus(.Atan)),
     ("atan2", "ff", "f", .Plus(.Atan2)), ("sind", "f", "f", .Plus(.SinD)), ("cosd", "f", "f", .Plus(.CosD)), ("tand", "f", "f", .Plus(.TanD)), ("cotd", "f", "f", .Plus(.CotD)), ("asind", "f", "f", .Plus(.AsinD)),
     ("acosd", "f", "f", .Plus(.AcosD)), ("atand", "f", "f", .Plus(.AtanD)), ("atan2d", "ff", "f", .Plus(.Atan2D)), ("sinh", "f", "f", .Plus(.Sinh)), ("cosh", "f", "f", .Plus(.Cosh)), ("tanh", "f", "f", .Plus(.Tanh)),
@@ -34,6 +34,7 @@ priv const MORE: [(str, str, str, Fun); 204] = [
     ("random_normal", "", "f", .Plus(.RandomNormal)), ("random_normal", "f", "f", .Plus(.RandomNormal)), ("random_normal", "ff", "f", .Plus(.RandomNormal)),
     ("bit_count", "y", "I", .Plus(.BitCount)), ("bit_count", "7", "I", .Plus(.BitCount)), ("to_hex", "i", "t", .Plus(.ToHex)), ("to_hex", "I", "t", .Plus(.ToHex)), ("to_bin", "i", "t", .Plus(.ToBinary)), ("to_bin", "I", "t", .Plus(.ToBinary)),
     ("to_oct", "i", "t", .Plus(.ToOctal)), ("to_oct", "I", "t", .Plus(.ToOctal)),
+    ("log", "f", "f", .Plus(.Log10)), ("log10", "f", "f", .Plus(.Log10)), ("log", "n", "n", .Plus(.Log10)), ("log10", "n", "n", .Plus(.Log10)), ("log", "nn", "n", .Plus(.LogBase)), ("dlog10", "f", "f", .Plus(.Log10)),
     ("dexp", "f", "f", .Exp), ("dlog1", "f", "f", .Ln), ("dsqrt", "f", "f", .Sqrt), ("dpow", "ff", "f", .Power), ("dround", "f", "f", .Round), ("dtrunc", "f", "f", .Trunc),
 
     ("translate", "ttt", "t", .Plus(.Translate)), ("overlay", "tti", "t", .Plus(.Overlay)), ("overlay", "ttii", "t", .Plus(.Overlay)), ("overlay", "yyi", "y", .Plus(.Overlay)), ("overlay", "yyii", "y", .Plus(.Overlay)),
@@ -733,6 +734,12 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .Pi => .Float(PI),
         .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma
             => .Float(of_float(f, float_of(vs[0]), if vs.len() > 1 { float_of(vs[1]) } else { 0.0 })?),
+        .Log10 => match vs[0] {
+            .Num(d) => .Num(numeric_log10(d)?),
+            .Float(x) => { if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }; if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }; .Float(std.f64.log10(x)) }
+            _ => .Null,
+        },
+        .LogBase => if vs[0] is .Num(b) && vs[1] is .Num(d) { .Num(numeric_log(b, d)?) } else { .Null },
         .Div => { let .Num(a) = vs[0] else { return .Null }; let .Num(b) = vs[1] else { return .Null }; if b.is_zero() { fail bad("22012", "division by zero") }; .Num(try { decimal.Decimal.div_rounded(a, b, 0, .TowardZero)? } catch { _ => fail too_precise() }) }
         .Gcd | .Lcm => {
             if vs[0] is .Num(a) && vs[1] is .Num(b) {

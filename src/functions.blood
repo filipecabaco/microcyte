@@ -5,6 +5,8 @@ namespace microcyte
 pub struct Ctx {
     me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], settings: Vec<(str, str)> = [], pid: i64 = 0,
     with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, patterns: Vec<Pattern> = [], sequences: Vec<Sequence> = [],
+    /// What the functions that give rows gave for the row at hand.
+    spreads: Vec<Value> = [],
     /// Random bytes come from this secret and a counter.
     secret: Vec<u8> = [], drawn: u64 = 0, numbers: u64 = 0, steps: u64 = 0, held: u64 = 0,
     /// When it began to run, when it has to be over, for the client and for the sake of others, and when to look at the clock again.
@@ -279,8 +281,9 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Ceil => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .Ceiling)?), .Float(x) => .Float(std.f64.ceil(x)), _ => .Null },
         .Floor => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .Floor)?), .Float(x) => .Float(std.f64.floor(x)), _ => .Null },
         .Trunc => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .TowardZero)?), .Float(x) => .Float(std.f64.trunc(x)), _ => .Null },
+        .Sqrt | .Ln | .Exp if vs[0] is .Num(_) => { let .Num(d) = vs[0] else { return .Null }; .Num(match f { .Sqrt => numeric_sqrt(d)?, .Ln => numeric_ln(d)?, _ => numeric_exp(d)? }) }
         .Sqrt => if vs[0] is .Float(x) { if x < 0.0 { fail bad("2201F", "cannot take square root of a negative number") }; .Float(std.f64.sqrt(x)) } else { .Null },
-        .Power => match (vs[0], vs[1]) { (.Float(x), .Float(y)) => finite(power(x, y)?, std.f64.is_finite(x) && std.f64.is_finite(y))?, _ => .Null },
+        .Power => match (vs[0], vs[1]) { (.Num(x), .Num(y)) => .Num(numeric_power(x, y)?), (.Float(x), .Float(y)) => finite(power(x, y)?, std.f64.is_finite(x) && std.f64.is_finite(y))?, _ => .Null },
         .Sign => match vs[0] { .Num(d) => .Num(decimal.Decimal.from_i64(if d.is_zero() { 0 } else if d.is_negative() { -1 } else { 1 })), .Float(x) => .Float(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }), _ => .Null },
         .Ln => if vs[0] is .Float(x) { if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }; if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }; .Float(std.f64.ln(x)) } else { .Null },
         .Exp => if vs[0] is .Float(x) { finite(std.f64.exp(x), std.f64.is_finite(x))? } else { .Null },
