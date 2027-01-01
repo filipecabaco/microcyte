@@ -265,7 +265,7 @@ priv fn remainder(h: u64, by: u64) -> u64 { h % by }
 
 /// `hash_bytes_extended` of Bob Jenkins, as Postgres has it, over words of the machine that are little endian.
 @overflow(wrap) priv fn rotated(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
-@overflow(wrap) priv fn mixed(move s: [u32; 3]) -> [u32; 3] {
+@overflow(wrap) fn mixed(move s: [u32; 3]) -> [u32; 3] {
     let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
     a = a - c; a = a ^ rotated(c, 4); c = c + b
     b = b - a; b = b ^ rotated(a, 6); a = a + c
@@ -275,7 +275,7 @@ priv fn remainder(h: u64, by: u64) -> u64 { h % by }
     c = c - b; c = c ^ rotated(b, 4); b = b + a
     [a, b, c]
 }
-@overflow(wrap) priv fn finished(move s: [u32; 3]) -> u64 {
+@overflow(wrap) fn finished(move s: [u32; 3]) -> u64 {
     let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
     c = c ^ b; c = c - rotated(b, 14)
     a = a ^ c; a = a - rotated(c, 11)
@@ -300,14 +300,14 @@ priv const SEED_LOW: u32 = 0x7996DCFD
     let left = k.len() - at
     finished([s[0] + word_at(k, at, std.num.min(left, 4)), s[1] + (if left > 4 { word_at(k, at + 4, std.num.min(left - 4, 4)) } else { 0u32 }), s[2] + (if left > 8 { word_at(k, at + 8, left - 8) << 8 } else { 0u32 })])
 }
-priv fn word_at(k: Vec<u8>, at: u64, size: u64) -> u32 { let out: u32 = 0; for i in 0..size { out = out | (k[at + i].to_u32() << (8 * i).to_u32()) }; out }
+fn word_at(k: Vec<u8>, at: u64, size: u64) -> u32 { let out: u32 = 0; for i in 0..size { out = out | (k[at + i].to_u32() << (8 * i).to_u32()) }; out }
 @overflow(wrap) priv fn hash_word(k: u32) -> u64 {
     let first: u32 = 0x9e3779b9u32 + 4u32 + 3923095u32
     let s = mixed([first + SEED_HIGH, first + SEED_LOW, first])
     finished([s[0] + k, s[1], s[2]])
 }
 /// The same 64 bits, without a sign.
-priv fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { ~((-(n + 1)).to_u64()) } }
+fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { ~((-(n + 1)).to_u64()) } }
 @overflow(wrap) priv fn hash_long(n: i64) -> u64 { let u = bits_of(n); let low = (u & 0xffff_ffff).to_u32(); let high = (u >> 32).to_u32(); hash_word(low ^ (if n >= 0 { high } else { ~high })) }
 @overflow(wrap) priv fn combined(a: u64, b: u64) -> u64 { a ^ (b + 0x49a0f4dd15e5a8e3u64 + (a << 54) + (a >> 7)) }
 priv fn hash_row(key: Vec<Value>, types: Vec<Ty>) -> u64 fails { SqlError } {

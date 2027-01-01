@@ -384,7 +384,7 @@ priv fn read_numeric(d: [u8]) -> Value fails { SqlError } {
     .Num(parse_numeric("${if sign == 0 { "" } else { "-" }}$whole${if scale > 0 { "." } else { "" }}$part")?)
 }
 priv fn push_i64(mut out: std.bytes.Bytes, n: i64) { push_i32(mut out, n >> 32); push_i32(mut out, n) }
-priv fn signed(n: u64) -> i64 {
+fn signed(n: u64) -> i64 {
     let high = (n >> 32).to_i64()
     (if high >= 0x8000_0000 { high - 0x1_0000_0000 } else { high }) * 0x1_0000_0000 + (n & 0xffff_ffff).to_i64()
 }

@@ -20,10 +20,28 @@ namespace microcyte
     ClientEncoding, SizeBytes, ValueSize,
     // By a pattern.
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
-    PathExists, PathMatch, PathArray, PathFirst, Reload,
+    PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
 }
 
-priv const MORE: [(str, str, str, Fun); 235] = [
+priv const MORE: [(str, str, str, Fun); 271] = [
+    ("hashtext", "t", "i", .Plus(.Hashed(0))), ("hashtextextended", "tI", "I", .Plus(.Hashed(1))),
+    ("hashint4", "i", "i", .Plus(.Hashed(2))), ("hashint4extended", "iI", "I", .Plus(.Hashed(3))),
+    ("hashint8", "I", "i", .Plus(.Hashed(4))), ("hashint8extended", "II", "I", .Plus(.Hashed(5))),
+    ("hashint2", "i", "i", .Plus(.Hashed(6))), ("hashint2extended", "iI", "I", .Plus(.Hashed(7))),
+    ("hashoid", "o", "i", .Plus(.Hashed(8))), ("hashoidextended", "oI", "I", .Plus(.Hashed(9))),
+    ("hashname", "N", "i", .Plus(.Hashed(10))), ("hashnameextended", "NI", "I", .Plus(.Hashed(11))),
+    ("hashbool", "b", "i", .Plus(.Hashed(12))), ("hashboolextended", "bI", "I", .Plus(.Hashed(13))),
+    ("hashfloat8", "f", "i", .Plus(.Hashed(14))), ("hashfloat8extended", "fI", "I", .Plus(.Hashed(15))),
+    ("hashfloat4", "f", "i", .Plus(.Hashed(16))), ("hashfloat4extended", "fI", "I", .Plus(.Hashed(17))),
+    ("hashbytea", "y", "i", .Plus(.Hashed(18))), ("hashbyteaextended", "yI", "I", .Plus(.Hashed(19))),
+    ("hashdate", "d", "i", .Plus(.Hashed(20))), ("hashdateextended", "dI", "I", .Plus(.Hashed(21))),
+    ("uuid_hash", "u", "i", .Plus(.Hashed(22))), ("uuid_hash_extended", "uI", "I", .Plus(.Hashed(23))),
+    ("timestamp_hash", "p", "i", .Plus(.Hashed(24))), ("timestamp_hash_extended", "pI", "I", .Plus(.Hashed(25))),
+    ("timestamptz_hash", "z", "i", .Plus(.Hashed(26))), ("timestamptz_hash_extended", "zI", "I", .Plus(.Hashed(27))),
+    ("time_hash", "m", "i", .Plus(.Hashed(28))), ("time_hash_extended", "mI", "I", .Plus(.Hashed(29))),
+    ("hash_array", "r", "i", .Plus(.Hashed(30))), ("hash_array_extended", "rI", "I", .Plus(.Hashed(31))),
+    ("hash_record", "a", "i", .Plus(.Hashed(32))), ("hash_record_extended", "aI", "I", .Plus(.Hashed(33))),
+    ("hashbpchar", "a", "i", .Plus(.Hashed(34))), ("hashbpcharextended", "aI", "I", .Plus(.Hashed(35))),
     ("jsonb_path_exists", "j8", "b", .Plus(.PathExists)),
     ("jsonb_path_exists", "j8j", "b", .Plus(.PathExists)),
     ("jsonb_path_exists", "j8jb", "b", .Plus(.PathExists)),
@@ -760,6 +778,7 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
     match f {
         .Pi => .Float(PI),
         .Reload => .Bool(true),
+        .Hashed(_) => { let n = hash_value(db, vs[0], types[0].base(), if vs.len() > 1 { bits_of(whole_of(vs[1])) } else { 0 }, c.me)?; .Int(if vs.len() > 1 { signed(n) } else { signed_word(n) }) }
         .PathExists => c.path_call("exists", vs)?, .PathMatch => c.path_call("match", vs)?, .PathArray => c.path_call("array", vs)?, .PathFirst => c.path_call("first", vs)?,
         .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma
             => .Float(of_float(f, float_of(vs[0]), if vs.len() > 1 { float_of(vs[1]) } else { 0.0 })?),
