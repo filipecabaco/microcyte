@@ -1,0 +1,632 @@
+namespace microcyte
+// The server: one thread, one queue of ready sockets, and the databases that someone is connected to.
+// The others are files and nothing else. A connection that has nothing to do keeps no buffers.
+
+const LISTENER: u64 = std.u64.MAX
+/// A client that does not read its answers is left alone until it does.
+const FULL: u64 = 4_194_304
+/// A connection with more to do than this, in microseconds, lets the others go first after each statement.
+const TURN_TIME: i64 = 20_000
+
+enum Phase { Hello, Proving, Ready, Running, Skipping, Copying }
+struct Conn {
+    fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, phase: Phase = .Hello, writing: bool = false, closing: bool = false,
+    session: Session, secret: i64 = 0, slot: u64 = 0, sql: str = "",
+    /// It waits for the transaction of another connection to end.
+    parked: bool = false,
+    /// Since when it waits for that, or for its client. The time of its entry in `Server.timers`, or 0.
+    since_when: i64 = 0, timer: i64 = 0,
+    /// It lets others go first, and has more to do.
+    yields: bool = false,
+    portals: Map<str, Portal>,
+    /// The portal that is being run, and how many rows were asked for. Its answer ends without `ReadyForQuery`.
+    executing: Option<(str, u64)> = .None,
+    /// Whether the last message was one for prepared statements.
+    extended: bool = false,
+    /// What its statement asks of the databases around.
+    around: Around = .Nothing,
+    /// What others sent to it.
+    mail: Vec<Signal> = [],
+    /// The database whose port it came in through. Empty for the port that all share.
+    own: str = "",
+    /// It has shown a password, or is about to.
+    proved: bool = false, login: Option<Login> = .None,
+    /// The number of its user. A later user with the same name has another one.
+    number: i64 = 0,
+    /// When it came.
+    since: i64 = 0,
+}
+/// A database in memory, and how many are connected to it.
+/// `ears` are the connections that listen to something.
+struct Slot { db: Db, users: u64, ears: Vec<i32> = [] }
+pub struct Server {
+    dir: str, shared: Shared, slots: Vec<Slot> = [], priv open: Map<str, u64>, conns: Map<i32, Conn>, priv by_pid: Map<i64, i32>, priv next_pid: i64 = 1,
+    /// Connections that wait, in the order in which they came.
+    priv parked: Vec<i32> = [],
+    /// Connections with something to send that nothing arrived on.
+    woken: Vec<i32> = [],
+    /// Connections that have more to do after the others had their turn. When to look at some again, the earliest first.
+    later: Vec<i32> = [], timers: std.BinaryHeap<(i64, i32)>,
+    /// Connections that did not say yet who they are, and when they came.
+    strangers: Vec<(i32, i64)> = [], port: u64, priv listener: i32 = -1,
+    /// The listener of each port that belongs to a database, and those not listened to yet.
+    ports: Option<Ports> = .None, priv doors: Map<i32, str>, priv door_of: Map<str, i32>, priv fresh: Vec<i32> = [],
+}
+
+fn Server.new(dir: str, port: u64, sync: std.os.SyncMode) -> Server needs { Machine } fails { SqlError } {
+    let secret = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
+    Server { dir: dir.clone(), shared: Shared { secret: move secret, sync, users: Users.load(dir)? }, open: Map.new(), conns: Map.new(), by_pid: Map.new(), port, doors: Map.new(), door_of: Map.new(), timers: std.BinaryHeap.new() }
+}
+
+
+// -- databases ---------------------------------------------------------------
+
+fn Server.enter(mut s: Server, name: str) -> u64 needs { Machine } fails { SqlError } {
+    if s.open.contains(name.clone()) { let i = s.open.get(name) ?? 0; s.slots[i].users += 1; return i }
+    if !has_database(s.dir, name) { fail bad("3D000", "database \"$name\" does not exist") }
+    let db = Db.open(name, path_of(s.dir, name))?
+    let slot = Slot { db: move db, users: 1 }
+    let at = s.slots.find_index({ x => x.users == 0 }) ?? s.slots.len()
+    if at == s.slots.len() { s.slots.push(move slot) } else { s.slots[at] = move slot }
+    s.open.insert(name.clone(), at)
+    at
+}
+priv fn Server.leave(mut s: Server, at: u64) needs { Machine } {
+    s.slots[at].users -= 1
+    if s.slots[at].users > 0 { return }
+    // When this fails, the longer log is still there.
+    s.slots[at].db.shrink(false) catch { _ => () }
+    let _ = s.open.remove(s.slots[at].db.name.clone())
+    s.slots[at].db = Db { name: "", path: "" }
+}
+
+/// Listens on the port that all databases share.
+fn Server.listen(mut s: Server) needs { Machine } fails { std.sys.IoError } { s.listener = Machine.listen(s.port)? }
+priv fn Server.open_door(mut s: Server, name: str, port: u64) needs { Machine } fails { std.sys.IoError } {
+    let fd = Machine.listen(port)?
+    s.doors.insert(fd, name.clone())
+    s.door_of.insert(name.clone(), fd)
+    s.fresh.push(fd)
+}
+priv fn Server.close_door(mut s: Server, name: str) needs { Machine } {
+    let fd = s.door_of.remove(name) ?? return
+    let _ = s.doors.remove(fd)
+    s.fresh.retain({ f => f != fd })
+    Machine.unlisten(fd)
+}
+/// Opens the ports of all databases. What it returns could not be opened: another program has the port.
+fn Server.open_doors(mut s: Server) -> Vec<(str, u64)> needs { Machine } fails { SqlError } {
+    let shut: Vec<(str, u64)> = []
+    let .Some(p) = s.ports else { return shut }
+    for (name, port) in p.of.entries() {
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        if got is .Err(e) {
+            if e.kind != in_use() { fail bad("53000", "could not listen on port $port: ${e.kind}. Every database takes an open file: raise the limit with `ulimit -n`, or start with `--ports none`") }
+            shut.push((name.clone(), port))
+        }
+    }
+    shut
+}
+priv fn in_use() -> std.sys.IoKind { .Other { code: std.os.EADDRINUSE } }
+/// Gives a new database its port, which is listened to and written down before the database is there.
+priv fn Server.new_door(mut s: Server, name: str) needs { Machine } fails { SqlError } {
+    let .Some(p) = std.mem.take(mut s.ports) else { return }
+    defer s.ports = .Some(move p)
+    let tried: u64 = 0
+    while true {
+        let port = p.next() ?? fail full(p)
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        match got {
+            .Ok(_) => { p.give(port, .Some(name.clone())) catch { e => { s.close_door(name); fail move e } }; return }
+            // Another program has it.
+            .Err(e) => { if e.kind != in_use() { fail disk("listen on port $port", e) }; if port == tried { fail full(p) }; if tried == 0 { tried = port }; p.at = port }
+        }
+    }
+}
+priv fn full(p: Ports) -> SqlError { SqlError { code: "53400", msg: "no port is free for another database", hint: "All ports from ${p.first} to ${p.last} are taken. Start microcyte with a wider range in --ports." } }
+priv fn Server.end_door(mut s: Server, name: str) needs { Machine } fails { SqlError } {
+    s.close_door(name)
+    let .Some(p) = std.mem.take(mut s.ports) else { return }
+    defer s.ports = .Some(move p)
+    let port = p.of.get(name) ?? 0
+    if port != 0 { p.give(port, .None)? }
+}
+/// What a statement can ask for of other databases: nothing, whether some exist that it names, or for all that there are.
+enum Around { Nothing, Named, All }
+priv fn around(sql: str) -> Around {
+    let w = lower(sql)
+    if ["pg_database", "microcyte_ports", "pg_db_role_setting", "has_database_privilege"].any({ x => w.contains(x) }) { return .All }
+    if ["on database", "alter database", "in database"].any({ x => w.contains(x) }) { return .Named }
+    .Nothing
+}
+/// `execute x` asks for what x does.
+priv fn Conn.looks(mut c: Conn, sql: str) {
+    c.around = around(sql)
+    if !(c.around is .All) && lower(sql).contains("execute") { for (_, x) in c.session.prepared.entries() { if x.named { let more = around(x.sql); if more is .All || c.around is .Nothing { c.around = move more } } } }
+}
+/// Finds what the next statement can ask for of the databases that its connection sees.
+priv fn Server.look_around(mut s: Server, c: Conn) needs { Machine } fails { SqlError } {
+    if c.around is .Nothing { return }
+    let by = c.session.acting()
+    let names: Vec<str> = [c.own.clone()]
+    if c.own == "" {
+        let all: Vec<str> = []
+        // Reading the names of all databases takes long when there are many.
+        if c.around is .All { all = all_databases(s.dir)? } else {
+            for x in lex(c.sql) catch { _ => [] } { if x.token is .Word(w) | .Name(w) | .Text(w) { if !all.contains(w) && w != "" && w.len() < 64 && has_database(s.dir, w) { all.push(w.clone()) } } }
+        }
+        names = [d for d in move all if s.shared.users.reaches(by, d)]
+    }
+    s.shared.databases = [(n.clone(), s.port_of(n), s.shared.users.owner_number(n)) for n in names]
+}
+fn Server.port_of(s: Server, name: str) -> u64 { if s.ports is .Some(p) { p.of.get(name) ?? 0 } else { 0 } }
+
+priv fn Server.errand(mut s: Server, mut c: Conn, e: Errand, mut a: Answer) needs { Machine } fails { SqlError } {
+    let at = c.slot
+    let by = c.session.acting()
+    let all = s.shared.users.is_super(by)
+    match e {
+        .None => {}
+        .Create { name, template, owner } => {
+            if !all && !(s.shared.users.of.get_cloned(by) is .Some(x) && x.creates) { fail bad("42501", "permission denied to create database") }
+            let to = by.clone()
+            if owner is .Some(o) && o != "" { to = o.clone() }
+            if to != by && !s.shared.users.of.contains(to.clone()) { fail bad("42704", "role \"$to\" does not exist") }
+            if to != by && !all && !s.shared.users.becomes(by, s.shared.users.number_of(to) ?? 0) { fail bad("42501", "must be able to SET ROLE \"$to\"") }
+            if template is .Some(t) && !(t is "template0" | "template1") && !s.shared.users.reaches(by, t) { fail bad("42501", "permission denied to copy database \"$t\"") }
+            check_database(s.dir, name, template)?
+            s.new_door(name)?
+            // Its owner comes first, so that it never belongs to the one of an earlier database with this name.
+            let made: Result<(), SqlError> = try { s.shared.users.give(name, if s.shared.users.open() { .None } else { .Some(move to) })?; create_database(s.dir, name, template)? }
+            if made is .Err(e) { s.end_door(name) catch { _ => () }; fail e.clone() }
+        }
+        .Own { name, to } => {
+            if !all { fail bad("42501", "must be owner of database $name") }
+            if !has_database(s.dir, name) { fail bad("3D000", "database \"$name\" does not exist") }
+            let new = if to == "" { by.clone() } else { to.clone() }
+            if s.shared.users.open() && new == by { return }
+            if !s.shared.users.of.contains(new.clone()) { fail bad("42704", "role \"$new\" does not exist") }
+            s.shared.users.give(name, .Some(move new))?
+        }
+
+        .Drop { name, if_exists } => {
+            if !has_database(s.dir, name) { if if_exists { a.notices.push("database \"$name\" does not exist, skipping"); return }; fail bad("3D000", "database \"$name\" does not exist") }
+            if !all && !s.shared.users.who(by, name).roles.contains(DATABASE_OWNER) { fail bad("42501", "must be owner of database $name") }
+            if s.shared.users.look_of(name, "@template") != "" { fail bad("42809", "cannot drop a template database") }
+            if s.slots[at].db.name == name { fail bad("55006", "cannot drop the currently open database") }
+            if s.open.contains(name.clone()) { fail bad("55006", "database \"$name\" is being accessed by other users") }
+            drop_database(s.dir, name)?
+            s.end_door(name)?
+            s.shared.users.give(name, .None)?
+        }
+        .Shrink => s.slots[at].db.shrink(true)?,
+        _ => {}
+    }
+}
+
+// -- messages ----------------------------------------------------------------
+
+/// Does all that a connection has asked for, until it has to wait for something.
+fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
+    let from = Machine.now()
+    while !c.closing && c.outbox.len() < FULL {
+        if c.phase is .Ready | .Running | .Skipping && Machine.now() - from > TURN_TIME { if !c.yields { c.yields = true; s.later.push(c.fd) }; return }
+        if c.session.founder {
+            // Whoever made up the first password has it. All other connections did not have to show one, and end.
+            c.session.founder = false
+            let name = s.shared.users.eldest()
+            c.proved = true
+            c.number = s.shared.users.number_of(name) ?? 0
+            c.session.user = name.clone()
+            c.session.assign("session_authorization", "") catch { _ => () }
+        }
+        match c.phase {
+            .Hello => if !s.greet(mut c) { return },
+            .Proving => if !s.prove(mut c) { return },
+            _ if !s.shared.users.open() && !(c.proved && s.shared.users.has(c.session.user, c.number)) => {
+                say_error(mut c.outbox, "FATAL", if c.proved { bad("57P01", "terminating connection because its user was dropped") } else { SqlError { code: "57P01", msg: "terminating connection because it has shown no password", detail: "Every connection needs one since the first user was created." } }, "")
+                c.closing = true
+            }
+            .Running => {
+                if c.session.asked == 0 { c.session.asked = Machine.now() }
+                if c.session.must_wait(s.slots[c.slot].db) {
+                    if s.goes_round(c) { s.failed(mut c, SqlError { code: "40P01", msg: "deadlock detected", detail: "This connection and the one it waits for wait for each other." }); continue }
+                    if !c.parked { c.parked = true; c.since_when = Machine.now(); s.parked.push(c.fd) }
+                    return
+                }
+                if c.executing is .Some((name, most)) { s.execute(mut c, name.clone(), most) } else { s.statement(mut c) }
+            }
+            _ => { c.deliver(); if !s.message(mut c) { return } }
+        }
+    }
+}
+/// Whether those that a connection would wait for wait for it. Each waits for one other at most.
+priv fn Server.goes_round(mut s: Server, c: Conn) -> bool {
+    let pid = c.session.waits_for(s.slots[c.slot].db)
+    for _ in 0..s.parked.len() + 1 {
+        if pid == c.session.pid { return true }
+        let fd = s.by_pid.get(pid) ?? return false
+        let next: i64 = 0
+        let .Some(o) = s.conns.remove(fd) else { return false }
+        if o.parked { next = o.session.waits_for(s.slots[o.slot].db) }
+        s.conns.insert(fd, move o)
+        if next == 0 { return false }
+        pid = next
+    }
+    false
+}
+/// What a statement asks for that is about the connection.
+priv fn Conn.forget(mut c: Conn, e: Errand) fails { SqlError } {
+    match e {
+        .Forget(.Some(name)) => { if !c.session.prepared.contains(name.clone()) { fail bad("26000", "prepared statement \"$name\" does not exist") }; let _ = c.session.prepared.remove(name) }
+        .Forget(.None) => { c.session.prepared = Map.new() }
+        .ForgetAll => { c.session.prepared = Map.new(); c.portals = Map.new() }
+        _ => {}
+    }
+}
+priv fn Server.greet(mut s: Server, mut c: Conn) -> bool needs { Machine } {
+    match read_hello(mut c.inbox) {
+        .Wait => return false,
+        .Encrypt => c.outbox.push_byte('N'),
+        .Cancel { pid, secret } => { s.cancel(pid, secret); c.closing = true }
+        .Refuse(e) => { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true }
+        .Start(words) => {
+            let user = ""
+            let database = ""
+            for (k, v) in words { if k == "user" { user = v.clone() } else if k == "database" { database = v.clone() } }
+            if database == "" { database = user.clone() }
+            // The port decides. What is in front of it passes on whatever name the client has given.
+            if c.own != "" { database = c.own.clone() }
+            if user == "" { say_error(mut c.outbox, "FATAL", bad("28000", "no PostgreSQL user name specified in startup packet"), ""); c.closing = true; return true }
+            if !s.shared.users.open() {
+                c.login = .Some(s.shared.users.login(user, database, words, Machine.now()))
+                c.phase = .Proving
+                say_auth(mut c.outbox, 10, "SCRAM-SHA-256\0\0")
+                return true
+            }
+            let entered: Result<(), SqlError> = try s.welcome(mut c, user, database, words)
+            if entered is .Err(e) { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true }
+        }
+    }
+    true
+}
+/// Takes the next message, if all of it is here.
+priv fn Server.message(mut s: Server, mut c: Conn) -> bool needs { Machine } {
+    if c.inbox.len() < 5 { return false }
+    let tag = c.inbox.byte(0)
+    let r = std.bytes.Reader.new(c.inbox.view_range(1, 5))
+    let len = (r.u32_be() ?? 0).to_u64()
+    if len < 4 || len > LONGEST {
+        say_error(mut c.outbox, "FATAL", bad("08P01", "invalid message length"), "")
+        c.closing = true
+        return true
+    }
+    if c.inbox.len() < len + 1 { return false }
+    let body = Vec.new<u8>()
+    body.push_bytes(c.inbox.view_range(5, len + 1))
+    c.inbox.consume(len + 1)
+    if c.phase is .Skipping && tag != 'S' && tag != 'X' { return true }
+    if c.phase is .Copying {
+        match tag {
+            'd' => if c.session.copied.len() + body.len() > COPY_ROOM { s.failed(mut c, bad("54000", "COPY sent more than ${COPY_ROOM / 1_048_576} MB at once")) } else { c.session.copied.push_bytes(body) },
+            'c' => { c.phase = .Running }
+            'f' => { let why = body[0..if body.len() > 0 { body.len() - 1 } else { 0u64 }].to_vec(); s.failed(mut c, bad("57014", "COPY from stdin failed: ${std.text.from_utf8_lossy(why)}")) }
+            'H' | 'S' => {}
+            'X' => { c.closing = true }
+            _ => s.failed(mut c, bad("08P01", "unexpected message type 0x${std.text.from_utf8_lossy([tag])} during COPY from stdin")),
+        }
+        return true
+    }
+    c.extended = tag is 'P' | 'B' | 'D' | 'E' | 'C'
+    match tag {
+        'Q' => s.query(mut c, body),
+        'X' => { c.closing = true }
+        'S' => {
+            c.phase = .Ready
+            let got: Result<(), SqlError> = try c.session.finish(mut s.slots[c.slot].db, mut s.shared)
+            say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
+            if got is .Err(e) { c.session.failed(mut s.slots[c.slot].db); say_error(mut c.outbox, "ERROR", e, "") }
+            s.hand_round(mut c)
+            c.deliver()
+            if c.session.state is .Idle && c.portals.len() > 0 { c.portals = Map.new() }
+            say_ready(mut c.outbox, c.session)
+        }
+        // What is left of a COPY that failed.
+        'd' | 'c' | 'f' => {}
+        // Everything is sent as soon as it can be.
+        'H' => {}
+        'P' | 'B' | 'D' | 'E' | 'C' => {
+            c.sql = ""
+            let got: Result<(), SqlError> = try s.extended(mut c, tag, Parts { data: move body })
+            if got is .Err(e) { s.failed(mut c, e) }
+        }
+        _ => { say_error(mut c.outbox, "FATAL", bad("08P01", "invalid frontend message type $tag"), ""); c.closing = true }
+    }
+    true
+}
+/// The messages for prepared statements. After an error everything up to `Sync` is skipped.
+priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) needs { Machine } fails { SqlError } {
+    match tag {
+        'P' => {
+            let name = p.name()?
+            c.sql = p.name()?
+            let types: Vec<Ty> = []
+            for _ in 0..p.number(2)? {
+                let oid = p.number(4)?.to_i64()
+                types.push(if oid == 0 || oid == 705 { ty(.Unknown) } else { s.slots[c.slot].db.type_at(oid) ?? fail unsupported("a parameter of the type with oid $oid", 0) })
+            }
+            if name != "" && c.session.prepared.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
+            let made = c.session.prepare(mut s.slots[c.slot].db, mut s.shared, c.sql, move types)?
+            c.session.prepared.insert(move name, move made)
+            say_plain(mut c.outbox, '1')
+        }
+        'B' => {
+            let portal = p.name()?
+            let name = p.name()?
+            if portal != "" && c.portals.contains(portal.clone()) { fail bad("42P03", "cursor \"$portal\" already exists") }
+            let .Some(of) = c.session.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+            if c.session.state is .Failed && !(of.statement is .Some(st) && ends(st)) { fail bad("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+            c.sql = of.sql.clone()
+            let kinds = p.formats()?
+            let n = p.number(2)?
+            if n != of.types.len() { fail bad("08P01", "bind message supplies $n parameters, but prepared statement \"$name\" requires ${of.types.len()}") }
+            if kinds.len() > 1 && kinds.len() != n { fail bad("08P01", "bind message has ${kinds.len()} parameter formats but $n parameters") }
+            let values: Vec<Value> = []
+            for i in 0..n {
+                let .Some((from, to)) = p.sized()? else { values.push(.Null); continue }
+                values.push(if is_binary(kinds, i) { read_binary(s.slots[c.slot].db, p.data[from..to], of.types[i], c.session.me)? } else { read_text(s.slots[c.slot].db, p.data[from..to], of.types[i], c.session.me)? })
+            }
+            let formats = p.formats()?
+            if formats.len() > 1 && formats.len() != of.columns.len() { fail bad("08P01", "bind message has ${formats.len()} result formats but query has ${of.columns.len()} columns") }
+            c.portals.insert(portal.clone(), Portal { name: move portal, of: move of, values: move values, formats: move formats })
+            say_plain(mut c.outbox, '2')
+        }
+        'D' => {
+            let what = p.number(1)?
+            let name = p.name()?
+            if what == 'S' {
+                let .Some(of) = c.session.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+                let m = open_message(mut c.outbox, 't')
+                push_i16(mut c.outbox, of.types.len().to_i64())
+                for t in of.types { push_i32(mut c.outbox, t.oid()) }
+                close_message(mut c.outbox, m)
+                if of.has_rows { say_columns(mut c.outbox, of.columns, []) } else { say_plain(mut c.outbox, 'n') }
+            } else {
+                let .Some(portal) = c.portals.get_cloned(name) else { fail bad("34000", "portal \"$name\" does not exist") }
+                if portal.of.has_rows { say_columns(mut c.outbox, portal.of.columns, portal.formats) } else { say_plain(mut c.outbox, 'n') }
+            }
+        }
+        'C' => {
+            let what = p.number(1)?
+            let name = p.name()?
+            if what == 'S' { let _ = c.session.prepared.remove(name) } else { let _ = c.portals.remove(name) }
+            say_plain(mut c.outbox, '3')
+        }
+        _ => {
+            let name = p.name()?
+            let most = p.number(4)?
+            let .Some(portal) = c.portals.remove(name.clone()) else { fail bad("34000", "portal \"$name\" does not exist") }
+            c.sql = portal.of.sql.clone()
+            c.looks(c.sql.clone())
+            if portal.of.statement is .Some(st) {
+                if portal.answer.is_none() {
+                    c.session.waiting = [st.clone()]
+                    c.session.writes_all = portal.of.writes_all
+                    c.session.called = portal.of.called.clone()
+                    c.session.params = [(portal.of.types[i], portal.values[i].clone()) for i in 0..portal.values.len()]
+                    c.executing = .Some((name.clone(), most))
+                    c.phase = .Running
+                } else { s.hand_out(mut c, mut portal, most)? }
+            } else { say_empty(mut c.outbox) }
+            c.portals.insert(move name, move portal)
+        }
+    }
+}
+/// Sends rows of a portal that has run.
+priv fn Server.hand_out(mut s: Server, mut c: Conn, mut portal: Portal, most: u64) fails { SqlError } {
+    let ended = say_portal(mut c.outbox, s.slots[c.slot].db, mut portal, most, c.session.me)?
+    if ended { say_tag(mut c.outbox, if portal.answer is .Some(a) { a.tag } else { "" }) } else { say_plain(mut c.outbox, 's') }
+}
+/// Runs the statement of a portal. It is committed with `Sync`.
+priv fn Server.execute(mut s: Server, mut c: Conn, name: str, most: u64) needs { Machine } {
+    c.executing = .None
+    let got: Result<(), SqlError> = try {
+        let .Some(portal) = c.portals.remove(name.clone()) else { fail bad("34000", "portal \"$name\" does not exist") }
+        s.look_around(c)?
+        let (a, errand) = s.step(mut c)?
+        if errand is .Wait { c.portals.insert(name.clone(), move portal); c.executing = .Some((name.clone(), most)); return }
+        if errand is .Again { s.hand_round(mut c); say_notices(mut c.outbox, a); c.portals.insert(name.clone(), move portal); c.executing = .Some((name.clone(), most)); return }
+        s.errand(mut c, errand, mut a)?
+        c.forget(errand)?
+        let same = a.columns.len() == portal.of.columns.len()
+        if same { for i in 0..a.columns.len() { if a.columns[i].ty != portal.of.columns[i].ty { same = false } } }
+        if portal.of.has_rows && !same { fail bad("0A000", "cached plan must not change result type") }
+        say_notices(mut c.outbox, a)
+        if c.awaits(a) { c.portals.insert(name.clone(), move portal); c.executing = .Some((name.clone(), most)); return }
+        say_copied(mut c.outbox, s.slots[c.slot].db, a, c.session.me)?
+        if a.copy.is_some() { a.rows = []; a.has_rows = false }
+        portal.answer = .Some(move a)
+        s.hand_out(mut c, mut portal, most)?
+        c.portals.insert(name.clone(), move portal)
+        c.phase = .Ready
+    }
+    if got is .Err(e) { s.failed(mut c, e) }
+}
+priv fn Server.query(mut s: Server, mut c: Conn, body: Vec<u8>) needs { Machine } {
+    c.phase = .Running
+    let got: Result<(), SqlError> = try {
+        let end = body.view_of().find_byte(0, body.len(), 0)
+        if end + 1 != body.len() { fail bad("08P01", "invalid string in message") }
+        c.sql = std.bytes.to_str(body[0..end]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+        c.looks(c.sql.clone())
+        c.session.take(c.sql)?
+    }
+    match got {
+        .Err(e) => s.failed(mut c, e),
+        .Ok(_) => if c.session.waiting.len() == 0 { say_empty(mut c.outbox); s.done(mut c) },
+    }
+}
+/// The next step of what a connection waits for.
+priv fn Server.step(mut s: Server, mut c: Conn) -> (Answer, Errand) needs { Machine } fails { SqlError } {
+    defer s.shared.databases = []
+    let from = Machine.now()
+    let got: Result<(Answer, Errand), SqlError> = try c.session.step(mut s.slots[c.slot].db, mut s.shared, from)
+    c.session.used += std.num.max(Machine.now() - from, 1)
+    // The next one has its own time.
+    if !(got is .Ok((_, e)) && e is .Wait | .Again) { c.session.asked = 0; c.session.used = 0 }
+    got?
+}
+priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
+    let got: Result<(), SqlError> = try {
+        s.look_around(c)?
+        let (a, errand) = s.step(mut c)?
+        if errand is .Wait { return }
+        if errand is .Again { s.hand_round(mut c); say_notices(mut c.outbox, a); return }
+        s.errand(mut c, errand, mut a)?
+        c.forget(errand)?
+        say_notices(mut c.outbox, a)
+        if c.awaits(a) { return }
+        say_copied(mut c.outbox, s.slots[c.slot].db, a, c.session.me)?
+        say_rows(mut c.outbox, s.slots[c.slot].db, a, c.session.me)
+        // The last one is confirmed only when it is on disk.
+        if c.session.waiting.len() == 0 { c.session.finish(mut s.slots[c.slot].db, mut s.shared)?; say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) }) }
+        say_tag(mut c.outbox, a.tag)
+    }
+    match got { .Err(e) => s.failed(mut c, e), .Ok(_) => if c.session.waiting.len() == 0 { s.done(mut c) } }
+}
+/// Asks the client for the rows of a COPY.
+priv fn Conn.awaits(mut c: Conn, a: Answer) -> bool {
+    let .Some(f) = a.copy else { return false }
+    if !f.reads { return false }
+    say_copying(mut c.outbox, f)
+    c.session.copied = []
+    c.phase = .Copying
+    true
+}
+priv fn Server.failed(mut s: Server, mut c: Conn, e: SqlError) {
+    c.session.failed(mut s.slots[c.slot].db)
+    say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
+    say_error(mut c.outbox, "ERROR", e, c.sql)
+    if c.extended { c.executing = .None; c.sql = ""; c.phase = .Skipping } else { s.done(mut c) }
+}
+priv fn Server.done(mut s: Server, mut c: Conn) {
+    s.hand_round(mut c)
+    c.deliver()
+    c.sql = ""
+    c.phase = .Ready
+    say_ready(mut c.outbox, c.session)
+}
+/// Ends what a connection waits for, with an error.
+priv fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {
+    let fd = c.fd
+    c.parked = false
+    s.parked.retain({ p => p != fd })
+    c.session.asked = 0
+    c.session.used = 0
+    s.failed(mut c, e)
+    s.woken.push(fd)
+}
+/// Stops a statement that waits for another connection, or lets others go first. One that runs cannot be stopped: it has a limit.
+priv fn Server.cancel(mut s: Server, pid: i64, secret: i64) {
+    let fd = s.by_pid.get(pid) ?? return
+    let .Some(c) = s.conns.remove(fd) else { return }
+    if c.secret == secret && (c.parked || (c.yields && c.phase is .Running)) { s.give_up(mut c, bad("57014", "canceling statement due to user request")) }
+    s.conns.insert(fd, move c)
+}
+/// When a connection has waited for too long, for another one or for its client, and what becomes of it then.
+priv fn Conn.due(c: Conn) -> Option<(i64, SqlError)> {
+    let s = c.session
+    if s.pid == 0 { return .None }
+    if c.parked {
+        let (whole, lock) = (s.limit("statement_timeout", 0), s.limit("lock_timeout", 0))
+        let (a, b) = (s.asked + whole * 1000, c.since_when + lock * 1000)
+        if lock > 0 && (whole == 0 || b <= a) { return .Some((b, bad("55P03", "canceling statement due to lock timeout"))) }
+        return if whole > 0 { .Some((a, bad("57014", "canceling statement due to statement timeout"))) } else { .None }
+    }
+    if !(c.phase is .Ready | .Skipping) || c.yields { return .None }
+    let idle = s.state is .Idle
+    let most = s.limit(if idle { "idle_session_timeout" } else { "idle_in_transaction_session_timeout" }, 0)
+    if most == 0 { return .None }
+    .Some((c.since_when + most * 1000, if idle { bad("57P05", "terminating connection due to idle-session timeout") } else { bad("25P03", "terminating connection due to idle-in-transaction timeout") }))
+}
+/// Remembers when to look at a connection again. An entry that comes too early is put back then, so that each has about one.
+fn Server.arm(mut s: Server, mut c: Conn) {
+    let .Some((at, _)) = c.due() else { return }
+    if c.timer != 0 && c.timer <= at { return }
+    c.timer = at
+    s.timers.push((-at, c.fd))
+}
+/// Ends all waits that took too long.
+fn Server.expire(mut s: Server, now: i64) {
+    while s.timers.peek_cloned() is .Some((at, fd)) {
+        if -at > now { return }
+        let _ = s.timers.pop()
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        // The number may have gone to a later connection.
+        if c.timer == -at {
+            c.timer = 0
+            if c.due() is .Some((when, e)) {
+                if when > now { s.arm(mut c) } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
+            }
+        }
+        s.conns.insert(fd, move c)
+    }
+}
+
+/// A new connection, known by a number that no other one has. It sees only the database `own`, if that is not empty.
+fn Server.join(mut s: Server, id: i32, own: str) {
+    s.conns.insert(id, Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), session: Session { user: "", database: "", pid: 0, settings: [], prepared: Map.new() }, portals: Map.new(), own: own.clone() })
+}
+/// Undoes what a connection that is gone did not confirm, and lets go of what it held.
+fn Server.part(mut s: Server, mut c: Conn) needs { Machine } {
+    let id = c.fd
+    if c.parked { s.parked.retain({ p => p != id }) }
+    if c.session.pid == 0 { return }
+    let _ = s.by_pid.remove(c.session.pid)
+    c.session.rollback(mut s.slots[c.slot].db)
+    let me = c.session.pid
+    s.slots[c.slot].db.locks.retain({ l => l.pid != me })
+    s.slots[c.slot].db.end_temporary(me)
+    s.slots[c.slot].ears.retain({ e => e != id })
+    s.leave(c.slot)
+}
+/// The next connection that can go on although nothing arrived for it: its wait is over, or was ended.
+fn Server.next_freed(mut s: Server) -> Option<i32> {
+    if s.woken.len() > 0 { return .Some(s.woken.remove(0) ?? return .None) }
+    for i in 0..s.parked.len() {
+        let id = s.parked[i]
+        let .Some(c) = s.conns.remove(id) else { let _ = s.parked.remove(i) ?? 0; return s.next_freed() }
+        let free = !c.session.must_wait(s.slots[c.slot].db)
+        if free { c.parked = false; let _ = s.parked.remove(i) ?? 0 }
+        s.conns.insert(id, move c)
+        if free { return .Some(id) }
+    }
+    .None
+}
+
+// -- without sockets -----------------------------------------------------------
+
+/// Gives a connection what its client sent, and does what can be done with it. False when the connection is over; what is
+/// left of its answers can still be taken.
+fn Server.feed(mut s: Server, id: i32, data: [u8]) -> bool needs { Machine } {
+    let .Some(c) = s.conns.remove(id) else { return false }
+    c.inbox.push_bytes(data)
+    if s.overfull(c) { c.closing = true }
+    if !c.parked { s.work(mut c) }
+    let open = !c.closing
+    s.conns.insert(id, move c)
+    open
+}
+/// Takes answers of a connection, as many bytes as there is room for.
+fn Server.take(mut s: Server, id: i32, mut into: [u8]) -> u64 {
+    let .Some(c) = s.conns.remove(id) else { return 0 }
+    let n = std.num.min(into.len(), c.outbox.len())
+    let from = c.outbox.view_range(0, n)
+    for i in 0..n { into[i] = from[i] }
+    c.outbox.consume(n)
+    if c.outbox.len() == 0 { c.outbox = std.bytes.Bytes.new() }
+    s.conns.insert(id, move c)
+    n
+}
+fn Server.quit(mut s: Server, id: i32) needs { Machine } { if s.conns.remove(id) is .Some(c) { s.part(mut c) } }
+

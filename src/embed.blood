@@ -1,0 +1,91 @@
+namespace microcyte
+// microcyte inside another program, such as one that runs WebAssembly: no sockets, no files, no threads, and nothing that
+// the program around it has to provide. It is given the bytes that clients sent, and asked for the answers.
+//
+// Databases are in memory. What has to be saved is asked for too, and answers are held back until it is said to be
+// saved. So a client never hears of a transaction that could still be lost, however long saving takes.
+
+/// Something to save. `Write` is at the end of what was saved before, and `Replace` is all there is.
+pub enum Save { Write { at: u64, data: Vec<u8> }, Replace { data: Vec<u8> }, Remove }
+pub struct Memory { files: Map<str, Vec<u8>>, saves: Vec<(str, Save)> = [], now: i64 = 0, seed: Vec<u8>, drawn: u64 = 0 }
+
+pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { m.with { mut x => x.files.contains(path.clone()) } }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { m.with { mut x => x.files.get_cloned(path) } ?? fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    fn read_part(path: str, at: u64, n: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let got: Option<Vec<u8>> = m.with { mut x => if x.files.get_view(path) is .Some(d) { let end = std.num.min(at + n, d.len()); .Some(if at < end { d[at..end].to_vec() } else { [] }) } else { .None } }
+        got ?? fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+    }
+    fn append(path: str, at: u64, data: [u8], _sync: std.os.SyncMode) fails { std.sys.IoError } {
+        m.with { mut x =>
+            let all = x.files.remove(path) ?? Vec.new<u8>()
+            all.truncate(at)
+            all.push_bytes(data)
+            x.files.insert(path.clone(), move all)
+            x.saves.push((name_in(path), .Write { at, data: data.to_vec() }))
+        }
+    }
+    fn replace(path: str, data: [u8]) fails { std.sys.IoError } {
+        m.with { mut x => x.files.insert(path.clone(), data.to_vec()); x.saves.push((name_in(path), .Replace { data: data.to_vec() })) }
+    }
+    fn remove(path: str) fails { std.sys.IoError } { m.with { mut x => let _ = x.files.remove(path); x.saves.push((name_in(path), .Remove)) } }
+    fn names(_dir: str) -> Vec<str> fails { std.sys.IoError } { m.with { mut x => [name_in(k) for (k, _) in x.files.entries() if k.ends_with(".db")] } }
+    fn listen(port: u64) -> i32 fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotPermitted, path: "$port" } }
+    fn unlisten(_listener: i32) {}
+    fn now() -> i64 { m.with { mut x => x.now } }
+    fn random(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        m.with { mut x =>
+            let out: Vec<u8> = []
+            while out.len() < n {
+                x.drawn += 1
+                let from = x.seed.clone()
+                from.push_u64_le(x.drawn)
+                // Not what sessions make their numbers from, which begins with the seed alone.
+                from.push('m')
+                out.push_bytes(std.crypto.sha256(from))
+            }
+            out.truncate(n)
+            out
+        }
+    }
+}
+/// The name of the database that a path is for.
+priv fn name_in(path: str) -> str {
+    // The users are no database, and have no name.
+    if !path.ends_with(".db") { return "" }
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    real_name(path[from..path.len() - 3]) ?? ""
+}
+
+pub linear struct Embedded { server: Server, memory: std.sync.Mutex<Memory> }
+
+/// `seed` is random and secret: numbers that nobody may guess are made from it.
+fn Embedded.new(seed: [u8]) -> Embedded fails { SqlError } {
+    let memory = std.sync.Mutex.new(Memory { files: Map.new(), seed: seed.to_vec() })
+    memory.with { mut x => x.files.insert(path_of("", "postgres"), Vec.new<u8>()) }
+    let server = provide { InMemory(memory) } { Server.new("", 0, .Stable) catch { e => { let _ = std.sync.Mutex.into_inner(move memory); fail move e } } }
+    Embedded { server: move server, memory: move memory }
+}
+/// A database that was saved before, or with an empty name, the users. To be given before anyone connects.
+fn Embedded.put(mut e: Embedded, name: str, data: [u8]) {
+    e.memory.with { mut x => x.files.insert(if name == "" { "/users" } else { path_of("", name) }, data.to_vec()) }
+    if name != "" { return }
+    e.server.shared.users = provide { InMemory(e.memory) } { Users.load("") catch { _ => { let none = Users.none(""); none.damaged = true; none } } }
+}
+fn Embedded.connect(mut e: Embedded, id: i32, own: str) { e.server.join(id, own) }
+/// Takes in what a client sent. `now` is in microseconds since 1970. False when the connection is to be closed.
+fn Embedded.feed(mut e: Embedded, id: i32, data: [u8], now: i64) -> bool {
+    e.memory.with { mut x => x.now = now }
+    provide { InMemory(e.memory) } { e.server.feed(id, data) }
+}
+/// The next thing to save, which stays until `saved`.
+fn Embedded.next_save(e: Embedded) -> Option<(str, Save)> { e.memory.with { mut x => if x.saves.len() == 0 { .None } else { .Some((x.saves[0].0.clone(), x.saves[0].1.clone())) } } }
+fn Embedded.saved(mut e: Embedded) { e.memory.with { mut x => if x.saves.len() > 0 { let _ = x.saves.remove(0) ?? return } } }
+/// Answers for a client, unless something has to be saved first.
+fn Embedded.take(mut e: Embedded, id: i32, mut into: [u8]) -> u64 {
+    let unsaved = e.memory.with { mut x => x.saves.len() }
+    if unsaved > 0 { 0 } else { e.server.take(id, mut into) }
+}
+fn Embedded.quit(mut e: Embedded, id: i32) { provide { InMemory(e.memory) } { e.server.quit(id) } }
+fn Embedded.close(move e: Embedded) { let Embedded { server: _, memory } = move e; let _ = std.sync.Mutex.into_inner(move memory) }

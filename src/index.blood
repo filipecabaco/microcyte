@@ -1,0 +1,388 @@
+namespace microcyte
+// Indexes over expressions, and those that leave rows out. Such an index is kept as its text.
+//
+// Rows are only ever added at the end of a table, so an index is brought up to date by adding those that came
+// since. That happens before a statement reads the table, and not while rows are stored or a file is read.
+
+/// What an index is over, once its text is understood. `filter` holds the conditions that all have to be true.
+pub struct IndexPlan { parts: Vec<Node>, types: Vec<Ty>, filter: Vec<Node>, calls: bool = false }
+/// Whether a routine that somebody made is called in it.
+priv fn calls(n: Node) -> bool {
+    match n {
+        .User { .. } => true,
+        .Call { args, .. } => args.any({ x => calls(x) }), .Coalesce(xs) | .List(xs) => xs.any({ x => calls(x) }),
+        .And(l, r) | .Or(l, r) => calls(l) || calls(r), .Compare { l, r, .. } => calls(l) || calls(r), .Math { l, r, .. } => calls(l) || calls(r), .IsDistinct { l, r, .. } => calls(l) || calls(r),
+        .Not(x) => calls(x), .Cast { x, .. } => calls(x), .IsNull { x, .. } => calls(x), .IsBool { x, .. } => calls(x),
+        .Item { x, i } => calls(x) || calls(i), .Quantified { x, array, .. } => calls(x) || calls(array), .Each { x, array, test_, .. } => calls(x) || calls(array) || calls(test_),
+        .In { x, list, .. } => calls(x) || list.any({ y => calls(y) }),
+        .Case { arms, other } => calls(other) || arms.any({ a => calls(a.0) || calls(a.1) }),
+        _ => false,
+    }
+}
+/// Keeps the routines and types at hand for the indexes of a table that call any.
+fn Ctx.surround(mut c: Ctx, db: Db, t: Table) {
+    if c.around.len() > 0 || !t.indexes.any({ i => i.plan is .Some(p) && p.calls }) { return }
+    c.around.push(Db { name: "", path: "", objects: db.objects.clone(), schemas: db.schemas.clone(), search: db.search.clone() })
+}
+
+/// Whether it is of a method that only finds what is not looked up by index here. Such an index has no rows.
+fn Index.idle(i: Index) -> bool { i.how is "gin" | "gist" | "brin" | "spgist" }
+/// Whether an index is over plain columns and has all rows.
+fn Index.whole(i: Index) -> bool { i.texts.len() == 0 && i.filter == "" }
+fn Table.has_special(t: Table) -> bool { t.indexes.any({ i => !i.whole() }) }
+
+fn index_plan(db: Db, t: Table, i: Index, me: u64) -> IndexPlan fails { SqlError } {
+    let out = IndexPlan { parts: [], types: [], filter: [] }
+    for k in 0..i.columns.len() {
+        if i.columns[k] != EXPRESSION { out.parts.push(.Col(i.columns[k])); out.types.push(t.columns[i.columns[k]].ty); continue }
+        let x = index_part(db, t, parse_expr(i.texts[k])?, me)?
+        out.parts.push(move x.node)
+        out.types.push(x.ty)
+    }
+    if i.filter != "" { conjuncts(index_filter(db, t, parse_expr(i.filter)?, me)?, mut out.filter) }
+    out.calls = out.parts.any({ x => calls(x) }) || out.filter.any({ x => calls(x) })
+    out
+}
+fn index_part(db: Db, t: Table, e: Expr, me: u64) -> Bound fails { SqlError } {
+    let b = binder(me)
+    b.lasting = "functions in index expression must be marked IMMUTABLE"
+    b.scopes.push(table_scope(t, t.name))
+    b.no_sums = "index expressions"
+    let x = b.expr(db, e)?
+    if x.ty.is(.Unknown) { x = Bound { node: convert(db, move x, ty(.Text), -1, false, me)?, ty: ty(.Text) } }
+    if x.is_row() { fail unsupported("a row of values in an index", 0) }
+    lasting(x.node, "expression")?
+    x
+}
+priv fn index_filter(db: Db, t: Table, e: Expr, me: u64) -> Node fails { SqlError } {
+    let b = binder(me)
+    b.lasting = "functions in index predicate must be marked IMMUTABLE"
+    b.scopes.push(table_scope(t, t.name))
+    b.no_sums = "index predicates"
+    let x = b.condition(db, e, "WHERE")?
+    lasting(x, "predicate")?
+    x
+}
+
+/// Fails unless an expression gives the same for the same row forever, as Postgres sees it.
+priv fn lasting(n: Node, what: str) fails { SqlError } {
+    let good = true
+    match n {
+        .Const(_) | .Param { .. } | .Outer { .. } | .Col(_) | .Window(_) => {}
+        .And(a, b) | .Or(a, b) => { lasting(a, what)?; lasting(b, what)? }
+        .Not(x) => lasting(x, what)?,
+        .Compare { l, r, .. } => { lasting(l, what)?; lasting(r, what)? }
+        .Math { l, r, kind, .. } => { good = !(kind is .Timestamptz); lasting(l, what)?; lasting(r, what)? }
+        .IsDistinct { l, r, .. } => { lasting(l, what)?; lasting(r, what)? }
+        .Cast { x, from_, to, .. } => { good = same_cast(from_, to); lasting(x, what)? }
+        .Case { arms, other } => { for i in 0..arms.len() { lasting(arms[i].0, what)?; lasting(arms[i].1, what)? }; lasting(other, what)? }
+        .Coalesce(xs) | .List(xs) => for x in xs { lasting(x, what)? },
+        .In { x, list, .. } => { lasting(x, what)?; for y in list { lasting(y, what)? } }
+        .Sub { .. } => fail bad("0A000", "cannot use subquery in index $what"),
+        .Quantified { x, array, .. } => { lasting(x, what)?; lasting(array, what)? }
+        .Each { x, array, test_, .. } => { lasting(x, what)?; lasting(array, what)?; lasting(test_, what)? }
+        .IsNull { x, .. } => lasting(x, what)?,
+        .IsBool { x, .. } => lasting(x, what)?,
+        .Item { x, i } => { lasting(x, what)?; lasting(i, what)? }
+        .Call { f, args, types } => {
+            good = match f {
+                .Lower | .Upper | .Length | .Btrim | .Ltrim | .Rtrim | .Substr | .Replace | .Join | .Left | .Right | .Strpos | .SplitPart | .Repeat | .Reverse | .Lpad | .Rpad | .Md5 | .StartsWith | .Initcap
+                | .SimilarTo | .LikeEscape | .RegexpSubstr | .Chr | .Ascii | .QuoteIdent | .QuoteLiteral | .Like | .Ilike | .Match | .MatchAnyCase | .RegexpReplace | .StringToArray | .ByteLength | .Encode | .Decode | .Sha256 | .JoinBytes
+                | .Neg | .Abs | .Round | .RoundTo | .Ceil | .Floor | .Trunc | .TruncTo | .Sqrt | .Power | .Sign | .Ln | .Exp | .Greatest | .Least | .ToTimestamp | .AtZone
+                | .JsonGet | .JsonGetText | .JsonAt | .JsonAtText | .JsonPath | .JsonPathText | .JsonContains | .JsonHasKey | .JsonJoin | .JsonTypeof | .JsonArrayLength | .JsonSet | .JsonRemove
+                | .RangeMake | .RangePart | .RangeMeets | .RangeHolds | .RangeHoldsItem | .RangeTouches | .RangeBefore | .RangeTimes | .RangePlus | .RangeMinus | .ArrayOverlap
+                | .Guard | .Digest | .Hmac | .Md5Uuid | .Sha1Uuid | .Levenshtein | .LevenshteinUpTo | .Soundex | .SoundexAlike | .KnownUuid0 | .KnownUuid1 | .KnownUuid2 | .KnownUuid3 | .KnownUuid4 | .Similarity | .WordSimilarity | .Trigrams | .Similar | .Dissimilarity
+                | .ArrayNdims | .ArrayDims | .ArrayLower | .ArrayUpper | .ArrayPrepend | .ArrayPositions | .ArrayReplace | .ArrayFill | .ArrayTrim | .ArrayReverse | .ArraySort | .ArrayBucket | .ArrayStack | .Pick | .Slice | .PutCell | .PutSlice | .PutField | .QuoteNullable
+                | .ArrayLength | .Cardinality | .ArrayAppend | .ArrayJoin | .ArrayContains | .ArrayPosition | .ArrayRemove | .BitAnd | .BitOr | .BitXor | .BitLeft | .BitRight | .BitNot => true,
+                // What a time with a zone is a part of depends on the zone.
+                // Without a configuration it is the one of the connection that counts.
+                .VectorOf | .QueryOf | .QueryPlain | .QueryPhrase | .QueryWeb | .Highlight => types.len() > 0 && types[0].is(.Regconfig),
+                .VectorJoin | .VectorWeigh | .VectorStrip | .VectorLength | .VectorWords | .VectorMake | .VectorDrop | .VectorKeep | .QueryBoth | .QueryEither | .QueryNext | .QueryNot | .QueryHolds | .QuerySize | .QueryTree | .WordsMatch | .Lexize | .Rank | .RankCovers => true,
+                .DateTrunc | .Extract | .DatePart => !types.any({ t => t.is(.Timestamptz) }),
+                _ => false,
+            }
+            for x in args { lasting(x, what)? }
+        }
+        // Whether it is one that always gives the same is asked where it is bound.
+        .User { args, .. } => for x in args { lasting(x, what)? },
+    }
+    if !good { fail bad("42P17", "functions in index $what must be marked IMMUTABLE") }
+}
+/// Whether a cast does not depend on settings such as the time zone.
+priv fn same_cast(a: Ty, b: Ty) -> bool {
+    if a.id != 0 || b.id != 0 { return false }
+    if a.kind == b.kind { return true }
+    if a.is_oid() || b.is_oid() || a.is(.Timestamptz) || b.is(.Timestamptz) { return false }
+    if a.is_text() { return !(b.kind is .Date | .Timestamp | .Time | .Interval) }
+    if b.is_text() { return !(a.kind is .Date | .Timestamp) }
+    true
+}
+
+/// Whether two expressions are the same, where the columns of the first one count from `base`.
+fn same(a: Node, b: Node, base: u64) -> bool {
+    match a {
+        .Const(x) => if b is .Const(y) { let (p, q): (Vec<u8>, Vec<u8>) = ([], []); push_value(mut p, x); push_value(mut q, y); p == q } else { false },
+        .Col(i) => if b is .Col(j) { i == j + base } else { false },
+        .And(l, r) => if b is .And(m, s) { same(l, m, base) && same(r, s, base) } else { false },
+        .Or(l, r) => if b is .Or(m, s) { same(l, m, base) && same(r, s, base) } else { false },
+        .Not(x) => if b is .Not(y) { same(x, y, base) } else { false },
+        .Compare { op, l, r } => if b is .Compare { op: other, l: m, r: s } { op == other && same(l, m, base) && same(r, s, base) } else { false },
+        .Math { op, kind, l, r } => if b is .Math { op: other, kind: k, l: m, r: s } { op == other && kind == k && same(l, m, base) && same(r, s, base) } else { false },
+        .IsDistinct { l, r, negated } => if b is .IsDistinct { l: m, r: s, negated: n } { negated == n && same(l, m, base) && same(r, s, base) } else { false },
+        .Cast { x, from_, to, modifier, explicit } => if b is .Cast { x: y, from_: f, to: t, modifier: m, explicit: e } { from_ == f && to == t && modifier == m && explicit == e && same(x, y, base) } else { false },
+        .Coalesce(xs) => if b is .Coalesce(ys) { all_same(xs, ys, base) } else { false },
+        .List(xs) => if b is .List(ys) { all_same(xs, ys, base) } else { false },
+        .In { x, list, negated } => if b is .In { x: y, list: ys, negated: n } { negated == n && same(x, y, base) && all_same(list, ys, base) } else { false },
+        .IsNull { x, negated } => if b is .IsNull { x: y, negated: n } { negated == n && same(x, y, base) } else { false },
+        .IsBool { x, want, negated } => if b is .IsBool { x: y, want: w, negated: n } { want == w && negated == n && same(x, y, base) } else { false },
+        .Quantified { op, x, array, all } => if b is .Quantified { op: other, x: y, array: ys, all: every } { op == other && all == every && same(x, y, base) && same(array, ys, base) } else { false },
+        .Each { x, array, test_, all } => if b is .Each { x: y, array: ys, test_: other, all: every } { all == every && same(test_, other, 0) && same(x, y, base) && same(array, ys, base) } else { false },
+        .Case { arms, other } => if b is .Case { arms: ys, other: last } {
+            if arms.len() != ys.len() { return false }
+            for i in 0..arms.len() { if !same(arms[i].0, ys[i].0, base) || !same(arms[i].1, ys[i].1, base) { return false } }
+            same(other, last, base)
+        } else { false },
+        .Item { x, i } => if b is .Item { x: y, i: j } { same(x, y, base) && same(i, j, base) } else { false },
+        .Call { f, args, types } => if b is .Call { f: g, args: ys, types: ts } { f == g && types == ts && all_same(args, ys, base) } else { false },
+        .User { oid, args, .. } => if b is .User { oid: other, args: ys, .. } { oid == other && all_same(args, ys, base) } else { false },
+        .Param { .. } | .Outer { .. } | .Sub { .. } | .Window(_) => false,
+    }
+}
+priv fn all_same(xs: Vec<Node>, ys: Vec<Node>, base: u64) -> bool {
+    if xs.len() != ys.len() { return false }
+    for i in 0..xs.len() { if !same(xs[i], ys[i], base) { return false } }
+    true
+}
+/// Whether these tests, all of them true for a row, leave no doubt that it is in the index.
+priv fn implied(filter: Vec<Node>, tests: Vec<Node>, which: Vec<u64>, base: u64) -> bool {
+    for want in filter {
+        let sure = false
+        for i in which { if follows(tests[i], want, base) { sure = true; break } }
+        if !sure { return false }
+    }
+    true
+}
+priv fn follows(given: Node, want: Node, base: u64) -> bool {
+    if same(given, want, base) { return true }
+    // `x = true` is `x`.
+    if given is .Compare { op: .Eq, l, r: .Const(.Bool(true)) } && same(l, want, base) { return true }
+    if want is .Compare { op: .Eq, l, r: .Const(.Bool(true)) } && same(given, l, base) { return true }
+    // What was compared, and was true, is not null.
+    if want is .IsNull { x, negated: true } && given is .Compare { l, r, .. } { return same(l, x, base) || same(r, x, base) }
+    false
+}
+
+/// The key of a row in an index, or `.None` when it is not in it.
+fn Ctx.index_key(mut c: Ctx, i: Index, row: Vec<Value>) -> Option<Vec<u8>> needs { Machine } fails { SqlError } {
+    if i.whole() { return i.key(row) }
+    let .Some(plan) = i.plan else { fail bad("XX000", "index \"${i.name}\" is not ready") }
+    if !plan.calls { return c.key_of(Db { name: "", path: "" }, plan, i, row)? }
+    let all = std.mem.take(mut c.around)
+    let got: Result<Option<Vec<u8>>, SqlError> = if all.len() == 0 { .Err(bad("XX000", "index \"${i.name}\" is not ready")) } else { try c.key_of(all[0], plan, i, row) }
+    c.around = move all
+    got?
+}
+priv fn Ctx.key_of(mut c: Ctx, none: Db, plan: IndexPlan, i: Index, row: Vec<Value>) -> Option<Vec<u8>> needs { Machine } fails { SqlError } {
+    let base = c.base
+    c.base = 0
+    for f in plan.filter { if !c.truth(none, f, row)? { c.base = base; return .None } }
+    let out: Vec<u8> = []
+    let empty = false
+    for p in plan.parts {
+        let v = c.eval(none, p, row)?
+        if v.is_null() { empty = true }
+        push_key(mut out, v)
+    }
+    c.base = base
+    if empty && !i.state.contains("n") { .None } else { .Some(move out) }
+}
+/// Understands the texts of the indexes of a table, where that was not done yet.
+fn plan_indexes(db: Db, t: Table, me: u64) -> Vec<(u64, IndexPlan)> fails { SqlError } {
+    let out: Vec<(u64, IndexPlan)> = []
+    for i in 0..t.indexes.len() { if !t.indexes[i].whole() && !t.indexes[i].idle() && t.indexes[i].plan.is_none() { out.push((i, index_plan(db, t, t.indexes[i], me)?)) } }
+    out
+}
+fn Table.planned(mut t: Table, plans: Vec<(u64, IndexPlan)>) { for (i, plan) in plans { t.indexes[i].plan = .Some(plan.clone()) } }
+/// Fills the indexes of a table that is new or changed. Fails when two rows have the same key.
+fn Ctx.fill_new(mut c: Ctx, db: Db, mut t: Table) needs { Machine } fails { SqlError } {
+    t.planned(plan_indexes(db, t, c.me)?)
+    c.surround(db, t)
+    if c.fill(mut t, true)? is .Some((i, at)) {
+        let shown = c.shown_key(db, t, i, t.values_at(at))
+        fail SqlError { code: "23505", msg: "could not create unique index \"${t.indexes[i].name}\"", detail: "Key $shown is duplicated.", table: t.name.clone(), space: t.schema, constraint: t.indexes[i].name.clone() }
+    }
+}
+/// Adds the rows to the indexes of a table that came since. With `build`, gives an index and a row whose key it has already.
+fn Ctx.fill(mut c: Ctx, mut t: Table, build: bool) -> Option<(u64, u64)> needs { Machine } fails { SqlError } {
+    for i in 0..t.indexes.len() {
+        if t.indexes[i].whole() || t.indexes[i].idle() || (t.indexes[i].filled == t.rows.len() && t.indexes[i].plan.is_some()) { continue }
+
+        while t.indexes[i].filled < t.rows.len() {
+            let at = t.indexes[i].filled
+            if t.row_gone(at) != REMOVED && c.index_key(t.indexes[i], t.values_at(at))? is .Some(key) {
+                if build && t.indexes[i].unique && t.indexes[i].kept(key).len() > 0 { return .Some((i, at)) }
+                t.indexes[i].put(move key, at)
+            }
+            t.indexes[i].filled = at + 1
+        }
+    }
+    .None
+}
+/// Fills the indexes of all tables, so that a statement can look rows up in them. One that cannot be filled is not used.
+fn Ctx.ready(mut c: Ctx, mut db: Db) needs { Machine } {
+    for i in 0..db.tables.len() {
+        if db.tables[i].indexes.len() > 0 && seen(db.tables[i].made, db.tables[i].gone, c.me) && db.tables[i].has_special() { let plans: Vec<(u64, IndexPlan)> = plan_indexes(db, db.tables[i], c.me) catch { _ => continue }; db.tables[i].planned(plans); c.surround(db, db.tables[i]); let _: Option<(u64, u64)> = c.fill(mut db.tables[i], false) catch { _ => .None } }
+    }
+}
+/// Where the rows are that an index finds for these tests, or `.None` when it cannot tell.
+fn Ctx.special_places(mut c: Ctx, db: Db, at: u64, n: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
+    let i = db.tables[at].indexes[n]
+    let .Some(plan) = i.plan else { return .None }
+    if i.filled != db.tables[at].rows.len() || !implied(plan.filter, tests, which, base) { return .None }
+    let key: Vec<u8> = []
+    for part in plan.parts {
+        let found = false
+        for w in which {
+            let .Compare { op: .Eq, l, r } = tests[w] else { continue }
+            let other = if same(l, part, base) { r } else if same(r, part, base) { l } else { continue }
+            let known = reach(other)
+            if known.high > 0 || known.all { continue }
+            let v = c.eval(db, other, [])?
+            if v.is_null() { return .Some([]) }
+            push_key(mut key, v)
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(i.kept(key))
+}
+
+/// Which index `Ctx.index_keys` takes, and the conditions that give its key.
+fn Table.index_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<(u64, Vec<u64>)> {
+    for n in 0..t.indexes.len() {
+        let i = t.indexes[n]
+        if i.whole() || i.idle() { continue }
+        let .Some(plan) = i.plan else { continue }
+        if i.filled != t.rows.len() || !implied(plan.filter, tests, which, base) { continue }
+        let by: Vec<u64> = []
+        for part in plan.parts {
+            for w in which {
+                let .Compare { op: .Eq, l, r } = tests[w] else { continue }
+                let other = if same(l, part, base) { r } else if same(r, part, base) { l } else { continue }
+                let known = reach(other)
+                if known.high > 0 || known.all { continue }
+                by.push(w)
+                break
+            }
+        }
+        if by.len() == plan.parts.len() { return .Some((n, move by)) }
+    }
+    let columns: Vec<(u64, u64)> = []
+    for w in which {
+        let .Compare { op: .Eq, l, r } = tests[w] else { continue }
+        let (x, y) = if l is .Col(_) { (l.clone(), r.clone()) } else { (r.clone(), l.clone()) }
+        let .Col(k) = x else { continue }
+        let other = reach(y)
+        if other.high == 0 && !other.all { columns.push((k - base, w)) }
+    }
+    if columns.len() == 0 { return .None }
+    for n in 0..t.indexes.len() {
+        if !t.indexes[n].whole() || t.indexes[n].idle() { continue }
+        let by: Vec<u64> = []
+        for k in t.indexes[n].columns { if columns.find_index({ x => x.0 == k }) is .Some(j) { by.push(columns[j].1) } }
+        if by.len() == t.indexes[n].columns.len() { return .Some((n, move by)) }
+    }
+    .None
+}
+
+/// The indexes that `ON CONFLICT` means.
+fn Ctx.arbiters(mut c: Ctx, db: Db, aim: Aim, target: Target, changes: bool) -> Vec<u64> fails { SqlError } {
+    let at = aim.at
+    let t = db.tables[at]
+    if target.constraint != "" {
+        let .Some(i) = t.indexes.find_index({ k => k.constraint && k.name == target.constraint }) else { fail bad("42704", "constraint \"${target.constraint}\" for table \"${t.name}\" does not exist") }
+        if t.indexes[i].state.contains("d") { fail bad("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters") }
+        if changes && t.indexes[i].state.contains("x") { fail bad("42809", "ON CONFLICT DO UPDATE not supported with exclusion constraints") }
+        return [i]
+    }
+    if target.parts.len() == 0 { return [] }
+    let b = c.binder()
+    b.scopes.push(if aim.view == 0 { table_scope(t, t.name) } else { aim.scope.clone() })
+    b.no_sums = "index expressions"
+    let parts: Vec<Node> = []
+    for p in target.parts {
+        if p.x is .Some(e) { let x = b.expr(db, e)?; parts.push(move x.node) } else { let x = b.column(db, [p.column.clone()], Pos {})?; parts.push(move x.node) }
+    }
+    let tests: Vec<Node> = []
+    if target.where_ is .Some(e) { b.no_sums = "index predicates"; conjuncts(b.condition(db, e, "WHERE")?, mut tests) }
+    let all = [i for i in 0..tests.len()]
+    let out: Vec<u64> = []
+    for i in 0..t.indexes.len() {
+        if !t.indexes[i].unique { continue }
+        let plan = index_plan(db, t, t.indexes[i], c.me)?
+        if plan.parts.all({ x => parts.any({ y => same(y, x, 0) }) }) && parts.all({ y => plan.parts.any({ x => same(y, x, 0) }) }) && implied(plan.filter, tests, all, 0) { out.push(i) }
+    }
+    for i in out { if t.indexes[i].state.contains("d") { fail bad("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters") } }
+    if out.len() == 0 { fail bad("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
+    out
+}
+
+// -- how they are shown ------------------------------------------------------
+
+/// One part of an index, as in its definition.
+fn Table.part_text(t: Table, i: Index, k: u64) -> str {
+    if i.columns[k] != EXPRESSION { return quote_name(t.columns[i.columns[k]].name) }
+    let e = parse_expr(i.texts[k]) catch { _ => return i.texts[k].clone() }
+    if e is .Call { .. } { i.texts[k].clone() } else { "(${i.texts[k]})" }
+}
+/// As Postgres shows it, in the brackets that what is not a call needs.
+fn Table.part_shown(t: Table, db: Db, i: Index, k: u64, pretty: bool, me: u64) -> str {
+    if i.columns[k] != EXPRESSION { return quote_name(t.columns[i.columns[k]].name) }
+    let shown = dressed(db, .Some(t.clone()), i.texts[k], pretty, me)
+    let e: Expr = parse_expr(i.texts[k]) catch { _ => Expr.Null }
+    if e is .Call { .. } { shown } else { "($shown)" }
+}
+fn Table.parts_text(t: Table, i: Index) -> str { std.text.join(["${t.part_text(i, k)}${if k < i.marks.len() { bare_mark(i.marks[k]) } else { "" }}" for k in 0..i.columns.len()], ", ") }
+/// The names of the columns of an index. An expression is called after its function, or `expr`.
+fn part_names(t: Table, i: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..i.columns.len() {
+        let base = if i.columns[k] != EXPRESSION { t.columns[i.columns[k]].name.clone() } else {
+            let e: Expr = parse_expr(i.texts[k]) catch { _ => Expr.Null }
+            let n = name_of(e)
+            if n == "?column?" { "expr" } else { n }
+        }
+        let name = base.clone()
+        let n: u64 = 0
+        while out.contains(name) { n += 1; name = "$base$n" }
+        out.push(move name)
+    }
+    out
+}
+fn Ctx.shown_key(mut c: Ctx, db: Db, t: Table, n: u64, row: Vec<Value>) -> str needs { Machine } {
+    let i = t.indexes[n]
+    if i.whole() { return show_key(db, t, i.columns, row, c.me) }
+    let out: Vec<str> = []
+    if i.plan is .Some(plan) {
+        for k in 0..plan.parts.len() { let v: Value = c.eval(db, plan.parts[k], row) catch { _ => Value.Null }; out.push(show_typed(db, v, plan.types[k], c.me)) }
+    }
+    "(${t.parts_text(i)})=(${std.text.join(out, ", ")})"
+}
+
+/// An expression with another name for a column. The caller has to check that it still means the same.
+fn renamed(sql: str, from: str, to: str) -> str {
+    let words = lex(sql) catch { _ => return sql.clone() }
+    let out = ""
+    let at: u64 = 0
+    for i in 0..words.len() {
+        let hit = words[i].token is .Word(n) | .Name(n) && n == from
+        // The names of functions and types stay.
+        if !hit || (i + 1 < words.len() && words[i + 1].token is .Op(o) && o == "(") || (i > 0 && words[i - 1].token is .Op(o) && o == "::") { continue }
+        out.push(sql[at..words[i].from_])
+        out.push(quote_name(to))
+        at = words[i].to
+    }
+    out.push(sql[at..sql.len()])
+    out
+}

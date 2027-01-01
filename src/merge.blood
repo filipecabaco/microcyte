@@ -1,0 +1,304 @@
+namespace microcyte
+// MERGE. The rows of the table and those of the source are joined once. What becomes of each goes to INSERT, UPDATE and
+// DELETE in runs of the same kind, as rows that are ready, so that triggers, keys and policies are the same for all.
+
+/// `WHEN ...`. `kind`: 0 for rows that match, 1 for those of the table without a source, and 2 for those of the source
+/// that the table does not have. `deed`: 0 for nothing, 1 UPDATE, 2 DELETE, 3 INSERT, which has no `values` for the defaults.
+pub struct When { kind: u64, asks: Option<Expr> = .None, deed: u64 = 0, set: Vec<Assign> = [], columns: Vec<str> = [], values: Option<Vec<Expr>> = .None, over: str = "", pos: u64 = 0 }
+
+/// Rows that are ready for INSERT, UPDATE or DELETE: new ones, or places with what was found there and what it becomes.
+/// `done` gets the rows that it was done to, each with its place in these.
+/// `reads`: RETURNING shows them, so that policies for reading count too.
+pub struct Merged { reads: bool = false, given: Vec<Vec<Option<Value>>> = [], picks: Vec<(u64, u64, Vec<Value>)> = [], news: Vec<Vec<Value>> = [], done: Vec<(u64, Vec<Value>)> = [] }
+/// The name of the column that says what was done, for `merge_action()`.
+const ACTION: str = "\u{1}action"
+
+// -- reading -----------------------------------------------------------------
+
+fn Parser.merge(mut p: Parser) -> Statement fails { SqlError } {
+    p.need("into")?
+    let pos = p.pos().at
+    let (table, alias) = p.target()?
+    p.need("using")?
+    let source = p.source()?
+    p.need("on")?
+    let on = p.expr()?
+    let whens: Vec<When> = []
+    let closed: Vec<u64> = []
+    while p.take("when") {
+        let w = When { kind: 0, pos: p.pos().at }
+        if p.take("not") {
+            p.need("matched")?
+            w.kind = 2
+            if p.take("by") { if p.take("source") { w.kind = 1 } else { p.need("target")? } }
+        } else { p.need("matched")? }
+        if p.take("and") { w.asks = .Some(p.expr()?) }
+        if closed.contains(w.kind) { fail bad("42601", "unreachable WHEN clause specified after unconditional WHEN clause") }
+        if w.asks.is_none() { closed.push(w.kind) }
+        p.need("then")?
+        if p.take("do") { p.need("nothing")? } else if w.kind == 2 {
+            p.need("insert")?
+            w.deed = 3
+            if p.sees("(") { w.columns = p.names()? }
+            if p.take("overriding") { w.over = if p.take("system") { "system" } else { p.need("user")?; "user" }; p.need("value")? }
+            if p.take("default") { p.need("values")? } else {
+                p.need("values")?
+                p.need("(")?
+                let row: Vec<Expr> = []
+                while true {
+                    let at = p.pos()
+                    if p.take("default") { row.push(.Column { parts: ["", "default"], pos: at }) } else { row.push(p.expr()?) }
+                    if !p.take(",") { break }
+                }
+                p.need(")")?
+                w.values = .Some(move row)
+            }
+        } else if p.take("update") { p.need("set")?; w.deed = 1; w.set = p.assigns()? } else { p.need("delete")?; w.deed = 2 }
+        whens.push(move w)
+    }
+    if whens.len() == 0 { fail p.wrong() }
+    .Merge { table: move table, alias: move alias, source: move source, on: move on, whens: move whens, returning: p.returning()?, pos }
+}
+
+// -- planning ----------------------------------------------------------------
+
+/// One `WHEN`, planned. `values` are those of `into`, where `.None` is the default.
+priv struct Step2 { kind: u64, deed: u64, asks: Option<Node> = .None, sets: Vec<(u64, Option<Node>)> = [], into: Vec<u64> = [], values: Vec<Option<Node>> = [], over: str = "" }
+
+/// The scope without the columns of one side.
+priv fn without(all: Scope, from: u64, to: u64) -> Scope {
+    let out = all.clone()
+    for i in from..to { out.columns[i].table = ""; out.columns[i].name = ""; out.columns[i].merged = true }
+    out.star.retain({ i => i < from || i >= to })
+    out
+}
+/// Says it when what was not found is a column of the other side.
+priv fn hidden_side(e: SqlError, hidden: Scope) -> SqlError {
+    let out = e.clone()
+    for c in hidden.columns {
+        if c.table == "" { continue }
+        if e.code == "42P01" && e.msg == "missing FROM-clause entry for table \"${c.table}\"" {
+            out.msg = "invalid reference to FROM-clause entry for table \"${c.table}\""
+            out.detail = "There is an entry for table \"${c.table}\", but it cannot be referenced from this part of the query."
+            return out
+        }
+        if e.code == "42703" && e.msg == "column \"${c.name}\" does not exist" {
+            out.detail = "There is a column named \"${c.name}\" in table \"${c.table}\", but it cannot be referenced from this part of the query."
+            return out
+        }
+    }
+    out
+}
+priv fn Binder.when_step(mut b: Binder, db: Db, aim: Aim, w: When, shown: str) -> Step2 fails { SqlError } {
+    let width = db.tables[aim.at].columns.len()
+    let s = Step2 { kind: w.kind, deed: w.deed, over: w.over.clone() }
+    if w.asks is .Some(e) { b.no_sums = "MERGE WHEN conditions"; s.asks = .Some(b.condition(db, e, "WHEN")?); b.no_sums = "" }
+    if w.deed == 1 { s.sets = b.assigns(db, aim, w.set, shown)? }
+    if w.deed != 3 { return s }
+    for n in w.columns {
+        let i = aim.place(db, n, w.pos, "insert into", shown)?
+        if s.into.contains(i) { fail bad_at("42701", "column \"$n\" specified more than once", w.pos) }
+        s.into.push(i)
+    }
+    if w.columns.len() == 0 { s.into = [i for i in 0..width] }
+    let .Some(row) = w.values else { s.into = []; return s }
+    if row.len() > s.into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", place(row[s.into.len()]).at) }
+    if w.columns.len() > 0 && row.len() < s.into.len() { fail bad_at("42601", "INSERT has more target columns than expressions", w.pos) }
+    s.into.truncate(row.len())
+    b.no_sums = "VALUES"
+    for i in 0..row.len() {
+        if row[i] is .Column { parts, .. } && parts.len() == 2 && parts[0] == "" { s.values.push(.None); continue }
+        let x = b.expr(db, row[i])?
+        s.values.push(.Some(assignable(db, move x, db.tables[aim.at].columns[s.into[i]], place(row[i]), b.me)?))
+    }
+    b.no_sums = ""
+    s
+}
+
+// -- running -----------------------------------------------------------------
+
+/// What is gathered until something else has to be done.
+priv struct Run2 { step: u64 = 0, full: bool = false, rows: Merged = Merged {}, from_: Vec<u64> = [] }
+/// A row that something was done to: what, the row of the join, and the row of the table before and after.
+priv struct Deed2 { deed: u64, from_: u64, row: Vec<Value> }
+
+fn Ctx.merge(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let .Merge { table, alias, source, on, whens, returning, pos } = s else { return done("") }
+    let at = db.need_table(table, pos, c.me)?
+    if table.schema != "" { c.who.enters(db, db.tables[at].schema, c.me)? }
+    let name = db.tables[at].name.clone()
+    if db.tables[at].kind == "v" { fail unsupported("MERGE into a view", pos) }
+    if db.tables[at].kind == "m" { fail SqlError { code: "0A000", msg: "cannot execute MERGE on relation \"$name\"", detail: "This operation is not supported for materialized views." } }
+    if db.tables[at].is_far() && !c.planning { fail db.no_handler(db.tables[at].oid, c.me) }
+    if db.rules_of(db.tables[at].oid, c.me).any({ o => is_on(o) }) { fail SqlError { code: "0A000", msg: "cannot execute MERGE on relation \"$name\"", detail: "MERGE is not supported for relations with rules." } }
+    let shown = alias.clone() ?? name.clone()
+    let width = db.tables[at].columns.len()
+    let b = c.binder()
+    // The last column of the table says which row it is, and that of the source that there is one.
+    let (left, mine) = b.relation(db, at, 0, shown, [], Pos { at: pos }, (if table.only { 1 } else { 0 }) + 8)?
+    let spot = mine.columns.len() - 1
+    mine.columns[spot].table = ""
+    mine.columns[spot].merged = true
+    let (from_, others) = b.source(db, source, 0)?
+    let many = others.columns.len()
+    if others.columns.any({ k => k.table == shown }) || others.also.any({ k => k.0 == shown }) { fail SqlError { code: "42712", msg: "name \"$shown\" specified more than once", detail: "The name is used both as MERGE target table and data source.", pos } }
+    others.columns.push(ScopeColumn { table: "", name: "\u{1}there", ty: ty(.Bool), modifier: -1, merged: true })
+    let titles: Vec<Called> = if b.drawing { called_columns(others) } else { [] }
+    let targets: Vec<Node> = [Node.Col(i) for i in 0..many]
+    targets.push(.Const(.Bool(true)))
+    let core = CorePlan { from_: .Some(move from_), where_: [], group: .None, having: .None, targets: move targets, visible: many + 1, distinct: false, distinct_on: 0, names: move titles }
+    let right: Feed = .Query { query: Query { columns: [OutColumn { name: k.name.clone(), ty: k.ty, modifier: k.modifier } for k in others.columns], body: .Core(move core), order: [], limit: .None, offset: .None }, base: spot + 1, width: many + 1 }
+    let all = joined(mine, others, Pos { at: pos })?
+    let there = all.columns.len() - 1
+    all.star = [i for i in all.star if i > spot]
+    for i in mine.star { all.star.push(i) }
+    b.scopes.push(all.clone())
+    b.no_sums = "JOIN conditions"
+    let tests: Vec<Node> = []
+    conjuncts(b.condition(db, on, "JOIN/ON")?, mut tests)
+    b.no_sums = ""
+    let (by_source, by_target) = (whens.any({ w => w.kind == 1 }), whens.any({ w => w.kind == 2 }))
+    let kind: JoinKind = if by_source && by_target { .Full } else if by_source { .Left } else if by_target { .Right } else { .Inner }
+    let feed: Feed = .Join { kind, l: move left, r: move right, on: move tests, base: 0, width: there + 1 }
+    let aim = Aim { at, scope: table_scope(db.tables[at], shown) }
+    let steps: Vec<Step2> = []
+    for w in whens {
+        b.scopes[0] = match w.kind { 0 => all.clone(), 1 => without(all, spot, there + 1), _ => without(all, 0, spot + 1) }
+        steps.push(b.when_step(db, aim, w, table.name) catch { e => fail if w.kind == 0 { move e } else { hidden_side(e, if w.kind == 1 { others } else { mine }) } })
+    }
+    all.columns.push(ScopeColumn { table: "", name: ACTION.clone(), ty: ty(.Text), modifier: -1, merged: true })
+    b.scopes[0] = move all
+    let (columns, nodes) = b.returning(db, at, returning, width)?
+    if c.planning {
+        c.learn_feed(feed)
+        for x in steps { let _ = c.planned(x.sets, [x.asks.clone()], [], []); for v in x.values { if v is .Some(n) { c.learn(n) } } }
+        return c.planned([], [], nodes, move columns)
+    }
+
+    let sketch: Option<Sketch> = .None
+    if c.sketch.is_some() {
+        let asks: Vec<Node> = []
+        for x in steps { if x.asks is .Some(n) { asks.push(n.clone()) } }
+        c.draw_merge(db, at, shown, feed, called_columns(b.scopes[0]), asks, nodes)
+        if c.idle() { return answer("", 0, move columns, []) }
+        // What it is made of is not drawn again.
+        sketch = c.sketch.take()
+    }
+    // Rights are asked for all that could happen.
+    let changed: Vec<str> = []
+    let added: Vec<str> = []
+    for x in steps {
+        for (i, _) in x.sets { let n = db.tables[at].columns[i].name.clone(); if !changed.contains(n) { changed.push(move n) } }
+        for i in x.into { let n = db.tables[at].columns[i].name.clone(); if !added.contains(n) { added.push(move n) } }
+    }
+    let (adds, changes, drops) = (steps.any({ x => x.deed == 3 }), steps.any({ x => x.deed == 1 }), steps.any({ x => x.deed == 2 }))
+    let whose = c.who.clone()
+    if adds { whose = c.change_as(db, at, added, A_INSERT, false)? }
+    if changes { whose = c.change_as(db, at, changed, A_UPDATE, false)? }
+    if drops { whose = c.change_as(db, at, [], A_DELETE, false)? }
+    let over_old: Vec<Bar> = if changes { c.bars(db, whose, at, "w", false)? } else { [] }
+    let over_gone: Vec<Bar> = if drops { c.bars(db, whose, at, "d", false)? } else { [] }
+
+    let own = c.joint.is_none()
+    if own { c.joint = .Some(Joint {}) }
+    c.next_part()
+    c.found = std.Map.new()
+    let filters: Vec<Filter> = []
+    let rows = c.feed(db, feed, [], mut filters)?
+    let watches: Vec<Watch> = []
+    if adds { watches.push(c.watch(db, at, ON_INSERT, [])) }
+    if changes { watches.push(c.watch(db, at, ON_UPDATE, changed)) }
+    if drops { watches.push(c.watch(db, at, ON_DELETE, [])) }
+    for w in watches { c.for_statement(mut db, w, at, 0, [], [])? }
+
+    let members: Vec<Heir> = if table.only { [Heir { at, map: [] }] } else { db.members(at, c.me) }
+    let defaults: Vec<Node> = []
+    for col in db.tables[at].columns { defaults.push(default_node(db, db.tables[at].oid, col, c.me)?) }
+    let hit: std.Set<u64> = std.Set.new()
+    let deeds: Vec<Deed2> = []
+    let run = Run2 {}
+    let reads = nodes.len() > 0
+    for r in 0..rows.len() {
+        c.step(1)?
+        let old = rows[r][spot].clone()
+        let kind: u64 = if old.is_null() { 2 } else if rows[r][there].is_null() { 1 } else { 0 }
+        let chosen: Option<u64> = .None
+        for i in 0..steps.len() {
+            if steps[i].kind != kind { continue }
+            c.base = 0
+            if steps[i].asks is .Some(n) { if !c.truth(db, n, rows[r])? { continue } }
+            chosen = .Some(i)
+            break
+        }
+        let i = chosen ?? continue
+        if steps[i].deed == 0 { continue }
+        if run.full && run.step != i { c.run_merged(mut db, table, steps[run.step], changed, reads, mut run, mut deeds)? }
+        run.step = i
+        run.full = true
+        run.from_.push(r)
+        if steps[i].deed == 3 {
+            let row: Vec<Option<Value>> = []
+            for v in steps[i].values { c.base = 0; row.push(if v is .Some(n) { .Some(c.compute(mut db, n, rows[r])?) } else { .None }) }
+            run.rows.given.push(move row)
+            continue
+        }
+        let .Array(where_) = old else { continue }
+        let (.Int(oid), .Int(id)) = (where_[0].clone(), where_[1].clone()) else { continue }
+        let m = members.find_index({ x => db.tables[x.at].oid == oid }) ?? fail bad("XX000", "a row of no table")
+        let p = db.tables[members[m].at].place(id.to_u64()) ?? fail bad("XX000", "a row that is not there")
+        if hit.contains(spot_number(m, p)) || !db.tables[members[m].at].sees(p, c.me) { fail twice() }
+        hit.insert(spot_number(m, p))
+        let before = rows[r].slice(0, width)
+        c.admitted_old(db, at, if steps[i].deed == 1 { over_old } else { over_gone }, before)?
+        if steps[i].deed == 1 { run.rows.news.push(c.changed(db, steps[i].sets, defaults, rows[r], width)?) }
+        run.rows.picks.push((m, p, move before))
+    }
+    if run.full { c.run_merged(mut db, table, steps[run.step], changed, reads, mut run, mut deeds)? }
+    c.next_part()
+    for back in 1..=watches.len() { c.for_statement(mut db, watches[watches.len() - back], at, 1, [], [])? }
+
+    let full: Vec<Vec<Value>> = []
+    if nodes.len() > 0 {
+        for d in deeds {
+            let none = Vec.filled<Value>(width, .Null)
+            let row = d.row.clone()
+            row.push(.Null)
+            for v in rows[d.from_].view_of()[spot + 1..there + 1] { row.push(v.clone()) }
+            row.push(.Text(match d.deed { 1 => "UPDATE", 2 => "DELETE", _ => "INSERT" }))
+            if b.both {
+                for v in if d.deed == 3 { none.clone() } else { rows[d.from_].slice(0, width) } { row.push(v.clone()) }
+                for v in if d.deed == 2 { none } else { d.row.clone() } { row.push(v.clone()) }
+            }
+            full.push(move row)
+        }
+    }
+    let out = c.project(db, nodes, full)?
+    if own {
+        c.still = .None
+        if c.joint.take() is .Some(j) { c.finish(mut db, j)? }
+    }
+    answer("MERGE", deeds.len(), move columns, move out)
+}
+priv fn twice() -> SqlError { SqlError { code: "21000", msg: "MERGE command cannot affect row a second time", hint: "Ensure that not more than one source row matches any one target row." } }
+/// Fails when the row that is about to change is one that policies keep from being changed.
+priv fn Ctx.admitted_old(mut c: Ctx, db: Db, at: u64, bars: Vec<Bar>, row: Vec<Value>) needs { Machine } fails { SqlError } {
+    for x in bars {
+        c.base = 0
+        if !c.truth(db, x.node, row)? { fail bad("42501", "target row violates row-level security policy${if x.name == "" { "" } else { " \"${x.name}\"" }} (USING expression) for table \"${db.tables[at].name}\"") }
+    }
+}
+/// Does one thing to the rows that were gathered for it.
+priv fn Ctx.run_merged(mut c: Ctx, mut db: Db, table: Name, s: Step2, changed: Vec<str>, reads: bool, mut run: Run2, mut deeds: Vec<Deed2>) needs { Machine } fails { SqlError } {
+    let at = db.need_table(table, 0, c.me)?
+    run.rows.reads = reads
+    c.merged = .Some(std.mem.replace(mut run.rows, Merged {}))
+    c.next_part()
+    let _ = match s.deed {
+        1 => c.update(mut db, .Update { table: table.clone(), alias: .None, set: [Assign { column: n.clone(), path: [], value: .None, pos: 0 } for n in changed], from_: [], where_: .None, returning: [], pos: 0 })?,
+        2 => c.delete(mut db, .Delete { table: table.clone(), alias: .None, using: [], where_: .None, returning: [], pos: 0 })?,
+        _ => c.insert(mut db, .Insert { table: table.clone(), alias: .None, columns: [db.tables[at].columns[i].name.clone() for i in s.into], paths: [], source: .None, conflict: .Fail, returning: [], pos: 0, over: s.over.clone() })?,
+    }
+    let got = c.merged.take() ?? Merged {}
+    for (i, row) in got.done { deeds.push(Deed2 { deed: s.deed, from_: run.from_[i], row: row.clone() }) }
+    run = Run2 {}
+}

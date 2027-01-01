@@ -1,0 +1,74 @@
+namespace microcyte
+
+const USAGE: str = """
+microcyte: many small databases that speak Postgres
+
+  microcyte [--dir DIR] [--port PORT] [--ports FIRST-LAST|none] [--sync stable|ordered]
+
+  --dir   where the databases are kept (default: ./microcyte-data)
+  --port  the port on 127.0.0.1 for all databases, by name (default: 5433)
+  --ports every database also gets a port of its own from these, and keeps it (default: 10000-29999)
+          `select * from microcyte_ports` lists them
+  --sync  stable: a confirmed transaction survives a power cut (default)
+          ordered: faster; a power cut can lose the last ones, never damage a database
+
+Then: psql -h 127.0.0.1 -p 5433 postgres
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let dir = "microcyte-data"
+        let port: u64 = 5433
+        let sync: std.os.SyncMode = .Stable
+        let ports: Option<(u64, u64)> = .Some((10_000, 29_999))
+        let at: u64 = 0
+        while at < args.len() {
+            let value = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
+            let fine = match args[at] {
+                "--dir" => { dir = value.clone(); value != "" }
+                "--port" => { port = std.num.parse_u64(value) ?? 0; port > 0 && port < 65_536 }
+                "--ports" => if value == "none" { ports = .None; true } else {
+                    let dash = std.bytes.find_byte(value, 0, value.len(), '-')
+                    let first = std.num.parse_u64(value[0..dash]) ?? 0
+                    let last = if dash < value.len() { std.num.parse_u64(value[dash + 1..value.len()]) ?? 0 } else { 0 }
+                    ports = .Some((first, last))
+                    first > 0 && first <= last && last < 65_536
+                }
+                "--sync" => { if value == "ordered" { sync = .Ordered }; value is "ordered" | "stable" }
+                _ => false,
+            }
+            if !fine { std.sys.Stdio.eprintln(USAGE); return 2 }
+            at += 2
+        }
+        try { serve(dir, port, ports, sync)?; 0 } catch {
+            SqlError { msg, .. } => { std.sys.Stdio.eprintln("microcyte: $msg"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("microcyte: $kind $path"); 1 }
+        }
+    }
+}
+priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode) needs { std.sys.Host } fails { SqlError, std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
+        // 0700, as Postgres wants it.
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    }
+    // Two servers on the same files would write over each other.
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail bad("55006", "another server uses $dir") }
+    provide { OnFiles } { serve_files(dir, port, ports, sync)? }
+}
+priv fn serve_files(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode) needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { SqlError, std.sys.IoError } {
+    if !has_database(dir, "postgres") { create_database(dir, "postgres", .None)? }
+    let s = Server.new(dir, port, sync)?
+    s.listen()?
+    if ports is .Some((first, last)) {
+        let (p, without) = Ports.load(dir, first, last, all_databases(dir)?)?
+        if without > 0 { std.sys.Stdio.eprintln("microcyte: $without databases have no port of their own, because $first-$last is full. They are reached by name on port $port.") }
+        s.ports = .Some(move p)
+        for (name, taken) in s.open_doors()? { std.sys.Stdio.eprintln("microcyte: another program has port $taken, which belongs to database \"$name\". Whoever connects there does not reach microcyte.") }
+    }
+    std.sys.Stdio.eprintln("microcyte listens on 127.0.0.1:$port, databases are in $dir${if s.shared.users.open() { ". There are no users: everyone on this computer gets in" } else { "" }}")
+    s.run()?
+}

@@ -1,0 +1,114 @@
+namespace microcyte
+// `format`, `to_char`, and the text that the functions for `json` (not `jsonb`) write.
+
+/// `format('%s %I %L', ...)`
+fn format_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails { SqlError } {
+    let .Text(f) = vs[0] else { return .Null }
+    let out = std.bytes.Bytes.new()
+    let next: u64 = 1
+    let at: u64 = 0
+    while at < f.len() {
+        let c = f.byte(at)
+        at += 1
+        if c != '%' { out.push_byte(c); continue }
+        if at >= f.len() { fail SqlError { code: "22023", msg: "unterminated format() type specifier", hint: "For a single \"%\" use \"%%\"." } }
+        let what = f.byte(at)
+        at += 1
+        if what == '%' { out.push_byte('%'); continue }
+        if (what >= '0' && what <= '9') || what == '-' || what == '*' { fail unsupported("a width or position in format()", 0) }
+        if what != 's' && what != 'I' && what != 'L' { fail SqlError { code: "22023", msg: "unrecognized format() type specifier \"${f[at - 1..at]}\"", hint: "For a single \"%\" use \"%%\"." } }
+        if next >= vs.len() { fail bad("22023", "too few arguments for format()") }
+        let v = vs[next]
+        let shown = show_typed(db, v, types[next], me)
+        next += 1
+        if what == 's' { if !v.is_null() { out.push_str(shown) } } else if what == 'I' {
+            if v.is_null() { fail bad("22004", "null values cannot be formatted as an SQL identifier") }
+            out.push_str(quote_name(shown))
+        } else if v.is_null() { out.push_str("NULL") } else { out.push_str("'${shown.replace("'", "''")}'") }
+        if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
+    }
+    .Text(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const PATTERNS: [str; 30] = ["YYYY", "HH24", "HH12", "Month", "MONTH", "month", "YY", "MM", "DDD", "DD", "HH", "MI", "SS", "MS", "US", "Mon", "MON", "mon", "Day", "DAY", "day", "Dy", "DY", "dy", "AM", "PM", "am", "pm", "D", "Q"]
+/// `to_char` of a time.
+fn time_text(us: i64, f: str) -> str fails { SqlError } {
+    let days = floor_div(us, 86_400_000_000)
+    let rest = floor_mod(us, 86_400_000_000)
+    let (y, m, d) = civil_of(days)
+    let (hour, minute, second, part) = (rest / 3_600_000_000, rest / 60_000_000 % 60, rest / 1_000_000 % 60, rest % 1_000_000)
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let weekday = floor_mod(days + 4, 7)
+    let (month, day) = (MONTHS[(m - 1).to_u64()], DAYS[weekday.to_u64()])
+    let (mon, dy) = (month[0..3].clone(), day[0..3].clone())
+    let out = ""
+    let at: u64 = 0
+    while at < f.len() {
+        if f.byte(at) == '"' {
+            let end = std.bytes.find_byte(f, at + 1, f.len(), '"')
+            out = "$out${f[at + 1..end]}"
+            at = end + 1
+            continue
+        }
+        let word = ""
+        for p in PATTERNS { if f[at..f.len()].starts_with(p) { word = p.clone(); break } }
+        if word == "" {
+            let c = f.byte(at)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { fail unsupported("the pattern \"$f\" in to_char", 0) }
+            let next = at + 1
+            while next < f.len() && f.byte(next) & 0xc0 == 0x80 { next += 1 }
+            out = "$out${f[at..next]}"
+            at = next
+            continue
+        }
+        at += word.len()
+        let shown: str = match word {
+            "YYYY" => pad(y, 4), "YY" => pad(floor_mod(y, 100), 2), "MM" => pad(m, 2), "DD" => pad(d, 2), "DDD" => pad(days - days_of(y, 1, 1) + 1, 3), "D" => "${weekday + 1}", "Q" => "${(m - 1) / 3 + 1}",
+            "HH24" => pad(hour, 2), "HH" | "HH12" => pad(twelve, 2), "MI" => pad(minute, 2), "SS" => pad(second, 2), "MS" => pad(part / 1000, 3), "US" => pad(part, 6),
+            "AM" | "PM" => if hour < 12 { "AM" } else { "PM" }, "am" | "pm" => if hour < 12 { "am" } else { "pm" },
+            // Whole names are as wide as the longest one.
+            "Month" => wide(month), "MONTH" => wide(upper(month)), "month" => wide(lower(month)), "Mon" => mon.clone(), "MON" => upper(mon), "mon" => lower(mon),
+            "Day" => wide(day), "DAY" => wide(upper(day)), "day" => wide(lower(day)), "Dy" => dy.clone(), "DY" => upper(dy), _ => lower(dy),
+        }
+        out = "$out$shown"
+        // `FM`, `th` and the like are letters, so they are refused above.
+    }
+    out
+}
+priv fn wide(s: str) -> str { "$s${" ".repeat(9 - s.len())}" }
+
+/// What `to_json` writes: no spaces, and `json` stays as it was written.
+fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
+    match v {
+        .Null => "null",
+        .Text(s) if t.is_json() => s.clone(),
+        .Array(xs) if t.array => { let out: Vec<str> = []; for x in xs { out.push(json_text_of(db, x, t.item(), me)?) }; "[${std.text.join(out, ",")}]" }
+        .Grid { sides, items } => { let out: Vec<str> = []; for x in items { out.push(json_text_of(db, x, t.item(), me)?) }; grid_text(sides, move out, "[", "]", false) }
+        .Array(xs) if t.is(.Record) => { let fields = db.fields(t.id, me); let out: Vec<str> = []; for i in 0..std.num.min(xs.len(), fields.len()) { out.push("${Json.Str(fields[i].0.clone()).show()}:${json_text_of(db, xs[i], fields[i].1.base(), me)?}") }; "{${std.text.join(out, ",")}}" }
+        _ => json_of(db, v, t, me)?.show(),
+    }
+}
+/// `{"a" : 1, "b" : 2}`, or without the spaces for a row.
+fn json_object_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, row: bool, me: u64) -> str fails { SqlError } {
+    if vs.len() % 2 == 1 { fail SqlError { code: "22023", msg: "argument list must have even number of elements", hint: "The arguments of json_build_object() must consist of alternating keys and values." } }
+    let out: Vec<str> = []
+    for i in 0..vs.len() / 2 {
+        if vs[2 * i].is_null() { fail bad("22023", "null value not allowed for object key") }
+        out.push("${Json.Str(show_typed(db, vs[2 * i], types[2 * i], me)).show()}${if row { ":" } else { " : " }}${json_text_of(db, vs[2 * i + 1], types[2 * i + 1], me)?}")
+    }
+    "{${std.text.join(out, if row { "," } else { ", " })}}"
+}
+/// `jsonb - 'key'`, `jsonb - 1` and `jsonb - array['a', 'b']`
+fn json_without(j: Json, v: Value) -> Json fails { SqlError } {
+    match (j, v) {
+        (.Object(fs), .Text(k)) => .Object([f.clone() for f in fs if f.key != k]),
+        (.Object(fs), .Array(ks)) => .Object([f.clone() for f in fs if !ks.any({ k => if k is .Text(w) { w == f.key } else { false } })]),
+        (.List(xs), .Text(k)) => .List([x.clone() for x in xs if !(if x is .Str(w) { w == k } else { false })]),
+        (.List(xs), .Array(ks)) => .List([x.clone() for x in xs if !ks.any({ k => if x is .Str(w) && k is .Text(o) { w == o } else { false } })]),
+        (.List(xs), .Int(n)) => { let at = if n < 0 { n + xs.len().to_i64() } else { n }; .List([xs[i].clone() for i in 0..xs.len() if i.to_i64() != at]) }
+        (.Object(_), .Int(_)) => fail bad("22023", "cannot delete from object using integer index"),
+        _ => fail bad("22023", "cannot delete from scalar"),
+    }
+}

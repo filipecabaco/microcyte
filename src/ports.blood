@@ -1,0 +1,73 @@
+namespace microcyte
+// Every database has a TCP port of its own, so that something in front of it only has to pass bytes on.
+// Which port belongs to which database is in `DIR/ports`: a line `PORT NAME` for each, the last one counts, and `PORT !`
+// for a database that is gone. A database keeps its port for as long as it exists.
+// Ports are given out in a circle, so that one is not soon given to another database while somebody still uses it.
+
+pub struct Ports { file: str, size: u64 = 0, first: u64, last: u64, of: Map<str, u64>, owner: Map<u64, str>, at: u64 }
+
+/// Reads the file, forgets what is gone, and gives ports to databases without one. `names` are those that exist.
+/// The second result says how many got none, because there are not enough.
+fn Ports.load(dir: str, first: u64, last: u64, names: Vec<str>) -> (Ports, u64) needs { Machine } fails { SqlError } {
+    let file = "$dir/ports"
+    let p = Ports { file: file.clone(), first, last, of: Map.new(), owner: Map.new(), at: last }
+    try {
+        let old = if Machine.exists(file)? { std.text.from_utf8_lossy(Machine.read(file)?) } else { "" }
+        for line in old.split("\n") {
+            // A line that was cut off by a crash was never confirmed.
+            let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
+            if gap + 1 >= line.len() { continue }
+            let port = std.num.parse_u64(line[0..gap]) ?? continue
+            if port == 0 || port > 65_535 { continue }
+            p.at = port
+            p.forget(port)
+            if real_name(line[gap + 1..line.len()]) is .Some(n) && n != "!" { p.note(port, n) }
+        }
+        let here: Map<str, bool> = Map.new()
+        for n in names { here.insert(n.clone(), true) }
+        for (n, port) in p.of.entries() { if !here.contains(n.clone()) { p.forget(port) } }
+        let without: u64 = 0
+        for n in names {
+            if p.of.contains(n.clone()) { continue }
+            if p.next() is .Some(port) { p.note(port, n); p.at = port } else { without += 1 }
+        }
+        let text = ""
+        for (n, port) in p.of.entries() { if port != p.at { text.push("$port ${file_name(n)}\n") } }
+        // The last line is where the circle goes on.
+        let end = p.owner.get_cloned(p.at)
+        text.push("${p.at} ${if end is .Some(n) { file_name(n) } else { "!" }}\n")
+        if text != old { Machine.replace(file, text)? }
+        p.size = text.len()
+        (move p, without)
+    } catch { e => fail disk("read the ports", e) }
+}
+priv fn Ports.note(mut p: Ports, port: u64, name: str) {
+    let old = p.of.get(name) ?? 0
+    if old != 0 { p.forget(old) }
+    p.of.insert(name.clone(), port)
+    p.owner.insert(port, name.clone())
+}
+priv fn Ports.forget(mut p: Ports, port: u64) { if p.owner.get_cloned(port) is .Some(n) { let _ = p.of.remove(n); let _ = p.owner.remove(port) } }
+
+/// The next one that no database has.
+fn Ports.next(p: Ports) -> Option<u64> {
+    let port = p.at
+    for _ in p.first..p.last + 1 {
+        port = if port < p.first || port >= p.last { p.first } else { port + 1 }
+        if !p.owner.contains(port) { return .Some(port) }
+    }
+    .None
+}
+/// Writes down that a port belongs to a database, or, without a name, to none.
+fn Ports.give(mut p: Ports, port: u64, name: Option<str>) needs { Machine } fails { SqlError } {
+    let word = if name is .Some(n) { file_name(n) } else { "!" }
+    try {
+        let line = "$port $word\n"
+        Machine.append(p.file, p.size, line, .Stable)?
+        p.size += line.len()
+    } catch { e => fail disk("write down a port", e) }
+    match name {
+        .Some(n) => { p.note(port, n); p.at = port }
+        .None => p.forget(port),
+    }
+}

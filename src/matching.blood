@@ -1,0 +1,305 @@
+namespace microcyte
+// Whether words are in a text, and how well they fit.
+
+/// What is known about one word of a query: whether it is there, and where, in order.
+struct Hit { there: bool = false, unplaced: bool = false, places: Vec<i64> = [] }
+
+/// A set of places. With `others` it is every place but these.
+priv struct Spots { at: Vec<i64> = [], others: bool = false }
+priv fn Spots.turned(move a: Spots) -> Spots { Spots { at: a.at.clone(), others: !a.others } }
+/// Walks two ordered lists together and keeps what is in the first, in the second, or in both, as it is asked.
+priv fn sifted(a: Vec<i64>, b: Vec<i64>, first: bool, second: bool, both: bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || i < a.len() && a[i] < b[j] { if first { out.push(a[i]) }; i += 1 }
+        else if i >= a.len() || b[j] < a[i] { if second { out.push(b[j]) }; j += 1 }
+        else { if both { out.push(a[i]) }; i += 1; j += 1 }
+    }
+    out
+}
+priv fn either_spots(a: Spots, b: Spots) -> Spots {
+    if a.others && b.others { return Spots { at: sifted(a.at, b.at, false, false, true), others: true } }
+    if a.others { return Spots { at: sifted(a.at, b.at, true, false, false), others: true } }
+    if b.others { return Spots { at: sifted(a.at, b.at, false, true, false), others: true } }
+    Spots { at: sifted(a.at, b.at, true, true, true) }
+}
+priv fn both_spots(a: Spots, b: Spots) -> Spots { either_spots(a.clone().turned(), b.clone().turned()).turned() }
+
+/// Where a part of a phrase begins, for those matches that reach `width` places further.
+priv struct Stretch { width: i64, spots: Spots }
+priv fn add_stretch(mut all: Vec<Stretch>, width: i64, move spots: Spots) {
+    if spots.at.len() == 0 && !spots.others { return }
+    if all.find_index({ x => x.width == width }) is .Some(i) { all[i].spots = either_spots(all[i].spots, spots); return }
+    all.push(Stretch { width, spots: move spots })
+}
+
+/// Whether the hits make a query true. Only what is in a phrase is worked out place by place.
+priv fn Ctx.holds(mut c: Ctx, q: Vec<Sought>, hits: Vec<Hit>) -> bool needs { Machine } fails { SqlError } {
+    if q.len() == 0 { return false }
+    c.step(q.len() / 8 + 1)?
+    let inside: Vec<bool> = [false for _ in 0..q.len()]
+    for k in 0..q.len() {
+        let i = q.len() - 1 - k
+        if q[i].op != SEEK_WORD && (inside[i] || q[i].op == SEEK_PHRASE) { inside[q[i].l] = true; inside[q[i].r] = true }
+    }
+    let truth: Vec<bool> = []
+    // A word without places can not be in a phrase, and nor can it be said that it is not.
+    let unsure: Vec<bool> = []
+    let spans: Vec<Vec<Stretch>> = []
+    for i in 0..q.len() {
+        let x = q[i]
+        let mine: Vec<Stretch> = []
+        if x.op == SEEK_WORD {
+            truth.push(hits[i].there)
+            unsure.push(inside[i] && hits[i].unplaced)
+            if inside[i] { add_stretch(mut mine, 0, Spots { at: hits[i].places.clone() }) }
+            spans.push(move mine)
+            continue
+        }
+        let (l, r) = (x.l, x.r)
+        unsure.push(unsure[l] || unsure[r])
+        if !inside[i] && x.op != SEEK_PHRASE {
+            truth.push(match x.op { SEEK_NOT => !truth[l], SEEK_AND => truth[l] && truth[r], _ => truth[l] || truth[r] })
+            spans.push(move mine)
+            continue
+        }
+        let size: u64 = 1
+        for a in spans[l] { size += a.spots.at.len() }
+        for a in spans[r] { size += a.spots.at.len() }
+        c.step(size / 16 + spans[l].len() * spans[r].len())?
+        match x.op {
+            SEEK_NOT => {
+                let (all, width) = (Spots {}, 0i64)
+                for a in spans[l] { all = either_spots(all, a.spots); width = std.num.max(width, a.width) }
+                add_stretch(mut mine, width, (move all).turned())
+            }
+            SEEK_OR => {
+                for a in spans[l] { add_stretch(mut mine, a.width, a.spots.clone()) }
+                for a in spans[r] { add_stretch(mut mine, a.width, a.spots.clone()) }
+            }
+            _ => for a in spans[l] { for b in spans[r] {
+                c.step((a.spots.at.len() + b.spots.at.len()) / 16 + 1)?
+                if x.op == SEEK_AND { add_stretch(mut mine, std.num.max(a.width, b.width), both_spots(a.spots, b.spots)); continue }
+                let back = a.width + x.gap
+                add_stretch(mut mine, back + b.width, both_spots(a.spots, Spots { at: [p - back for p in b.spots.at], others: b.spots.others }))
+            } },
+        }
+        truth.push(mine.len() > 0 && !unsure[i])
+        // They are not asked again.
+        spans[l] = []
+        spans[r] = []
+        spans.push(move mine)
+    }
+    truth[q.len() - 1]
+}
+
+/// The words of a text that one of a query stands for, as a range of them: all that begin with it for a prefix.
+priv fn range_of(vector: Vec<Lexeme>, x: Sought) -> (u64, u64) {
+    let (lo, hi) = (0u64, vector.len())
+    while lo < hi { let mid = (lo + hi) / 2; if std.bytes.cmp(vector[mid].word, x.word) is .Less { lo = mid + 1 } else { hi = mid } }
+    if !x.prefix { return (lo, if lo < vector.len() && vector[lo].word == x.word { lo + 1 } else { lo }) }
+    let (from, to) = (lo, vector.len())
+    while lo < to { let mid = (lo + to) / 2; if vector[mid].word.starts_with(x.word) { lo = mid + 1 } else { to = mid } }
+    (from, lo)
+}
+priv fn has_weight(x: Sought, weight: i64) -> bool { x.weights == 0 || x.weights >> weight & 1 == 1 }
+
+fn Ctx.matches(mut c: Ctx, q: Vec<Sought>, vector: Vec<Lexeme>) -> bool needs { Machine } fails { SqlError } {
+    let hits: Vec<Hit> = []
+    for x in q {
+        let h = Hit {}
+        if x.op == SEEK_WORD {
+            let (from, to) = range_of(vector, x)
+            c.step((to - from) / 4)?
+            for i in from..to {
+                if vector[i].places.len() == 0 { h.there = true; h.unplaced = true }
+                for p in vector[i].places { if has_weight(x, p.1) { h.there = true; h.places.push(p.0) } }
+            }
+            if to - from > 1 { h.places.sort(); h.places = sifted(h.places, [], true, false, false) }
+            // The same place may have come from several words.
+            if to - from > 1 { let once: Vec<i64> = []; for p in h.places { if once.len() == 0 || once[once.len() - 1] != p { once.push(p) } }; h.places = move once }
+        }
+        hits.push(move h)
+    }
+    c.holds(q, hits)?
+}
+
+// -- the parts of a text that fit ---------------------------------------------
+
+/// A place in a text with a word that is searched for, and the nodes of the query that it is one for.
+struct Sighting { place: i64, weight: i64, nodes: Vec<u64> }
+
+priv fn add_sighting(mut h: Hit, place: i64) {
+    h.there = true
+    if h.places.len() == 0 || h.places[h.places.len() - 1] != place { h.places.push(place) }
+}
+/// Whether what was found from `lo` up to `hi` is enough by itself.
+priv fn Ctx.enough(mut c: Ctx, q: Vec<Sought>, found: Vec<Sighting>, lo: u64, hi: u64, base: Vec<Hit>, fixed: Vec<bool>) -> bool needs { Machine } fails { SqlError } {
+    c.step((hi - lo) / 8 + 1)?
+    let hits: Vec<Hit> = [x.clone() for x in base]
+    for i in lo..hi { for n in found[i].nodes { if !fixed[n] { add_sighting(mut hits[n], found[i].place) } } }
+    c.holds(q, hits)?
+}
+/// The first end of a part that begins at `from` and is enough, which is behind its last one.
+priv fn Ctx.end_from(mut c: Ctx, q: Vec<Sought>, found: Vec<Sighting>, from: u64, base: Vec<Hit>, fixed: Vec<bool>, nots: bool) -> Option<u64> needs { Machine } fails { SqlError } {
+    let n = found.len()
+    if nots {
+        // More words can make it false again, so that each end has to be tried.
+        for to in from + 1..n + 1 { if c.enough(q, found, from, to, base, fixed)? { return .Some(to) } }
+        return .None
+    }
+    let (bad_, good, wide) = (from, from + 1, 1u64)
+    while true {
+        if good > n { return .None }
+        if c.enough(q, found, from, good, base, fixed)? { break }
+        if good == n { return .None }
+        bad_ = good
+        wide *= 2
+        good = std.num.min(from + wide, n)
+    }
+    while bad_ + 1 < good { let mid = (bad_ + good) / 2; if c.enough(q, found, from, mid, base, fixed)? { good = mid } else { bad_ = mid } }
+    .Some(good)
+}
+/// The shortest parts that are enough, each as its first one and what is behind its last one.
+/// With `strict` a word that must not be there may be nowhere in the text, and else only not in the part.
+fn Ctx.covers(mut c: Ctx, q: Vec<Sought>, found: Vec<Sighting>, strict: bool) -> Vec<(u64, u64)> needs { Machine } fails { SqlError } {
+    // What is known of each word before a part is looked at: for the strict way, all about those that must not be there.
+    let base: Vec<Hit> = [Hit {} for _ in 0..q.len()]
+    let fixed: Vec<bool> = [false for _ in 0..q.len()]
+    let nots = q.any({ x => x.op == SEEK_NOT })
+    if strict && nots {
+        for k in 0..q.len() { let i = q.len() - 1 - k; if q[i].op != SEEK_WORD && (fixed[i] || q[i].op == SEEK_NOT) { fixed[q[i].l] = true; fixed[q[i].r] = true } }
+        for f in found { for n in f.nodes { if fixed[n] { add_sighting(mut base[n], f.place) } } }
+        nots = false
+    }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < found.len() {
+        let to = c.end_from(q, found, from, base, fixed, nots)? ?? break
+        // The latest start from which it is still enough.
+        let start = to - 1
+        while start > from && !c.enough(q, found, start, to, base, fixed)? { start -= 1 }
+        out.push((start, to))
+        from = start + 1
+    }
+    out
+}
+
+// -- ranks --------------------------------------------------------------------
+
+/// The weights for D, C, B and A that a caller gave.
+fn weights_given(v: Value) -> Vec<f64> fails { SqlError } {
+    let usual: Vec<f64> = [0.1, 0.2, 0.4, 1.0]
+    let xs = cells(v)
+    if v is .Grid { .. } || xs.len() == 0 { fail bad("2202E", "array of weight must be one-dimensional") }
+    if xs.len() < 4 { fail bad("2202E", "array of weight is too short") }
+    for x in xs { if x.is_null() { fail bad("22004", "array of weight must not contain nulls") } }
+    let out: Vec<f64> = []
+    for i in 0..4 {
+        let w = if xs[i] is .Float(f) { f } else { 0.0f64 }
+        if w > 1.0 { fail bad("22023", "weight out of range") }
+        out.push(if w >= 0.0 { w } else { usual[i] })
+    }
+    out
+}
+/// How little two words count together that are `d` places apart. This curve was fitted to ranks that were measured.
+priv fn nearness(d: i64) -> f64 { if d > 100 { 1.0e-15 } else { 1.0 / std.f64.sqrt(1.005 + 0.0067668 * std.f64.exp(d.to_f64() / 1.5)) } }
+
+/// Ranks by how often the words are there, and for a query that needs them together, by how near they are to each other.
+fn Ctx.rank(mut c: Ctx, vector: Vec<Lexeme>, q: Vec<Sought>, weights: Vec<f64>) -> f64 needs { Machine } fails { SqlError } {
+    if q.len() == 0 || vector.len() == 0 { return 0.0 }
+    let words: Vec<Sought> = []
+    for x in q { if x.op == SEEK_WORD { words.push(x.clone()) } }
+    words.sort_by({ (a: Sought, b: Sought) -> std.Ordering => if a.word != b.word { std.bytes.cmp(a.word, b.word) } else if a.prefix == b.prefix { .Equal } else if a.prefix { .Less } else { .Greater } })
+    let once: Vec<Sought> = []
+    for x in words { if once.len() == 0 || once[once.len() - 1].word != x.word { once.push(x.clone()) } }
+    let top = q[q.len() - 1].op
+    if (top == SEEK_AND || top == SEEK_PHRASE) && once.len() > 1 { return c.rank_near(vector, once, weights)? }
+    let total: f64 = 0.0
+    for x in once {
+        let (from, to) = range_of(vector, x)
+        for i in from..to {
+            let n = vector[i].places.len()
+            c.step(n / 8 + 1)?
+            // The best place counts in full, and each other one less the later it comes.
+            let (best, best_at, sum) = (-1.0f64, 0.0f64, 0.0f64)
+            for k in 0..std.num.max(n, 1) {
+                let w = weights[if n == 0 { 0 } else { vector[i].places[k].1.to_u64() }]
+                let nth = (k + 1).to_f64()
+                sum = as_real(sum + w / (nth * nth))
+                if w > best { best = w; best_at = nth }
+            }
+            total = as_real(total + (sum + best - best / (best_at * best_at)) * 6.0 / (std.f64.PI * std.f64.PI))
+        }
+    }
+    total / once.len().to_f64()
+}
+priv fn Ctx.rank_near(mut c: Ctx, vector: Vec<Lexeme>, words: Vec<Sought>, weights: Vec<f64>) -> f64 needs { Machine } fails { SqlError } {
+    let at: Vec<u64> = []
+    for x in words { let (from, to) = range_of(vector, x); if to > from { at.push(to - 1) } }
+    let (sum, any) = (0.0f64, false)
+    for i in 1..std.num.max(at.len(), 1) { for j in 0..i {
+        let a = vector[at[i]].places.clone()
+        let b = vector[at[j]].places.clone()
+        c.step(a.len() * b.len() / 16 + 1)?
+        let bare = a.len() == 0 || b.len() == 0
+        for x in 0..std.num.max(a.len(), 1) { for y in 0..std.num.max(b.len(), 1) {
+            let (p, v) = if a.len() == 0 { (0i64, 0i64) } else { a[x] }
+            let (o, w) = if b.len() == 0 { (0i64, 0i64) } else { b[y] }
+            if !bare && p == o { continue }
+            let near = std.f64.sqrt(weights[v.to_u64()] * weights[w.to_u64()]) * (if bare { 1.0e-15 } else { nearness(if p > o { p - o } else { o - p }) })
+            sum = if any { 1.0 - (1.0 - sum) * (1.0 - near) } else { near }
+            any = true
+        } }
+    } }
+    if any { sum } else { 1.0e-20 }
+}
+/// Ranks by the shortest parts of the text in which the query is true: the shorter, the better.
+fn Ctx.rank_covers(mut c: Ctx, vector: Vec<Lexeme>, q: Vec<Sought>, weights: Vec<f64>, how: i64) -> f64 needs { Machine } fails { SqlError } {
+    let wanted: Vec<(u64, u64)> = []
+    for i in 0..q.len() { if q[i].op == SEEK_WORD { let (from, to) = range_of(vector, q[i]); c.step(to - from)?; for k in from..to { wanted.push((k, i)) } } }
+    wanted.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let found: Vec<Sighting> = []
+    let i: u64 = 0
+    while i < wanted.len() {
+        let to = i
+        while to < wanted.len() && wanted[to].0 == wanted[i].0 { to += 1 }
+        for p in vector[wanted[i].0].places {
+            c.step(1)?
+            let nodes: Vec<u64> = [wanted[k].1 for k in i..to if has_weight(q[wanted[k].1], p.1)]
+            if nodes.len() > 0 { found.push(Sighting { place: p.0, weight: p.1, nodes: move nodes }) }
+        }
+        i = to
+    }
+    found.sort_by({ (a: Sighting, b: Sighting) -> std.Ordering => a.place.cmp(b.place) })
+    let (total, before, spread, many) = (0.0f64, 0.0f64, 0.0f64, 0u64)
+    for (from, to) in c.covers(q, found, false)? {
+        // One word without a weight takes it from all.
+        let (harm, none) = (0.0f64, false)
+        for k in from..to { let w = weights[found[k].weight.to_u64()]; if w > 0.0 { harm += 1.0 / w } else { none = true } }
+        let n = (to - from).to_f64()
+        let (a, b) = (found[from].place.to_f64(), found[to - 1].place.to_f64())
+        if !none { total += n / harm / (1.0 + std.num.max(b - a - (n - 1.0), 0.0)) }
+        let centre = (a + b) / 2.0
+        if many > 0 && centre > before { spread += 1.0 / (centre - before) }
+        before = centre
+        many += 1
+    }
+    if how & 4 != 0 && many > 1 && spread > 0.0 { total /= many.to_f64() / spread }
+    total
+}
+/// What both ranks, which are numbers of type real, do with the length of a text, as the bits of `how` say.
+fn rank_shared(rank: f64, vector: Vec<Lexeme>, how: i64, covers: bool) -> f64 {
+    let size: u64 = 0
+    for x in vector { size += std.num.max(x.places.len(), 1) }
+    let (len, words, out) = (size.to_f64(), vector.len().to_f64(), as_real(rank))
+    if size > 0 {
+        if how & 1 != 0 { out = as_real(out / if covers { std.f64.log1p(len) } else { std.f64.log2(1.0 + len) }) }
+        if how & 2 != 0 { out = as_real(out / len) }
+        if how & 8 != 0 { out = as_real(out / words) }
+        if how & 16 != 0 { out = as_real(out / std.f64.log2(1.0 + words)) }
+    }
+    if how & 32 != 0 { out = out / (out + 1.0) }
+    out
+}

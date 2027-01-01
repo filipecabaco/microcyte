@@ -1,0 +1,62 @@
+namespace microcyte
+// LISTEN and NOTIFY. What a transaction asks for happens when it is confirmed: its session keeps what it sends and which channels it
+// wants, and the server hands that to the connections of the same database that listen.
+
+/// What to do with a channel: listen to it, or not any more. Without a channel it is about all of them.
+@derive(Eq) pub struct Hearing { on: bool, channel: Option<str> }
+/// Something that is sent.
+@derive(Eq) pub struct Signal { channel: str, payload: str, pid: i64 = 0 }
+
+fn Parser.signal(mut p: Parser) -> Option<Statement> fails { SqlError } {
+    if p.take("listen") { return .Some(.Listen(Hearing { on: true, channel: .Some(p.name()?) })) }
+    if p.take("unlisten") { return .Some(.Listen(Hearing { on: false, channel: if p.take("*") { .None } else { .Some(p.name()?) } })) }
+    if !p.take("notify") { return .None }
+    let channel = p.name()?
+    .Some(.Notify(Signal { channel: move channel, payload: if p.take(",") { p.literal()? } else { "" } }))
+}
+/// Keeps something to be sent. The same twice is sent once.
+fn Ctx.notify(mut c: Ctx, channel: str, payload: str) fails { SqlError } {
+    if channel == "" { fail bad("22023", "channel name cannot be empty") }
+    if channel.len() > 63 { fail bad("22023", "channel name too long") }
+    if payload.len() > 7999 { fail bad("22023", "payload string too long") }
+    let s = Signal { channel: channel.clone(), payload: payload.clone(), pid: c.pid }
+    if c.signals.contains(s) { return }
+    c.hold(1)?
+    c.signals.push(move s)
+}
+fn Ctx.signal(mut c: Ctx, st: Statement) -> Answer fails { SqlError } {
+    match st {
+        .Notify(s) => { c.notify(s.channel, s.payload)?; done("NOTIFY") }
+        .Listen(h) => { c.hearings.push(h.clone()); done(if h.on { "LISTEN" } else { "UNLISTEN" }) }
+        _ => done(""),
+    }
+}
+/// The transaction is confirmed, and with it what it asked for.
+fn Session.heed(mut s: Session) {
+    for h in std.mem.take(mut s.hearings) {
+        if h.channel is .Some(n) { if h.on { if !s.ears.contains(n) { s.ears.push(n.clone()) } } else { s.ears.retain({ e => e != n }) } } else { s.ears = [] }
+    }
+    for x in std.mem.take(mut s.signals) { s.sent.push(x.clone()) }
+}
+/// Gives what a connection has sent to those that listen, and to itself.
+fn Server.hand_round(mut s: Server, mut c: Conn) {
+    let fd = c.fd
+    let known = s.slots[c.slot].ears.contains(fd)
+    if c.session.ears.len() > 0 && !known { s.slots[c.slot].ears.push(fd) }
+    if c.session.ears.len() == 0 && known { s.slots[c.slot].ears.retain({ e => e != fd }) }
+    if c.session.sent.len() == 0 { return }
+    let sent = std.mem.take(mut c.session.sent)
+    for x in sent { if c.session.ears.contains(x.channel) { c.mail.push(x.clone()) } }
+    for id in s.slots[c.slot].ears.clone() {
+        let .Some(o) = s.conns.remove(id) else { continue }
+        let had = o.mail.len()
+        for x in sent { if o.session.ears.contains(x.channel) { o.mail.push(x.clone()) } }
+        if o.mail.len() > had { s.woken.push(id) }
+        s.conns.insert(id, move o)
+    }
+}
+/// Writes what came for a connection, unless it is in a transaction.
+fn Conn.deliver(mut c: Conn) {
+    if c.mail.len() == 0 || !(c.session.state is .Idle) { return }
+    for x in std.mem.take(mut c.mail) { say_signal(mut c.outbox, x) }
+}

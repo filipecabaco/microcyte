@@ -1,0 +1,203 @@
+namespace microcyte
+// Sequences: how they count, and what CREATE, ALTER and DROP SEQUENCE do to them.
+
+fn highest(k: Kind) -> i64 { match k { .Int2 => 32_767, .Int4 => 2_147_483_647, _ => std.i64.MAX } }
+fn lowest(k: Kind) -> i64 { match k { .Int2 => -32_768, .Int4 => -2_147_483_648, _ => std.i64.MIN } }
+
+/// The next number.
+fn Sequence.next(mut q: Sequence) -> i64 fails { SqlError } {
+    q.changed = true
+    if !q.called { q.called = true; return q.last }
+    let n: Option<i64> = try { .Some(q.last.checked_add(q.by)?) } catch { std.Overflow => .None }
+    let over = if n is .Some(x) { x > q.most || x < q.least } else { true }
+    if over && !q.cycle { fail bad("2200H", if q.by > 0 { "nextval: reached maximum value of sequence \"${q.name}\" (${q.most})" } else { "nextval: reached minimum value of sequence \"${q.name}\" (${q.least})" }) }
+    q.last = if over { if q.by > 0 { q.least } else { q.most } } else { n ?? q.last }
+    q.last
+}
+fn Sequence.jump(mut q: Sequence, n: i64, called: bool) fails { SqlError } {
+    if n < q.least || n > q.most { fail bad("22003", "setval: value $n is out of bounds for sequence \"${q.name}\" (${q.least}..${q.most})") }
+    q.last = n
+    q.called = called
+    q.changed = true
+}
+/// Takes in what a statement says about it. A new one gets the values that Postgres gives those that are not said.
+fn Sequence.shape(mut q: Sequence, options: Vec<SeqOption>, new: bool) fails { SqlError } {
+    let least: Option<Option<i64>> = if new { .Some(.None) } else { .None }
+    let most: Option<Option<i64>> = if new { .Some(.None) } else { .None }
+    let start: Option<i64> = .None
+    let restart: Option<Option<i64>> = .None
+    for o in options {
+        match o {
+            .As(k) => {
+                // Bounds that are those of the old type become those of the new one.
+                if !new && k != q.kind {
+                    if q.most == highest(q.kind) && most.is_none() { most = .Some(.None) }
+                    if q.least == lowest(q.kind) && least.is_none() { least = .Some(.None) }
+                }
+                q.kind = k
+            }
+            .Start(n) => start = .Some(n),
+            .By(n) => { if n == 0 { fail bad("22023", "INCREMENT must not be zero") }; q.by = n }
+            .Least(n) => least = .Some(n),
+            .Most(n) => most = .Some(n),
+            .Cache(n) => { if n <= 0 { fail bad("22023", "CACHE ($n) must be greater than zero") }; q.cache = n }
+            .Cycle(b) => q.cycle = b,
+            .Restart(n) => restart = .Some(n),
+            .OwnedBy(_) => {}
+            .Called(_) => if !new || q.table == 0 { fail bad("42601", "invalid sequence option SEQUENCE NAME") },
+        }
+    }
+    let name = ty(q.kind).name()
+    if most is .Some(m) { q.most = m ?? if q.by > 0 { highest(q.kind) } else { -1 } }
+    if q.most > highest(q.kind) || q.most < lowest(q.kind) { fail bad("22023", "MAXVALUE (${q.most}) is out of range for sequence data type $name") }
+    if least is .Some(m) { q.least = m ?? if q.by > 0 { 1 } else { lowest(q.kind) } }
+    if q.least > highest(q.kind) || q.least < lowest(q.kind) { fail bad("22023", "MINVALUE (${q.least}) is out of range for sequence data type $name") }
+    if q.least >= q.most { fail bad("22023", "MINVALUE (${q.least}) must be less than MAXVALUE (${q.most})") }
+    if start is .Some(n) { q.start = n } else if new { q.start = if q.by > 0 { q.least } else { q.most } }
+    if q.start < q.least { fail bad("22023", "START value (${q.start}) cannot be less than MINVALUE (${q.least})") }
+    if q.start > q.most { fail bad("22023", "START value (${q.start}) cannot be greater than MAXVALUE (${q.most})") }
+    if new { q.last = q.start; q.called = false }
+    if restart is .Some(n) { q.last = n ?? q.start; q.called = false }
+    if q.last < q.least { fail bad("22023", "RESTART value (${q.last}) cannot be less than MINVALUE (${q.least})") }
+    if q.last > q.most { fail bad("22023", "RESTART value (${q.last}) cannot be greater than MAXVALUE (${q.most})") }
+}
+
+/// Puts a sequence in its place, both for this statement and for those that follow.
+fn Ctx.keep_sequence(mut c: Ctx, mut db: Db, move q: Sequence) {
+    q.version += 1
+    q.changed = true
+    let oid = q.oid
+    if q.gone != 0 && q.gone == c.me && db.guarded { db.drop_objects_on(oid, c.me) }
+    if c.sequences.find_index({ o => o.oid == oid }) is .Some(i) { c.sequences[i] = q.clone() } else { c.sequences.push(q.clone()) }
+    if db.sequences.find_index({ o => o.oid == oid }) is .Some(i) { db.sequences[i] = move q } else { db.sequences.push(move q) }
+}
+/// Where the sequence of this name is, among those of the statement.
+fn Ctx.sequence(c: Ctx, db: Db, n: Name) -> Option<u64> {
+    for s in db.spaces(n, c.me) { if c.sequences.find_index({ q => q.name == n.name && there(db, q, c.me) && sequence_schema(db, q, c.me) == s }) is .Some(i) { return .Some(i) } }
+    .None
+}
+fn Ctx.need_sequence(c: Ctx, db: Db, n: Name) -> u64 fails { SqlError } {
+    if c.sequence(db, n) is .Some(i) { return i }
+    if n.schema != "" { let _ = db.need_schema(n.schema, c.me)? }
+    if relation_oid(db, n, c.me).is_some() { fail SqlError { code: "42809", msg: "cannot open relation \"${n.name}\"", detail: "This operation is not supported for ${if db.index(n, c.me).is_some() { "indexes" } else { "tables" }}." } }
+    fail bad("42P01", "relation \"${n.shown()}\" does not exist")
+}
+/// The schema of something new, and the connection that it is for when it is temporary.
+fn Ctx.home_of(c: Ctx, db: Db, name: Name, temp: bool) -> (i64, i64) fails { SqlError } {
+    if temp && !(name.schema is "" | "pg_temp") { fail bad("42P16", "cannot create temporary relation in non-temporary schema") }
+    if temp || name.schema == "pg_temp" { return (db.temp, c.pid) }
+    (db.home(name, c.me)?, 0)
+}
+
+/// `OWNED BY`
+priv fn Ctx.give(c: Ctx, db: Db, mut q: Sequence, options: Vec<SeqOption>) fails { SqlError } {
+    for o in options {
+        let .OwnedBy(whose) = o else { continue }
+        if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) && db.tables[i].columns.any({ k => k.name == q.column && k.identity != "" }) { fail SqlError { code: "0A000", msg: "cannot change ownership of identity sequence", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+        q.schema = sequence_schema(db, q, c.me)
+        let .Some((table, column)) = whose else { q.table = 0; q.column = ""; continue }
+        let at = db.need_target(table, 0, c.me)?
+        if db.tables[at].schema != q.schema { fail bad("55000", "sequence must be in same schema as table it is linked to") }
+        if db.tables[at].column(column).is_none() { fail bad("42703", "column \"$column\" of relation \"${table.name}\" does not exist") }
+        q.table = db.tables[at].oid
+        q.column = column.clone()
+    }
+}
+fn Ctx.create_sequence(mut c: Ctx, mut db: Db, s: Statement) -> Answer fails { SqlError } {
+    let .CreateSequence { name, options, if_missing, temp } = s else { return done("") }
+    let (schema, pid) = c.home_of(db, name, temp)?
+    if relation_in(db, schema, name.name, c.me).is_some() {
+        if if_missing { return Answer { tag: "CREATE SEQUENCE", notices: ["relation \"${name.name}\" already exists, skipping"] } }
+        fail bad("42P07", "relation \"${name.name}\" already exists")
+    }
+    let q = Sequence { oid: db.new_oid(), name: name.name.clone(), schema, temp: pid, made: c.me }
+    q.shape(options, true)?
+    c.give(db, mut q, options)?
+    c.keep_sequence(mut db, move q)
+    done("CREATE SEQUENCE")
+}
+fn Ctx.alter_sequence(mut c: Ctx, mut db: Db, s: Statement) -> Answer fails { SqlError } {
+    let .AlterSequence { name, options, if_exists } = s else { return done("") }
+    if if_exists && c.sequence(db, name).is_none() { return Answer { tag: "ALTER SEQUENCE", notices: ["relation \"${name.name}\" does not exist, skipping"] } }
+    let q = c.sequences[c.need_sequence(db, name)?].clone()
+    q.shape(options, false)?
+    c.give(db, mut q, options)?
+    c.keep_sequence(mut db, move q)
+    done("ALTER SEQUENCE")
+}
+fn Ctx.turn_sequence(mut c: Ctx, mut db: Db, name: Name, turn: Turn, if_exists: bool) -> Answer fails { SqlError } {
+    if if_exists && c.sequence(db, name).is_none() { return Answer { tag: "ALTER SEQUENCE", notices: ["relation \"${name.name}\" does not exist, skipping"] } }
+    let q = c.sequences[c.need_sequence(db, name)?].clone()
+    let space = sequence_schema(db, q, c.me)
+    match turn {
+        .Rename(to) => { need_free(db, space, to, c.me)?; q.name = to.clone() }
+        .Schema(to) => {
+            let there = db.need_schema(to, c.me)?
+            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) { fail SqlError { code: "0A000", msg: "cannot move an owned sequence into another schema", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+            if there != space { if relation_in(db, there, q.name, c.me).is_some() { fail bad("42P07", "relation \"${q.name}\" already exists in schema \"$to\"") }; q.schema = there }
+        }
+        .Owner(who) => {
+            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) { fail SqlError { code: "0A000", msg: "cannot change owner of sequence \"${q.name}\"", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+            c.hand_over(mut db, "S", q.oid, who, q.temp != 0)?
+            return done("ALTER SEQUENCE")
+        }
+        _ => {}
+    }
+    c.keep_sequence(mut db, move q)
+    done("ALTER SEQUENCE")
+}
+/// The columns whose default takes from a sequence.
+priv fn takers(db: Db, oid: i64, me: u64) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    for t in db.tables { if seen(t.made, t.gone, me) { for k in t.columns { if k.default.contains("nextval('$oid'::regclass)") { out.push((t.oid, k.name.clone())) } } } }
+    out
+}
+/// Takes sequences away, with the defaults that use them. Says which those were.
+fn Ctx.drop_sequence_oids(mut c: Ctx, mut db: Db, oids: Vec<i64>) -> Vec<str> {
+    let also: Vec<str> = []
+    for oid in oids {
+        for (table, column) in takers(db, oid, c.me) {
+            let .Some(at) = db.table_of(table, c.me) else { continue }
+            also.push("drop cascades to default value for column ${column} of table ${relation_name(db, table, c.me)}")
+            let next = db.tables[at].version(c.me)
+            if next.column(column) is .Some(k) { next.columns[k].default = "" }
+            db.replace_table(at, move next, false, c.me)
+        }
+        let .Some(i) = c.sequences.find_index({ q => q.oid == oid }) else { continue }
+        let q = c.sequences[i].clone()
+        q.gone = c.me
+        c.keep_sequence(mut db, move q)
+    }
+    also
+}
+fn Ctx.drop_sequences(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, cascade: bool) -> Answer needs { Machine } fails { SqlError } {
+    let out = done("DROP SEQUENCE")
+    let oids: Vec<i64> = []
+    for n in names {
+        if if_exists && relation_oid(db, n, c.me).is_none() { let (_, what) = missing(db, n, "sequence", c.me); out.notices.push(move what); continue }
+        if c.sequence(db, n).is_none() && relation_oid(db, n, c.me).is_none() { let (code, what) = missing(db, n, "sequence", c.me); fail bad(code, what.replace(", skipping", "")) }
+        if c.sequence(db, n).is_none() { fail SqlError { code: "42809", msg: "\"${n.name}\" is not a sequence", hint: if db.table(n, c.me).is_some() { "Use DROP TABLE to remove a table." } else { "Use DROP INDEX to remove an index." } } }
+        let q = c.sequences[c.need_sequence(db, n)?].clone()
+        if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) && db.tables[i].columns.any({ k => k.name == q.column && k.identity != "" }) {
+            let whose = "column ${q.column} of table ${relation_name(db, q.table, c.me)}"
+            fail SqlError { code: "2BP01", msg: "cannot drop sequence ${relation_name(db, q.oid, c.me)} because $whose requires it", hint: "You can drop $whose instead." }
+        }
+        let used = takers(db, q.oid, c.me)
+        if used.len() > 0 && !cascade {
+            let shown = relation_name(db, q.oid, c.me)
+            fail SqlError { code: "2BP01", msg: "cannot drop sequence $shown because other objects depend on it", detail: std.text.join(["default value for column ${k} of table ${relation_name(db, t, c.me)} depends on sequence $shown" for (t, k) in used], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+        }
+        oids.push(q.oid)
+    }
+    let more = c.dependents(db, oids, 0, true)
+    if more.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: if oids.len() == 1 { "cannot drop sequence ${relation_name(db, oids[0], c.me)} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join([d.why.clone() for d in more], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    let also: Vec<str> = if more.len() > 0 { c.drop_oids(mut db, oids) } else { [] }
+    for l in c.drop_sequence_oids(mut db, oids) { also.push(l.clone()) }
+    say_also(mut out, also)
+    out
+}
+/// What is said, and with which code, when there is no such thing.
+fn missing(db: Db, n: Name, what: str, me: u64) -> (str, str) {
+    if n.schema != "" && db.schema(n.schema, me).is_none() { return ("3F000", "schema \"${n.schema}\" does not exist, skipping") }
+    (if what == "table" { "42P01" } else if what == "index" { "42704" } else { "42P01" }, "$what \"${n.name}\" does not exist, skipping")
+}

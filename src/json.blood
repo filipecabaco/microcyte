@@ -1,0 +1,204 @@
+namespace microcyte
+// JSON, as `json` and `jsonb` need it: numbers keep their digits, and objects keep Postgres's order.
+
+const JSON_DEPTH: u64 = 200
+
+pub enum Json { Null, Bool(bool), Num(str), Str(str), List(Vec<Json>), Object(Vec<Field>) }
+pub struct Field { key: str, value: Json }
+
+struct JsonReader { at: u64 = 0 }
+
+fn Json.parse(s: str) -> Json fails { SqlError } {
+    let r = JsonReader {}
+    let b: [u8] = s
+    let v = r.value(b, 0)?
+    r.space(b)
+    if r.at < b.len() { fail r.wrong(b) }
+    v
+}
+priv fn JsonReader.wrong(r: JsonReader, b: [u8]) -> SqlError {
+    let detail = if r.at >= b.len() { "The input string ended unexpectedly." } else {
+        let end = r.at + 1
+        while end < b.len() && end < r.at + 20 && is_word_byte(b[end]) { end += 1 }
+        "Token \"${std.text.from_utf8_lossy(b[r.at..end])}\" is invalid."
+    }
+    SqlError { code: "22P02", msg: "invalid input syntax for type json", detail }
+}
+priv fn JsonReader.space(mut r: JsonReader, b: [u8]) { while r.at < b.len() && b[r.at] is ' ' | '\n' | '\t' | '\r' { r.at += 1 } }
+priv fn JsonReader.word(mut r: JsonReader, b: [u8], w: str) fails { SqlError } {
+    if r.at + w.len() > b.len() || std.bytes.cmp(b[r.at..r.at + w.len()], w) != .Equal { fail r.wrong(b) }
+    r.at += w.len()
+}
+priv fn JsonReader.value(mut r: JsonReader, b: [u8], depth: u64) -> Json fails { SqlError } {
+    if depth > JSON_DEPTH { fail bad("54001", "JSON is nested more than $JSON_DEPTH levels deep") }
+    r.space(b)
+    if r.at >= b.len() { fail r.wrong(b) }
+    match b[r.at] {
+        'n' => { r.word(b, "null")?; .Null }
+        't' => { r.word(b, "true")?; .Bool(true) }
+        'f' => { r.word(b, "false")?; .Bool(false) }
+        '"' => .Str(r.string(b)?),
+        '[' => {
+            r.at += 1
+            let out: Vec<Json> = []
+            r.space(b)
+            if r.at < b.len() && b[r.at] == ']' { r.at += 1; return .List(move out) }
+            while true {
+                out.push(r.value(b, depth + 1)?)
+                r.space(b)
+                if r.at < b.len() && b[r.at] == ',' { r.at += 1 } else { r.word(b, "]")?; break }
+            }
+            .List(move out)
+        }
+        '{' => {
+            r.at += 1
+            let out: Vec<Field> = []
+            r.space(b)
+            if r.at < b.len() && b[r.at] == '}' { r.at += 1; return .Object(move out) }
+            while true {
+                r.space(b)
+                if r.at >= b.len() || b[r.at] != '"' { fail r.wrong(b) }
+                let key = r.string(b)?
+                r.space(b)
+                r.word(b, ":")?
+                out.push(Field { key: move key, value: r.value(b, depth + 1)? })
+                r.space(b)
+                if r.at < b.len() && b[r.at] == ',' { r.at += 1 } else { r.word(b, "}")?; break }
+            }
+            .Object(ordered(move out))
+        }
+        _ => .Num(r.number(b)?),
+    }
+}
+/// `jsonb` keeps the last of equal keys, and the shorter keys first.
+fn ordered(move fields: Vec<Field>) -> Vec<Field> {
+    let all: Vec<Field> = []
+    for f in move fields {
+        if all.find_index({ o => o.key == f.key }) is .Some(i) { all[i].value = f.value.clone() } else { all.push(move f) }
+    }
+    all.sort_by({ (a: Field, b: Field) -> std.Ordering => if a.key.len() == b.key.len() { std.bytes.cmp(a.key, b.key) } else { a.key.len().cmp(b.key.len()) } })
+    all
+}
+priv fn JsonReader.number(mut r: JsonReader, b: [u8]) -> str fails { SqlError } {
+    let from = r.at
+    if b[r.at] == '-' { r.at += 1 }
+    let whole = r.at
+    r.digits(b)?
+    if b[whole] == '0' && r.at > whole + 1 { r.at = whole; fail r.wrong(b) }
+    if r.at < b.len() && b[r.at] == '.' { r.at += 1; r.digits(b)? }
+    if r.at < b.len() && b[r.at] is 'e' | 'E' {
+        r.at += 1
+        if r.at < b.len() && b[r.at] is '+' | '-' { r.at += 1 }
+        r.digits(b)?
+        // `jsonb` holds numbers as `numeric`, so `1e2` is `100`.
+        return parse_numeric(std.text.from_utf8_lossy(b[from..r.at]))?.to_str()
+    }
+    std.text.from_utf8_lossy(b[from..r.at])
+}
+priv fn JsonReader.digits(mut r: JsonReader, b: [u8]) fails { SqlError } {
+    let from = r.at
+    while r.at < b.len() && b[r.at] >= '0' && b[r.at] <= '9' { r.at += 1 }
+    if r.at == from { fail r.wrong(b) }
+}
+priv fn JsonReader.string(mut r: JsonReader, b: [u8]) -> str fails { SqlError } {
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    while true {
+        if r.at >= b.len() || b[r.at] < 32 { fail r.wrong(b) }
+        let c = b[r.at]
+        r.at += 1
+        if c == '"' { break }
+        if c != '\\' { out.push_byte(c); continue }
+        if r.at >= b.len() { fail r.wrong(b) }
+        let e = b[r.at]
+        r.at += 1
+        match e {
+            'n' => out.push_byte(10), 't' => out.push_byte(9), 'r' => out.push_byte(13), 'b' => out.push_byte(8), 'f' => out.push_byte(12),
+            '"' | '\\' | '/' => out.push_byte(e),
+            'u' => {
+                let code = r.hex(b)?
+                if code >= 0xd800 && code < 0xdc00 {
+                    r.word(b, "\\u")?
+                    let low = r.hex(b)?
+                    if low < 0xdc00 || low > 0xdfff { fail r.wrong(b) }
+                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                } else if code >= 0xdc00 && code < 0xe000 { fail r.wrong(b) }
+                if code == 0 { fail bad("22P05", "unsupported Unicode escape sequence") }
+                push_utf8(mut out, code)
+            }
+            _ => fail r.wrong(b),
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn JsonReader.hex(mut r: JsonReader, b: [u8]) -> u32 fails { SqlError } {
+    let n: u32 = 0
+    for _ in 0..4 {
+        if r.at >= b.len() { fail r.wrong(b) }
+        let c = b[r.at]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail r.wrong(b) }
+        n = n * 16 + d.to_u32()
+        r.at += 1
+    }
+    n
+}
+fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8()); out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The text of a `jsonb`, with Postgres's spaces.
+fn Json.show(j: Json) -> str {
+    match j {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => n.clone(),
+        .Str(s) => json_quote(s),
+        .List(xs) => "[${std.text.join([x.show() for x in xs], ", ")}]",
+        .Object(fs) => "{${std.text.join(["${json_quote(f.key)}: ${f.value.show()}" for f in fs], ", ")}}",
+    }
+}
+fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        match c {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
+            10 => out.push_str("\\n"), 13 => out.push_str("\\r"), 9 => out.push_str("\\t"), 8 => out.push_str("\\b"), 12 => out.push_str("\\f"),
+            _ => if c < 32 { out.push_str("\\u00${if c < 16 { "0" } else { "1" }}${"0123456789abcdef"[(c % 16).to_u64()..(c % 16).to_u64() + 1]}") } else { out.push_byte(c) },
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// What `->` finds: a field of an object, or an item of a list, counted from the end when negative.
+fn Json.field(j: Json, key: str) -> Option<Json> {
+    let .Object(fs) = j else { return .None }
+    for f in fs { if f.key == key { return .Some(f.value.clone()) } }
+    .None
+}
+fn Json.item(j: Json, i: i64) -> Option<Json> {
+    let .List(xs) = j else { return .None }
+    let at = if i < 0 { i + xs.len().to_i64() } else { i }
+    if at < 0 || at >= xs.len().to_i64() { .None } else { .Some(xs[at.to_u64()].clone()) }
+}
+/// What `@>` asks.
+fn Json.contains(a: Json, b: Json) -> bool {
+    match (a, b) {
+        (.Object(xs), .Object(ys)) => {
+            for y in ys { if !xs.any({ x => x.key == y.key && x.value.contains(y.value) }) { return false } }
+            true
+        }
+        (.List(xs), .List(ys)) => { for y in ys { if !xs.any({ x => x.contains(y) }) { return false } }; true }
+        (.Num(x), .Num(y)) => decimal.Decimal.cmp(parse_numeric(x) ?? decimal.Decimal.ZERO, parse_numeric(y) ?? decimal.Decimal.ONE) == .Equal,
+        (.List(xs), .Str(_) | .Num(_) | .Bool(_) | .Null) => xs.any({ x => x.contains(b) }),
+        _ => a.show() == b.show(),
+    }
+}
+priv fn is_word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }

@@ -1,0 +1,71 @@
+-- Extensions, and what they bring.
+create extension nope;
+create extension citext; create extension citext; create extension if not exists citext;
+create extension pg_trgm schema public version '1.6';
+create extension pg_trgm version '9';
+select uuid_generate_v4();
+create extension "uuid-ossp";
+create extension pgcrypto;
+\dx
+select extname, extversion, extrelocatable, extnamespace::regnamespace from pg_extension order by 1;
+select name, installed_version from pg_available_extensions where name in ('citext', 'btree_gin', 'plpgsql') order by 1;
+alter extension citext update;
+alter extension citext update to '9';
+alter extension nope update;
+drop extension nope, citext;
+drop extension if exists nope;
+create table ci(c citext, u uuid default uuid_generate_v4());
+create table p(id int, n int, name text);
+create index tg on p using gin (name gin_trgm_ops);
+create index tg2 on p using gist (name gist_trgm_ops);
+create index tg3 on p using gin (name);
+\d p
+drop extension citext;
+drop extension pg_trgm;
+drop extension "uuid-ossp";
+drop extension plpgsql;
+comment on extension pg_trgm is 'x';
+comment on extension nope is 'x';
+\dx
+select length(uuid_generate_v4()::text), uuid_generate_v1() <> uuid_generate_v1(), uuid_nil(), uuid_ns_dns(), uuid_ns_url(), uuid_ns_oid(), uuid_ns_x500();
+select uuid_generate_v5(uuid_ns_dns(), 'example.com'), uuid_generate_v3(uuid_ns_url(), 'http://example.com'), substr(uuid_generate_v1()::text, 15, 1);
+select encode(digest('abc', 'sha256'), 'hex'), encode(digest('abc'::bytea, 'md5'), 'hex'), encode(digest('abc', 'SHA1'), 'hex'), digest('abc', 'nope');
+select encode(digest('abc', 'sha256'), 'hex'), encode(digest('abc'::bytea, 'md5'), 'hex'), encode(digest('abc', 'SHA1'), 'hex'), digest(null::text, 'md5') is null;
+select encode(hmac('data', 'key', 'sha256'), 'hex'), encode(hmac('data', 'key', 'sha512'), 'hex'), encode(hmac('data', repeat('k', 200), 'sha1'), 'hex'), encode(hmac('data', repeat('k', 200), 'sha384'), 'hex');
+select length(gen_random_bytes(16)), gen_random_bytes(8) <> gen_random_bytes(8);
+select gen_random_bytes(0);
+select similarity('word', 'two words'), similarity('abc', 'abc'), similarity('', 'x'), similarity('Hello World', 'hello wurld');
+select word_similarity('word', 'two words'), word_similarity('abc', 'xx abd yy');
+select show_trgm('Hello, big world'), show_trgm('');
+select 'word' % 'two words', 'hello' % 'hallo', 'hello' <-> 'hallo';
+select 'word'::text % 'two words'::text, 'hello'::text % 'hallo'::text, 'hello'::text <-> 'hallo'::text, 7 % 4;
+insert into p values (1, 1, 'postgres'), (2, 2, 'postgrex'), (3, 3, 'mysql');
+select id, similarity(name, 'postgras') from p where name % 'postgras' order by name <-> 'postgras', id;
+create schema ext;
+create extension btree_gist schema ext;
+create extension btree_gin with schema ext;
+create table room (id int, during int4range, exclude using gist (id with =, during with &&));
+insert into room values (1, '[1,5)'), (2, '[1,5)');
+insert into room values (1, '[4,6)');
+create index on room using gin (id);
+\d room
+drop extension btree_gin;
+drop extension btree_gist;
+drop schema ext;
+drop table room;
+drop schema ext cascade;
+create schema ext;
+drop extension "uuid-ossp" cascade;
+drop table ci;
+drop extension "uuid-ossp";
+create extension "uuid-ossp" with schema ext;
+select uuid_nil();
+select ext.uuid_nil();
+create table made (id uuid primary key default ext.uuid_generate_v4(), k bytea generated always as (public.digest('x', 'md5')) stored);
+\d made
+insert into made default values;
+select k from made;
+alter extension "uuid-ossp" set schema public;
+select uuid_nil();
+insert into made default values;
+select count(*) from made;

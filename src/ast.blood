@@ -1,0 +1,253 @@
+namespace microcyte
+// What the parser makes of a statement.
+
+/// Where something stands in the statement. Two expressions are the same wherever they stand.
+@derive(Copy)
+pub struct Pos { at: u64 = 0 }
+impl Eq for Pos { fn eq(_a: Pos, _b: Pos) -> bool { true } }
+
+@derive(Eq)
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Number(str),
+    Text(str),
+    Param { n: u64, pos: Pos },
+    Column { parts: Vec<str>, pos: Pos },
+    Star { table: Option<str>, pos: Pos },
+    Unary { op: str, x: Expr, pos: Pos },
+    Binary { op: str, l: Expr, r: Expr, pos: Pos },
+    Call { name: str, args: Vec<Expr>, star: bool, distinct: bool, order: Vec<Order>, filter: Option<Expr>, pos: Pos },
+    /// A call with OVER.
+    Over { call: Expr, window: WindowSpec },
+    /// `named` is the name of the type as long as nobody looked it up.
+    Cast { x: Expr, to: Ty, modifier: i64, named: Name, pos: Pos },
+    Row { items: Vec<Expr>, pos: Pos },
+    /// `(x).name`
+    Field { x: Expr, name: str, pos: Pos },
+    Case { on: Option<Expr>, arms: Vec<Arm>, other: Option<Expr> },
+    In { x: Expr, list: Vec<Expr>, negated: bool, pos: Pos },
+    InQuery { x: Expr, query: Select, negated: bool, pos: Pos },
+    Exists { query: Select },
+    Scalar { query: Select, pos: Pos },
+    ArrayQuery { query: Select, pos: Pos },
+    ArrayList { items: Vec<Expr>, pos: Pos },
+    /// `x op ANY (array)` and `x op ALL (array)`
+    Quantified { op: str, x: Expr, array: Expr, all: bool, pos: Pos },
+    IsNull { x: Expr, negated: bool },
+    IsBool { x: Expr, want: bool, negated: bool },
+    IsDistinct { l: Expr, r: Expr, negated: bool, pos: Pos },
+    Item { x: Expr, i: Expr, pos: Pos },
+    /// `x[a:b]`
+    Slice { x: Expr, from_: Option<Expr>, to: Option<Expr>, pos: Pos },
+    /// `name => x` in a call, or `VARIADIC x`, whose name is `VARIADIC`.
+    Named { name: str, x: Expr, pos: Pos },
+}
+@derive(Eq) pub struct Arm { when: Expr, then: Expr }
+@derive(Eq) pub struct Order { x: Expr, desc: bool, nulls_first: bool }
+
+@derive(Eq) pub struct Select { ctes: Vec<Cte>, body: Body, order: Vec<Order>, limit: Option<Expr>, offset: Option<Expr> }
+@derive(Eq) pub struct Cte { name: str, columns: Vec<str>, query: Select, height: u64, pos: Pos, recursive: bool = false }
+@derive(Eq) pub enum Body {
+    Core(Core),
+    Values(Vec<Vec<Expr>>),
+    Nested(Select),
+    Set { op: SetOp, all: bool, l: Body, r: Body, pos: Pos },
+}
+@derive(Copy, Eq) pub enum SetOp { Union, Intersect, Except }
+@derive(Eq) pub struct Core {
+    distinct: bool, distinct_on: Vec<Expr>, items: Vec<Item>, from_: Vec<Source>, where_: Option<Expr>, group: Vec<Expr>, having: Option<Expr>, windows: Vec<NamedWindow> = [],
+}
+@derive(Eq) pub struct Item { x: Expr, name: Option<str> }
+@derive(Copy, Eq) pub enum JoinKind { Inner, Left, Right, Full }
+@derive(Eq) pub struct TypeRef { ty: Ty, modifier: i64, named: Name }
+@derive(Eq) pub enum Source {
+    /// `how` has 1 for `ONLY`, and 2 when the statement asks which table rows are from.
+    Table { name: Vec<str>, alias: Option<str>, columns: Vec<str>, pos: Pos, how: u64 },
+    /// `lateral`: it sees the tables that stand before it.
+    Query { query: Select, alias: str, columns: Vec<str>, lateral: bool },
+    /// `defs` are the types in `AS t(a int, b text)`, as `columns` are the names.
+    Call { call: Expr, ordinality: bool, alias: Option<str>, columns: Vec<str>, defs: Vec<TypeRef>, pos: Pos, lateral: bool },
+    /// `ROWS FROM (f(), g())`: the rows of several calls next to each other, as far as the longest goes.
+    Rows { calls: Vec<Source>, ordinality: bool, alias: Option<str>, columns: Vec<str>, lateral: bool },
+    Join { kind: JoinKind, l: Source, r: Source, on: Option<Expr>, using: Vec<str>, using_as: str, natural: bool, pos: Pos },
+}
+
+/// The name of a table or index. Without a schema, `search_path` says where it is.
+/// `only`: without the tables that come from it.
+@derive(Eq) pub struct Name { schema: str = "", name: str, only: bool = false,
+    /// The statement asks which table rows are from.
+    whence: bool = false }
+
+pub struct ColumnSpec {
+    name: str, ty: Ty, named: Name = Name { name: "" }, pos: u64 = 0, modifier: i64 = -1, not_null: bool = false, default: Option<Expr> = .None, default_text: str = "",
+    serial: bool = false, identity: str = "", primary: bool = false, unique: bool = false, key_name: str = "", key_state: str = "", checks: Vec<CheckSpec> = [], references: Option<ForeignSpec> = .None,
+    /// Of an identity column. The expression of a generated one, whether it says `VIRTUAL`, and where it stands.
+    options: Vec<SeqOption> = [], made_of: Option<Expr> = .None, made_text: str = "", virtual: bool = false,
+    /// What `NOT NULL` said, which is `ruled` then: the name and letters of its constraint. `nullable` is for `NULL`.
+    rule: str = "", mode: str = "", ruled: bool = false, nullable: bool = false,
+    /// `STORAGE` and `COMPRESSION`, as `Column` has them.
+    looks: Vec<str> = [],
+    /// `OPTIONS`, of a column of a foreign table.
+    far: Vec<(str, str, str)> = [],
+    /// What was said twice, as an error calls it.
+    twice: str = "",
+}
+/// `NOT NULL c`, as a constraint of the table.
+pub struct RuleSpec { name: str, column: str, state: str }
+/// `state` has the letters of `Check` and `Foreign`.
+pub struct CheckSpec { name: str, x: Expr, text: str, state: str = "", at: u64 = 0 }
+pub struct KeySpec { name: str, columns: Vec<str>, primary: bool, state: str = "", include: Vec<str> = [], options: Vec<str> = [],
+    /// `USING INDEX`: one that is there already.
+    from_index: str = "" }
+/// `LIKE t` in a new table: after how many columns it stands, and what comes along besides the columns.
+pub struct LikeSpec { at: u64, table: Name, with_: Vec<str>, pos: u64 }
+pub enum SeqOption { As(Kind), Start(i64), By(i64), Least(Option<i64>), Most(Option<i64>), Cache(i64), Cycle(bool), Restart(Option<i64>), OwnedBy(Option<(Name, str)>),
+    /// `SEQUENCE NAME`, which only an identity column can say.
+    Called(Name) }
+/// What a new relation is like, besides what it has.
+/// `options` are those of `WITH (...)`, each as `name=value`.
+/// `parents` are those of `INHERITS`, `whole` is what it is a partition of, and `split` what its own partitions go by.
+pub struct Life { temp: bool = false, ends: str = "", state: str = "", options: Vec<str> = [], parents: Vec<Name> = [], whole: Option<(Name, BoundSpec)> = .None, split: Option<SplitSpec> = .None, excludes: Vec<ExcludeSpec> = [], rules: Vec<RuleSpec> = [], of: Option<Name> = .None,
+    /// Where the rows of a foreign table are, and with what options. How others are kept, which is `heap` or not there.
+    server: str = "", far: Vec<(str, str, str)> = [], method: str = "" }
+/// What every kind of relation can be told.
+/// `Options` are `SET (...)` and `RESET (...)`. Those without `=` go away.
+pub enum Turn { Rename(str), Schema(str), Owner(str), RenameColumn { name: str, to: str }, Options(Vec<str>), Logged(bool), Attach(Name), Aim { column: str, place: i64, goal: i64 }, Nothing }
+pub struct ForeignSpec { name: str, columns: Vec<str>, table: Name, target: Vec<str>, on_delete: Action = .NoAction, on_update: Action = .NoAction, only: Vec<str> = [], pos: u64 = 0, state: str = "" }
+/// What happens to the rows that point at one that goes away or gets another key.
+@derive(Copy, Eq) pub enum Action { NoAction, Restrict, Cascade, SetNull, SetDefault }
+/// A part of an index: a column, or an expression and its text.
+pub struct IndexPart { column: str, x: Option<Expr> = .None, text: str = "", mark: str = "" }
+/// What an index is like, besides what it is over.
+pub struct IndexLook { how: str = "", state: str = "", include: Vec<str> = [], options: Vec<str> = [] }
+
+/// What `ON CONFLICT` names: parts of an index and its condition, or a constraint. Without either it is any.
+pub struct Target { parts: Vec<IndexPart> = [], where_: Option<Expr> = .None, constraint: str = "" }
+pub enum Conflict { Fail, Nothing { target: Target }, Update { target: Target, set: Vec<Assign>, where_: Option<Expr> } }
+/// `.None` as the value is `DEFAULT`.
+/// `path` says which part of the column it is. With `of` the value is a query that gives so many columns, of which this is the `nth`.
+pub struct Assign { column: str, value: Option<Expr>, pos: u64, path: Vec<Portion> = [], nth: u64 = 0, of: u64 = 0 }
+@derive(Eq) pub enum Portion { Field(str), At { low: Option<Expr>, high: Option<Expr>, whole: bool } }
+
+pub enum Change {
+    AddColumn { spec: ColumnSpec, if_missing: bool },
+    DropColumn { name: str, if_exists: bool, cascade: bool },
+    RenameColumn { name: str, to: str },
+    RenameTable { to: str },
+    SetDefault { name: str, value: Option<Expr>, text: str },
+    SetNotNull { name: str, on: bool },
+    SetType { name: str, ty: Ty, named: Name, modifier: i64, using: Option<Expr>, text: str, coll: str },
+    AddKey(KeySpec), AddCheck(CheckSpec), AddForeign(ForeignSpec), AddExclude(ExcludeSpec), AddRule(RuleSpec),
+    /// `OF t` and `NOT OF`.
+    Of(Option<Name>),
+    /// The options of a foreign table, or of a column of it. `SET ACCESS METHOD`.
+    Far { column: str, said: Vec<(str, str, str)> }, Method(str),
+    DropConstraint { name: str, if_exists: bool, cascade: bool },
+    RenameConstraint { name: str, to: str }, ValidateConstraint(str), AlterConstraint { name: str, state: str },
+    /// `ALTER c` with `ADD GENERATED ... AS IDENTITY`, `SET GENERATED` and options, and `DROP IDENTITY`.
+    AddIdentity { name: str, always: bool, options: Vec<SeqOption> }, SetIdentity { name: str, how: str, options: Vec<SeqOption> }, DropIdentity { name: str, if_exists: bool },
+    DropExpression { name: str, if_exists: bool }, SetExpression { name: str, x: Expr, text: str },
+    Turn(Turn),
+    /// Something that only has to be there, since it changes no answer: storage, statistics, and options of that sort.
+    /// Accepted, and nothing here depends on it.
+    Touch,
+    /// How the values of a column are kept, each as `name=value`, or only the name to forget it.
+    Look { column: str, said: Vec<str> },
+    /// What `REPLICA IDENTITY` names: `full`, `nothing`, `default` or an index.
+    Replica { how: str, index: str },
+    /// `CLUSTER ON`, or `SET WITHOUT CLUSTER` without a name.
+    Clustered(str),
+    /// `ENABLE TRIGGER t` and the like. An empty name is all of them. `code` is how `pg_trigger` says it.
+    Trigger { name: str, code: i64 }, RuleSwitch { name: str, code: i64 },
+    /// `ATTACH PARTITION`, `DETACH PARTITION`, `INHERIT` and `NO INHERIT`.
+    Attach { part: Name, spec: BoundSpec }, Detach { part: Name, how: str }, Inherit { parent: Name, on: bool },
+    /// Row security: letters of the state to add and to take away.
+    Rows { on: str, off: str },
+}
+
+pub enum Statement {
+    Select(Select),
+    /// `reads` are the parts that the statement after them names.
+    With { parts: Vec<Part>, st: Statement, reads: Vec<str> },
+    /// `over` is `system` or `user`, as `OVERRIDING` says it.
+    /// `paths` is empty, or has for each column which part of it is given.
+    Insert { table: Name, alias: Option<str>, columns: Vec<str>, paths: Vec<Vec<Portion>>, source: Option<Select>, conflict: Conflict, returning: Vec<Item>, pos: u64, over: str },
+    Update { table: Name, alias: Option<str>, set: Vec<Assign>, from_: Vec<Source>, where_: Option<Expr>, returning: Vec<Item>, pos: u64 },
+    Delete { table: Name, alias: Option<str>, using: Vec<Source>, where_: Option<Expr>, returning: Vec<Item>, pos: u64 },
+    Merge { table: Name, alias: Option<str>, source: Source, on: Expr, whens: Vec<When>, returning: Vec<Item>, pos: u64 },
+    /// `parts` are what is created with it, and in it.
+    CreateSchema { name: str, if_missing: bool, parts: Vec<Statement>, owner: Option<str> }, RenameSchema { name: str, to: str }, DropSchema { names: Vec<str>, if_exists: bool, cascade: bool },
+    CreateTable { name: Name, columns: Vec<ColumnSpec>, keys: Vec<KeySpec>, checks: Vec<CheckSpec>, foreign: Vec<ForeignSpec>, if_missing: bool, likes: Vec<LikeSpec>, life: Life },
+    CreateTableAs { name: Name, names: Vec<str>, query: Select, if_missing: bool, empty: bool, life: Life, tag: str },
+    CreateSequence { name: Name, options: Vec<SeqOption>, if_missing: bool, temp: bool },
+    AlterSequence { name: Name, options: Vec<SeqOption>, if_exists: bool },
+    DropSequence { names: Vec<Name>, if_exists: bool, cascade: bool },
+    /// `ALTER SEQUENCE s RENAME TO t` and the like. `what` is the word for it.
+    AlterRelation { what: str, name: Name, turn: Turn, if_exists: bool },
+    /// Everything that `REINDEX`, `CLUSTER` and `ANALYZE` name has to be there. They change no answer.
+    Tend { what: str, tables: Vec<Name>, indexes: Vec<Name>, columns: Vec<Vec<str>> },
+    /// `SET CONSTRAINTS`. No names are all of them.
+    Constraints { names: Vec<Name>, deferred: bool },
+    /// `word` is what kind of relation is meant: a table, a view or a materialized view.
+    DropTable { names: Vec<Name>, if_exists: bool, cascade: bool, word: str },
+    AlterTable { name: Name, changes: Vec<Change>, if_exists: bool, pos: u64, word: str },
+    CreateView { name: Name, columns: Vec<str>, query: Select, replace: bool, if_missing: bool, materialized: bool, empty: bool, life: Life },
+    Refresh { name: Name, beside: bool, empty: bool },
+    CreateIndex { name: str, table: Name, parts: Vec<IndexPart>, where_: Option<Expr>, filter: str, unique: bool, if_missing: bool, look: IndexLook },
+    DropIndex { names: Vec<Name>, if_exists: bool, cascade: bool },
+    RenameIndex { name: Name, to: str, if_exists: bool },
+    /// `COMMENT ON`. `what` is the word for it, and `part` the column or, for a constraint, trigger or policy, its name.
+    Comment { what: str, name: Name, part: str, text: str },
+    Truncate { names: Vec<Name>, restart: bool, cascade: bool },
+    /// A query with `FOR UPDATE` or the like.
+    Locking { query: Select, nowait: bool },
+    /// `beside`: others may go on writing, and only this same lock has to wait. Tools use it to be the only one.
+    /// `light`: readers and writers go on next to it, so that it only says that the tables are there.
+    LockTable { names: Vec<Name>, nowait: bool, beside: bool, light: bool },
+    Begin { word: str, modes: Modes }, Commit, Rollback,
+    Savepoint(str), Release(str), RollbackTo(str),
+    /// `COMMIT AND CHAIN`, or with false `ROLLBACK AND CHAIN`.
+    EndChained(bool),
+    /// `local` ends with the transaction.
+    Set { name: str, value: str, local: bool }, Reset(str), SetTransaction(Modes),
+    /// Forgets a prepared statement, or all.
+    Forget(Option<str>), DiscardAll, DiscardTemp, DiscardSequences,
+    /// Does nothing here, truthfully: `UNLISTEN` when nothing can listen.
+    Nothing(str),
+    Show(str),
+    CreateDatabase { name: str, template: Option<str>, owner: Option<str> },
+    /// `ALTER DATABASE name OWNER TO to`
+    OwnDatabase { name: str, to: str },
+    /// CREATE, ALTER or DROP USER. An empty name is that of the user who asks.
+    Account { deed: AccountDeed, names: Vec<str>, change: AccountChange, if_exists: bool },
+    DropDatabase { name: str, if_exists: bool },
+    /// A name of `*` is every role, for a setting.
+    AlterRole { name: str, deed: RoleDeed }, GrantRole(RoleGrant), Grant(GrantSpec), GrantLater(GrantSpec), Reassign { from: Vec<str>, to: str }, DropOwned { names: Vec<str>, cascade: bool },
+    /// `table` is the one of the policy. An empty `to` changes the policy, and otherwise it gets this name.
+    CreatePolicy(PolicySpec), AlterPolicy { spec: PolicySpec, table: Name, to: str }, DropPolicy { name: str, table: Name, if_exists: bool },
+    CreateType { name: Name, made: Making }, AlterType { name: Name, deed: TypeDeed, word: str }, DropType { names: Vec<Name>, if_exists: bool, cascade: bool, word: str },
+    Vacuum(VacuumSpec),
+    /// Nothing but a notice.
+    Say { tag: str, notice: str },
+    /// `x DEPENDS ON EXTENSION y`. `off` is for `NO DEPENDS`.
+    Tie { what: str, name: Name, on: Name, target: Option<RoutineRef>, extension: str, off: bool },
+    CreateSum(SumSpec), CreateRoutine(RoutineSpec), AlterRoutine { what: str, target: RoutineRef, deed: RoutineDeed }, DropRoutine { what: str, names: Vec<RoutineRef>, if_exists: bool, cascade: bool }, CommentRoutine { what: str, target: RoutineRef, text: str },
+    Do { at: u64, body: str, language: str }, CallRoutine(Expr),
+    /// COMMIT or ROLLBACK in a routine, and what goes on after it in the next transaction.
+    Turn { keeps: bool, chain: bool }, Resume,
+    Listen(Hearing), Notify(Signal),
+    /// What `EXECUTE` in a routine runs.
+    Dynamic { st: Statement, params: Vec<(Ty, Value)> },
+    Explain(ExplainSpec),
+    Prepare { name: str, types: Vec<FieldSpec>, st: Statement, text: str }, Execute { name: str, args: Vec<Expr>, into: Option<Statement>, pos: u64 },
+    Copy(CopySpec), CopyRows(CopySpec),
+    Declare(CursorSpec), Fetch { name: str, how: Going, moves: bool }, Close(Option<str>),
+    CreateTrigger(TriggerSpec), DropTrigger { name: str, table: Name, if_exists: bool }, RenameTrigger { name: str, table: Name, to: str },
+    /// Extensions, statistics, publications, collations and so on. `on` is the table of a rule.
+    CreateOperator(OperSpec), DropOperator { all: Vec<OperRef>, if_exists: bool, cascade: bool }, AlterOperator { target: OperRef, turn: ThingTurn },
+    CreateCast(CastSpec), DropCast { from: ArgSpec, to: ArgSpec, if_exists: bool }, CommentCast { from: ArgSpec, to: ArgSpec, text: str },
+    MakeThing(ThingSpec), DropThing { class: Class, names: Vec<Name>, on: Name, if_exists: bool, cascade: bool }, AlterThing { class: Class, name: Name, on: Name, turn: ThingTurn, if_exists: bool },
+}
+/// What `BEGIN` can say about a transaction. An empty level is the default one.
+pub struct Modes { level: str = "", read_only: Option<bool> = .None }

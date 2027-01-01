@@ -1,0 +1,362 @@
+namespace microcyte
+// Speaks to an embedded server as a client does, byte by byte, and keeps what it asks to save.
+
+/// What a client sends first.
+priv fn hello(database: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_be(196_608)
+    for w in ["user", "me", "database", database.clone(), ""] { body.push_bytes(w); body.push(0) }
+    let out = Vec.new<u8>()
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    out
+}
+priv fn query(sql: str) -> Vec<u8> {
+    let out: Vec<u8> = ['Q']
+    out.push_u32_be((sql.len() + 5).to_u32())
+    out.push_bytes(sql)
+    out.push(0)
+    out
+}
+/// All that waits for a client: a letter for each message, and the values of rows and codes of errors behind theirs.
+priv fn heard(mut e: Embedded, id: i32) -> str {
+    let all = Vec.new<u8>()
+    // A small piece at a time, as a slow connection takes it.
+    let piece: [u8; 7] = [0; 7]
+    while true { let n = e.take(id, mut piece); if n == 0 { break }; all.push_bytes(piece[0..n]) }
+    let out = ""
+    let at: u64 = 0
+    while at + 5 <= all.len() {
+        let r = std.bytes.Reader.new(all[at + 1..at + 5])
+        let end = at + 1 + (r.u32_be() ?? 0).to_u64()
+        if all[at] == 'D' {
+            let from = at + 7
+            out.push("D")
+            while from < end {
+                let l = std.bytes.Reader.new(all[from..from + 4])
+                let len = (l.u32_be() ?? 0).to_u64()
+                from += 4
+                if len == 0xffff_ffff { out.push("(null)"); continue }
+                out.push("(${std.text.from_utf8_lossy(all[from..from + len])})")
+                from += len
+            }
+        } else if all[at] == 'E' { for i in at + 5..end - 5 { if all[i] == 0 && all[i + 1] == 'C' { out.push("E(${std.text.from_utf8_lossy(all[i + 2..i + 7])})"); break } } } else if !(all[at] is 'S' | 'K' | 'R' | 'T') { out.push(std.text.from_utf8_lossy(all[at..at + 1])) }
+        at = end
+    }
+    out
+}
+/// Keeps what is to be saved, as the program around it would.
+priv fn save_all(mut e: Embedded, mut disk: Map<str, Vec<u8>>) {
+    while e.next_save() is .Some((name, what)) {
+        match what {
+            .Write { at, data } => { let all = disk.remove(name) ?? Vec.new<u8>(); all.truncate(at); all.push_bytes(data); disk.insert(name.clone(), move all) }
+            .Replace { data } => disk.insert(name.clone(), data.clone()),
+            .Remove => { let _ = disk.remove(name) }
+        }
+        e.saved()
+    }
+}
+priv fn ask(mut e: Embedded, mut disk: Map<str, Vec<u8>>, id: i32, sql: str) -> str {
+    let _ = e.feed(id, query(sql), 1_000_000)
+    save_all(mut e, mut disk)
+    heard(mut e, id)
+}
+
+
+test "an answer waits until its transaction is saved, and what was saved is all there is" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = Embedded.new([1, 2, 3])?
+    e.connect(1, "")
+    // In pieces, as it can arrive.
+    for b in hello("postgres") { assert e.feed(1, [b], 0) }
+    assert heard(mut e, 1) == "Z"
+    assert ask(mut e, mut disk, 1, "create table t(id serial primary key, x text)") == "CZ"
+
+    let _ = e.feed(1, query("insert into t(x) values ('one') returning id"), 0)
+    assert heard(mut e, 1) == ""
+    assert e.next_save().is_some()
+    save_all(mut e, mut disk)
+    assert heard(mut e, 1) == "D(1)CZ"
+    // Reading saves nothing.
+    let _ = e.feed(1, query("select x from t"), 0)
+    assert heard(mut e, 1) == "D(one)CZ"
+
+    assert ask(mut e, mut disk, 1, "create database other") == "CZ"
+    assert disk.contains("other")
+    e.close()
+
+    let next = Embedded.new([4])?
+    for (name, data) in disk.entries() { next.put(name, data) }
+    next.connect(1, "")
+    let _ = next.feed(1, hello("postgres"), 0)
+    assert heard(mut next, 1) == "Z"
+    assert ask(mut next, mut disk, 1, "insert into t(x) values ('two') returning id") == "D(2)CZ"
+    assert ask(mut next, mut disk, 1, "select datname from pg_database order by 1") == "D(other)D(postgres)CZ"
+    assert ask(mut next, mut disk, 1, "drop database other") == "CZ"
+    assert !disk.contains("other")
+    next.close()
+}
+
+test "embedded connections take turns, and one that is bound to a database gets no other" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = Embedded.new([9])?
+    for id in [1i32, 2] { e.connect(id, ""); let _ = e.feed(id, hello("postgres"), 0); assert heard(mut e, id) == "Z" }
+    assert ask(mut e, mut disk, 1, "create table t(n int)") == "CZ"
+    assert ask(mut e, mut disk, 1, "begin") == "CZ"
+    assert ask(mut e, mut disk, 1, "insert into t values (1)") == "CZ"
+    assert ask(mut e, mut disk, 2, "insert into t values (2)") == ""
+    assert e.server.next_freed().is_none()
+    assert ask(mut e, mut disk, 1, "commit") == "CZ"
+    assert e.server.next_freed() == .Some(2)
+    let _ = e.feed(2, [], 0)
+    save_all(mut e, mut disk)
+    assert heard(mut e, 2) == "CZ"
+    // One that leaves in the middle of a transaction lets go of it.
+    assert ask(mut e, mut disk, 2, "begin; delete from t") == "CCZ"
+    assert ask(mut e, mut disk, 1, "insert into t values (3)") == ""
+    e.quit(2)
+    assert e.server.next_freed() == .Some(1)
+    let _ = e.feed(1, [], 0)
+    save_all(mut e, mut disk)
+    assert heard(mut e, 1) == "CZ"
+    assert ask(mut e, mut disk, 1, "select sum(n) from t") == "D(6)CZ"
+
+    assert ask(mut e, mut disk, 1, "create database mine") == "CZ"
+    e.connect(3, "mine")
+    let _ = e.feed(3, hello("postgres"), 0)
+    assert heard(mut e, 3) == "Z"
+    assert ask(mut e, mut disk, 3, "select current_database()") == "D(mine)CZ"
+    assert ask(mut e, mut disk, 3, "select * from t") == "E(42P01)Z"
+    assert ask(mut e, mut disk, 3, "drop database postgres") == "E(42501)Z"
+    assert ask(mut e, mut disk, 3, "select datname from pg_database") == "D(mine)CZ"
+    e.close()
+}
+
+/// A server with one connection for each number, all in `postgres`.
+priv fn opened(ids: [i32]) -> Embedded fails { SqlError } {
+    let e = Embedded.new([7])?
+    for id in ids { e.connect(id, ""); let _ = e.feed(id, hello("postgres"), 0); let _ = heard(mut e, id) }
+    e
+}
+
+test "going back to a savepoint undoes rows and settings, and nothing before it" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    assert ask(mut e, mut disk, 1, "create table t(n int)") == "CZ"
+    assert ask(mut e, mut disk, 1, "begin; insert into t values (1); set app.who = 'a'; savepoint s; insert into t values (2); set app.who = 'b'") == "CCCCCCZ"
+    // An error does not end a transaction that has a savepoint to go back to.
+    assert ask(mut e, mut disk, 1, "select 1/0") == "E(22012)Z"
+    assert ask(mut e, mut disk, 1, "select 1") == "E(25P02)Z"
+    assert ask(mut e, mut disk, 1, "rollback to s") == "CZ"
+    assert ask(mut e, mut disk, 1, "select n, current_setting('app.who') from t") == "D(1)(a)CZ"
+    assert ask(mut e, mut disk, 1, "commit") == "CZ"
+    assert ask(mut e, mut disk, 1, "select n from t") == "D(1)CZ"
+    e.close()
+}
+
+test "a row that is locked for an update is not changed by others until then" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1, 2])?
+    assert ask(mut e, mut disk, 1, "create table t(n int); insert into t values (1)") == "CCZ"
+    assert ask(mut e, mut disk, 1, "begin; select n from t for update") == "CD(1)CZ"
+    assert ask(mut e, mut disk, 2, "update t set n = n + 10") == ""
+    assert ask(mut e, mut disk, 1, "update t set n = 2; commit") == "CCZ"
+    assert e.server.next_freed() == .Some(2)
+    let _ = e.feed(2, [], 0)
+    save_all(mut e, mut disk)
+    assert heard(mut e, 2) == "CZ"
+    assert ask(mut e, mut disk, 1, "select n from t") == "D(12)CZ"
+    e.close()
+}
+
+test "two that wait for each other do not wait forever" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1, 2])?
+    let _ = ask(mut e, mut disk, 1, "begin; select pg_advisory_xact_lock(1)")
+    let _ = ask(mut e, mut disk, 2, "begin; select pg_advisory_xact_lock(2)")
+    assert ask(mut e, mut disk, 1, "select pg_advisory_xact_lock(2)") == ""
+    assert ask(mut e, mut disk, 2, "select pg_advisory_xact_lock(1)") == "E(40P01)Z"
+    e.close()
+}
+
+test "a long statement is answered or refused, and the server goes on" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    let ands = "select true"
+    let plus = "select 1"
+    let casts = "select 1"
+    let nested = "select "
+    let chain = "with a0 as (select 1 v)"
+    for i in 1..5000 {
+        ands.push(" and true")
+        plus.push("+1")
+        casts.push("::int")
+        nested.push("(")
+        chain.push(", a${i} as (select v from a${i - 1})")
+    }
+    chain.push(" select v from a4999")
+    assert ask(mut e, mut disk, 1, ands) == "D(t)CZ"
+    for sql in [plus, casts, nested, chain] { assert ask(mut e, mut disk, 1, sql) == "E(54001)Z" }
+    assert ask(mut e, mut disk, 1, "select 1") == "D(1)CZ"
+    e.close()
+}
+
+test "a WITH query runs once however often it is read" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    assert ask(mut e, mut disk, 1, "with r as (select gen_random_uuid() u) select a.u = b.u from r a, r b") == "D(t)CZ"
+    // Read twice by each of the next, this would be planned 2^40 times.
+    let sql = "with a0 as (select 1 v)"
+    for i in 1..40 { sql.push(", a${i} as (select x.v from a${i - 1} x join a${i - 1} y on x.v = y.v)") }
+    sql.push(" select v from a39")
+    assert ask(mut e, mut disk, 1, sql) == "D(1)CZ"
+    e.close()
+}
+
+test "a migration tool locks its table on one connection and changes the database on another" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1, 2, 3])?
+    assert ask(mut e, mut disk, 1, "create table versions(n int)") == "CZ"
+    assert ask(mut e, mut disk, 1, "begin; lock table versions in share update exclusive mode") == "CCZ"
+    assert ask(mut e, mut disk, 2, "create table made(n int); insert into versions values (1)") == "CCZ"
+    // Another one of the tool waits.
+    assert ask(mut e, mut disk, 3, "begin; lock table versions in share update exclusive mode") == "C"
+    assert ask(mut e, mut disk, 1, "commit") == "CZ"
+    assert e.server.next_freed() == .Some(3)
+    let _ = e.feed(3, [], 0)
+    assert heard(mut e, 3) == "CZ"
+    e.close()
+}
+
+test "types, comments and a column of another type are still there after a restart" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    let _ = ask(mut e, mut disk, 1, "create table t(b bytea, c citext unique, i interval, h time, n text); insert into t values ('\\x00ff', 'Ab', '1 mon -2 days 03:00', '04:05', '12')")
+    let _ = ask(mut e, mut disk, 1, "comment on table t is 'about'; comment on column t.c is 'mail'; alter table t alter n type bigint using n::bigint")
+    let look = "select b, c, i, h, n + 1, obj_description('t'::regclass), col_description('t'::regclass, 2) from t where c = 'aB'"
+    let want = "D(\\x00ff)(Ab)(1 mon -2 days +03:00:00)(04:05:00)(13)(about)(mail)CZ"
+    std.test.assert_eq("before", ask(mut e, mut disk, 1, look), want)
+    e.close()
+    // `vacuum` writes the file anew, so both ways of storing it are read.
+    for _ in 0..2 {
+        let next = Embedded.new([4])?
+        for (name, data) in disk.entries() { next.put(name, data) }
+        next.connect(1, "")
+        let _ = next.feed(1, hello("postgres"), 0)
+        let _ = heard(mut next, 1)
+        std.test.assert_eq("after", ask(mut next, mut disk, 1, look), want)
+        assert ask(mut next, mut disk, 1, "insert into t(c) values ('AB')") == "E(23505)Z"
+        assert ask(mut next, mut disk, 1, "vacuum") == "CZ"
+        next.close()
+    }
+}
+
+test "indexes over expressions and with conditions, and actions of foreign keys, are kept" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    let _ = ask(mut e, mut disk, 1, "create table t(id int primary key, mail text, gone date); create unique index on t(lower(mail)) where gone is null; create index on t((id + 1), mail)")
+    let _ = ask(mut e, mut disk, 1, "create table c(id int default 2 references t on update cascade on delete set default, x int, y int, foreign key (x) references t on update restrict on delete set null (x))")
+    let _ = ask(mut e, mut disk, 1, "insert into t values (1, 'a', null), (2, 'b', null), (3, 'A', '2024-01-01'); insert into c values (1, 1, 5)")
+    let shown = "select indexdef from pg_indexes where tablename = 't' order by 1; select pg_get_constraintdef(oid) from pg_constraint where contype = 'f' order by 1"
+    let before = ask(mut e, mut disk, 1, shown)
+    assert before.contains("(lower(mail)) WHERE (gone IS NULL)")
+    assert before.contains("ON UPDATE CASCADE ON DELETE SET DEFAULT")
+    assert before.contains("ON UPDATE RESTRICT ON DELETE SET NULL (x)")
+    e.close()
+    for round in 0..2 {
+        let next = Embedded.new([4])?
+        for (name, data) in disk.entries() { next.put(name, data) }
+        next.connect(1, "")
+        let _ = next.feed(1, hello("postgres"), 0)
+        let _ = heard(mut next, 1)
+        std.test.assert_eq("definitions", ask(mut next, mut disk, 1, shown), before)
+        assert ask(mut next, mut disk, 1, "insert into t values (4, 'A')") == "E(23505)Z"
+        assert ask(mut next, mut disk, 1, "select id from t where lower(mail) = 'a' and gone is null") == "D(1)CZ"
+        assert ask(mut next, mut disk, 1, "select id from t where id + 1 = 4 and mail = 'A'") == "D(3)CZ"
+        assert ask(mut next, mut disk, 1, "update t set id = 9 where id = 1") == "E(23001)Z"
+        if round == 1 {
+            assert ask(mut next, mut disk, 1, "delete from t where id = 1") == "CZ"
+            assert ask(mut next, mut disk, 1, "select id, x is null, y from c") == "D(2)(t)(5)CZ"
+            // The default is the row that goes.
+            assert ask(mut next, mut disk, 1, "delete from t where id = 2") == "E(23503)Z"
+        }
+        assert ask(mut next, mut disk, 1, "vacuum") == "CZ"
+        next.close()
+    }
+}
+
+test "window functions over many rows are quick, or are stopped" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    let _ = ask(mut e, mut disk, 1, "create table t(id int primary key, g int); insert into t select n, n % 7 from generate_series(1, 20000) n")
+    // The frame slides along: each row is added once and taken away once.
+    assert ask(mut e, mut disk, 1, "select max(s) from (select sum(id) over (order by id rows between 9999 preceding and current row) s from t) x") == "D(150005000)CZ"
+    assert ask(mut e, mut disk, 1, "select sum(n), max(r) from (select count(*) over (partition by g) n, row_number() over (partition by g order by id desc) r from t) x") == "D(57142858)(2858)CZ"
+    // These are as many steps, or as much to hold, as the square of the rows.
+    assert ask(mut e, mut disk, 1, "select max(m) from (select min(id) over (order by id rows between 9999 preceding and 1 following) m from t) x") == "E(57014)Z"
+    assert ask(mut e, mut disk, 1, "select count(a) from (select array_agg(id) over (order by id) a from t) x") == "E(53200)Z"
+    assert ask(mut e, mut disk, 1, "select id, lead(id) over (order by id) from t order by id limit 2") == "D(1)(2)D(2)(3)CZ"
+    e.close()
+}
+
+test "a database stays within its limits, and who uses it cannot change them" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    assert ask(mut e, mut disk, 1, "alter database postgres set microcyte.max_database_size = '100kB'; alter database postgres set microcyte.max_statement_memory = '1MB'") == "CCZ"
+    assert ask(mut e, mut disk, 1, "alter database postgres set microcyte.max_nothing = 1") == "E(42704)Z"
+    e.connect(2, "postgres")
+    let _ = e.feed(2, hello("postgres"), 0)
+    let _ = heard(mut e, 2)
+    for sql in ["set microcyte.max_database_size = 0", "select set_config('microcyte.max_database_size', '0', false)", "do $$$$ begin set microcyte.max_database_size = 0; end $$$$"] { assert ask(mut e, mut disk, 2, sql) == "E(42501)Z" }
+    assert ask(mut e, mut disk, 2, "show microcyte.max_database_size") == "D(100kB)CZ"
+    assert ask(mut e, mut disk, 2, "create table t(id int primary key, v text); insert into t select n, repeat('a', 900) from generate_series(1, 100) n") == "CCZ"
+    assert ask(mut e, mut disk, 2, "insert into t select n, repeat('a', 900) from generate_series(101, 200) n") == "E(53100)Z"
+    assert ask(mut e, mut disk, 2, "create temp table more as select repeat('a', 900) v from generate_series(1, 100)") == "E(53100)Z"
+    // Rows can be changed as often as one likes, and the file does not grow without end.
+    for _ in 0..30 { assert ask(mut e, mut disk, 2, "update t set v = repeat('b', 900)") == "CZ" }
+    assert (disk.get_cloned("postgres") ?? []).len() < 400_000
+    assert ask(mut e, mut disk, 2, "delete from t where id > 50; insert into t select n, 'c' from generate_series(101, 200) n; select count(*) from t") == "CCD(150)CZ"
+    assert ask(mut e, mut disk, 2, "select repeat('x', 400000) from generate_series(1, 3)") == "E(53200)Z"
+    assert ask(mut e, mut disk, 1, "set microcyte.max_database_size = 0; insert into t select n, repeat('a', 900) from generate_series(201, 400) n") == "CCZ"
+    e.close()
+}
+
+test "schemas, and what is in them, are there after a restart" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = opened([1])?
+    let _ = ask(mut e, mut disk, 1, "create schema a; create schema gone; create table a.t(id serial, s text); create table t(id int); create table gone.x(id int)")
+    let _ = ask(mut e, mut disk, 1, "insert into a.t(s) values ('one'); insert into t values (7); drop schema gone cascade; alter schema a rename to b")
+    e.close()
+    for round in 0..2 {
+        let next = Embedded.new([4])?
+        for (name, data) in disk.entries() { next.put(name, data) }
+        next.connect(1, "")
+        let _ = next.feed(1, hello("postgres"), 0)
+        let _ = heard(mut next, 1)
+        assert ask(mut next, mut disk, 1, "select * from b.t where id = 1") == "D(1)(one)CZ"
+        assert ask(mut next, mut disk, 1, "select * from t") == "D(7)CZ"
+        assert ask(mut next, mut disk, 1, "select * from gone.x") == "E(42P01)Z"
+        // A sequence is found whatever the path is.
+        assert ask(mut next, mut disk, 1, "set search_path = ''; insert into b.t default values returning id") == "CD(${round + 2})CZ"
+        assert ask(mut next, mut disk, 1, "vacuum") == "CZ"
+        next.close()
+    }
+    // `public` is one like any other.
+    let last = Embedded.new([5])?
+    for (name, data) in disk.entries() { last.put(name, data) }
+    last.connect(1, "")
+    let _ = last.feed(1, hello("postgres"), 0)
+    let _ = heard(mut last, 1)
+    let _ = ask(mut last, mut disk, 1, "drop schema public cascade")
+    assert ask(mut last, mut disk, 1, "select current_schema()") == "D(null)CZ"
+    assert ask(mut last, mut disk, 1, "vacuum") == "CZ"
+    last.close()
+    let end = Embedded.new([6])?
+    for (name, data) in disk.entries() { end.put(name, data) }
+    end.connect(1, "")
+    let _ = end.feed(1, hello("postgres"), 0)
+    let _ = heard(mut end, 1)
+    assert ask(mut end, mut disk, 1, "create table t(id int)") == "E(3F000)Z"
+    assert ask(mut end, mut disk, 1, "select count(*) from b.t") == "D(3)CZ"
+    end.close()
+}

@@ -1,0 +1,265 @@
+namespace microcyte
+// Users and passwords, with a client that can also cheat.
+
+priv const DB: str = "postgres"
+priv fn start_as(user: str, database: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_be(196_608)
+    for w in ["user", user.clone(), "database", database.clone(), ""] { body.push_bytes(w); body.push(0) }
+    let out = Vec.new<u8>()
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    out
+}
+priv fn framed(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    out
+}
+priv fn first_message(text: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_bytes("SCRAM-SHA-256")
+    body.push(0)
+    body.push_u32_be(text.len().to_u32())
+    body.push_bytes(text)
+    framed('p', body)
+}
+/// All that the server says: the code of an error, the number and text of a message about the login, or the letter.
+priv fn told(mut e: Embedded, id: i32) -> str {
+    let all = Vec.new<u8>()
+    let piece: [u8; 512] = [0; 512]
+    while true { let n = e.take(id, mut piece); if n == 0 { break }; all.push_bytes(piece[0..n]) }
+    let out = ""
+    let at: u64 = 0
+    while at + 5 <= all.len() {
+        let r = std.bytes.Reader.new(all[at + 1..at + 5])
+        let len = (r.u32_be() ?? 0).to_u64()
+        let body = all[at + 5..at + 1 + len]
+        match all[at] {
+            'R' => out.push("R${body[3]}(${std.text.from_utf8_lossy(body[4..body.len()])})"),
+            'E' => for part in std.text.from_utf8_lossy(body).split("\0") { if part.starts_with("C") { out.push("E(${part[1..part.len()]})") } },
+            'D' => out.push("D(${std.text.from_utf8_lossy(body[6..body.len()])})"),
+            'Z' => out.push("Z"),
+            _ => {}
+        }
+        at += len + 1
+    }
+    out
+}
+/// What is behind the first `from`, up to the next `to`.
+priv fn between(s: str, from: str, to: str) -> str {
+    let parts: Vec<str> = [x.clone() for x in s.split(from)]
+    if parts.len() < 2 { return "" }
+    for x in parts[1].split(to) { return x.clone() }
+    ""
+}
+/// The final message of a client that knows the password. `said` is what it began with, and `answer` what the server sent.
+priv fn proof(password: str, said: str, answer: str) -> str {
+    let salt = std.enc.base64_decode_vec(between(answer, ",s=", ","), .Standard) catch { std.Malformed { .. } => [] }
+    let salted = std.crypto.pbkdf2_hmac_sha256(password, salt, 4096, 32) catch { _ => [] }
+    let key = std.crypto.hmac_sha256(salted, "Client Key")
+    let plain = "c=biws,r=${between(answer, "r=", ",")}"
+    let signature = std.crypto.hmac_sha256(std.crypto.sha256(key), "$said,$answer,$plain")
+    let mixed: Vec<u8> = [key[i] ^ signature[i] for i in 0..32]
+    "$plain,p=${std.enc.base64_str(mixed, .Standard)}"
+}
+/// Goes through a login, and gives what the server said last.
+priv fn enter(mut e: Embedded, id: i32, own: str, user: str, password: str, database: str) -> str {
+    e.connect(id, own)
+    let _ = e.feed(id, start_as(user, database), 0)
+    let asked = told(mut e, id)
+    if !asked.starts_with("R10(SCRAM-SHA-256") { return asked }
+    let _ = e.feed(id, first_message("n,,n=,r=abc"), 0)
+    let answer = between(told(mut e, id), "R11(", ")")
+    let _ = e.feed(id, framed('p', proof(password, "n=,r=abc", answer)), 0)
+    let end = told(mut e, id)
+    if end.starts_with("R12(v=") && end.ends_with("R0()Z") { "in" } else { "E(${between(end, "E(", ")")})" }
+}
+priv fn say(mut e: Embedded, id: i32, sql: str) -> str {
+    let _ = e.feed(id, framed('Q', "$sql\0"), 0)
+    while e.next_save().is_some() { e.saved() }
+    told(mut e, id)
+}
+priv fn with_admin() -> Embedded fails { SqlError } {
+    let e = Embedded.new([1])?
+    assert enter(mut e, 1, "", "me", "", DB) == "R0()Z"
+    assert say(mut e, 1, "create user admin superuser password 'pw'") == "Z"
+    e
+}
+
+test "the verifier of a password is the one that Postgres makes" {
+    // Made by Postgres 18 for `pencil`. With the same salt, the keys have to come out the same.
+    let theirs = Verifier.read("SCRAM-SHA-256$$4096:ZpR15uuGcWiLpbEGll4pkg==$$1tc2Nw3f3F57zuva7RzElVAk+2S7poqaRFrtPY+awfY=:YW1fz6ZdNetzNOWDL5IXistesa0WgSfbLwZ6DXnMvqE=") ?? fail bad("XX000", "not read")
+    std.test.assert_eq("same", (Verifier.made("pencil", theirs.salt, 4096) ?? return).shown(), "SCRAM-SHA-256$$4096:ZpR15uuGcWiLpbEGll4pkg==$$1tc2Nw3f3F57zuva7RzElVAk+2S7poqaRFrtPY+awfY=:YW1fz6ZdNetzNOWDL5IXistesa0WgSfbLwZ6DXnMvqE=")
+    for bad_one in ["", "x", "SCRAM-SHA-256$$4096:$$a:b", "SCRAM-SHA-256$$0:MDEy$$a:b", "SCRAM-SHA-256$$4096:MDEy$$MDEy:MDEy", "SCRAM-SHA-1$$1:a$$b:c"] { assert Verifier.read(bad_one).is_none() }
+}
+test "from the first user on, every connection needs a password" {
+    let e = Embedded.new([1])?
+    assert enter(mut e, 1, "", "me", "", DB) == "R0()Z"
+    assert enter(mut e, 2, "", "admin", "", DB) == "R0()Z"
+    // Without a superuser that has a password, nobody could get in again.
+    assert say(mut e, 1, "create user a password 'x'") == "E(55000)Z"
+    for sql in ["create role b superuser nologin password 'x'", "drop role b"] { assert say(mut e, 1, sql) == "Z" }
+    assert say(mut e, 1, "create user admin superuser password 'pw'") == "Z"
+    assert say(mut e, 1, "select current_user") == "D(admin)Z"
+    // Another one that only said that it is the admin does not become it.
+    assert say(mut e, 2, "select 1") == "E(57P01)"
+    assert enter(mut e, 3, "", "admin", "pw", DB) == "in"
+    assert enter(mut e, 4, "", "admin", "pW", DB) == "E(28P01)"
+    assert enter(mut e, 5, "", "nobody", "pw", DB) == "E(28P01)"
+    assert say(mut e, 5, "select 1") == ""
+    e.close()
+}
+test "a login cannot be cheated" {
+    let e = with_admin()?
+    // Before there is a proof, nothing else is listened to.
+    e.connect(2, "")
+    let _ = e.feed(2, start_as("admin", DB), 0)
+    let _ = told(mut e, 2)
+    assert say(mut e, 2, "select 1") == "E(08P01)"
+    let id: i32 = 10
+    let firsts = [("p=tls-unique,,n=,r=abc", "E(08P01)"), ("x,,n=,r=abc", "E(08P01)"), ("n,a=admin,n=,r=abc", "E(0A000)"), ("n,,m=x,n=,r=abc", "E(0A000)"), ("n,,n=", "E(08P01)"), ("n,,n=,r=", "E(08P01)"), ("n,,n=,r=a b", "E(08P01)"), ("", "E(08P01)"), ("n", "E(08P01)"), ("n,", "E(0A000)")]
+    for (text, want) in firsts {
+        id += 1
+        e.connect(id, "")
+        let _ = e.feed(id, start_as("admin", DB), 0)
+        let _ = told(mut e, id)
+        assert !e.feed(id, first_message(text), 0)
+        std.test.assert_eq(text, told(mut e, id), want)
+    }
+    // What was right for one login is worth nothing for the next: the server adds something new each time.
+    e.connect(3, "")
+    let _ = e.feed(3, start_as("admin", DB), 0)
+    let _ = told(mut e, 3)
+    let _ = e.feed(3, first_message("n,,n=,r=abc"), 0)
+    let right = proof("pw", "n=,r=abc", between(told(mut e, 3), "R11(", ")"))
+    let ends = [right.clone(), "c=biws,r=abc,p=${between(right, ",p=", ",")}", "c=biws", "", "p=", ",p=", "c=biws,r=abc,p=!!!", "c=biws,r=abc,p="]
+    for text in ends {
+        id += 1
+        e.connect(id, "")
+        let _ = e.feed(id, start_as("admin", DB), 0)
+        let _ = told(mut e, id)
+        let _ = e.feed(id, first_message("n,,n=,r=abc"), 0)
+        let _ = told(mut e, id)
+        assert !e.feed(id, framed('p', text), 0)
+        std.test.assert_eq(text, told(mut e, id), "E(08P01)")
+    }
+    let _ = e.feed(3, framed('p', right), 0)
+    assert told(mut e, 3).ends_with("R0()Z")
+    // A proof that is damaged, too short, or for a user who does not exist.
+    for (user, change) in [("admin", true), ("ghost", false)] {
+        id += 1
+        e.connect(id, "")
+        let _ = e.feed(id, start_as(user, DB), 0)
+        let _ = told(mut e, id)
+        let _ = e.feed(id, first_message("n,,n=,r=abc"), 0)
+        let answer = between(told(mut e, id), "R11(", ")")
+        let _ = e.feed(id, framed('p', proof(if change { "PW" } else { "pw" }, "n=,r=abc", answer)), 0)
+        assert told(mut e, id) == "E(28P01)"
+    }
+    // One who only sends does not fill the memory.
+    e.connect(4, "")
+    let _ = e.feed(4, start_as("admin", DB), 0)
+    assert !e.feed(4, Vec.filled<u8>(100_000, 'p'), 0)
+    e.connect(5, "")
+    let _ = e.feed(5, start_as("admin", DB), 0)
+    let _ = told(mut e, 5)
+    assert !e.feed(5, ['p', 255, 255, 255, 255, 1], 0)
+    assert told(mut e, 5) == "E(08P01)"
+    e.close()
+}
+test "the server answers for a user who does not exist as for one who does" {
+    let e = with_admin()?
+    let salts: Vec<str> = []
+    for id in [2i32, 3] {
+        e.connect(id, "")
+        let _ = e.feed(id, start_as("ghost", DB), 0)
+        let _ = told(mut e, id)
+        let _ = e.feed(id, first_message("n,,n=,r=abc"), 0)
+        let answer = told(mut e, id)
+        assert answer.contains(",i=4096")
+        salts.push(between(answer, ",s=", ","))
+    }
+    assert salts[0] == salts[1] && salts[0].len() == 24
+    e.close()
+}
+test "a user reaches their own databases and no others" {
+    let e = with_admin()?
+    for sql in ["create user ann password 'a'", "create user bob password 'b'", "create database ann_db owner ann", "create database bob_db owner bob"] { assert say(mut e, 1, sql) == "Z" }
+    assert enter(mut e, 2, "", "ann", "a", "ann_db") == "in"
+    assert enter(mut e, 3, "", "ann", "a", "bob_db") == "E(42501)"
+    assert enter(mut e, 4, "", "ann", "a", "nothing") == "E(42501)"
+    assert enter(mut e, 5, "", "ann", "a", DB) == "E(42501)"
+    // The port of a database decides, whatever the client asks for.
+    assert enter(mut e, 6, "bob_db", "ann", "a", "ann_db") == "E(42501)"
+    assert enter(mut e, 7, "bob_db", "bob", "b", "ann_db") == "in"
+    assert say(mut e, 7, "select current_database()") == "D(bob_db)Z"
+    assert say(mut e, 2, "select datname from pg_database") == "D(ann_db)Z"
+    assert say(mut e, 2, "select rolname from pg_roles where rolname !~ '^pg_' order by 1") == "D(admin)D(ann)Z"
+    for sql in ["create user eve", "alter user bob password 'x'", "alter user ann superuser", "alter user ann password 'x' createdb", "drop user bob", "create database more", "drop database bob_db", "alter database bob_db owner to ann", "alter database ann_db owner to bob"] { assert say(mut e, 2, sql) == "E(42501)Z" }
+    for sql in ["set is_superuser = on", "reset is_superuser"] { assert say(mut e, 2, sql) == "E(55P02)Z" }
+    for sql in ["discard all", "reset all"] { assert say(mut e, 2, sql) == "Z" }
+    assert say(mut e, 2, "select current_setting('is_superuser')") == "D(off)Z"
+    // Their own password they can change, also there.
+    assert say(mut e, 7, "alter user bob password 'new'") == "Z"
+    assert say(mut e, 7, "create user x") == "E(42501)Z"
+    assert enter(mut e, 8, "bob_db", "bob", "b", "") == "E(28P01)"
+    assert enter(mut e, 9, "bob_db", "bob", "new", "") == "in"
+    // A copy of another's database would show what is in it.
+    assert say(mut e, 1, "alter user ann createdb") == "Z"
+    assert say(mut e, 2, "create database stolen template bob_db") == "E(42501)Z"
+    assert say(mut e, 2, "create database mine template ann_db") == "Z"
+    assert enter(mut e, 10, "", "ann", "a", "mine") == "in"
+    e.quit(10)
+    assert say(mut e, 1, "drop user ann") == "E(2BP01)Z"
+    assert say(mut e, 1, "drop database mine") == "Z"
+    // Nor does a new user with the name of an old one pass on their rights to the connections of that one.
+    assert say(mut e, 1, "create user carl password 'c'") == "Z"
+    assert say(mut e, 1, "create database carl_db owner carl") == "Z"
+    assert enter(mut e, 20, "", "carl", "c", "carl_db") == "in"
+    for sql in ["alter database carl_db owner to admin", "drop user carl", "create user carl superuser password 'd'"] { assert say(mut e, 1, sql) == "Z" }
+    assert say(mut e, 20, "create user eve superuser password 'x'") == "E(57P01)"
+    // A new database with the name of an old one does not belong to its owner.
+    assert say(mut e, 1, "create database mine") == "Z"
+    assert enter(mut e, 11, "", "ann", "a", "mine") == "E(42501)"
+    e.close()
+}
+test "users are there after a restart, and without them nobody gets in" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let e = Embedded.new([1])?
+    assert enter(mut e, 1, "", "me", "", DB) == "R0()Z"
+    for sql in ["create user admin superuser password 'pw'", "create user \"A n\" password 'a'", "create database d owner \"A n\"", "create user gone", "drop user gone"] {
+        let _ = e.feed(1, framed('Q', "$sql\0"), 0)
+        while e.next_save() is .Some((name, what)) {
+            match what {
+                .Write { at, data } => { let old = disk.remove(name) ?? []; old.truncate(at); old.push_bytes(data); disk.insert(name.clone(), move old) }
+                .Replace { data } => disk.insert(name.clone(), data.clone()),
+                .Remove => { let _ = disk.remove(name) }
+            }
+            e.saved()
+        }
+        assert told(mut e, 1) == "Z"
+    }
+    e.close()
+    let users = disk.get_cloned("") ?? []
+    assert !std.text.from_utf8_lossy(users).contains("pw")
+    // A line that was cut off by a crash was never confirmed.
+    let cut = users.clone()
+    cut.push_bytes("user 99 eve sl -")
+    for data in [users.clone(), cut] {
+        let next = Embedded.new([2])?
+        for (name, x) in disk.entries() { next.put(name, if name == "" { data } else { x }) }
+        assert enter(mut next, 1, "", "A n", "a", "d") == "in"
+        assert enter(mut next, 2, "", "eve", "", "d") == "E(28P01)"
+        assert enter(mut next, 3, "", "admin", "pw", DB) == "in"
+        assert say(mut next, 3, "create user late password 'x'") == "Z"
+        assert enter(mut next, 4, "", "late", "x", DB) == "E(42501)"
+        next.close()
+    }
+    let broken = Embedded.new([3])?
+    broken.put("", "nonsense\n")
+    assert enter(mut broken, 1, "", "admin", "pw", DB) == "E(28P01)"
+    assert enter(mut broken, 2, "", "me", "", DB) == "E(28P01)"
+    broken.close()
+}

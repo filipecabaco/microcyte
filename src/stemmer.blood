@@ -1,0 +1,147 @@
+namespace microcyte
+// English words without their endings, after the description of the algorithm "Porter2" at snowballstem.org. The steps have its numbers.
+
+/// Words that say too little to be looked for.
+priv const DROPPED: [str; 127] = [
+    "a", "an", "the", "and", "or", "nor", "but", "so", "if", "than", "because", "as", "until", "while", "no", "not", "only", "both", "each", "few", "more", "most", "other", "some", "such", "any", "all", "own", "same", "too", "very", "just", "now", "once", "again", "further", "then",
+    "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves",
+    "this", "that", "these", "those", "here", "there", "when", "where", "why", "how", "what", "which", "who", "whom",
+    "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "do", "does", "did", "doing", "will", "should", "can",
+    "in", "on", "at", "by", "with", "about", "against", "between", "into", "through", "during", "before", "after", "above", "below", "to", "from", "up", "down", "out", "off", "over", "under", "of", "for",
+    // What is left of words with an apostrophe.
+    "s", "t", "don",
+]
+fn is_dropped(word: str) -> bool { if word.len() > 10 { return false }; for i in 0..DROPPED.len() { if DROPPED[i] == word { return true } }; false }
+
+/// A word while it is worked on. `r1` and `r2` are where the two regions begin, which most endings have to be in.
+priv struct Stem { w: Vec<u8>, r1: u64 = 0, r2: u64 = 0 }
+priv fn is_vowel(c: u8) -> bool { c is 'a' | 'e' | 'i' | 'o' | 'u' | 'y' }
+priv fn Stem.ends(s: Stem, end: str) -> bool {
+    if end.len() > s.w.len() { return false }
+    let from = s.w.len() - end.len()
+    for i in 0..end.len() { if s.w[from + i] != end.byte(i) { return false } }
+    true
+}
+/// The character so many places before the end, counted from 1, or 0.
+priv fn Stem.back(s: Stem, n: u64) -> u8 { if n <= s.w.len() { s.w[s.w.len() - n] } else { 0 } }
+priv fn Stem.cut(mut s: Stem, n: u64) { s.w.truncate(s.w.len() - std.num.min(n, s.w.len())) }
+/// Puts another ending in place of one of so many characters.
+priv fn Stem.turn(mut s: Stem, n: u64, to: str) { s.cut(n); for b in std.bytes.of_str(to) { s.w.push(b) } }
+priv fn Stem.in_r1(s: Stem, n: u64) -> bool { s.w.len() >= s.r1 + n }
+priv fn Stem.in_r2(s: Stem, n: u64) -> bool { s.w.len() >= s.r2 + n }
+priv fn Stem.vowel_before(s: Stem, n: u64) -> bool { if n > s.w.len() { return false }; for i in 0..s.w.len() - n { if is_vowel(s.w[i]) { return true } }; false }
+/// The place behind the first consonant that follows a vowel.
+priv fn region_after(w: [u8], from: u64) -> u64 { let i = from + 1; while i < w.len() { if !is_vowel(w[i]) && is_vowel(w[i - 1]) { return i + 1 }; i += 1 }; w.len() }
+/// Whether what is left without the last `n` characters ends in a short syllable.
+priv fn Stem.short_end(s: Stem, n: u64) -> bool {
+    if s.w.len() < n + 2 { return false }
+    let (c, v, last) = (s.w.len() - n - 1, s.w.len() - n - 2, s.w[s.w.len() - n - 1])
+    if is_vowel(last) || !is_vowel(s.w[v]) { return false }
+    if v == 0 { return true }
+    if !is_vowel(s.w[v - 1]) && !(last is 'w' | 'x' | 'Y') { return true }
+    c == 3 && s.w[0] == 'p' && s.w[1] == 'a' && s.w[2] == 's' && s.w[3] == 't'
+}
+/// The longest of these endings that the word has, as its place in the list.
+priv fn Stem.longest(s: Stem, ends: [str]) -> Option<u64> {
+    let found: Option<u64> = .None
+    let size: u64 = 0
+    for i in 0..ends.len() { if ends[i].len() > size && s.ends(ends[i]) { found = .Some(i); size = ends[i].len() } }
+    found
+}
+
+priv const ALONE: [(str, str); 16] = [("skis", "ski"), ("skies", "sky"), ("idly", "idl"), ("gently", "gentl"), ("ugly", "ugli"), ("early", "earli"), ("only", "onli"), ("singly", "singl"),
+    ("sky", "sky"), ("news", "news"), ("howe", "howe"), ("atlas", "atlas"), ("cosmos", "cosmos"), ("bias", "bias"), ("andes", "andes"), ("", "")]
+/// Beginnings behind which the first region starts. Newer versions of the rules have more, which Postgres 18 does not know.
+priv const PREFIXES: [str; 3] = ["gener", "commun", "arsen"]
+
+priv fn Stem.plurals(mut s: Stem) {
+    if s.ends("sses") { s.cut(2); return }
+    if s.ends("ied") || s.ends("ies") { s.cut(if s.w.len() > 4 { 2 } else { 1 }); return }
+    if s.ends("us") || s.ends("ss") || !s.ends("s") { return }
+    if s.vowel_before(2) { s.cut(1) }
+}
+priv fn Stem.verbs(mut s: Stem) {
+    if s.ends("eed") || s.ends("eedly") {
+        let n: u64 = if s.ends("eed") { 3 } else { 5 }
+        if !s.in_r1(n) { return }
+        let stem = s.w.len() - n
+        for x in ["proc", "exc", "succ"] { if stem == x.len() && starts_bytes(s.w, x) { return } }
+        s.turn(n, "ee")
+        return
+    }
+    let n: u64 = if s.ends("ed") { 2 } else if s.ends("ing") { 3 } else if s.ends("edly") { 4 } else if s.ends("ingly") { 5 } else { 0 }
+    if n == 0 || !s.vowel_before(n) { return }
+    if n == 3 {
+        let stem = s.w.len() - 3
+        // `dying`, and not `saying` or `vying`.
+        if stem == 2 && s.w[1] == 'y' && s.w[0] is 'd' | 'l' | 't' { s.turn(4, "ie"); return }
+        for x in ["inn", "out", "cann", "herr", "earr"] { if stem == x.len() && starts_bytes(s.w, x) { return } }
+    }
+    s.cut(n)
+    if s.ends("at") || s.ends("bl") || s.ends("iz") { s.turn(0, "e"); return }
+    let last = s.back(1)
+    if last == s.back(2) && last is 'b' | 'd' | 'f' | 'g' | 'm' | 'n' | 'p' | 'r' | 't' {
+        // `add`, `egg` and `off` keep both.
+        if !(s.w.len() == 3 && s.w[0] is 'a' | 'e' | 'o') { s.cut(1) }
+        return
+    }
+    if s.r1 >= s.w.len() && s.short_end(0) { s.turn(0, "e") }
+}
+priv fn starts_bytes(w: [u8], x: str) -> bool { if x.len() > w.len() { return false }; for i in 0..x.len() { if w[i] != x.byte(i) { return false } }; true }
+
+priv const SECOND: [(str, str); 24] = [("tional", "tion"), ("enci", "ence"), ("anci", "ance"), ("abli", "able"), ("entli", "ent"), ("izer", "ize"), ("ization", "ize"), ("ational", "ate"), ("ation", "ate"), ("ator", "ate"), ("alism", "al"), ("aliti", "al"), ("alli", "al"),
+    ("fulness", "ful"), ("ousli", "ous"), ("ousness", "ous"), ("iveness", "ive"), ("iviti", "ive"), ("biliti", "ble"), ("bli", "ble"), ("ogi", "og"), ("fulli", "ful"), ("lessli", "less"), ("li", "")]
+priv const THIRD: [(str, str); 9] = [("tional", "tion"), ("ational", "ate"), ("alize", "al"), ("icate", "ic"), ("iciti", "ic"), ("ical", "ic"), ("ful", ""), ("ness", ""), ("ative", "")]
+priv const FOURTH: [str; 18] = ["al", "ance", "ence", "er", "ic", "able", "ible", "ant", "ement", "ment", "ent", "ism", "ate", "iti", "ous", "ive", "ize", "ion"]
+
+/// The stem of an English word in lower case.
+fn english_stem(word: str) -> str {
+    for i in 0..ALONE.len() { if ALONE[i].0 == word && word != "" { return ALONE[i].1.clone() } }
+
+    if word.len() <= 2 { return word.clone() }
+    // Each character that is not of ASCII is one letter, which is no vowel. No rule is about one, so that all go back to where they were.
+    let far: Vec<str> = []
+    let s = Stem { w: [] }
+    let at: u64 = 0
+    while at < word.len() {
+        if word.byte(at) < 128 { s.w.push(word.byte(at)); at += 1; continue }
+        let next = at + 1
+        while next < word.len() && word.byte(next) >> 6 == 2 { next += 1 }
+        far.push(word[at..next].clone())
+        s.w.push(255)
+        at = next
+    }
+    if s.w.len() <= 2 { return word.clone() }
+    if s.w[0] == '\'' { s.w = [s.w[i] for i in 1..s.w.len()] }
+    // A `y` that is a consonant is written large.
+    for i in 0..s.w.len() { if s.w[i] == 'y' && (i == 0 || is_vowel(s.w[i - 1])) { s.w[i] = 'Y' } }
+    s.r1 = region_after(s.w, 0)
+    for i in 0..PREFIXES.len() { if starts_bytes(s.w, PREFIXES[i]) { s.r1 = PREFIXES[i].len() } }
+    s.r2 = region_after(s.w, s.r1)
+    // 0
+    if s.ends("'s'") { s.cut(3) } else if s.ends("'s") { s.cut(2) } else if s.ends("'") { s.cut(1) }
+    // 1a, 1b and 1c
+    s.plurals()
+    s.verbs()
+    if s.w.len() > 2 && s.back(1) is 'y' | 'Y' && !is_vowel(s.back(2)) { s.turn(1, "i") }
+    // 2
+    let (from2, _) = pairs_apart(SECOND)
+    if s.longest(from2) is .Some(i) {
+        let (end, to) = SECOND[i]
+        let n = end.len()
+        let good = if end == "ogi" { s.back(4) == 'l' } else if end == "li" { s.back(3) is 'c' | 'd' | 'e' | 'g' | 'h' | 'k' | 'm' | 'n' | 'r' | 't' } else { true }
+        if good && s.in_r1(n) { s.turn(n, to) }
+    }
+    // 3
+    let (from3, _) = pairs_apart(THIRD)
+    if s.longest(from3) is .Some(i) { let (end, to) = THIRD[i]; if s.in_r1(end.len()) && (end != "ative" || s.in_r2(5)) { s.turn(end.len(), to) } }
+    // 4
+    if s.longest(FOURTH) is .Some(i) { let end = FOURTH[i]; if s.in_r2(end.len()) && (end != "ion" || s.back(4) is 's' | 't') { s.cut(end.len()) } }
+    // 5
+    if s.back(1) == 'e' { if s.in_r2(1) || (s.in_r1(1) && !s.short_end(1)) { s.cut(1) } } else if s.back(1) == 'l' && s.in_r2(1) && s.back(2) == 'l' { s.cut(1) }
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    for c in s.w { if c == 255 { out.push_bytes(far[n]); n += 1 } else { out.push(if c == 'Y' { 'y' } else { c }) } }
+    std.text.from_utf8_lossy(out)
+}
+priv fn pairs_apart(all: [(str, str)]) -> (Vec<str>, Vec<str>) { ([x.0.clone() for x in all], [x.1.clone() for x in all]) }

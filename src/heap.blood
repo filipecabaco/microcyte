@@ -1,0 +1,290 @@
+namespace microcyte
+// Rows in memory. They are as they are in the log, one after the other in blocks of bytes, since most of a database
+// is never looked at while it is open. A value is only made when something asks for it.
+
+/// Where a row is: its number, and in `spot` its block, its place in that and what happened to it.
+pub struct RowSpot { id: u64, spot: u64 }
+/// A row that was taken out to be looked at.
+pub struct Row { id: u64, values: Vec<Value>, made: u64, gone: u64 }
+
+/// A row that is larger has a block of its own. Allocators keep a few bytes of their own, and would take far more than 64 KB otherwise.
+const BLOCK: u64 = 65472
+/// The transaction that writes made the row, or took it away. Only one can write at a time, which is `Table.by`.
+const IS_MADE: u64 = 0x1000000000000000
+const IS_GONE: u64 = 0x2000000000000000
+const IS_REMOVED: u64 = 0x4000000000000000
+const IN_PLACE: u64 = 0x0fffffffffffffff
+
+fn Table.row_made(t: Table, p: u64) -> u64 { if t.rows[p].spot & IS_MADE != 0 { t.by } else { 0 } }
+fn Table.row_gone(t: Table, p: u64) -> u64 { let s = t.rows[p].spot; if s & IS_REMOVED != 0 { REMOVED } else if s & IS_GONE != 0 { t.by } else { 0 } }
+fn Table.sees(t: Table, p: u64, me: u64) -> bool { t.rows[p].spot < IS_MADE || seen(t.row_made(p), t.row_gone(p), me) }
+fn Table.take_away(mut t: Table, p: u64, me: u64) { t.by = me; t.rows[p].spot = t.rows[p].spot | IS_GONE }
+fn Table.bring_back(mut t: Table, p: u64) { t.rows[p].spot = t.rows[p].spot & (IN_PLACE | IS_MADE) }
+fn Table.settle_row(mut t: Table, p: u64) { t.rows[p].spot = t.rows[p].spot & (IN_PLACE | IS_GONE | IS_REMOVED) }
+fn Table.remove_row(mut t: Table, p: u64) {
+    if t.rows[p].spot & IS_REMOVED == 0 { t.dead += 1 }
+    t.rows[p].spot = t.rows[p].spot & IN_PLACE | IS_REMOVED
+}
+
+/// The same bytes without room for more.
+priv fn without_room(b: [u8]) -> Vec<u8> { let out: Vec<u8> = Vec.with_capacity<u8>(b.len()); out.push_bytes(b); out }
+/// Puts bytes into a block, and gives where they are.
+priv fn Table.store(mut t: Table, b: [u8]) -> u64 {
+    let n = t.blocks.len()
+    if n == 0 || t.blocks[n - 1].len() + b.len() > BLOCK {
+        // The first one grows with a small table, and ends here. The others are going to be full.
+        if n == 1 { t.blocks[0] = without_room(t.blocks[0]) }
+        if n > 0 && b.len() < BLOCK { let next: Vec<u8> = Vec.with_capacity<u8>(BLOCK); t.blocks.push(move next) } else { t.blocks.push([]) }
+        n += 1
+    }
+    let at = t.blocks[n - 1].len()
+    t.blocks[n - 1].push_bytes(b)
+    (n - 1) << 32 | at
+}
+/// Adds a row as the log has it: how many values there are, and then those.
+fn Table.add_raw(mut t: Table, id: u64, b: [u8], made: u64) -> u64 {
+    let spot = t.store(b)
+    if made != 0 { t.by = made; spot = spot | IS_MADE }
+    t.rows.push(RowSpot { id, spot })
+    t.rows.len() - 1
+}
+fn Table.add_row(mut t: Table, id: u64, values: [Value], made: u64) -> u64 { let b = row_bytes(values); t.add_raw(id, b, made) }
+fn row_bytes(values: [Value]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_number(mut b, values.len())
+    for v in values { push_value(mut b, v) }
+    b
+}
+/// Puts other values into a row. The old ones take up their bytes until `tidy`, and indexes are not told.
+fn Table.rewrite(mut t: Table, p: u64, values: [Value]) {
+    let b = row_bytes(values)
+    let spot = t.store(b)
+    t.rows[p].spot = t.rows[p].spot & (IS_MADE | IS_GONE | IS_REMOVED) | spot
+}
+/// How many bytes its rows take.
+fn Table.size(t: Table) -> u64 { let n: u64 = 0; for b in t.blocks { n += b.len() }; n }
+fn Table.no_rows(mut t: Table) { t.rows = []; t.blocks = []; t.dead = 0 }
+
+priv fn block_of(spot: u64) -> u64 { (spot & IN_PLACE) >> 32 }
+priv fn place_in(spot: u64) -> u64 { spot & 0xffffffff }
+
+/// The bytes of a row.
+fn Table.raw(t: Table, p: u64) -> [u8] {
+    let s = t.rows[p].spot
+    let from = place_in(s)
+    let b: [u8] = t.blocks[block_of(s)]
+    b[from..row_end(b, from) ?? from]
+}
+/// Where a row ends that begins at `from`.
+fn row_end(b: [u8], from: u64) -> u64 fails { std.Malformed } {
+    let s = Scan { at: from }
+    for _ in 0..s.count(b)? { s.skip(b)? }
+    s.at
+}
+/// Goes past a value.
+fn Scan.skip(mut s: Scan, b: [u8]) fails { std.Malformed } {
+    match s.byte(b)? {
+        0 | 1 | 2 => {}
+        3 => { let _ = s.number(b)? }
+        4 => s.pass(b, 8)?,
+        5 => s.pass(b, 16)?,
+        6 | 8 | 9 | 11 => { let n = s.count(b)?; s.at += n }
+        _ => { s.at -= 1; let _ = s.value(b)? }
+    }
+}
+priv fn Scan.pass(mut s: Scan, b: [u8], n: u64) fails { std.Malformed } { if s.at + n > b.len() { fail std.Malformed { at: s.at } }; s.at += n }
+
+fn Table.values_at(t: Table, p: u64) -> Vec<Value> { t.some_values(p, 0, std.u64.MAX) }
+/// The values of the columns from `low` up to `high`. Those before are null here, and those after are left out.
+fn Table.some_values(t: Table, p: u64, low: u64, high: u64) -> Vec<Value> {
+    let spot = t.rows[p].spot
+    let b: [u8] = t.blocks[block_of(spot)]
+    let s = Scan { at: place_in(spot) }
+    values_from(mut s, b, low, high) catch { std.Malformed { .. } => [] }
+}
+priv fn values_from(mut s: Scan, b: [u8], low: u64, high: u64) -> Vec<Value> fails { std.Malformed } {
+    let n = std.num.min(s.count(b)?, high)
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    for i in 0..n { if i < low { s.skip(b)?; out.push(.Null) } else { out.push(s.value(b)?) } }
+    out
+}
+fn Table.row(t: Table, p: u64) -> Row { Row { id: t.rows[p].id, values: t.values_at(p), made: t.row_made(p), gone: t.row_gone(p) } }
+
+/// Packs the rows anew without those that were removed. Rows move, so indexes have to be filled again.
+fn Table.tidy(mut t: Table) {
+    let (rows, blocks) = (std.mem.replace(mut t.rows, []), std.mem.replace(mut t.blocks, []))
+    let kept: u64 = 0
+    for r in rows { if r.spot & IS_REMOVED == 0 { kept += 1 } }
+    t.rows = Vec.with_capacity<RowSpot>(kept)
+    for r in rows {
+        if r.spot & IS_REMOVED != 0 { continue }
+        let b: [u8] = blocks[block_of(r.spot)]
+        let from = place_in(r.spot)
+        let spot = t.store(b[from..row_end(b, from) ?? from])
+        t.rows.push(RowSpot { id: r.id, spot: spot | r.spot & (IS_MADE | IS_GONE) })
+    }
+    t.dead = 0
+}
+
+// -- indexes -----------------------------------------------------------------
+// An index over plain columns is where the rows are, in the order of their keys, in pieces of up to `PIECE`.
+// The keys themselves are read from the rows.
+
+const PIECE: u64 = 504
+
+/// The key of a row that is in the table, or `.None` with a null in it.
+priv fn Table.key_in(t: Table, i: Index, p: u64) -> Option<Vec<u8>> {
+    let spot = t.rows[p].spot
+    let b: [u8] = t.blocks[block_of(spot)]
+    raw_key(b, place_in(spot), i.columns, i.state.contains("n")) catch { std.Malformed { .. } => .None }
+}
+priv fn raw_key(b: [u8], from: u64, columns: Vec<u64>, nulls: bool) -> Option<Vec<u8>> fails { std.Malformed } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(columns.len() * 12)
+    let s = Scan { at: from }
+    let n = s.count(b)?
+    let begin = s.at
+    let next: u64 = 0
+    for c in columns {
+        if c >= n { return .None }
+        if c < next { s.at = begin; next = 0 }
+        while next < c { s.skip(b)?; next += 1 }
+        next += 1
+        match b[s.at] {
+            0 => { if !nulls { return .None }; out.push(0); s.at += 1 }
+            6 => { s.at += 1; let size = s.count(b)?; out.push(6); out.push_u32_le(size.to_u32()); out.push_bytes(b[s.at..s.at + size]); s.at += size }
+            _ => { let v = s.value(b)?; push_key(mut out, v) }
+        }
+    }
+    .Some(move out)
+}
+/// Whether the row at `p` comes before those with this key, or with `after` also when it has that very key.
+priv fn Table.is_before(t: Table, i: Index, p: u32, key: Vec<u8>, after: bool) -> bool {
+    let spot = t.rows[p.to_u64()].spot
+    let b: [u8] = t.blocks[block_of(spot)]
+    let quick: Option<std.Ordering> = against(b, place_in(spot), i.columns, key) catch { std.Malformed { .. } => .None }
+    let order = quick ?? { let .Some(own) = t.key_in(i, p.to_u64()) else { return true }; std.bytes.cmp(own, key) }
+    match order { .Less => true, .Greater => false, .Equal => after }
+}
+/// Compares the key of a row with another one, without making it. That is for numbers and texts, and `.None` for all else.
+priv fn against(b: [u8], from: u64, columns: Vec<u64>, key: [u8]) -> Option<std.Ordering> fails { std.Malformed } {
+    let s = Scan { at: from }
+    let _ = s.count(b)?
+    let begin = s.at
+    let next: u64 = 0
+    let k: u64 = 0
+    for c in columns {
+        if c < next { s.at = begin; next = 0 }
+        while next < c { s.skip(b)?; next += 1 }
+        next += 1
+        if s.at >= b.len() || k >= key.len() || key[k] != b[s.at] { return .None }
+        match b[s.at] {
+            3 => {
+                let .Int(n) = s.value(b)? else { return .None }
+                let mine = n.to_u64() ^ 0x8000000000000000
+                let other: u64 = 0
+                for j in k + 1..k + 9 { other = other << 8 | key[j].to_u64() }
+                if mine != other { return .Some(if mine < other { .Less } else { .Greater }) }
+                k += 9
+            }
+            6 => {
+                s.at += 1
+                let size = s.count(b)?
+                let x = size
+                // The length is in the key with its lowest byte first.
+                for j in 0..4 {
+                    let (mine, other) = (x & 255, key[k + 1 + j].to_u64())
+                    if mine != other { return .Some(if mine < other { .Less } else { .Greater }) }
+                    x = x >> 8
+                }
+                let order = std.bytes.cmp(b[s.at..s.at + size], key[k + 5..k + 5 + size])
+                if order != .Equal { return .Some(order) }
+                s.at += size
+                k += 5 + size
+            }
+            _ => return .None,
+        }
+    }
+    .Some(.Equal)
+}
+/// Where the rows with a key begin in an index, or with `after` where they end.
+priv fn Table.bound(t: Table, i: Index, key: Vec<u8>, after: bool) -> (u64, u64) {
+    if i.tree.len() == 0 { return (0, 0) }
+    // The last piece that begins before.
+    let low: u64 = 0
+    let high = i.tree.len() - 1
+    if t.is_before(i, i.tree[high][0], key, after) { low = high }
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if t.is_before(i, i.tree[mid][0], key, after) { low = mid } else { high = mid - 1 }
+    }
+    let piece = low
+    let n = i.tree[piece].len()
+    if t.is_before(i, i.tree[piece][n - 1], key, after) { return (piece, n) }
+    low = 0
+    high = n - 1
+    while low < high {
+        let mid = (low + high) / 2
+        if t.is_before(i, i.tree[piece][mid], key, after) { low = mid + 1 } else { high = mid }
+    }
+    (piece, low)
+}
+/// Where rows with this key are, some of them perhaps no longer. The index need not be one of the table yet.
+fn Table.find(t: Table, i: Index, key: Vec<u8>) -> Vec<u64> {
+    if !i.whole() { return i.kept(key) }
+    let out: Vec<u64> = []
+    let (piece, k) = t.bound(i, key, false)
+    while piece < i.tree.len() {
+        while k < i.tree[piece].len() {
+            let p = i.tree[piece][k].to_u64()
+            if !(t.key_in(i, p) is .Some(own) && own == key) { return out }
+            out.push(p)
+            k += 1
+        }
+        piece += 1
+        k = 0
+    }
+    out
+}
+priv fn Index.put_in(mut i: Index, piece: u64, k: u64, p: u64) {
+    let n = p.to_u32()
+    if i.tree.len() == 0 { i.tree.push([n]); return }
+    if i.tree[piece].len() >= PIECE {
+        // Keys that only ever grow leave full pieces behind.
+        if k == PIECE && piece + 1 == i.tree.len() { let next: Vec<u32> = Vec.with_capacity<u32>(PIECE); next.push(n); i.tree.push(move next); return }
+        let rest = i.tree[piece].slice(PIECE / 2, PIECE)
+        i.tree[piece].truncate(PIECE / 2)
+        i.tree.insert(piece + 1, move rest) catch { _ => return }
+        if k > PIECE / 2 { i.tree[piece + 1].insert(k - PIECE / 2, n) catch { _ => return }; return }
+    }
+    i.tree[piece].insert(k, n) catch { _ => return }
+}
+/// Tells an index that is not one of the table yet about a row of it.
+fn Index.add(mut i: Index, t: Table, p: u64) {
+    if !i.whole() || i.idle() { return }
+    let .Some(key) = t.key_in(i, p) else { return }
+    let (piece, k) = t.bound(i, key, true)
+    i.put_in(piece, k, p)
+}
+/// Tells all indexes of a table about a row.
+fn Table.index_row(mut t: Table, p: u64) {
+    for n in 0..t.indexes.len() {
+        if !t.indexes[n].whole() || t.indexes[n].idle() { continue }
+        let .Some(key) = t.key_in(t.indexes[n], p) else { continue }
+        let (piece, k) = t.bound(t.indexes[n], key, true)
+        t.indexes[n].put_in(piece, k, p)
+    }
+}
+/// Fills the indexes again, after rows moved.
+fn Table.reindex(mut t: Table) {
+    for n in 0..t.indexes.len() { t.indexes[n].emptied() }
+    for p in 0..t.rows.len() { t.index_row(p) }
+}
+/// Gives back what was kept free for more rows, when a database was just read.
+fn Table.trim(mut t: Table) {
+    if t.rows.len() == 0 { return }
+    let rows: Vec<RowSpot> = Vec.with_capacity<RowSpot>(t.rows.len())
+    for r in t.rows { rows.push(RowSpot { id: r.id, spot: r.spot }) }
+    t.rows = move rows
+    let last = t.blocks.len() - 1
+    t.blocks[last] = without_room(t.blocks[last])
+}

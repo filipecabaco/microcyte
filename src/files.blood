@@ -1,0 +1,56 @@
+namespace microcyte
+// Where databases are: `DIR/7f/name.db`, spread over 256 directories so that none gets millions of files.
+// A database that nothing was written to is an empty file, which takes no block on disk.
+
+/// Names become file names: whatever is not a small letter, a digit, `_` or `-` is written as `%XX`.
+fn file_name(name: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' { out.push(b) } else { out.push('%'); out.push_hex(b.to_u64(), 2, .Lower) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn real_name(file: str) -> Option<str> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < file.len() {
+        if file.byte(at) != '%' { out.push(file.byte(at)); at += 1; continue }
+        if at + 3 > file.len() { return .None }
+        out.push((std.num.parse_u64_radix(file[at + 1..at + 3], 16) ?? return .None).to_u8())
+        at += 3
+    }
+    try { .Some(std.bytes.to_str(out)?) } catch { std.Malformed { .. } => .None }
+}
+fn path_of(dir: str, name: str) -> str {
+    let h = std.hash.crc32c(name) & 0xff
+    let two = Vec.new<u8>()
+    two.push_hex(h.to_u64(), 2, .Lower)
+    "$dir/${std.text.from_utf8_lossy(two)}/${file_name(name)}.db"
+}
+fn disk(what: str, e: std.sys.IoError) -> SqlError { bad("58030", "could not $what: ${e.kind}") }
+
+fn has_database(dir: str, name: str) -> bool needs { Machine } { Machine.exists(path_of(dir, name)) ?? false }
+fn check_database(dir: str, name: str, template: Option<str>) needs { Machine } fails { SqlError } {
+    if name == "" || name.len() > 63 { fail bad("42602", "invalid name for a database: it has to have 1 to 63 bytes") }
+    if has_database(dir, name) { fail bad("42P04", "database \"$name\" already exists") }
+    if template is .Some(t) && !(t is "template0" | "template1") && !has_database(dir, t) { fail bad("3D000", "template database \"$t\" does not exist") }
+}
+fn create_database(dir: str, name: str, template: Option<str>) needs { Machine } fails { SqlError } {
+    check_database(dir, name, template)?
+    let path = path_of(dir, name)
+    try {
+        let data = Vec.new<u8>()
+        if template is .Some(t) && !(t is "template0" | "template1") { data = Machine.read(path_of(dir, t))? }
+        Machine.replace(path, data)?
+    } catch { e => fail disk("create database \"$name\"", e) }
+}
+fn drop_database(dir: str, name: str) needs { Machine } fails { SqlError } {
+    let path = path_of(dir, name)
+    try { Machine.remove(path)? } catch { e => fail disk("drop database \"$name\"", e) }
+}
+fn all_databases(dir: str) -> Vec<str> needs { Machine } fails { SqlError } {
+    let out = try { Machine.names(dir)? } catch { e => fail disk("list the databases", e) }
+    out.sort()
+    out
+}

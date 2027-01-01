@@ -1,0 +1,81 @@
+namespace microcyte
+// WITH RECURSIVE: a query that reads what it has found so far, until it finds nothing new.
+
+/// What is being planned when a query may read itself: its name, how it may not be read right now, and the number of times it was.
+pub struct Itself { name: str = "", refused: str = "", times: u64 = 0, asides: u64 = 0 }
+
+/// Plans a query of `WITH RECURSIVE`. `.None` is for one that does not read itself, which is one like any other.
+fn Binder.recursive(mut b: Binder, db: Db, c: Cte) -> Option<Query> fails { SqlError } {
+    let before = std.mem.replace(mut b.itself, Itself { name: c.name.clone(), refused: "recursive query \"${c.name}\" does not have the form non-recursive-term UNION [ALL] recursive-term" })
+    let asides = std.mem.replace(mut b.asides, 0)
+    let made: Option<Query> = b.recursion(db, c)?
+    b.itself = move before
+    b.asides = asides
+    made
+}
+priv fn Binder.recursion(mut b: Binder, db: Db, c: Cte) -> Option<Query> fails { SqlError } {
+    let .Set { op: .Union, all, l, r, .. } = c.query.body else { let _ = b.select(db, c.query)?; return .None }
+    if c.query.ctes.len() > 0 { return .None }
+    b.itself.refused = "recursive reference to query \"${c.name}\" must not appear within its non-recursive term"
+    let first = b.body(db, l, [])?
+    known(db, mut first, b.me)?
+    if c.columns.len() > first.columns.len() { fail bad("42P10", "WITH query \"${c.name}\" has ${first.columns.len()} columns available but ${c.columns.len()} columns specified") }
+    let columns = [OutColumn { name: k.name.clone(), ty: k.ty, modifier: k.modifier } for k in first.columns]
+    for i in 0..c.columns.len() { columns[i].name = c.columns[i].clone() }
+    b.itself.refused = ""
+    b.ids += 1
+    let id = b.ids
+    b.named.push(Named { name: c.name.clone(), id, columns: columns.clone(), height: 0 })
+    let step = b.body(db, r, [])?
+    b.named.truncate(b.named.len() - 1)
+    if b.itself.times == 0 { return .None }
+    if b.itself.times > 1 { fail bad_at("42P19", "recursive reference to query \"${c.name}\" must not appear more than once", c.pos.at) }
+    if step.body is .Core(k) && k.group.is_some() { fail bad_at("42P19", "aggregate functions are not allowed in a recursive query's recursive term", c.pos.at) }
+    for (some_, what) in [(c.query.order.len() > 0, "ORDER BY"), (c.query.offset.is_some(), "OFFSET"), (c.query.limit.is_some(), "LIMIT")] { if some_ { fail bad_at("0A000", "$what in a recursive query is not implemented", c.pos.at) } }
+    if step.columns.len() != columns.len() { fail bad_at("42601", "each UNION query must have the same number of columns", c.pos.at) }
+    let types = [k.ty for k in columns]
+    for i in 0..types.len() {
+        let (mine, other) = (types[i], step.columns[i].ty)
+        let both = common_type([mine, other]) ?? fail bad_at("42804", "UNION types ${mine.name()} and ${other.name()} cannot be matched", c.pos.at)
+        if both != mine.base() { fail SqlError { code: "42804", msg: "recursive query \"${c.name}\" column ${i + 1} has type ${mine.name()} in non-recursive term but type ${both.name()} overall", hint: "Cast the output of the non-recursive term to the correct type.", pos: c.pos.at } }
+    }
+    if !all { for t in types { if !t.hashes() { fail SqlError { code: "0A000", msg: "could not implement recursive UNION", detail: "All column datatypes must be hashable." } } } }
+    retype(db, mut step, types, b.me)?
+    .Some(Query { columns: move columns, body: .Loop { id, last: b.ids, all, first: move first, step: move step }, order: [], limit: .None, offset: .None })
+}
+/// One more place where a query reads itself.
+fn Binder.reads_itself(mut b: Binder, name: str, pos: Pos) fails { SqlError } {
+    if b.itself.name == "" || b.itself.name != name { return }
+    if b.itself.refused != "" { fail bad_at("42P19", b.itself.refused, pos.at) }
+    if b.asides > 0 { fail bad_at("42P19", "recursive reference to query \"$name\" must not appear within a subquery", pos.at) }
+    b.itself.times += 1
+}
+
+/// The rows of such a query. With `most` it may stop once there are so many.
+fn Ctx.loop_rows(mut c: Ctx, db: Db, q: Query, most: Option<u64>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let .Loop { id, last, all, first, step } = q.body else { return [] }
+    let had = std.Set.new<Vec<u8>>()
+    let out: Vec<Vec<Value>> = []
+    let back = c.tread("l", false)
+    let found = c.query(db, first)?
+    c.tread_back(back)
+    while true {
+        let new: Vec<Vec<Value>> = []
+        for r in move found { if all || had.insert(key_of(r)) { new.push(move r) } }
+        if new.len() == 0 { break }
+        c.step(new.len())?
+        for r in new { out.push(r.clone()) }
+        c.hold(new.len() * q.columns.len())?
+        if most is .Some(n) { if out.len() >= n { break } }
+        // What was kept from the last round may have been made of its rows.
+        for k in id..=last { let _ = c.with_rows.remove(k); let _ = c.found.remove(k) }
+        c.with_rows.insert(id, move new)
+        let base = c.base
+        let back = c.tread("r", false)
+        found = c.query(db, step)?
+        c.tread_back(back)
+        c.base = base
+    }
+    let _ = c.with_rows.remove(id)
+    out
+}

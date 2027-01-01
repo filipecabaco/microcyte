@@ -1,0 +1,305 @@
+namespace microcyte
+// What is searched for: reading, writing and building tsquery values.
+//
+// A query is a list of nodes in which the operands come before what joins them, so the last one is the whole.
+// Everything that walks it is a loop over this list or has a list of its own: no depth of a query can exhaust the stack.
+
+const SEEK_WORD: i64 = 0
+const SEEK_NOT: i64 = 1
+const SEEK_AND: i64 = 2
+const SEEK_OR: i64 = 3
+const SEEK_PHRASE: i64 = 4
+/// An open bracket, which is only on the way to a query.
+priv const SEEK_OPEN: i64 = 9
+
+/// The farthest that two words of a phrase can be apart.
+const FARTHEST: i64 = 16384
+const WRONG_DISTANCE: str = "distance in phrase operator must be an integer value between zero and 16384 inclusive"
+
+/// `weights` has a bit for each weight that counts, and none if all do. A NOT has its operand on both sides.
+struct Sought { op: i64, word: str = "", prefix: bool = false, weights: i64 = 0, l: u64 = 0, r: u64 = 0, gap: i64 = 0 }
+
+/// How tight an operator binds.
+priv fn grip(op: i64) -> i64 { match op { SEEK_OR => 1, SEEK_AND => 2, SEEK_PHRASE => 3, SEEK_NOT => 4, SEEK_WORD => 5, _ => 0 } }
+
+/// Puts a query together from operands and operators as they come.
+priv struct Seeker { nodes: Vec<Sought> = [], ready: Vec<u64> = [], waiting: Vec<(i64, i64)> = [] }
+priv fn Seeker.join(mut k: Seeker) {
+    let (op, gap) = k.waiting.pop() ?? return
+    let r = k.ready.pop() ?? return
+    let l = if op == SEEK_NOT { r } else { k.ready.pop() ?? return }
+    k.nodes.push(Sought { op, l, r, gap })
+    k.ready.push(k.nodes.len() - 1)
+}
+priv fn Seeker.top(k: Seeker) -> i64 { if k.waiting.len() == 0 { -1 } else { k.waiting[k.waiting.len() - 1].0 } }
+priv fn Seeker.between(mut k: Seeker, op: i64, gap: i64) {
+    while k.waiting.len() > 0 && grip(k.top()) >= grip(op) { k.join() }
+    k.waiting.push((op, gap))
+}
+priv fn Seeker.operand(mut k: Seeker, move x: Sought) { k.nodes.push(move x); k.ready.push(k.nodes.len() - 1) }
+
+/// Reads a query. One without anything in it has no nodes.
+fn read_sought(s: str) -> Vec<Sought> fails { SqlError } {
+    let b: [u8] = s
+    let wrong = bad("42601", "syntax error in tsquery: \"$s\"")
+    let k = Seeker {}
+    let at: u64 = 0
+    let wanted = true
+    while true {
+        skip_blanks(b, mut at)
+        if at >= b.len() { break }
+        let c = b[at]
+        if wanted {
+            match c {
+                '!' => { k.waiting.push((SEEK_NOT, 0)); at += 1; continue }
+                '(' => { k.waiting.push((SEEK_OPEN, 0)); at += 1; continue }
+                '&' | '|' | ')' | '<' | ':' => fail wrong.clone(),
+                _ => {}
+            }
+            let word = read_word(b, mut at, "&|!()<:", wrong)?
+            if word.len() > LONGEST_WORD { fail bad("54000", "word is too long in tsquery: \"$s\"") }
+            let x = Sought { op: SEEK_WORD, word: move word }
+            if at < b.len() && b[at] == ':' {
+                at += 1
+                while at < b.len() {
+                    if b[at] == '*' { x.prefix = true } else if weight_of(b[at]) >= 0 { x.weights = x.weights | 1i64 << weight_of(b[at]) } else { break }
+                    at += 1
+                }
+            }
+            k.operand(move x)
+            wanted = false
+            continue
+        }
+        match c {
+            '&' => { k.between(SEEK_AND, 0); at += 1; wanted = true }
+            '|' => { k.between(SEEK_OR, 0); at += 1; wanted = true }
+            '<' => {
+                at += 1
+                let gap: i64 = 1
+                if at < b.len() && b[at] == '-' { at += 1 } else {
+                    let from = at
+                    gap = 0
+                    while at < b.len() && std.text.is_ascii_digit(b[at]) { gap = std.num.min(gap * 10 + (b[at] - '0').to_i64(), FARTHEST + 1); at += 1 }
+                    if at == from { fail wrong.clone() }
+                    if gap > FARTHEST { fail bad("22023", WRONG_DISTANCE) }
+                }
+                if at >= b.len() || b[at] != '>' { fail wrong.clone() }
+                at += 1
+                k.between(SEEK_PHRASE, gap)
+                wanted = true
+            }
+            ')' => {
+                while k.waiting.len() > 0 && k.top() != SEEK_OPEN { k.join() }
+                let _ = k.waiting.pop() ?? fail wrong.clone()
+                at += 1
+            }
+            _ => fail wrong.clone(),
+        }
+    }
+    if wanted {
+        if k.waiting.len() == 0 { return [] }
+        if k.top() == SEEK_PHRASE && b[b.len() - 1] == '>' { fail move wrong }
+        fail bad("42601", "no operand in tsquery: \"$s\"")
+    }
+    while k.waiting.len() > 0 { if k.top() == SEEK_OPEN { fail wrong.clone() }; k.join() }
+    k.nodes
+}
+
+priv enum Writing { Node(u64), Said(str) }
+fn query_text(q: Vec<Sought>) -> str {
+    let out = ""
+    if q.len() == 0 { return out }
+    // What is still to be written, the next one at the end.
+    let todo: Vec<Writing> = [.Node(q.len() - 1)]
+    while true {
+        let x = todo.pop() ?? break
+        match x {
+            .Said(s) => out.push(s),
+            .Node(i) => {
+                let n = q[i]
+                if n.op == SEEK_WORD {
+                    push_quoted_word(mut out, n.word)
+                    if n.prefix || n.weights != 0 { out.push(":") }
+                    if n.prefix { out.push("*") }
+                    for (bit, letter) in [(8i64, "A"), (4i64, "B"), (2i64, "C"), (1i64, "D")] { if n.weights & bit != 0 { out.push(letter) } }
+                    continue
+                }
+                if grip(q[n.r].op) < grip(n.op) || n.op == SEEK_PHRASE && q[n.r].op == n.op { todo.push(.Said(" )")); todo.push(.Node(n.r)); todo.push(.Said("( ")) } else { todo.push(.Node(n.r)) }
+                if n.op == SEEK_NOT { out.push("!"); continue }
+                todo.push(.Said(match n.op { SEEK_AND => " & ", SEEK_OR => " | ", _ => if n.gap == 1 { " <-> " } else { " <${n.gap}> " } }))
+                if grip(q[n.l].op) < grip(n.op) { todo.push(.Said(" )")); todo.push(.Node(n.l)); todo.push(.Said("( ")) } else { todo.push(.Node(n.l)) }
+            }
+        }
+    }
+    out
+}
+/// The nodes of a query for a client that reads bytes: each operator before its operands, the right one first.
+fn push_query(mut out: std.bytes.Bytes, q: Vec<Sought>) {
+    push_i32(mut out, q.len().to_i64())
+    let todo: Vec<u64> = if q.len() == 0 { [] } else { [q.len() - 1] }
+    while true {
+        let i = todo.pop() ?? break
+        let n = q[i]
+        if n.op == SEEK_WORD {
+            out.push_byte(1)
+            out.push_byte(n.weights.to_u8())
+            out.push_byte(if n.prefix { 1 } else { 0 })
+            out.push_str(n.word)
+            out.push_byte(0)
+            continue
+        }
+        out.push_byte(2)
+        out.push_byte(n.op.to_u8())
+        if n.op == SEEK_PHRASE { push_i16(mut out, n.gap) }
+        if n.op != SEEK_NOT { todo.push(n.l) }
+        todo.push(n.r)
+    }
+}
+
+/// Two queries as one. A side without words does not count.
+fn both_queries(move a: Vec<Sought>, b: Vec<Sought>, op: i64, gap: i64) -> Vec<Sought> {
+    let shift = a.len()
+    for x in b { let y = x.clone(); y.l += shift; y.r += shift; a.push(move y) }
+    if shift > 0 && b.len() > 0 { a.push(Sought { op, l: shift - 1, r: shift + b.len() - 1, gap }) }
+    a
+}
+/// The part of a query that an index could be asked: without what must not be there. No nodes if nothing is left.
+fn without_nots(q: Vec<Sought>) -> Vec<Sought> {
+    let out: Vec<Sought> = []
+    let now: Vec<Option<u64>> = []
+    for x in q {
+        let (l, r) = if x.op == SEEK_WORD { (Option<u64>.None, Option<u64>.None) } else { (now[x.l], now[x.r]) }
+        let add = Option<Sought>.None
+        let same = Option<u64>.None
+        if x.op == SEEK_WORD { add = .Some(x.clone()) } else if x.op != SEEK_NOT {
+            if l is .Some(a) && r is .Some(b) { add = .Some(Sought { op: x.op, l: a, r: b, gap: x.gap }) } else if x.op != SEEK_OR { same = if l is .Some(a) { .Some(a) } else { r } }
+        }
+        if add is .Some(n) { out.push(n.clone()); same = .Some(out.len() - 1) }
+        now.push(same)
+    }
+    if now.len() == 0 { return [] }
+    let root = now[now.len() - 1] ?? return []
+    // Some nodes may belong to nothing any more.
+    let used: Vec<bool> = [false for _ in 0..out.len()]
+    used[root] = true
+    for k in 0..root + 1 { let i = root - k; if used[i] && out[i].op != SEEK_WORD { used[out[i].l] = true; used[out[i].r] = true } }
+    let moved: Vec<u64> = []
+    let kept: Vec<Sought> = []
+    for i in 0..root + 1 {
+        moved.push(kept.len())
+        if !used[i] { continue }
+        let n = out[i].clone()
+        if n.op != SEEK_WORD { n.l = moved[n.l]; n.r = moved[n.r] }
+        kept.push(move n)
+    }
+    kept
+}
+
+// -- words through a configuration --------------------------------------------
+
+/// What is left of a part of a query: its node, or none, and how many places the words that were
+/// dropped took before and behind it. Of a part that is gone `lead` is all that it took.
+@derive(Copy) priv struct Left { node: Option<u64>, lead: i64 = 0, trail: i64 = 0 }
+
+priv fn gap_of(n: i64) -> i64 { std.num.min(n, FARTHEST) }
+
+/// Makes each word of a query what the configuration says, and takes out those that say too little.
+/// The places that they took stay as gaps in the phrases.
+priv fn Ctx.settle_query(mut c: Ctx, db: Db, mut r: Reader, q: Vec<Sought>, all: str) -> str needs { Machine } fails { SqlError } {
+    let out: Vec<Sought> = []
+    let now: Vec<Left> = []
+    for x in q {
+        c.step(1)?
+        if x.op == SEEK_WORD {
+            let place: i64 = 0
+            let last: i64 = 0
+            let node = Option<u64>.None
+            for (word, at) in c.words_in(db, mut r, x.word, mut place)? {
+                out.push(Sought { op: SEEK_WORD, word: word.clone(), prefix: x.prefix, weights: x.weights })
+                let new = out.len() - 1
+                if node is .Some(before) { out.push(Sought { op: SEEK_PHRASE, l: before, r: new, gap: at - last }); node = .Some(new + 1) } else { node = .Some(new) }
+                last = at
+            }
+            now.push(Left { node })
+            continue
+        }
+        let (a, b) = (now[x.l], now[x.r])
+        if x.op == SEEK_NOT {
+            if a.node is .Some(i) { out.push(Sought { op: SEEK_NOT, l: i, r: i }); now.push(Left { node: .Some(out.len() - 1), lead: a.lead, trail: a.trail }) } else { now.push(a) }
+            continue
+        }
+        let phrase = x.op == SEEK_PHRASE
+        if a.node is .Some(i) && b.node is .Some(j) {
+            out.push(Sought { op: x.op, l: i, r: j, gap: if phrase { gap_of(a.trail + x.gap + b.lead) } else { 0 } })
+            now.push(Left { node: .Some(out.len() - 1), lead: if phrase { a.lead } else { 0 }, trail: if phrase { b.trail } else { 0 } })
+        } else if !phrase {
+            now.push(if a.node is .None { b } else { a })
+        } else if a.node is .None {
+            now.push(Left { node: b.node, lead: gap_of(a.lead + x.gap + b.lead), trail: b.trail })
+        } else {
+            now.push(Left { node: a.node, lead: a.lead, trail: gap_of(a.trail + x.gap + b.lead) })
+        }
+    }
+    if out.len() == 0 { c.said.push(if all.trim() == "" { "text-search query doesn't contain lexemes: \"$all\"" } else { "text-search query contains only stop words or doesn't contain lexemes, ignored" }) }
+    query_text(out)
+}
+fn Ctx.query_of(mut c: Ctx, db: Db, mut r: Reader, s: str) -> str needs { Machine } fails { SqlError } { c.settle_query(db, mut r, read_sought(s)?, s)? }
+
+/// All words of a text, each of which must be there; for a `phrase`, one behind the other.
+fn Ctx.query_plain(mut c: Ctx, db: Db, mut r: Reader, s: str, phrase: bool) -> str needs { Machine } fails { SqlError } {
+    let place: i64 = 0
+    let words = c.words_in(db, mut r, s, mut place)?
+    let out: Vec<Sought> = []
+    let last: i64 = 0
+    for (word, at) in words {
+        out.push(Sought { op: SEEK_WORD, word: word.clone() })
+        let n = out.len()
+        if n > 1 { out.push(Sought { op: if phrase { SEEK_PHRASE } else { SEEK_AND }, l: n - 2, r: n - 1, gap: if phrase { at - last } else { 0 } }) }
+        last = at
+    }
+    if words.len() == 0 { c.said.push(if s == "" { "text-search query doesn't contain lexemes: \"\"" } else { "text-search query contains only stop words or doesn't contain lexemes, ignored" }) }
+    query_text(out)
+}
+
+/// Whether anything that could be a word is in the rest of a search.
+priv fn more_to_find(b: [u8], from: u64) -> bool {
+    let at = from
+    while at < b.len() { if b[at] >= 128 || b[at] == '"' || std.text.is_ascii_alnum(b[at]) { return true }; at += 1 }
+    false
+}
+/// A search as people write it: words, "phrases", `or`, and `-` before what must not be there. Nothing in it is an error.
+fn Ctx.query_web(mut c: Ctx, db: Db, mut r: Reader, s: str) -> str needs { Machine } fails { SqlError } {
+    let b: [u8] = s
+    let k = Seeker {}
+    let at: u64 = 0
+    let nots: u64 = 0
+    let joined = SEEK_AND
+    while at < b.len() {
+        let ch = b[at]
+        if std.text.is_ascii_space(ch) || ch is '(' | ')' | '!' | '&' | '|' | '<' { at += 1; continue }
+        if k.nodes.len() > 0 && joined == SEEK_AND && nots == 0 && at + 2 < b.len() && ch is 'o' | 'O' && b[at + 1] is 'r' | 'R'
+            && !(std.text.is_ascii_alnum(b[at + 2]) || b[at + 2] is '_' | '-') && more_to_find(b, at + 2) { joined = SEEK_OR; at += 2; continue }
+        if ch == '-' { nots += 1; at += 1; continue }
+        let from = at
+        let to = at
+        if ch == '"' {
+            from += 1
+            to = from
+            while to < b.len() && b[to] != '"' { to += 1 }
+            at = std.num.min(to + 1, b.len())
+        } else {
+            // Whatever else comes first is a part of the word, even if it says nothing.
+            to += 1
+            while to < b.len() && !std.text.is_ascii_space(b[to]) && !(b[to] is '"' | '&' | '|' | '(' | ')' | '!' | '<' | ':') { to += 1 }
+            at = to
+        }
+        if from == to { nots = 0; continue }
+        if k.nodes.len() > 0 { k.between(joined, 0) }
+        for _ in 0..nots { k.waiting.push((SEEK_NOT, 0)) }
+        k.operand(Sought { op: SEEK_WORD, word: s[from..to].clone() })
+        joined = SEEK_AND
+        nots = 0
+    }
+    while k.waiting.len() > 0 { k.join() }
+    c.settle_query(db, mut r, k.nodes, s)?
+}

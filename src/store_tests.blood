@@ -1,0 +1,132 @@
+namespace microcyte
+// What survives: every confirmed transaction, whatever happens to the end of the file.
+
+priv fn run(mut s: Session, mut db: Db, mut g: Shared, sql: str) -> Vec<Answer> needs { Machine } fails { SqlError } {
+    let out: Vec<Answer> = []
+    let done: Result<(), SqlError> = try {
+        s.take(sql)?
+        while s.waiting.len() > 0 { let (a, _) = s.step(mut db, mut g, 0)?; out.push(move a) }
+        s.finish(mut db, mut g)?
+    }
+    if done is .Err(e) { s.failed(mut db); fail e.clone() }
+    out
+}
+priv fn failure(mut s: Session, mut db: Db, mut g: Shared, sql: str) -> str needs { Machine } { let r: Result<Vec<Answer>, SqlError> = try run(mut s, mut db, mut g, sql); match r { .Ok(_) => "", .Err(e) => e.code } }
+/// Rows as text, `|` between columns and `;` between rows.
+priv fn rows(mut s: Session, mut db: Db, mut g: Shared, sql: str) -> str needs { Machine } fails { SqlError } {
+    let all = run(mut s, mut db, mut g, sql)?
+    let a = all[all.len() - 1]
+    std.text.join([std.text.join([show_value(r[i], a.columns[i].ty) for i in 0..r.len()], "|") for r in a.rows], ";")
+}
+priv fn shared() -> Shared { Shared { secret: [1, 2, 3], sync: .Ordered, users: Users.none("") } }
+
+test "a crash at any byte keeps all confirmed transactions" {
+    provide { std.sys.Host, OnFiles } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let path = "$dir/a.db"
+        let db = Db.open("a", path)?
+        let (s, g) = (Session.new("me", "a", 1), shared())
+        // The length of the file after each transaction.
+        let ends: Vec<u64> = []
+        let _ = run(mut s, mut db, mut g, "create table t(id serial primary key, a text unique)")?
+        ends.push(db.size)
+        for i in 0..5 { let _ = run(mut s, mut db, mut g, "insert into t(a) values ('row $i')")?; ends.push(db.size) }
+        let _ = run(mut s, mut db, mut g, "update t set a = 'new' where id = 2; delete from t where id = 3")?
+        ends.push(db.size)
+        let whole = std.sys.Fs.read(path)?
+        assert whole.len() == db.size
+        for cut in 0..whole.len() + 1 {
+            std.sys.Fs.write(path, whole.slice(0, cut))?
+            let again = Db.open("a", path)?
+            let kept: u64 = 0
+            for e in ends { if e <= cut { kept += 1 } }
+            let s2 = Session.new("me", "a", 1)
+            if kept == 0 { assert again.tables.len() == 0; continue }
+            let want = match kept { 7 => "4", _ => "${kept - 1}" }
+            assert rows(mut s2, mut again, mut g, "select count(*) from t")? == want
+            // And it goes on from there.
+            if cut % 7 == 0 {
+                let _ = run(mut s2, mut again, mut g, "insert into t(a) values ('after')")?
+                let third = Db.open("a", path)?
+                assert rows(mut s2, mut third, mut g, "select count(*) from t where a = 'after'")? == "1"
+            }
+        }
+    }
+}
+
+test "a changed byte is found, never read as data" {
+    provide { std.sys.Host, OnFiles } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let path = "$dir/a.db"
+        let db = Db.open("a", path)?
+        let (s, g) = (Session.new("me", "a", 1), shared())
+        let _ = run(mut s, mut db, mut g, "create table t(id int)")?
+        let _ = run(mut s, mut db, mut g, "insert into t values (1)")?
+        let last = db.size
+        let _ = run(mut s, mut db, mut g, "insert into t values (2)")?
+        let whole = std.sys.Fs.read(path)?
+        for i in 0..whole.len() {
+            let bad_file = whole.clone()
+            bad_file[i] = bad_file[i] ^ 0x40
+            std.sys.Fs.write(path, bad_file)?
+            let opened: Result<Db, SqlError> = try Db.open("a", path)
+            match opened {
+                // The last record looks like one that was cut short.
+                .Ok(d) => { assert i >= last; assert d.size == last }
+                .Err(e) => { assert i < last; assert e.code == "XX001" }
+            }
+        }
+    }
+}
+
+test "shrinking keeps everything" {
+    provide { std.sys.Host, OnFiles } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let path = "$dir/a.db"
+        let db = Db.open("a", path)?
+        let (s, g) = (Session.new("me", "a", 1), shared())
+        let _ = run(mut s, mut db, mut g, "create table p(id serial primary key, n numeric, j jsonb, a int[], b bool, f float8, u uuid, d date, z timestamptz); create table c(p int references p on delete cascade, check (p > 0)); create index on p(n); create unique index on p((n + 1)) where b")?
+        let _ = run(mut s, mut db, mut g, "insert into p(n, j, a, b, f, u, d, z) values (1.50, '{\"a\": [1, null]}', '{1,NULL}', true, 0.1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29', '2024-02-29 10:00:00.5+00'), (null, null, null, null, 'NaN', null, null, null); insert into c values (1)")?
+        for i in 0..50 { let _ = run(mut s, mut db, mut g, "update p set n = n + 1")? }
+        let all = "select * from p order by id"
+        let before = rows(mut s, mut db, mut g, all)?
+        let long = db.size
+        db.shrink(true)?
+        assert db.size < long / 4
+        let again = Db.open("a", path)?
+        assert rows(mut s, mut again, mut g, all)? == before
+        assert rows(mut s, mut again, mut g, "insert into p(n) values (7) returning id")? == "3"
+        assert failure(mut s, mut again, mut g, "insert into c values (99)") == "23503"
+        assert failure(mut s, mut again, mut g, "insert into c values (-1)") == "23514"
+        assert failure(mut s, mut again, mut g, "insert into p(id) values (1)") == "23505"
+        assert rows(mut s, mut again, mut g, "delete from p where id = 1; select count(*) from c")? == "0"
+    }
+}
+
+test "others see only what is committed" {
+    provide { std.sys.Host, OnFiles } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let db = Db.open("a", "$dir/a.db")?
+        let (a, b, g) = (Session.new("me", "a", 1), Session.new("me", "a", 2), shared())
+        let _ = run(mut a, mut db, mut g, "create table t(id int primary key, v int); insert into t values (1, 1), (2, 2)")?
+        let _ = run(mut a, mut db, mut g, "begin; update t set v = 10 where id = 1; delete from t where id = 2; insert into t values (3, 3); create table u(x int); alter table t add column w int default 5")?
+        assert rows(mut a, mut db, mut g, "select * from t order by id")? == "1|10|5;3|3|5"
+        assert rows(mut b, mut db, mut g, "select * from t order by id")? == "1|1;2|2"
+        assert failure(mut b, mut db, mut g, "select * from u") == "42P01"
+        b.take("insert into t values (4, 4)")?
+        assert b.must_wait(db)
+        b.waiting = []
+        let _ = run(mut a, mut db, mut g, "rollback")?
+        assert rows(mut a, mut db, mut g, "select * from t order by id")? == "1|1;2|2"
+        assert failure(mut a, mut db, mut g, "insert into t values (5, 5); insert into t values (1, 1)") == "23505"
+        assert rows(mut b, mut db, mut g, "select count(*) from t")? == "2"
+    }
+}

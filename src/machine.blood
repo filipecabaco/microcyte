@@ -1,0 +1,89 @@
+namespace microcyte
+// All that the databases need from where they run. The server has files for it (`OnFiles`), and in WebAssembly, where
+// there are none, everything is in memory and the program around it saves it (`InMemory`).
+
+/// Paths are names and nothing more: whatever is written under one is found under it again.
+pub service Machine {
+    fn exists(path: str) -> bool fails { std.sys.IoError }
+    /// Fails with `NotFound` when there is nothing.
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError }
+    /// Up to `n` bytes from `at` on. Fewer only where the data ends.
+    fn read_part(path: str, at: u64, n: u64) -> Vec<u8> fails { std.sys.IoError }
+    /// Writes at `at`, where the data ends, and cuts off whatever is there already. When this returns, it is as safe as `sync` says.
+    fn append(path: str, at: u64, data: [u8], sync: std.os.SyncMode) fails { std.sys.IoError }
+    /// Puts data in the place of what was there, all of it or nothing.
+    fn replace(path: str, data: [u8]) fails { std.sys.IoError }
+    fn remove(path: str) fails { std.sys.IoError }
+    /// The names of all databases in a directory.
+    fn names(dir: str) -> Vec<str> fails { std.sys.IoError }
+    /// Listens on a port of this computer, where there are ports.
+    fn listen(port: u64) -> i32 fails { std.sys.IoError }
+    fn unlisten(listener: i32)
+    /// Microseconds since 1970.
+    fn now() -> i64
+    fn random(n: u64) -> Vec<u8> fails { std.os.Errno }
+}
+
+pub layer OnFiles: Machine needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_part(path: str, at: u64, n: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let out = std.bytes.Bytes.with_capacity(n)
+        while out.len() < n { if std.sys.Fs.read_at(fd, at + out.len(), n - out.len(), mut out)? == 0 { break } }
+        out.view_of().to_vec()
+    }
+    fn append(path: str, at: u64, data: [u8], sync: std.os.SyncMode) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, OWNER_ONLY)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Also cuts off what a failed write left behind.
+        std.sys.Fs.truncate(fd, at)?
+        let done: u64 = 0
+        while done < data.len() { done += std.sys.Fs.write_at(fd, at + done, data[done..data.len()])? }
+        std.sys.Fs.sync(fd, sync)?
+        if at == 0 { sync_parent(path)? }
+    }
+    fn replace(path: str, data: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        // An empty one needs no second file: it cannot be half written.
+        if data.len() == 0 { std.sys.Fs.write(path, Vec.new<u8>())?; sync_parent(path)? } else { replace_file(path, data)? }
+    }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)?; sync_parent(path)? }
+    fn names(dir: str) -> Vec<str> fails { std.sys.IoError } {
+        let out: Vec<str> = []
+        for d in std.sys.Fs.list(dir)? {
+            if d.name.len() != 2 { continue }
+            for f in std.sys.Fs.list("$dir/${d.name}")? {
+                if f.name.ends_with(".db") && real_name(f.name[0..f.name.len() - 3]) is .Some(n) { out.push(n.clone()) }
+            }
+        }
+        out
+    }
+    fn listen(port: u64) -> i32 fails { std.sys.IoError } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port.to_u16()), std.sys.ListenOptions {})?
+        std.sys.Net.set_nonblocking(l, true) catch { e => { std.sys.Net.close_quiet(move l); fail move e } }
+        std.os.into_raw(move l)
+    }
+    fn unlisten(listener: i32) { std.sys.Net.close_quiet(std.os.from_raw(listener)) }
+    fn now() -> i64 { std.sys.Clock.wall().ns / 1000 }
+    fn random(n: u64) -> Vec<u8> fails { std.os.Errno } { std.sys.Random.bytes(n)? }
+}
+
+/// Files can be read by the user who runs the server, and nobody else: 0600.
+priv const OWNER_ONLY: u32 = 384
+priv fn replace_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$path.new"
+    write_synced(next, data)?
+    std.sys.Fs.rename(next, path)?
+    sync_parent(path)?
+}
+priv fn write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, OWNER_ONLY)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+priv fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}

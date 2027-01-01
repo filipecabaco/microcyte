@@ -1,0 +1,238 @@
+<picture><source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg"><img src="brand/logo.svg" alt="Microcyte" width="400"></picture>
+
+**A million databases in one drop.**
+
+Many small databases in one process, reached with `psql`, drivers and ORMs. Written in Blood: storage, SQL
+and the Postgres protocol. It is not Postgres: it answers a part of its SQL the same way, and refuses the
+rest with an error.
+
+```sh
+blood build microcyte.main -o microcyte
+./microcyte --dir ./data --port 5433
+psql -h 127.0.0.1 -p 5433 postgres
+```
+
+```sql
+create database agent1;
+create database agent2 template agent1;   -- a copy of all its data
+select * from microcyte_ports;              -- the port of each database
+```
+
+A database is one file. One that nobody is connected to costs almost no memory. The server listens on
+127.0.0.1 only. Until you create a user it asks for no password, so every program on the machine can use it.
+
+## Users and passwords
+
+```sql
+create user admin superuser password '...';   -- the first one; from now on every connection needs a password
+create user ann password '...';
+create database ann_db owner ann;
+```
+
+- The first user has to be a superuser with a password. The connection that creates it goes on as that user, and
+  all other open connections end.
+- A superuser reaches every database. Any other user reaches only the databases that belong to them, by name or
+  by port, and sees only those in `pg_database` and `microcyte_ports`. In Postgres everyone may connect to every
+  database unless that is taken away.
+- Inside a database, rights and row level security work as in Postgres: see below.
+- Login is SCRAM-SHA-256, as in Postgres, so a password is never sent. But connections are not encrypted: all
+  else, such as a new password in `CREATE USER`, can be read by whoever can read the traffic. `\password` of
+  `psql` sends only a hash.
+- A client has a minute to log in. Wrong passwords are not counted or slowed down.
+- Users are in `DIR/users`. Deleting that file while the server is stopped lets everyone in again, which is the
+  way back when the password of the last superuser is lost. New files can be read only by the user who runs the
+  server, and so can `DIR` itself when microcyte makes it.
+- `DROP USER` ends the connections of that user at their next statement. A changed password does not.
+
+## Limits for each database
+
+All databases share one thread, so a statement that runs makes the others wait. What one of them may use is limited:
+
+| Setting | At first | |
+|---|---|---|
+| `microcyte.max_statement_time` | 5 s | How long a statement may run. Waiting for another connection does not count. |
+| `microcyte.max_statement_memory` | 512 MB | What a statement may hold, counted by its values. The process can take about twice as much for a moment. |
+| `microcyte.max_database_size` | no limit | What a database may have on disk, and in memory while it is open. Rows can still be changed and deleted in a full one. |
+| `CONNECTION LIMIT` | no limit | How many may connect, as in Postgres. |
+
+```sql
+alter system set microcyte.max_statement_time = '1s';                   -- for all
+alter database agent1 set microcyte.max_database_size = '50MB';         -- for one
+alter database agent1 connection limit 5;
+```
+
+Only a superuser can set the first three, and nobody can on the port of a database. They hold for connections made
+after that. 0 takes the limit on time or size away.
+
+`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout` work as in
+Postgres, and everyone can set those. A connection that sends many statements at once lets the others go first after
+20 ms of work.
+
+## A port for each database
+
+Port 5433 reaches every database by its name. Each database also has a port of its own, from
+`--ports 10000-29999`, and keeps it when the server starts again. `DIR/ports` holds the list, a line
+`PORT NAME` for each.
+
+On its own port a client gets that database whatever name it asks for. It sees no other, and cannot create
+or drop one. A router therefore only has to pass bytes on: it finds the port of a tenant and connects.
+
+**Router: one connection here for each client** (Supavisor calls this `native` or session mode). Postgres
+needs transaction pooling because each connection is a process. Pooling then breaks what lives in a session,
+and Multigres repairs that by recording each client's settings and prepared statements and replaying them on
+shared connections. A connection here is a small record in memory, so there is nothing to share or replay.
+
+One address has about 64,000 ports. For more databases than that in one process, use `--ports none` and
+connect by name.
+
+## Sessions
+
+Prepared statements in the extended protocol, with text and binary values. Savepoints. `SET`, `SET LOCAL`,
+`set_config`, `RESET`, `DISCARD ALL`, own settings such as `app.tenant`; all of them undone by a rollback.
+Advisory locks. `SELECT ... FOR UPDATE` and `LOCK TABLE`. READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
+READ ONLY transactions. Connections that wait for each other end with error 40P01.
+
+One transaction at a time writes to a database. `FOR UPDATE`, `LOCK TABLE` and the two stricter isolation
+levels take that turn too, so they hold up every other writer of the database until they end. The exception
+is `LOCK TABLE ... IN SHARE UPDATE EXCLUSIVE MODE`, which only holds up another lock of the same kind: Ecto
+takes it on one connection while a second one runs the migration.
+
+## With Ecto and Phoenix
+
+A generated Phoenix app (`phx.gen.auth` and two more resources) migrates, and its 146 tests pass, on the
+native build and on the WebAssembly one.
+
+The same migrations also run once for each of 20 tenants with Ecto's `prefix`, each tenant in a schema of its
+own, with the same results as on Postgres.
+
+Of the integration tests of `ecto_sql` 3.15.0, 490 of 495 pass here, with 8 more left out. Three of the others expect a
+server that asks for passwords, which this run did not have, and two are about time zones.
+
+## Measured on an Apple laptop, January 2027
+
+One process on an M5 Pro. Each database has one table with 20 rows.
+
+| | |
+|---|---|
+| The program | one file of 6.6 MB |
+| An empty server | 1.3 MB of memory |
+| Size of a database | 795 bytes, one 4 KB disk block |
+| 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
+| Counting or searching 1,000,000 of them in `pg_database` | 1 s, in which the process answers nobody else, and 110 MB that it keeps afterwards |
+| 20,000 databases asleep, each listening on its port | 6.6 MB of memory, no measurable CPU |
+| An open database with a connection | about 8 KB (10,000 of them: 84 MB) |
+| The same with 1,000 rows of six columns, 150 KB of data | about 220 KB |
+| The same with 100,000 such rows, 16 MB of data | about 25 MB |
+| One more connection to an open database | about 3 KB |
+| Connect to a sleeping one by its port, and query it | 0.16 ms median, 0.43 ms for 99% |
+| A query on an open connection | 0.04 ms median |
+| Write, `--sync ordered` | 0.34 ms median, 2.5 ms for 99% |
+| Write, `--sync stable` (default, measured in December 2026) | 4.0 ms median |
+| Create one from a template | 12 ms |
+
+The million were links to one file, to spare the disk of the test. As files of their own they take 4 GB.
+
+## In WebAssembly
+
+```sh
+blood build microcyte.main --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 8388608 -o microcyte.wasm
+```
+
+This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 7 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
+around it passes in the bytes of each client, takes the answers out, and stores what the module asks it to
+save. What it saves without a name are the users, and it has to give them back at the next start: without them,
+nobody is asked for a password. An answer is held back until that is stored. `src/web.blood` describes the functions, and
+`compare/wasm.mjs` is a small host that serves the module on a port, for tests only: it saves nothing.
+
+## What it has
+
+**Tables.** Every kind of constraint: primary, unique and foreign keys with all actions, `CHECK`, `EXCLUDE`, `NOT NULL`
+with names, `WITHOUT OVERLAPS`, `DEFERRABLE`, `NOT VALID`. Identity, `serial` and generated columns. Inheritance,
+partitions by range, list and hash. `CREATE TABLE ... LIKE`, `OF` and `AS`, temporary and unlogged tables. `ALTER TABLE`
+in nearly all of its forms. Indexes on expressions, with `WHERE`, `INCLUDE` and `NULLS NOT DISTINCT`.
+
+**Other objects.** Schemas, sequences, views (also ones that can be changed), materialized views, rules, triggers, event
+triggers, functions and procedures in SQL and PL/pgSQL, aggregates, operators, casts, domains, enums, composite and range
+types, collations, extended statistics, publications, text search configurations, comments, and the definitions of foreign
+tables and servers.
+
+**Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, window functions
+with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb` and arrays.
+
+**Extensions.** `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin` and
+`btree_gist`.
+
+**Catalog.** What `psql` and `pg_dump` ask for, and much of `information_schema`. A dump from here can be restored on
+Postgres, and the other way around when it uses nothing from the list of what is refused.
+
+## Rights and row level security
+
+Roles with memberships, `GRANT` and `REVOKE` down to single columns, default rights, `SET ROLE`, and
+`CREATE POLICY` with `PERMISSIVE` and `RESTRICTIVE`, `USING` and `WITH CHECK`, `FORCE ROW LEVEL SECURITY`, `BYPASSRLS`,
+`security_invoker` views and `SECURITY DEFINER` functions. Policies also hold for `COPY`, `RETURNING`, `ON CONFLICT`,
+`FOR UPDATE`, views and partitions, and the details of an error do not tell about rows that one may not see.
+
+`compare/policies.exs` makes up tables, policies and statements and runs them here and on Postgres. In the last run
+17,413 statements showed no difference in who may see or do what. In earlier runs a few were refused here where Postgres answered, because
+its planner had dropped a check that turned out not to matter.
+
+## What it refuses
+
+Something that is not supported is an error that says so, not another answer.
+
+- `MERGE` into a view. A `WITH` that changes data in a rule, a cursor, `CREATE TABLE AS` or `SELECT INTO`. `SEARCH` and `CYCLE`.
+- `TABLESAMPLE`. Large objects. `PREPARE TRANSACTION`.
+- Values of the types `xml`, `pg_lsn`, multiranges, and the geometric ones except `point`. Such a column can be made, and
+  holds only null.
+- The extensions `hstore`, `ltree`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
+  not in the list above.
+- Collations that sort other than by bytes, and ICU. Time zones other than UTC.
+- Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect.
+- Numbers with more than 28 digits.
+- MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
+- Two tables of the same name from different schemas in one `FROM`, without an alias.
+
+- Statements nested more than 100 levels deep, and those that hold more than `microcyte.max_statement_memory`: with a
+  million databases, `select datname from pg_database` works and `select *` does not.
+
+## What differs without an error
+
+- `EXPLAIN` shows how microcyte runs a statement, which is not always how Postgres would: there are no bitmap scans, merge
+  joins or parallel workers, and the costs are its own guesses. `ANALYZE` counts the rows and loops of every step, but only
+  has a time for the whole. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY`, `SETTINGS` and `SERIALIZE` are accepted and show nothing.
+- Triggers of the parts of one `WITH` can fire in another order than in Postgres.
+- `SKIP LOCKED` waits, and skips nothing.
+- `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
+  during a statement: it ends after 50 million steps.
+- `sqrt`, `exp`, `ln` and `power` of a numeric give a `float8`.
+- Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
+  of a field of a composite type, is not kept.
+- Literals in views, rules and checks are shown without their `::type`.
+- `CLUSTER` does not reorder a table. GIN and GiST indexes are accepted, and searches do not use them.
+- When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other
+  aggregates start over for each row, so a wide sliding frame over many rows can take too long, which is an error.
+- An index serves only `=` on all of its parts. One with a `WHERE` is used when the query has the same
+  condition. Everything else reads the whole table.
+- One statement runs at a time in the whole server, and a running one cannot be cancelled. It ends at its limits: see
+  above.
+- A database is held in memory while someone is connected to it.
+
+## Tests
+
+`blood test` cuts the file of a database at every byte and changes every byte of it, among other things.
+
+The scripts in `compare/` run the same work here and on a real Postgres and print the differences. They
+**drop** databases and tables on both servers; the top of each file says which.
+
+```sh
+elixir compare/run.exs 5433 5432 USER        # the SQL files
+elixir compare/driver.exs 5433 5432 USER     # the Postgrex driver
+elixir compare/together.exs 5433 5432 USER   # connections that wait for each other
+elixir compare/ddl.exs 5433 5432 USER all    # one statement of each kind
+elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees what
+```
+
+## License
+
+MIT, see `LICENSE`. microcyte is not a part of the PostgreSQL project, nor endorsed by it. It uses the `decimal` and `regex`
+packages that come with Blood, which are MIT too.

@@ -1,0 +1,234 @@
+namespace microcyte
+// Version 3 of the protocol that Postgres clients speak: what the server writes, and how it reads.
+
+/// The longest message that is read.
+const LONGEST: u64 = 67_108_864
+
+fn push_i16(mut out: std.bytes.Bytes, n: i64) { out.push_u16_be((n & 0xffff).to_u16()) }
+fn push_i32(mut out: std.bytes.Bytes, n: i64) { out.push_u32_be((n & 0xffff_ffff).to_u32()) }
+fn push_cstr(mut out: std.bytes.Bytes, s: str) { out.push_str(s); out.push_byte(0) }
+
+fn say_signal(mut out: std.bytes.Bytes, s: Signal) {
+    let m = open_message(mut out, 'A')
+    push_i32(mut out, s.pid)
+    push_cstr(mut out, s.channel)
+    push_cstr(mut out, s.payload)
+    close_message(mut out, m)
+}
+/// Starts a message. `close_message` fills in its length.
+fn open_message(mut out: std.bytes.Bytes, tag: u8) -> u64 { out.push_byte(tag); let at = out.len(); out.push_u32_be(0); at }
+fn close_message(mut out: std.bytes.Bytes, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
+
+fn say_welcome(mut out: std.bytes.Bytes, s: Session, secret: i64) {
+    let m = open_message(mut out, 'R')
+    push_i32(mut out, 0)
+    close_message(mut out, m)
+    for name in ["server_version", "server_encoding", "client_encoding", "application_name", "default_transaction_read_only", "in_hot_standby", "is_superuser", "DateStyle", "IntervalStyle", "TimeZone", "integer_datetimes", "standard_conforming_strings", "search_path"] {
+        if s.setting(name) is .Some(i) { say_setting(mut out, name, s.settings[i].1) }
+    }
+    say_setting(mut out, "session_authorization", s.login())
+    let k = open_message(mut out, 'K')
+    push_i32(mut out, s.pid)
+    push_i32(mut out, secret)
+    close_message(mut out, k)
+    say_ready(mut out, s)
+}
+fn say_setting(mut out: std.bytes.Bytes, name: str, value: str) {
+    let m = open_message(mut out, 'S')
+    push_cstr(mut out, name)
+    push_cstr(mut out, value)
+    close_message(mut out, m)
+}
+fn say_ready(mut out: std.bytes.Bytes, s: Session) {
+    let m = open_message(mut out, 'Z')
+    out.push_byte(match s.state { .Idle => 'I', .Open => 'T', .Failed => 'E' })
+    close_message(mut out, m)
+}
+fn say_tag(mut out: std.bytes.Bytes, tag: str) { let m = open_message(mut out, 'C'); push_cstr(mut out, tag); close_message(mut out, m) }
+fn say_empty(mut out: std.bytes.Bytes) { let m = open_message(mut out, 'I'); close_message(mut out, m) }
+
+fn say_rows(mut out: std.bytes.Bytes, db: Db, a: Answer, me: u64) {
+    if !a.has_rows { return }
+    say_columns(mut out, a.columns, [])
+    for r in a.rows { say_row(mut out, db, a.columns, r, me) }
+}
+/// Whether a column goes out as binary: none, all, or each as it was asked.
+fn is_binary(formats: Vec<bool>, i: u64) -> bool { if formats.len() == 1 { formats[0] } else { i < formats.len() && formats[i] } }
+fn say_columns(mut out: std.bytes.Bytes, columns: Vec<OutColumn>, formats: Vec<bool>) {
+    let m = open_message(mut out, 'T')
+    push_i16(mut out, columns.len().to_i64())
+    let i: u64 = 0
+    for c in columns {
+        push_cstr(mut out, c.name)
+        push_i32(mut out, 0)
+        push_i16(mut out, 0)
+        // What has no type by now is text.
+        let t = if c.ty.kind is .Unknown { ty(.Text) } else { c.ty.base() }
+        push_i32(mut out, t.oid())
+        push_i16(mut out, t.size())
+        push_i32(mut out, c.modifier)
+        push_i16(mut out, if is_binary(formats, i) { 1 } else { 0 })
+        i += 1
+    }
+    close_message(mut out, m)
+}
+fn say_row(mut out: std.bytes.Bytes, db: Db, columns: Vec<OutColumn>, r: Vec<Value>, me: u64) {
+    let d = open_message(mut out, 'D')
+    push_i16(mut out, columns.len().to_i64())
+    for i in 0..columns.len() {
+        if r[i].is_null() { push_i32(mut out, -1); continue }
+        let s = show_typed(db, r[i], columns[i].ty.base(), me)
+        push_i32(mut out, s.len().to_i64())
+        out.push_str(s)
+    }
+    close_message(mut out, d)
+}
+/// Rows of a portal, from where it stopped. At most `most` of them, or all when that is 0. True at the end.
+fn say_portal(mut out: std.bytes.Bytes, db: Db, mut p: Portal, most: u64, me: u64) -> bool fails { SqlError } {
+    let .Some(a) = p.answer else { return true }
+    let to = if most == 0 { a.rows.len() } else { std.num.min(p.at + most, a.rows.len()) }
+    for k in p.at..to {
+        let d = open_message(mut out, 'D')
+        push_i16(mut out, a.columns.len().to_i64())
+        for i in 0..a.columns.len() {
+            if is_binary(p.formats, i) { push_sized(mut out, db, a.rows[k][i], a.columns[i].ty.base(), me)?; continue }
+            if a.rows[k][i].is_null() { push_i32(mut out, -1); continue }
+            let s = show_typed(db, a.rows[k][i], a.columns[i].ty, me)
+            push_i32(mut out, s.len().to_i64())
+            out.push_str(s)
+        }
+        close_message(mut out, d)
+    }
+    let sent = to - p.at
+    p.at = to
+    // As in Postgres, a client that got as many as it asked for has to ask once more.
+    most == 0 || sent < most
+}
+/// A message without a body, such as `1` for a statement that was prepared.
+fn say_plain(mut out: std.bytes.Bytes, tag: u8) { let m = open_message(mut out, tag); close_message(mut out, m) }
+
+/// Reads the parts of a message.
+pub struct Parts { data: Vec<u8>, at: u64 = 0 }
+priv fn cut_short() -> SqlError { bad("08P01", "insufficient data left in message") }
+fn Parts.number(mut p: Parts, bytes: u64) -> u64 fails { SqlError } {
+    if p.at + bytes > p.data.len() { fail cut_short() }
+    let n: u64 = 0
+    for i in p.at..p.at + bytes { n = n * 256 + p.data[i].to_u64() }
+    p.at += bytes
+    n
+}
+fn Parts.name(mut p: Parts) -> str fails { SqlError } {
+    let end = std.bytes.find_byte(p.data, p.at, p.data.len(), 0)
+    if end == p.data.len() { fail bad("08P01", "invalid string in message") }
+    let s = std.bytes.to_str(p.data[p.at..end]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    p.at = end + 1
+    s
+}
+/// The next value and its length: where it is, or `.None` for a null.
+fn Parts.sized(mut p: Parts) -> Option<(u64, u64)> fails { SqlError } {
+    let len = p.number(4)?
+    if len == 0xffff_ffff { return .None }
+    if len > p.data.len() - p.at { fail cut_short() }
+    let from = p.at
+    p.at += len
+    .Some((from, p.at))
+}
+fn Parts.formats(mut p: Parts) -> Vec<bool> fails { SqlError } {
+    let out: Vec<bool> = []
+    for _ in 0..p.number(2)? { let f = p.number(2)?; if f > 1 { fail bad("22023", "unsupported format code: $f") }; out.push(f == 1) }
+    out
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, tag: u8, s: str) { if s != "" { out.push_byte(tag); push_cstr(mut out, s) } }
+fn say_error(mut out: std.bytes.Bytes, severity: str, e: SqlError, sql: str) {
+    let m = open_message(mut out, 'E')
+    push_field(mut out, 'S', severity)
+    push_field(mut out, 'V', severity)
+    push_field(mut out, 'C', e.code)
+    push_field(mut out, 'M', e.msg)
+    push_field(mut out, 'D', e.detail)
+    push_field(mut out, 'H', e.hint)
+    if e.pos > 0 && e.pos <= sql.len() + 1 {
+        // Characters are counted, not bytes.
+        let n: u64 = 1
+        for i in 0..e.pos - 1 { if sql.byte(i) & 0xc0 != 0x80 { n += 1 } }
+        push_field(mut out, 'P', "$n")
+    }
+    if e.query != "" { push_field(mut out, 'p', "${e.inner}"); push_field(mut out, 'q', e.query) }
+    push_field(mut out, 'W', e.context)
+    push_field(mut out, 's', e.schema)
+    push_field(mut out, 't', e.table)
+    push_field(mut out, 'c', e.column)
+    push_field(mut out, 'd', e.datatype)
+    push_field(mut out, 'n', e.constraint)
+    out.push_byte(0)
+    close_message(mut out, m)
+}
+/// What stands between the parts of a notice that has more than a text.
+const SAID: str = "\u{2}"
+fn say_notices(mut out: std.bytes.Bytes, a: Answer) {
+    for n in a.notices {
+        // Those of `RAISE` have all their parts.
+        let parts = n.split(SAID)
+        if parts.len() == 6 {
+            let m = open_message(mut out, 'N')
+            push_field(mut out, 'S', parts[0])
+            push_field(mut out, 'V', parts[0])
+            push_field(mut out, 'C', parts[1])
+            push_field(mut out, 'M', parts[2])
+            push_field(mut out, 'D', parts[3])
+            push_field(mut out, 'H', parts[4])
+            push_field(mut out, 'W', parts[5])
+            out.push_byte(0)
+            close_message(mut out, m)
+            continue
+        }
+        let warning = n.starts_with("WARNING:")
+        let severity = if warning { "WARNING" } else { "NOTICE" }
+        let m = open_message(mut out, 'N')
+        push_field(mut out, 'S', severity)
+        push_field(mut out, 'V', severity)
+        push_field(mut out, 'C', if warning { if a.tag == "BEGIN" { "25001" } else if a.tag == "VACUUM" { "01000" } else if a.tag == "COMMENT" { "3D000" } else if n.contains("wal_level") { "55000" } else if n.starts_with("WARNING:subscription was created") { "01000" } else if n.contains("aggregate attribute") || n.contains("operator attribute") { "42601" } else if n.contains("cast will be ignored") { "42809" } else if n.contains("lowering statistics") { "22023" } else { "25P01" } } else if n.ends_with("already exists, skipping") || (n.starts_with("user mapping ") && n.contains("already exists for server")) { if n.starts_with("statistics ") || n.starts_with("server ") || n.starts_with("extension ") || n.starts_with("collation ") { "42710" } else if n.starts_with("schema ") { "42P06" } else if n.starts_with("user mapping ") { "42710" } else if n.starts_with("column ") { "42701" } else if n.starts_with("type ") || n.starts_with("enum label ") { "42710" } else { "42P07" } } else { "00000" })
+        let cut = n.split_once("\nDETAIL:") catch { _ => std.text.Pair { before: n.clone(), after: "" } }
+        let hint = n.split_once("\nHINT:") catch { _ => std.text.Pair { before: n.clone(), after: "" } }
+        push_field(mut out, 'M', if warning { hint.before[8..hint.before.len()].clone() } else { cut.before.clone() })
+        push_field(mut out, 'D', cut.after)
+        push_field(mut out, 'H', hint.after)
+        out.push_byte(0)
+        close_message(mut out, m)
+    }
+}
+
+pub enum Hello {
+    /// Not all of it is here yet.
+    Wait,
+    /// The client asks for encryption, which there is none of.
+    Encrypt, Cancel { pid: i64, secret: i64 }, Start(Vec<(str, str)>), Refuse(SqlError),
+}
+/// Reads the first message of a connection, and removes it from `data`.
+fn read_hello(mut data: std.bytes.Bytes) -> Hello {
+    if data.len() < 8 { return .Wait }
+    let r = std.bytes.Reader.new(data)
+    let len = (r.u32_be() ?? 0).to_u64()
+    let code = r.u32_be() ?? 0
+    if len < 8 || len > 10_000 { return .Refuse(bad("08P01", "invalid length of startup packet")) }
+    if data.len() < len { return .Wait }
+    let answer: Hello = match code {
+        80877103 | 80877104 => .Encrypt,
+        80877102 => .Cancel { pid: (r.u32_be() ?? 0).to_i64(), secret: (r.u32_be() ?? 0).to_i64() },
+        _ => if code >> 16 != 3 { .Refuse(bad("0A000", "unsupported frontend protocol ${code >> 16}.${code & 0xffff}: server supports 3.0")) } else {
+            let words: Vec<str> = []
+            let at: u64 = 8
+            let fine = true
+            // The end is an empty name. A value may be empty.
+            while at < len && (words.len() % 2 == 1 || data.byte(at) != 0) {
+                let end = data.view_of().find_byte(at, len, 0)
+                words.push(std.bytes.to_str(data.view_range(at, end)) catch { std.Malformed { .. } => { fine = false; "" } })
+                at = end + 1
+            }
+            if !fine || words.len() % 2 != 0 || at >= len { .Refuse(bad("08P01", "invalid startup packet layout: expected terminator as last byte")) } else { .Start([(words[i * 2].clone(), words[i * 2 + 1].clone()) for i in 0..words.len() / 2]) }
+        },
+    }
+    data.consume(len)
+    answer
+}

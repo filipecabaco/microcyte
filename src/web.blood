@@ -1,0 +1,53 @@
+namespace microcyte
+// The embedded server as functions of a WebAssembly module. The module imports nothing.
+
+/// Starts, and gives the number that stands for this server in the calls below. 0 when it could not.
+@export("microcyte_start") pub fn microcyte_start(seed: [u8]) -> u64 {
+    if seed.len() < 16 { return 0 }
+    match try Embedded.new(seed) { .Ok(e) => match std.hot.try_box_new(move e) { .Ok(n) => n, .Err(back) => { back.close(); 0 } }, .Err(_) => 0 }
+}
+/// A database that was saved before. To be given before anyone connects. What was saved with an empty name are the users:
+/// without them, everyone gets in without a password.
+@export("microcyte_put") pub fn microcyte_put(at: u64, name: [u8], data: [u8]) -> i32 { with_server(at) { mut e => e.put(std.text.from_utf8_lossy(name), data) } }
+/// A new connection. `id` is above 0 and no other connection has it. With a database, that is the only one it reaches,
+/// whatever its client says. Without, the client names one.
+@export("microcyte_connect") pub fn microcyte_connect(at: u64, id: i32, database: [u8]) -> i32 { with_server(at) { mut e => e.connect(id, std.text.from_utf8_lossy(database)) } }
+/// What a client sent, and the time in microseconds since 1970. 1 while the connection is open, 0 when it is to be closed.
+@export("microcyte_feed") pub fn microcyte_feed(at: u64, id: i32, data: [u8], now: i64) -> i32 {
+    match std.hot.try_with_box_mut<Embedded, bool>(at, { mut e => e.feed(id, data, now) }) { .Some(open) => if open { 1 } else { 0 }, .None => -1 }
+}
+/// How many bytes the next thing to save has, or 0. Nothing is answered while there is one.
+@export("microcyte_save_size") pub fn microcyte_save_size(at: u64) -> u32 { packed(at).len().to_u32() }
+/// The next thing to save: a letter, the length of the name (4 bytes, the last one first), the name, and for
+/// `W`, where to write (8 bytes, the last one first), cutting off what is there, and the data; for
+/// `P`, the data, in the place of all there was; for `R`, nothing: the database is gone.
+@export("microcyte_save") pub fn microcyte_save(at: u64, mut into: [u8]) -> u32 {
+    let p = packed(at)
+    if into.len() < p.len() { return 0 }
+    for i in 0..p.len() { into[i] = p[i] }
+    p.len().to_u32()
+}
+/// It is saved, and safe.
+@export("microcyte_saved") pub fn microcyte_saved(at: u64) -> i32 { with_server(at) { mut e => e.saved() } }
+/// Takes answers for a client, and says how many bytes. To be called until it is 0.
+@export("microcyte_take") pub fn microcyte_take(at: u64, id: i32, mut into: [u8]) -> u32 {
+    let room = into.len()
+    let got = std.hot.try_with_box_mut<Embedded, Vec<u8>>(at, { mut e => let out: Vec<u8> = [0 for _ in 0..room]; let n = e.take(id, mut out); out.truncate(n); out }) ?? []
+    for i in 0..got.len() { into[i] = got[i] }
+    got.len().to_u32()
+}
+/// After `feed` and `close`: the next connection that waited for another one and can go on, or 0. `feed` it nothing.
+@export("microcyte_next") pub fn microcyte_next(at: u64) -> i32 { std.hot.try_with_box_mut<Embedded, i32>(at, { mut e => e.server.next_freed() ?? 0 }) ?? 0 }
+@export("microcyte_close") pub fn microcyte_close(at: u64, id: i32) -> i32 { with_server(at) { mut e => e.quit(id) } }
+
+priv fn with_server(at: u64, f: |mut Embedded| -> ()) -> i32 { if std.hot.try_with_box_mut<Embedded, ()>(at, f).is_some() { 0 } else { -1 } }
+priv fn packed(at: u64) -> Vec<u8> {
+    let next = std.hot.try_with_box_mut<Embedded, Option<(str, Save)>>(at, { mut e => e.next_save() }) ?? .None
+    let out = Vec.new<u8>()
+    let .Some((name, what)) = next else { return out }
+    out.push(match what { .Write { .. } => 'W', .Replace { .. } => 'P', .Remove => 'R' })
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(name)
+    match what { .Write { at: from, data } => { out.push_u64_le(from); out.push_bytes(data) }, .Replace { data } => out.push_bytes(data), .Remove => {} }
+    out
+}

@@ -1,0 +1,16 @@
+select ((select 1) = 1), ((select 1)), (((select 2)) + 1), ((select 1) union (select 1)), 1 where ((select 3) = 3);
+select 1 where 1 in ((select 1), 2);
+select 1 where 1 in ((select 1));
+select 1 where 1 in ((select 1) union select 2 order by 1);
+select 1 where 2 = any ((select array[1,2])::int[]);
+select * from ((select 1 a) union (select 2)) t order by 1;
+select * from ((select 1 a) x join (select 1 a) y using (a));
+select * from (((select 1 a))) t;
+select ((select 1) + (select 2)) * 2;
+select (((select 1) limit 1));
+select exists((select 1));
+((select 1));
+(select 1) union all (select 2) order by 1;
+select (values (1));
+select ((values (1), (2)) limit 1);
+select ((select 1) + 1;

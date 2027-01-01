@@ -1,0 +1,1137 @@
+namespace microcyte
+// EXPLAIN: what a statement is going to do, or did. It is drawn from the very plans that `run.blood` runs, and the places where
+// that decides something (which condition is tested where, which index is used) are decided here in the same way.
+// The names of the steps and how they are laid out are those of Postgres, so that programs can read them. What a step
+// costs is a rough guess of its own.
+
+pub struct ExplainSpec { st: Statement, analyze: bool = false, verbose: bool = false, costs: bool = true, timing: bool = true, summary: bool = false, generic: bool = false,
+    /// A prepared statement whose plan is the same for all values.
+    kept: bool = false,
+    /// 0 is text, 1 is JSON, 2 is YAML and 3 is XML.
+    format: u64 = 0 }
+
+/// A column of the rows at hand: the table that it is from, or none for something that was computed, whose text is the name.
+pub struct Called { table: str, name: str, ty: Ty }
+fn called_columns(s: Scope) -> Vec<Called> { [Called { table: k.table.clone(), name: k.name.clone(), ty: k.ty } for k in s.columns] }
+
+/// What is drawn while a statement is planned. With `runs` it then runs too.
+pub struct Sketch { runs: bool, verbose: bool, steps: Vec<PlanStep> = [], turn: u64 = 0, ctes: Vec<(u64, str)> = [], source: Option<PlanStep> = .None }
+/// What is counted while it runs, by the place in the plan.
+pub struct Trace { trail: str = "", ran: std.Map<str, Ran> }
+@derive(Copy) pub struct Ran { loops: u64 = 0, rows: u64 = 0, tried: u64 = 0 }
+
+pub struct PlanStep {
+    kind: str, title: str = "", strategy: str = "", operation: str = "", join: str = "", relation: str = "", schema: str = "", alias: str = "", index: str = "", cte: str = "", call: str = "", command: str = "",
+    parent: str = "Outer", called: str = "", key: str = "", gave: Option<u64> = .None, rows: f64 = 1.0, width: u64 = 0, start: f64 = 0.0, total: f64 = 0.0, out: Vec<str> = [], notes: Vec<StepNote> = [], kids: Vec<PlanStep> = [],
+}
+pub struct StepNote { label: str, texts: Vec<str>, list: bool = false }
+
+// -- reading it --------------------------------------------------------------
+
+priv fn Parser.flag(mut p: Parser, name: str) -> bool fails { SqlError } {
+    if p.sees(",") || p.sees(")") { return true }
+    let given = match p.words[p.i].token { .Name(n) => lower(n), .Word(w) => w.clone(), .Text(t) => lower(t), .Number(n) => n.clone(), _ => fail p.wrong() }
+    p.i += 1
+    if given is "true" | "on" | "1" { return true }
+    if given is "false" | "off" | "0" { return false }
+    fail bad("42601", "$name requires a Boolean value")
+}
+fn Parser.explain(mut p: Parser) -> Statement fails { SqlError } {
+    let out = ExplainSpec { st: .Commit }
+    let said: Option<bool> = .None
+    let (timed, summed): (Option<bool>, Option<bool>) = (.None, .None)
+    let (wal, serial) = (false, false)
+    if p.sees("(") && !["select", "with", "values", "table", "("].any({ w => p.sees_at(1, w) }) {
+        p.i += 1
+        while true {
+            let at = p.pos().at
+            let name = lower(p.label()?)
+            match name {
+                "analyze" | "analyse" => out.analyze = p.flag("analyze")?,
+                "verbose" => out.verbose = p.flag(name)?,
+                "costs" => out.costs = p.flag(name)?,
+                "timing" => timed = .Some(p.flag(name)?),
+                "summary" => summed = .Some(p.flag(name)?),
+                "generic_plan" => out.generic = p.flag(name)?,
+                // There are no blocks to count, and no log of changes to memory.
+                "buffers" | "settings" | "memory" => { let _ = p.flag(name)? }
+                "wal" => wal = p.flag(name)?,
+                "serialize" => {
+                    let w = if p.sees(",") || p.sees(")") { "text" } else { let t = match p.words[p.i].token { .Text(t) => lower(t), _ => lower(p.label()?) }; if p.words[p.i].token is .Text(_) { p.i += 1 }; t }
+                    if !(w is "none" | "off" | "text" | "binary") { fail bad_at("22023", "unrecognized value for EXPLAIN option \"serialize\": \"$w\"", at) }
+                    serial = w is "text" | "binary"
+                }
+                "format" => {
+                    let w = match p.words[p.i].token { .Text(t) => { let t = lower(t); p.i += 1; t }, _ => lower(p.label()?) }
+                    out.format = match w { "text" => 0, "json" => 1, "yaml" => 2, "xml" => 3, _ => fail bad_at("22023", "unrecognized value for EXPLAIN option \"format\": \"$w\"", at) }
+                }
+                _ => fail bad_at("42601", "unrecognized EXPLAIN option \"$name\"", at),
+            }
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+    } else {
+        out.analyze = p.take("analyze") || p.take("analyse")
+        out.verbose = p.take("verbose")
+    }
+    if wal && !out.analyze { fail bad("22023", "EXPLAIN option WAL requires ANALYZE") }
+    if timed == .Some(true) && !out.analyze { fail bad("22023", "EXPLAIN option TIMING requires ANALYZE") }
+    if serial && !out.analyze { fail bad("22023", "EXPLAIN option SERIALIZE requires ANALYZE") }
+    if out.generic && out.analyze { fail bad("22023", "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together") }
+    out.timing = timed ?? out.analyze
+    out.summary = summed ?? out.analyze
+    if !["select", "with", "values", "table", "(", "insert", "update", "delete", "merge", "declare", "execute", "create"].any({ w => p.sees(w) }) { fail p.wrong() }
+    let wrong = p.wrong()
+    let st = p.statement()?
+    let good = match st { .CreateTableAs { .. } | .CreateView { materialized: true, .. } | .Execute { .. } | .Declare(_) | .Select(_) | .Locking { .. } | .With { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } => true, _ => false }
+    if !good { fail move wrong }
+    out.st = move st
+    .Explain(move out)
+}
+fn ExplainSpec.columns(x: ExplainSpec) -> Vec<OutColumn> { [OutColumn { name: "QUERY PLAN", ty: match x.format { 1 => ty(.Json), _ => ty(.Text) }, modifier: -1 }] }
+
+// -- drawing it --------------------------------------------------------------
+
+/// Whether a statement is only looked at.
+fn Ctx.idle(c: Ctx) -> bool { c.planning || (if c.sketch is .Some(s) { !s.runs } else { false }) }
+
+/// Plans a statement, with `runs` also runs it, and gives the steps.
+fn Ctx.drawn(mut c: Ctx, mut db: Db, x: ExplainSpec, runs: bool) -> Vec<PlanStep> needs { Machine } fails { SqlError } {
+    if x.generic {
+        // First the types of the parameters.
+        c.planning = true
+        let _ = c.carry_out(mut db, x.st)?
+        c.planning = false
+        c.params = [(if t.is(.Unknown) { ty(.Text) } else { t }, Value.Null) for t in c.learned]
+        c.generic = true
+    }
+    if x.kept { c.generic = true }
+    c.sketch = .Some(Sketch { runs, verbose: x.verbose })
+    if runs { c.trace = .Some(Trace { ran: std.Map.new() }) }
+    let inner = match x.st { .CreateTableAs { query, .. } if !runs => Statement.Select(query.clone()), .CreateView { query, .. } if !runs => Statement.Select(query.clone()), .Declare(d) => d.st.clone(), other => other.clone() }
+    let a = c.run(mut db, inner)?
+    let .Some(s) = c.sketch.take() else { return [] }
+    let steps = s.steps.clone()
+    if runs && steps.len() > 0 && steps[steps.len() - 1].operation != "" { let last = steps.len() - 1; steps[last].gave = .Some(a.rows.len()) }
+    for n in a.notices { c.said.push(n.clone()) }
+    steps
+}
+/// The places that are counted from now on are those of one more statement.
+priv fn Ctx.next_drawing(mut c: Ctx) -> str {
+    let .Some(was) = c.sketch.take() else { return "" }
+    let s = was
+    s.turn += 1
+    let trail = "r${s.turn}."
+    c.sketch = .Some(move s)
+    if c.trace.take() is .Some(t) { let now = t.clone(); now.trail = trail.clone(); c.trace = .Some(move now) }
+    trail
+}
+priv fn Ctx.keep_drawing(mut c: Ctx, move step: PlanStep, ctes: Vec<(u64, str)>) {
+    let .Some(was) = c.sketch.take() else { return }
+    let s = was
+    s.steps.push(move step)
+    s.ctes = ctes.clone()
+    c.sketch = .Some(move s)
+}
+priv fn Ctx.drawer(c: Ctx, names: Vec<Called>, many: bool) -> Drawer {
+    let d = Drawer { rows: names.clone(), many, verbose: false }
+    if c.sketch is .Some(s) { d.verbose = s.verbose; d.ctes = s.ctes.clone() }
+    d
+}
+priv fn last_step(mut s: Sketch) -> Option<PlanStep> { let x = s.steps.pop() catch { _ => return .None }; .Some(move x) }
+/// Draws the query of a statement.
+fn Ctx.draw_query(mut c: Ctx, db: Db, q: Query, locks: bool) {
+    if c.sketch.is_none() { return }
+    let trail = c.next_drawing()
+    let first = c.drawer([], false)
+    let _ = first.query(c, db, q, trail)
+    let d = c.drawer([], first.sources > 1)
+    let step = d.query(c, db, q, trail)
+    if locks { step = over("LockRows", move step) }
+    let ctes = d.ctes.clone()
+    c.keep_drawing(move step, ctes)
+}
+/// The query that an INSERT takes its rows from.
+fn Ctx.draw_source(mut c: Ctx, db: Db, q: Query) {
+    if c.sketch.is_none() { return }
+    c.draw_query(db, q, false)
+    if c.sketch.take() is .Some(was) { let s = was.clone(); s.source = last_step(mut s); c.sketch = .Some(move s) }
+}
+fn Ctx.draw_insert(mut c: Ctx, db: Db, at: u64, alias: str, rows: u64, conflict: Conflict, arbiters: Vec<u64>, only_if: Option<Node>, names: Vec<Called>, nodes: Vec<Node>) {
+    let .Some(s) = c.sketch else { return }
+    let (runs, verbose) = (s.runs, s.verbose)
+    let source: Option<PlanStep> = s.source.clone()
+    let t = db.tables[at]
+    let below = source ?? {
+        let x = PlanStep { kind: if rows > 1 { "Values Scan" } else { "Result" }, alias: if rows > 1 { "*VALUES*" } else { "" }, rows: std.num.max(rows, 1).to_f64(), width: widths([k.ty for k in t.columns]), gave: if runs { .Some(std.num.max(rows, 1)) } else { .None } }
+        x.total = 0.01 * x.rows
+        x
+    }
+    let step = changing("Insert", t, db, alias, move below, verbose, nodes.len() > 0)
+    let d = c.drawer(names, false)
+    if !(conflict is .Fail) {
+        step.notes.push(StepNote { label: "Conflict Resolution", texts: [if conflict is .Update { .. } { "UPDATE" } else { "NOTHING" }] })
+        if arbiters.len() > 0 { step.notes.push(StepNote { label: "Conflict Arbiter Indexes", texts: [quote_name(t.indexes[i].name) for i in arbiters], list: true }) }
+        if only_if is .Some(n) { d.many = true; step.notes.push(StepNote { label: "Conflict Filter", texts: [d.text(c, db, n, ty(.Unknown))] }); d.many = false }
+    }
+    if verbose { step.out = [d.text(c, db, n, ty(.Unknown)) for n in nodes] } else { for n in nodes { let _ = d.text(c, db, n, ty(.Unknown)) } }
+    for k in std.mem.take(mut d.subs) { step.kids.push(k.clone()) }
+    if c.sketch.take() is .Some(was) { let s = was.clone(); s.source = .None; c.sketch = .Some(move s) }
+    let ctes = d.ctes.clone()
+    c.keep_drawing(move step, ctes)
+}
+/// UPDATE and DELETE. The table is read first, and then put together with the rest, as `Ctx.picked` does.
+fn Ctx.draw_change(mut c: Ctx, db: Db, verb: str, aim: Aim, members: Vec<Heir>, feed: Option<Feed>, tests: Vec<Node>, strict: u64, names: Vec<Called>, sets: Vec<(u64, Option<Node>)>, nodes: Vec<Node>) {
+    if c.sketch.is_none() { return }
+    let trail = c.next_drawing()
+    let many = false
+    let step = PlanStep { kind: "ModifyTable" }
+    let ctes: Vec<(u64, str)> = []
+    for pass in 0..2u64 {
+        let d = c.drawer(names, many)
+        step = d.change(c, db, verb, aim, members, feed, tests, strict, sets, nodes, trail)
+        many = d.sources > 1
+        ctes = d.ctes.clone()
+        let _ = pass
+    }
+    c.keep_drawing(move step, ctes)
+}
+fn Ctx.draw_merge(mut c: Ctx, db: Db, at: u64, alias: str, feed: Feed, names: Vec<Called>, asks: Vec<Node>, nodes: Vec<Node>) {
+    if c.sketch.is_none() { return }
+    let trail = c.next_drawing()
+    let d = c.drawer(names, true)
+    let none: Vec<Node> = []
+    let filters: Vec<Filter> = []
+    let below = d.feed(c, db, feed, none, mut filters, trail)
+    for n in asks { let _ = d.text(c, db, n, ty(.Unknown)) }
+    let out = [d.text(c, db, n, ty(.Unknown)) for n in nodes]
+    let step = changing("Merge", db.tables[at], db, alias, move below, d.verbose, nodes.len() > 0)
+    if d.verbose { step.out = move out }
+    for k in std.mem.take(mut d.subs) { step.kids.push(k.clone()) }
+    let ctes = d.ctes.clone()
+    c.keep_drawing(move step, ctes)
+}
+/// The parts of a `WITH` before the statement that reads them.
+fn Ctx.draw_part(mut c: Ctx, db: Db, name: str, id: u64, plan: Option<Query>, gave: u64) {
+    let .Some(was) = c.sketch.take() else { return }
+    let s = was
+    let step: Option<PlanStep> = .None
+    if plan is .Some(q) {
+        c.sketch = .Some(s.clone())
+        let d = c.drawer([], false)
+        let x = d.query(c, db, q, "w$id")
+        s.ctes = d.ctes.clone()
+        step = .Some(move x)
+    } else { step = last_step(mut s); if s.runs && step.take() is .Some(x) { let y = x.clone(); y.gave = .Some(gave); step = .Some(move y) } }
+    s.ctes.push((id, name.clone()))
+    if step is .Some(x) { let y = x.clone(); y.called = "CTE $name"; y.parent = "InitPlan"; s.steps.insert(0, move y) catch { _ => () } }
+    c.sketch = .Some(move s)
+}
+/// How many rows the statement that was drawn last gave.
+fn Ctx.draw_gave(mut c: Ctx, rows: u64) {
+    let .Some(was) = c.sketch.take() else { return }
+    let s = was
+    let last = s.steps.len()
+    if s.runs && last > 0 { if s.steps[last - 1].operation != "" { s.steps[last - 1].gave = .Some(rows) } }
+    c.sketch = .Some(move s)
+}
+/// Puts the parts of a `WITH` below the statement, which was drawn last. `from` is how many steps there were before.
+fn Ctx.draw_whole(mut c: Ctx, names: Vec<str>) {
+    let .Some(was) = c.sketch.take() else { return }
+    let s = was
+    if last_step(mut s) is .Some(main) {
+        let top = main.clone()
+        let (parts, rest): (Vec<PlanStep>, Vec<PlanStep>) = ([], [])
+        for n in names { if s.steps.find_index({ x => x.called == "CTE $n" }) is .Some(i) { parts.push(s.steps[i].clone()) } }
+        for x in s.steps { if !x.called.starts_with("CTE ") { rest.push(x.clone()) } }
+        for k in top.kids { parts.push(k.clone()) }
+        top.kids = move parts
+        rest.push(move top)
+        s.steps = move rest
+    }
+    c.sketch = .Some(move s)
+}
+
+priv fn changing(verb: str, t: Table, db: Db, alias: str, move below: PlanStep, verbose: bool, gives: bool) -> PlanStep {
+    PlanStep { kind: "ModifyTable", operation: verb.clone(), relation: t.name.clone(), schema: if verbose { db.schema_name(t.schema) } else { "" }, alias: alias.clone(), rows: if gives { below.rows } else { 0.0 }, width: if gives { widths([k.ty for k in t.columns]) } else { 0 },
+        start: below.start, total: below.total + below.rows * 0.01, kids: [move below] }
+}
+/// One more step on top of another.
+priv fn over(kind: str, move below: PlanStep) -> PlanStep {
+    let out = PlanStep { kind: kind.clone(), rows: below.rows, width: below.width, start: below.start, total: below.total + below.rows * 0.005, key: below.key.clone(), gave: below.gave }
+    out.kids = [move below]
+    out
+}
+priv fn width_of(t: Ty) -> u64 { if t.array { return 32 }; let n = info(t.kind).size; if n > 0 { n.to_u64() } else { 32 } }
+priv fn widths(ts: Vec<Ty>) -> u64 { let n: u64 = 0; for t in ts { n += width_of(t) }; n }
+/// How many rows out of many meet a condition, guessed.
+priv fn share(n: Node) -> f64 {
+    match n {
+        .Compare { op: .Eq, .. } | .In { negated: false, .. } | .IsNull { negated: false, .. } => 0.05,
+        .Compare { op: .Ne, .. } | .IsNull { .. } | .In { .. } => 0.95,
+        .Compare { .. } => 0.3333,
+        .And(a, b) => share(a) * share(b),
+        .Or(a, b) => std.num.min(share(a) + share(b), 1.0f64),
+        .Not(x) => 1.0f64 - share(x),
+        .Const(.Bool(true)) => 1.0,
+        _ => 0.5,
+    }
+}
+priv fn fewer(rows: f64, tests: Vec<Node>) -> f64 { let out = rows; for t in tests { out = out * share(t) }; rounded(out) }
+priv fn rounded(x: f64) -> f64 { let n = (x + 0.5f64).to_i64(); if n < 1 { 1.0 } else { n.to_f64() } }
+
+/// What is drawn of one statement. `rows` are the columns at hand, and `outers` those of the queries around.
+pub struct Drawer {
+    rows: Vec<Called>, outers: Vec<Vec<Called>> = [], slots: Vec<str> = [], many: bool, verbose: bool, used: Vec<str> = [], ctes: Vec<(u64, str)> = [], loops: Vec<u64> = [], sources: u64 = 0,
+    /// Steps of the subqueries that were met, which go below the step that they were met in. What they are called by number.
+    subs: Vec<PlanStep> = [], titles: Vec<(u64, str)> = [], full: bool = false,
+}
+/// The name of a table that no other has in this plan.
+priv fn Drawer.unique(mut d: Drawer, name: str) -> str {
+    let out = if name == "" { "unnamed_subquery" } else { name.clone() }
+    let base = out.clone()
+    let n: u64 = 0
+    while d.used.contains(out) { n += 1; out = "${base}_$n" }
+    d.used.push(out.clone())
+    out
+}
+/// Gives the columns of a source the name that it has here.
+priv fn Drawer.rename(mut d: Drawer, base: u64, width: u64, name: str) { for i in base..std.num.min(base + width, d.rows.len()) { if d.rows[i].table != "" { d.rows[i].table = name.clone() } } }
+priv fn Drawer.alias_at(d: Drawer, base: u64, width: u64) -> str { for i in base..std.num.min(base + width, d.rows.len()) { if d.rows[i].table != "" { return d.rows[i].table.clone() } }; "" }
+
+priv fn Drawer.named_as(d: Drawer, k: Called) -> str { if k.table == "" { k.name.clone() } else if d.many || d.full { "${quote_name(k.table)}.${quote_name(k.name)}" } else { quote_name(k.name) } }
+priv fn Drawer.kind_of(d: Drawer, n: Node) -> Ty {
+    match n {
+        .Col(i) => if i < d.rows.len() { d.rows[i].ty.base() } else { ty(.Unknown) },
+        .Outer { up, i } => if up <= d.outers.len() && i < d.outers[d.outers.len() - up].len() { d.outers[d.outers.len() - up][i].ty.base() } else { ty(.Unknown) },
+        .Param { ty: t, .. } => t,
+        .Cast { to, .. } => to.base(),
+        .Math { kind, .. } => ty(kind),
+        .Coalesce(xs) => { for x in xs { let t = d.kind_of(x); if !t.is(.Unknown) { return t } }; ty(.Unknown) }
+        .Case { arms, other } => { for a in arms { let t = d.kind_of(a.1); if !t.is(.Unknown) { return t } }; d.kind_of(other) }
+        .Sub { query, use_, .. } => match use_ { .Scalar => query.columns[0].ty.base(), .Array => query.columns[0].ty.base().list(), _ => ty(.Bool) },
+        .User { ty: t, .. } => t,
+        .Compare { .. } | .And(_, _) | .Or(_, _) | .Not(_) | .In { .. } | .IsNull { .. } | .IsBool { .. } | .IsDistinct { .. } | .Quantified { .. } | .Each { .. } => ty(.Bool),
+        .Item { x, .. } => { let t = d.kind_of(x); if t.array { t.item() } else { t } }
+        _ => ty(.Unknown),
+    }
+}
+/// A value as it is written in a statement.
+priv fn constant(db: Db, v: Value, want: Ty, me: u64) -> str {
+    let t = if want.is(.Varchar) && !want.array { ty(.Text) } else { want }
+    if v.is_null() { return if t.is(.Unknown) && !t.array { "NULL" } else { "NULL::${t.name()}" } }
+    if v is .Bool(b) { return if b { "true" } else { "false" } }
+    let number = t.array == false && t.kind is .Unknown | .Int2 | .Int4 | .Int8 | .Numeric | .Float8 | .Float4
+    if t.array == false && number {
+        if v is .Int(n) { return if n < 0 { "'$n'::${if int_fits(n, .Int4) { "integer" } else { "bigint" }}" } else { "$n" } }
+        if v is .Num(_) { let s = show_value(v, ty(.Numeric)); return if s.starts_with("-") { "'$s'::numeric" } else { s } }
+        if v is .Float(f) { return "'${show_float(f)}'::double precision" }
+    }
+    let as_ = if t.kind is .Unknown || number {
+        match v { .Array(xs) => if xs.len() > 0 && xs.all({ x => x is .Int(_) }) { array_of(.Int4) } else { array_of(.Text) }, .Grid { .. } => array_of(.Text), .Bytes(_) => ty(.Bytea), _ => ty(.Text) }
+    } else { t }
+    "'${show_typed(db, v, as_, me).replace("'", "''")}'::${as_.name()}"
+}
+priv fn no_kind() -> Ty { ty(.Unknown) }
+/// A `varchar` is compared as text.
+priv fn Drawer.as_text(mut d: Drawer, c: Ctx, db: Db, n: Node, want: Ty) -> str {
+    let s = d.text(c, db, n, want)
+    let t = d.kind_of(n)
+    if t.is(.Varchar) && !t.array && !(n is .Const(_) | .Param { .. }) { "($s)::text" } else { s }
+}
+priv fn Drawer.texts(mut d: Drawer, c: Ctx, db: Db, ns: Vec<Node>, want: Ty) -> str { let out: Vec<str> = []; for n in ns { out.push(d.text(c, db, n, want)) }; std.text.join(out, ", ") }
+priv fn sign(op: Cmp) -> str { match op { .Eq => "=", .Ne => "<>", .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=" } }
+priv fn flat(n: Node, and: bool, mut out: Vec<Node>) {
+    if and { if n is .And(a, b) { flat(a, and, mut out); flat(b, and, mut out); return } } else if n is .Or(a, b) { flat(a, and, mut out); flat(b, and, mut out); return }
+    out.push(n.clone())
+}
+/// An expression as Postgres shows it.
+fn Drawer.text(mut d: Drawer, c: Ctx, db: Db, n: Node, want: Ty) -> str {
+    match n {
+        .Const(v) => constant(db, v, want, c.me),
+        .Param { n: k, .. } => "$$$k",
+        .Col(i) => if i < d.rows.len() { d.named_as(d.rows[i]) } else { "column$i" },
+        .Outer { up, i } => if up <= d.outers.len() && i < d.outers[d.outers.len() - up].len() { let k = d.outers[d.outers.len() - up][i].clone(); d.named_as(k) } else { "column$i" },
+        .Window(i) => if i < d.slots.len() { d.slots[i].clone() } else { "?" },
+        .And(_, _) | .Or(_, _) => {
+            let parts: Vec<Node> = []
+            let and = n is .And(_, _)
+            flat(n, and, mut parts)
+            let out: Vec<str> = []
+            for x in parts { out.push(d.text(c, db, x, ty(.Bool))) }
+            "(${std.text.join(out, if and { " AND " } else { " OR " })})"
+        }
+        .Not(x) => "(NOT ${d.text(c, db, x, ty(.Bool))})",
+        .Compare { op, l, r } => { let (a, b) = (d.kind_of(l), d.kind_of(r)); "(${d.as_text(c, db, l, b)} ${sign(op)} ${d.as_text(c, db, r, a)})" }
+        .IsDistinct { l, r, negated } => { let (a, b) = (d.kind_of(l), d.kind_of(r)); "(${d.as_text(c, db, l, b)} IS ${if negated { "" } else { "NOT " }}DISTINCT FROM ${d.as_text(c, db, r, a)})" }
+        .Math { op, kind, l, r } => "(${d.text(c, db, l, ty(kind))} ${match op { .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .Rem => "%", .Pow => "^" }} ${d.text(c, db, r, ty(kind))})",
+        .Cast { x, to, .. } => if x is .Const(v) { constant(db, v, to, c.me) } else { "(${d.text(c, db, x, no_kind())})::${to.name()}" },
+        .Case { arms, other } => {
+            let t = d.kind_of(n)
+            let out = "CASE"
+            for (when, then) in arms { out.push(" WHEN ${d.text(c, db, when, ty(.Bool))} THEN ${d.text(c, db, then, t)}") }
+            "$out ELSE ${d.text(c, db, other, if t.is(.Unknown) { ty(.Text) } else { t })} END"
+        }
+        .Coalesce(xs) => { let t = d.kind_of(n); "COALESCE(${d.texts(c, db, xs, t)})" }
+        .In { x, list, negated } => {
+            let t = d.kind_of(x)
+            let word = if negated { "<> ALL" } else { "= ANY" }
+            let held: Vec<Value> = []
+            for y in list { if y is .Const(v) { held.push(v.clone()) } }
+            let of = if t.is(.Varchar) { ty(.Text) } else { t }
+            let right = if held.len() == list.len() { constant(db, .Array(move held), if of.is(.Unknown) { of } else { of.list() }, c.me) } else { "ARRAY[${d.texts(c, db, list, of)}]" }
+            "(${d.as_text(c, db, x, t)} $word ($right))"
+        }
+        .Quantified { op, x, array, all } => { let t = d.kind_of(x); let of = if t.is(.Varchar) { ty(.Text) } else { t }; "(${d.as_text(c, db, x, t)} ${sign(op)} ${if all { "ALL" } else { "ANY" }} (${d.text(c, db, array, if of.is(.Unknown) { of } else { of.list() })}))" }
+        .Each { x, array, test_, all } => {
+            let (op, turned_) = if test_ is .Not(y) { (operator_in(y), true) } else { (operator_in(test_), false) }
+            let t = d.kind_of(x)
+            let of = if t.is(.Varchar) { ty(.Text) } else { t }
+            "(${d.as_text(c, db, x, t)} ${if turned_ { "!$op" } else { op }} ${if all { "ALL" } else { "ANY" }} (${d.text(c, db, array, if of.is(.Unknown) { of } else { of.list() })}))"
+        }
+        .IsNull { x, negated } => "(${d.text(c, db, x, no_kind())} IS ${if negated { "NOT " } else { "" }}NULL)",
+        .IsBool { x, want: w, negated } => "(${d.text(c, db, x, ty(.Bool))} IS ${if negated { "NOT " } else { "" }}${if w { "TRUE" } else { "FALSE" }})",
+        .Item { x, i } => "${if x is .Col(_) { d.text(c, db, x, no_kind()) } else { "(${d.text(c, db, x, no_kind())})" }}[${d.text(c, db, i, ty(.Int4))}]",
+        .List(xs) => "ARRAY[${d.texts(c, db, xs, if want.array { want.item() } else { no_kind() })}]",
+        .Call { f, args, types } => d.call(c, db, f, args, types),
+        .User { oid, args, types, .. } => {
+            let out: Vec<str> = []
+            for i in 0..args.len() { out.push(d.text(c, db, args[i], if i < types.len() { types[i] } else { no_kind() })) }
+            "${if db.routine(oid, c.me) is .Some(r) { quote_name(r.name) } else { "?" }}(${std.text.join(out, ", ")})"
+        }
+        .Sub { id, query, use_, x, correlated } => {
+            let hashed = !correlated && use_ is .In | .NotIn
+            let title = d.aside(c, db, id, query, correlated || use_ is .In | .NotIn)
+            match use_ {
+                .In | .NotIn => {
+                    let left = if x is .Some(e) { d.as_text(c, db, e, query.columns[0].ty) } else { "" }
+                    let any = "(ANY ($left = (${if hashed { "hashed " } else { "" }}$title).col1))"
+                    if use_ is .In { any } else { "(NOT $any)" }
+                }
+                _ => if !correlated { "($title).col1" } else { match use_ { .Exists => "EXISTS($title)", .Array => "ARRAY($title)", _ => "($title)" } },
+            }
+        }
+    }
+}
+/// The operator of a test that is asked of each item of an array.
+priv fn operator_in(n: Node) -> str { match n { .Compare { op, .. } => sign(op), .Call { f, .. } => sign_of(f) ?? "=", _ => "=" } }
+priv fn sign_of(f: Fun) -> Option<str> {
+    let s = match f {
+        .Join | .JoinBytes | .ArrayJoin | .ArrayAppend | .ArrayPrepend | .JsonJoin | .VectorJoin | .QueryEither => "||",
+        .JsonGet | .JsonAt => "->", .JsonGetText | .JsonAtText => "->>", .JsonPath => "#>", .JsonPathText => "#>>", .JsonHasKey => "?", .JsonRemove => "-",
+        .JsonContains | .ArrayContains | .RangeHolds | .RangeHoldsItem | .QueryHolds => "@>", .ArrayOverlap | .RangeMeets | .QueryBoth => "&&", .RangeTouches => "-|-", .RangeBefore => "<<", .RangeTimes => "*", .RangePlus => "+", .RangeMinus => "-",
+        .Like => "~~", .Ilike => "~~*", .Match => "~", .MatchAnyCase => "~*", .WordsMatch => "@@", .QueryNext => "<->", .Similar => "%", .Dissimilarity => "<->",
+        .BitAnd => "&", .BitOr => "|", .BitXor => "#", .BitLeft => "<<", .BitRight => ">>",
+        _ => "",
+    }
+    if s == "" { .None } else { .Some(s) }
+}
+priv fn Drawer.call(mut d: Drawer, c: Ctx, db: Db, f: Fun, args: Vec<Node>, types: Vec<Ty>) -> str {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        let t = if i < types.len() { types[i] } else { no_kind() }
+        out.push(if t.is(.Text) && !t.array { d.as_text(c, db, args[i], t) } else { d.text(c, db, args[i], t) })
+    }
+    // A check that a domain asks for is not a function that anybody wrote.
+    if f is .Guard && out.len() > 0 { return out[0].clone() }
+    if f is .ArrayStack && out.len() == 1 { return out[0].clone() }
+    if out.len() == 1 && f is .Neg { return "(- ${out[0]})" }
+    if out.len() == 1 && f is .BitNot { return "(~ ${out[0]})" }
+    if out.len() == 1 && f is .QueryNot { return "(!! ${out[0]})" }
+    if f is .CurrentUser | .SessionUser && out.len() == 0 { return if f is .SessionUser { "SESSION_USER" } else { "CURRENT_USER" } }
+    if f is .RowText { return "ROW(${std.text.join(out, ", ")})" }
+    if f is .Greatest | .Least { return "${if f is .Greatest { "GREATEST" } else { "LEAST" }}(${std.text.join(out, ", ")})" }
+    if f is .Pick && out.len() > 1 { return "${out[0]}[${std.text.join([out[i].clone() for i in 1..out.len()], "][")}]" }
+    if out.len() == 2 && sign_of(f) is .Some(op) { return "(${out[0]} $op ${out[1]})" }
+    "${function_title(f, args.len())}(${std.text.join(out, ", ")})"
+}
+/// A subquery in an expression, drawn once. Gives what it is called.
+priv fn Drawer.aside(mut d: Drawer, c: Ctx, db: Db, id: u64, q: Query, tied: bool) -> str {
+    for (n, title) in d.titles { if n == id { return title.clone() } }
+    let title = "${if tied { "SubPlan" } else { "InitPlan" }} ${d.titles.len() + 1}"
+    d.titles.push((id, title.clone()))
+    let step = d.inner(c, db, q, "s$id")
+    step.called = title.clone()
+    step.parent = if tied { "SubPlan" } else { "InitPlan" }
+    d.subs.push(move step)
+    title
+}
+/// A query inside of this one, which has the rows at hand around it.
+priv fn Drawer.inner(mut d: Drawer, c: Ctx, db: Db, q: Query, trail: str) -> PlanStep {
+    let rows = std.mem.take(mut d.rows)
+    d.outers.push(rows.clone())
+    let step = d.alone(c, db, q, trail)
+    d.outers.truncate(d.outers.len() - 1)
+    d.rows = move rows
+    step
+}
+/// A query with rows of its own.
+priv fn Drawer.alone(mut d: Drawer, c: Ctx, db: Db, q: Query, trail: str) -> PlanStep {
+    let (rows, slots, subs, full) = (std.mem.take(mut d.rows), std.mem.take(mut d.slots), std.mem.take(mut d.subs), d.full)
+    let step = d.query(c, db, q, trail)
+    d.rows = move rows
+    d.slots = move slots
+    d.subs = move subs
+    d.full = full
+    step
+}
+/// Conditions that all have to hold, as one.
+priv fn Drawer.all_of(mut d: Drawer, c: Ctx, db: Db, tests: Vec<Node>) -> str {
+    let full = d.full
+    d.full = d.verbose
+    let out: Vec<str> = []
+    for t in tests { let parts: Vec<Node> = []; flat(t, true, mut parts); for x in parts { out.push(d.text(c, db, x, ty(.Bool))) } }
+    d.full = full
+    if out.len() == 1 { out[0].clone() } else { "(${std.text.join(out, " AND ")})" }
+}
+/// Gives a step one more condition, which is asked of its rows.
+priv fn Drawer.sift(mut d: Drawer, c: Ctx, db: Db, mut step: PlanStep, label: str, tests: Vec<Node>) {
+    if tests.len() == 0 { return }
+    let text = d.all_of(c, db, tests)
+    for i in 0..step.notes.len() {
+        if step.notes[i].label == label {
+            let was = step.notes[i].texts[0].clone()
+            step.notes[i].texts[0] = "($was AND $text)"
+            d.settle(mut step)
+            return
+        }
+    }
+    step.notes.push(StepNote { label: label.clone(), texts: [move text] })
+    d.settle(mut step)
+}
+/// Puts the subqueries that were met below a step.
+priv fn Drawer.settle(mut d: Drawer, mut step: PlanStep) {
+    if d.subs.len() == 0 { return }
+    for k in std.mem.take(mut d.subs) { step.kids.push(k.clone()) }
+}
+
+fn Drawer.query(mut d: Drawer, c: Ctx, db: Db, q: Query, trail: str) -> PlanStep {
+    let key = "${trail}q"
+    for (id, w) in q.with_ { d.ctes.push((id, w.name.clone())) }
+    let names: Vec<str> = [quote_name(k.name) for k in q.columns]
+    let step: PlanStep = match q.body {
+        .Core(p) => { let (s, texts) = d.core(c, db, p, key); names = move texts; s }
+        .Values(rows) => {
+            let out = PlanStep { kind: if rows.len() > 1 { "Values Scan" } else { "Result" }, alias: if rows.len() > 1 { d.unique("*VALUES*") } else { "" }, rows: rows.len().to_f64(), width: widths([k.ty for k in q.columns]), key: "$key#c" }
+            out.total = 0.01 * out.rows
+            for r in rows { for i in 0..r.len() { let s = d.text(c, db, r[i], q.columns[i].ty); if rows.len() == 1 { out.out.push(s); names[i] = d.text(c, db, r[i], q.columns[i].ty) } } }
+            if rows.len() > 1 { let a = out.alias.clone(); out.out = ["${quote_name(a)}.${k.name}" for k in q.columns]; names = [k.name.clone() for k in q.columns] }
+            d.settle(mut out)
+            out
+        }
+        .Nested(inner) => { let s = d.alone(c, db, inner, key); if s.key == "" { s.key = key.clone() }; s }
+        .Set { op, all, l, r } => {
+            let x = d.alone(c, db, l, "${key}l")
+            let y = d.alone(c, db, r, "${key}r")
+            if op is .Union {
+                x.parent = "Member"
+                y.parent = "Member"
+                let out = PlanStep { kind: "Append", rows: x.rows + y.rows, width: x.width, start: x.start, total: x.total + y.total, key: if all { "$key#c" } else { "" } }
+                // `a union all b union all c` is one list.
+                if x.kind == "Append" && x.key.ends_with("l#c") || x.kind == "Append" && x.key.ends_with("lq#c") { out.kids = x.kids.clone() } else { out.kids.push(move x) }
+                out.kids.push(move y)
+                if all { out } else { let top = over("Aggregate", move out); top.title = "HashAggregate"; top.strategy = "Hashed"; top.key = "$key#c"; top.notes.push(StepNote { label: "Group Key", texts: names.clone(), list: true }); top }
+            } else {
+                y.parent = "Inner"
+                let word = "${if op is .Intersect { "Intersect" } else { "Except" }}${if all { " All" } else { "" }}"
+                let out = PlanStep { kind: "SetOp", title: "HashSetOp $word", strategy: "Hashed", command: move word, rows: x.rows, width: x.width, start: x.total + y.total, total: x.total + y.total + x.rows * 0.01, key: "$key#c" }
+                out.kids = [move x, move y]
+                out
+            }
+        }
+        .Loop { id, first, step, .. } => {
+            let x = d.alone(c, db, first, "${key}l")
+            d.ctes.push((id, q.name.clone()))
+            d.loops.push(id)
+            let y = d.alone(c, db, step, "${key}r")
+            d.loops.truncate(d.loops.len() - 1)
+            y.parent = "Inner"
+            let out = PlanStep { kind: "Recursive Union", rows: x.rows + y.rows * 10.0f64, width: x.width, start: x.start, total: x.total + y.total * 10.0f64, key: "$key#c" }
+            out.kids = [move x, move y]
+            out
+        }
+    }
+    let sets_out = step.out.clone()
+    if q.order.len() > 0 {
+        let out = over("Sort", move step)
+        out.start = out.kids[0].total + out.rows * 0.01
+        out.total = out.start + out.rows * 0.005
+        out.key = "$key#c"
+        out.out = sets_out.clone()
+        let keys: Vec<str> = []
+        for o in q.order {
+            let s = if o.i < names.len() { names[o.i].clone() } else { "?" }
+            if q.body is .Core(p) && !(p.targets[o.i] is .Col(_)) { s = "($s)" } else if s.contains("(") { s = "($s)" }
+            if o.desc { s.push(" DESC"); if !o.nulls_first { s.push(" NULLS LAST") } } else if o.nulls_first { s.push(" NULLS FIRST") }
+            keys.push(move s)
+        }
+        out.notes.push(StepNote { label: "Sort Key", texts: move keys, list: true })
+        step = move out
+    }
+    if q.body is .Core(p) { if p.distinct_on > 0 { step = over("Unique", move step); step.key = "$key#u"; step.out = sets_out.clone() } }
+    if q.limit.is_some() || q.offset.is_some() {
+        let out = over("Limit", move step)
+        out.key = key.clone()
+        out.out = move sets_out
+        if q.limit is .Some(.Const(.Int(n))) { if n.to_f64() < out.rows { out.rows = if n < 1 { 1.0 } else { n.to_f64() } } }
+        for x in [q.limit.clone(), q.offset.clone()] { if x is .Some(n) { let _ = d.text(c, db, n, ty(.Int8)) } }
+        d.settle(mut out)
+        step = move out
+    }
+    let withs: Vec<PlanStep> = []
+    for (id, w) in q.with_ {
+        let part = d.alone(c, db, w, "w$id")
+        part.called = "CTE ${quote_name(w.name)}"
+        part.parent = "InitPlan"
+        withs.push(move part)
+    }
+    if withs.len() > 0 { for k in std.mem.take(mut step.kids) { withs.push(k.clone()) }; step.kids = move withs }
+    step
+}
+/// Gives also the texts of what it answers.
+priv fn Drawer.core(mut d: Drawer, c: Ctx, db: Db, p: CorePlan, key: str) -> (PlanStep, Vec<str>) {
+    d.rows = p.names.clone()
+    d.slots = []
+    let filters = [Filter { reach: reach(n), done: false } for n in p.where_]
+    let step: PlanStep = if p.from_ is .Some(f) { d.feed(c, db, f, p.where_, mut filters, key) } else { PlanStep { kind: "Result", rows: 1.0, total: 0.01, key: "$key#j" } }
+    let late = [p.where_[i].clone() for i in 0..filters.len() if !filters[i].done]
+    if late.len() > 0 {
+        d.sift(c, db, mut step, if p.from_.is_none() { "One-Time Filter" } else { "Filter" }, late)
+        step.rows = fewer(step.rows, late)
+        step.key = "$key#j"
+    }
+    let bare = true
+    if p.group is .Some(g) {
+        bare = false
+        let keys: Vec<str> = []
+        let after: Vec<Called> = []
+        for k in g.keys { let s = d.text(c, db, k, no_kind()); keys.push(s.clone()); after.push(if k is .Col(i) && i < d.rows.len() { d.rows[i].clone() } else { Called { table: "", name: s, ty: d.kind_of(k) } }) }
+        for s in g.sums { after.push(Called { table: "", name: d.sum(c, db, s), ty: s.ty }) }
+        let out = over("Aggregate", move step)
+        out.title = if keys.len() > 0 { "HashAggregate" } else { "Aggregate" }
+        out.strategy = if keys.len() > 0 { "Hashed" } else { "Plain" }
+        out.start = out.kids[0].total + out.kids[0].rows * 0.01
+        out.rows = if keys.len() > 0 { rounded(out.rows * 0.1) } else { 1.0 }
+        out.total = out.start + out.rows * 0.01
+        out.key = "$key#g"
+        out.width = widths([k.ty for k in after])
+        if keys.len() > 0 { out.notes.push(StepNote { label: "Group Key", texts: move keys, list: true }) }
+        d.rows = move after
+        d.settle(mut out)
+        if p.having is .Some(h) { d.sift(c, db, mut out, "Filter", [h.clone()]) }
+        step = move out
+    }
+    for i in 0..p.windows.len() {
+        bare = false
+        let w = p.windows[i]
+        let name = "w${i + 1}"
+        let out = over("WindowAgg", move step)
+        out.start = out.kids[0].total + out.rows * 0.01
+        out.total = out.start + out.rows * 0.01
+        out.key = "$key#w"
+        out.notes.push(StepNote { label: "Window", texts: ["$name AS (${d.window(c, db, w)})"] })
+        for k in w.calls {
+            let s = "${d.window_call(c, db, k)} OVER $name"
+            while d.slots.len() <= k.slot { d.slots.push("?") }
+            d.slots[k.slot] = move s
+        }
+        d.settle(mut out)
+        step = move out
+    }
+    let texts: Vec<str> = []
+    for i in 0..p.targets.len() {
+        let s = if p.sets.find_index({ x => x.at == i }) is .Some(k) { let x = p.sets[k].clone(); d.rows_call(c, db, x.f, x.args) } else { d.text(c, db, p.targets[i], no_kind()) }
+        texts.push(move s)
+    }
+    d.settle(mut step)
+    if p.sets.len() > 0 { step = over("ProjectSet", move step); step.rows = step.rows * 10.0f64; step.key = "$key#c" }
+    let shown = [texts[i].clone() for i in 0..p.visible]
+    if p.distinct {
+        let out = over("Aggregate", move step)
+        out.title = "HashAggregate"
+        out.strategy = "Hashed"
+        out.start = out.kids[0].total + out.rows * 0.01
+        out.rows = rounded(out.rows * 0.1)
+        out.total = out.start + out.rows * 0.01
+        out.key = "$key#c"
+        out.notes.push(StepNote { label: "Group Key", texts: shown.clone(), list: true })
+        step = move out
+    }
+    step.out = move shown
+    let wide: u64 = 0
+    for i in 0..p.visible { wide += width_of(d.kind_of(p.targets[i])) }
+    step.width = wide
+    let _ = bare
+    (move step, move texts)
+}
+priv fn Drawer.sum(mut d: Drawer, c: Ctx, db: Db, s: Aggregate) -> str {
+    let name = match s.f {
+        .CountAll => return if s.filter is .Some(f) { "count(*) FILTER (WHERE ${d.text(c, db, f, ty(.Bool))})" } else { "count(*)" },
+        .Count => "count", .SumInt | .SumNumeric | .SumFloat => "sum", .AvgNumeric | .AvgFloat => "avg", .Min => "min", .Max => "max", .StringAgg => "string_agg", .ArrayAgg | .ArraysAgg => "array_agg",
+        .JsonAgg => if s.ty.is(.Json) { "json_agg" } else { "jsonb_agg" }, .JsonObjectAgg => if s.ty.is(.Json) { "json_object_agg" } else { "jsonb_object_agg" }, .Every => "bool_and", .Some => "bool_or", .Own => "aggregate",
+    }
+    let args: Vec<str> = []
+    for a in s.args { let n = if a is .Call { f: .AsJson | .ToJson, args: own, .. } { own[0].clone() } else { a.clone() }; args.push(d.text(c, db, n, no_kind())) }
+    let out = "$name(${if s.distinct { "DISTINCT " } else { "" }}${std.text.join(args, ", ")}"
+    if s.order.len() > 0 {
+        let by: Vec<str> = []
+        for o in s.order { by.push("${d.text(c, db, o.0, no_kind())}${if o.1 { " DESC" } else { "" }}${if o.1 == o.2 { "" } else if o.2 { " NULLS FIRST" } else { " NULLS LAST" }}") }
+        out.push(" ORDER BY ${std.text.join(by, ", ")}")
+    }
+    out.push(")")
+    if s.filter is .Some(f) { out.push(" FILTER (WHERE ${d.text(c, db, f, ty(.Bool))})") }
+    out
+}
+priv fn Drawer.window_call(mut d: Drawer, c: Ctx, db: Db, k: WindowCall) -> str {
+    if k.sum is .Some(s) { return d.sum(c, db, s) }
+    let name = match k.f { .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank", .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile", .Lag => "lag", .Lead => "lead", .First => "first_value", .Last => "last_value", .Nth => "nth_value", .Sum => "aggregate" }
+    "$name(${d.texts(c, db, k.args, no_kind())})"
+}
+priv fn Drawer.window(mut d: Drawer, c: Ctx, db: Db, w: WindowPlan) -> str {
+    let out: Vec<str> = []
+    if w.parts > 0 { let by: Vec<str> = []; for i in 0..w.parts { by.push(d.text(c, db, w.keys[i], no_kind())) }; out.push("PARTITION BY ${std.text.join(by, ", ")}") }
+    let by: Vec<str> = []
+    for o in w.sorts { if o.i >= w.parts { by.push("${d.text(c, db, w.keys[o.i], no_kind())}${if o.desc { " DESC" } else { "" }}${if o.desc == o.nulls_first { "" } else if o.nulls_first { " NULLS FIRST" } else { " NULLS LAST" }}") } }
+    if by.len() > 0 { out.push("ORDER BY ${std.text.join(by, ", ")}") }
+    let f = w.frame
+    if !(f.unit is .Range && f.from_ is .Start && f.to is .Here) {
+        let from = d.edge(c, db, f.from_, f.from_by)
+        out.push("${match f.unit { .Rows => "ROWS", .Groups => "GROUPS", .Range => "RANGE" }} ${if f.to is .Here { from } else { "BETWEEN $from AND ${d.edge(c, db, f.to, f.to_by)}" }}")
+    }
+    std.text.join(out, " ")
+}
+priv fn Drawer.edge(mut d: Drawer, c: Ctx, db: Db, e: Edge, by: Option<Node>) -> str {
+    let much = if by is .Some(n) { d.text(c, db, n, no_kind()) } else { "" }
+    match e { .Start => "UNBOUNDED PRECEDING", .Before => "$much PRECEDING", .Here => "CURRENT ROW", .After => "$much FOLLOWING", .End => "UNBOUNDED FOLLOWING" }
+}
+priv fn rows_title(db: Db, f: SetFun, args: Vec<Node>, me: u64) -> str {
+    match f {
+        .User(_) => if args[0] is .User { oid, .. } && db.routine(oid, me) is .Some(r) { r.name.clone() } else { "" },
+        .Series => "generate_series", .Unnest => "unnest", .Subscripts => "generate_subscripts", .JsonItems => "jsonb_array_elements", .JsonItemsText => "jsonb_array_elements_text", .JsonEach => "jsonb_each", .JsonEachText => "jsonb_each_text",
+        .JsonKeys => "jsonb_object_keys", .Pieces => "string_to_table", .Split => "ts_parse", .Debugged => "ts_debug", .Tokens => "ts_token_type", .Options => "pg_options_to_table", .Extensions => "pg_available_extensions", .Tree => "pg_partition_tree", .Ancestors => "pg_partition_ancestors",
+        .Channels => "pg_listening_channels", .InputError => "pg_input_error_info", .SequenceData => "pg_get_sequence_data", .Dropped => "pg_event_trigger_dropped_objects", .Commands => "pg_event_trigger_ddl_commands", _ => "",
+    }
+}
+/// A function that gives rows.
+priv fn Drawer.rows_call(mut d: Drawer, c: Ctx, db: Db, f: SetFun, args: Vec<Node>) -> str {
+    if f is .User(_) { return d.text(c, db, args[0], no_kind()) }
+    let name = rows_title(db, f, args, c.me)
+    if name == "" && args.len() > 0 { d.text(c, db, args[0], no_kind()) } else { "$name(${d.texts(c, db, args, no_kind())})" }
+}
+
+// -- sources -----------------------------------------------------------------
+
+/// One table that is read, by an index where `Ctx.index_keys` would use one.
+priv fn Drawer.scan(mut d: Drawer, c: Ctx, db: Db, at: u64, base: u64, name: str, tests: Vec<Node>, which: Vec<u64>, move key: str) -> PlanStep {
+    let t = db.tables[at]
+    let all = std.num.max(t.rows.len(), 1).to_f64()
+    let out = PlanStep { kind: "Seq Scan", relation: t.name.clone(), schema: if d.verbose { db.schema_name(t.schema) } else { "" }, alias: name.clone(), width: widths([k.ty for k in t.columns]), key: move key }
+    let rest = which.clone()
+    if t.index_for(base, tests, which) is .Some((n, by)) {
+        out.kind = "Index Scan"
+        out.index = t.indexes[n].name.clone()
+        rest = [i for i in which if !by.contains(i)]
+        out.rows = if t.indexes[n].unique { 1.0 } else { fewer(all, [tests[i].clone() for i in by]) }
+        out.total = 0.02 + out.rows * 0.0125
+        let keys = [tests[i].clone() for i in by]
+        if keys.len() > 0 { d.sift(c, db, mut out, "Index Cond", keys) }
+    } else { out.rows = all; out.total = 1.0f64 + all * 0.01 + all * 0.0025 * which.len().to_f64() }
+    let left = [tests[i].clone() for i in rest]
+    d.sift(c, db, mut out, "Filter", left)
+    out.rows = fewer(out.rows, left)
+    if d.verbose { for k in t.columns { out.out.push(if d.many { "${quote_name(name)}.${quote_name(k.name)}" } else { quote_name(k.name) }) } }
+    out
+}
+priv fn Drawer.scans(mut d: Drawer, c: Ctx, db: Db, members: Vec<Heir>, base: u64, name: str, tests: Vec<Node>, which: Vec<u64>, key: str) -> PlanStep {
+    if members.len() == 1 { return d.scan(c, db, members[0].at, base, name, tests, which, key.clone()) }
+    let out = PlanStep { kind: "Append", key: key.clone(), rows: 0.0 }
+    let t_width = if members.len() > 0 { db.tables[members[0].at].columns.len() } else { 0u64 }
+    for i in 0..members.len() {
+        let own = d.unique("${name}_${i + 1}")
+        d.rename(base, t_width, own)
+        // Where the columns are in other places, no index is asked.
+        let x = d.scan(c, db, members[i].at, base, own, tests, which, "$key:$i")
+        if members[i].map.len() > 0 && x.kind == "Index Scan" {
+            x.kind = "Seq Scan"
+            x.index = ""
+            for k in 0..x.notes.len() { if x.notes[k].label == "Index Cond" { x.notes[k].label = "Filter" } }
+        }
+        d.rename(base, t_width, name)
+        x.parent = "Member"
+        out.rows += x.rows
+        out.total += x.total
+        out.width = x.width
+        out.kids.push(move x)
+    }
+    if members.len() == 0 { out.kind = "Result"; out.notes.push(StepNote { label: "One-Time Filter", texts: ["false"] }) }
+    out
+}
+/// Whether a query only hands on what it reads.
+priv fn hands_on(q: Query) -> bool {
+    let .Core(p) = q.body else { return false }
+    if q.order.len() > 0 || q.limit.is_some() || q.offset.is_some() || q.with_.len() > 0 || p.group.is_some() || p.distinct || p.distinct_on > 0 || p.sets.len() > 0 || p.windows.len() > 0 { return false }
+    let .Some(f) = p.from_ else { return false }
+    let (base, width) = f.span()
+    if base != 0 || width > p.targets.len() || width + 1 < p.targets.len() { return false }
+    for i in 0..p.targets.len() { if p.targets[i] is .Col(k) && k == i { continue }; if p.targets[i] is .Const(_) && i == width { continue }; return false }
+    true
+}
+fn Drawer.feed(mut d: Drawer, c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters: Vec<Filter>, trail: str) -> PlanStep {
+    let (base, width) = f.span()
+    if !(f is .Join { .. } | .Beside { .. }) { d.sources += 1 }
+    let key = "${trail}f$base.$width"
+    if f is .Join { kind, l, r, on, .. } { return d.join(c, db, kind, l, r, on, base, width, tests, mut filters, key) }
+    let mine = [i for i in 0..filters.len() if filters[i].fits(base, width)]
+    for i in mine { filters[i].done = true }
+    let alias = d.alias_at(base, width)
+    match f {
+        .Table { at, .. } => {
+            let name = d.unique(if alias == "" { db.tables[at].name } else { alias })
+            d.rename(base, width, name)
+            return d.scan(c, db, at, base, name, tests, mine, move key)
+        }
+        .Family { members, .. } => {
+            let name = d.unique(if alias == "" && members.len() > 0 { db.tables[members[0].at].name } else { alias })
+            d.rename(base, width, name)
+            return d.scans(c, db, members, base, name, tests, mine, key)
+        }
+        _ => {}
+    }
+    let held = [tests[i].clone() for i in mine]
+    let out: PlanStep = match f {
+        .System { name, .. } => {
+            let parts = name.split_once(" ") catch { _ => std.text.Pair { before: "", after: name.clone() } }
+            let real = if parts.before == "a" || parts.before != "" && parts.after.starts_with("sequence") { alias.clone() } else { parts.after.clone() }
+            let (space, bare) = if real.starts_with("information_schema.") { ("information_schema", real.replace("information_schema.", "")) } else { ("pg_catalog", real.clone()) }
+            let own = d.unique(if alias == "" { bare } else { alias })
+            d.rename(base, width, own)
+            PlanStep { kind: "Seq Scan", relation: move bare, schema: if d.verbose { move space } else { "" }, alias: move own, rows: 100.0, total: 2.0, width: width * 8 }
+        }
+        .Query { query, .. } => {
+            if mine.len() == 0 && hands_on(query) {
+                let x = d.alone(c, db, query, key)
+                // Joins keep the names that they are read by.
+                if x.alias != "" { let own = x.alias.clone(); d.rename(base, width, own) }
+                return x
+            }
+            let x = d.alone(c, db, query, key)
+            let own = if hands_on(query) && x.alias == alias { alias.clone() } else { d.unique(alias) }
+            d.rename(base, width, own)
+            x.parent = "Subquery"
+            let y = over("Subquery Scan", move x)
+            y.alias = move own
+            y
+        }
+        .With { id, .. } => {
+            let name = ""
+            for (n, s) in d.ctes { if n == id { name = s.clone() } }
+            let own = d.unique(if alias == "" { name } else { alias })
+            d.rename(base, width, own)
+            PlanStep { kind: if d.loops.contains(id) { "WorkTable Scan" } else { "CTE Scan" }, cte: move name, alias: move own, rows: 100.0, total: 1.0, width: widths([d.rows[i].ty for i in base..std.num.min(base + width, d.rows.len())]) }
+        }
+        .Call { f: fun, args, .. } => {
+            let name = rows_title(db, fun, args, c.me)
+            let own = d.unique(if alias == "" { name } else { alias })
+            d.rename(base, width, own)
+            let x = PlanStep { kind: "Function Scan", call: move name, alias: move own, rows: 10.0, total: 0.1, width: widths([d.rows[i].ty for i in base..std.num.min(base + width, d.rows.len())]) }
+            let text = d.rows_call(c, db, fun, args)
+            if d.verbose { x.notes.push(StepNote { label: "Function Call", texts: [move text] }) }
+            d.settle(mut x)
+            x
+        }
+        _ => PlanStep { kind: "Result" },
+    }
+    out.key = move key
+    if d.verbose { let all: Vec<str> = []; for i in base..std.num.min(base + width, d.rows.len()) { let k = d.rows[i].clone(); all.push(d.named_as(k)) }; out.out = move all }
+    d.sift(c, db, mut out, "Filter", held)
+    out.rows = fewer(out.rows, held)
+    out
+}
+/// In the same order as `Ctx.join`, which says why.
+priv fn Drawer.join(mut d: Drawer, c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64, tests: Vec<Node>, mut filters: Vec<Filter>, move key: str) -> PlanStep {
+    let own = [Filter { reach: reach(n), done: false } for n in on]
+    let none: Vec<Node> = []
+    let no_filters: Vec<Filter> = []
+    let left = if kind is .Inner | .Left { d.feed(c, db, l, tests, mut filters, key) } else if kind is .Right { d.feed(c, db, l, on, mut own, key) } else { d.feed(c, db, l, none, mut no_filters, key) }
+    let word = match kind { .Inner => "Inner", .Left => "Left", .Right => "Right", .Full => "Full" }
+    if r is .Beside { feed } {
+        let checks: Vec<Node> = []
+        if kind is .Inner { for i in 0..filters.len() { if filters[i].fits(base, width) { filters[i].done = true; checks.push(tests[i].clone()) } } }
+        for n in on { checks.push(n.clone()) }
+        let rows = d.rows.clone()
+        d.outers.push(rows)
+        let right = d.feed(c, db, feed, none, mut no_filters, key)
+        d.outers.truncate(d.outers.len() - 1)
+        // What the other side reads was named there.
+        right.parent = "Inner"
+        let out = PlanStep { kind: "Nested Loop", join: move word, rows: rounded(left.rows * right.rows), width: left.width + right.width, start: left.start, total: left.total + left.rows * right.total, key: move key }
+        d.sift(c, db, mut out, "Join Filter", checks)
+        out.rows = fewer(out.rows, checks)
+        let kids: Vec<PlanStep> = [move left, move right]
+        for k in std.mem.take(mut out.kids) { kids.push(k.clone()) }
+        out.kids = move kids
+        return out
+    }
+    let right = if kind is .Inner | .Right { d.feed(c, db, r, tests, mut filters, key) } else if kind is .Left { d.feed(c, db, r, on, mut own, key) } else { d.feed(c, db, r, none, mut no_filters, key) }
+    let (lb, lw) = l.span()
+    let (rb, rw) = r.span()
+    let rest: Vec<Node> = []
+    if kind is .Inner { for i in 0..filters.len() { if filters[i].fits(base, width) { filters[i].done = true; rest.push(tests[i].clone()) } } }
+    for i in 0..own.len() { if !own[i].done { rest.push(on[i].clone()) } }
+    let (pairs, checks): (Vec<Node>, Vec<Node>) = ([], [])
+    for n in rest {
+        if n is .Compare { op: .Eq, l: x, r: y } {
+            let (a, b) = (reach(x), reach(y))
+            if inside(a, lb, lw) && inside(b, rb, rw) { pairs.push(n.clone()); continue }
+            if inside(b, lb, lw) && inside(a, rb, rw) { pairs.push(.Compare { op: .Eq, l: y.clone(), r: x.clone() }); continue }
+        }
+        checks.push(n.clone())
+    }
+    let hash = pairs.len() > 0
+    let out = PlanStep { kind: if hash { "Hash Join" } else { "Nested Loop" }, join: move word, width: left.width + right.width, start: left.start, key: move key }
+    out.rows = if hash { std.num.max(left.rows, right.rows) } else { rounded(left.rows * right.rows) }
+    out.total = left.total + right.total + (if hash { (left.rows + right.rows) * 0.01 } else { left.rows * right.rows * 0.01 })
+    d.sift(c, db, mut out, "Hash Cond", pairs)
+    d.sift(c, db, mut out, "Join Filter", checks)
+    out.rows = fewer(out.rows, checks)
+    if d.verbose { let all: Vec<str> = []; for i in base..std.num.min(base + width, d.rows.len()) { let k = d.rows[i].clone(); all.push(d.named_as(k)) }; out.out = move all }
+    if hash { let under = right.out.clone(); let h = over("Hash", move right); h.start = h.kids[0].total; h.total = h.start; h.out = move under; right = move h }
+    right.parent = "Inner"
+    let kids: Vec<PlanStep> = [move left, move right]
+    for k in std.mem.take(mut out.kids) { kids.push(k.clone()) }
+    out.kids = move kids
+    out
+}
+
+/// UPDATE and DELETE.
+priv fn Drawer.change(mut d: Drawer, c: Ctx, db: Db, verb: str, aim: Aim, members: Vec<Heir>, feed: Option<Feed>, tests: Vec<Node>, strict: u64, sets: Vec<(u64, Option<Node>)>, nodes: Vec<Node>, trail: str) -> PlanStep {
+    let t = db.tables[aim.at]
+    let width = t.columns.len()
+    let filters = [Filter { reach: reach(n), done: false } for n in tests]
+    // A view has names of its own for them.
+    if aim.view != 0 && !aim.instead { for i in 0..std.num.min(width, d.rows.len()) { d.rows[i] = Called { table: t.name.clone(), name: t.columns[i].name.clone(), ty: t.columns[i].ty } } }
+    let alias = d.alias_at(0, width)
+    let name = if alias == "" { t.name.clone() } else { alias }
+    let below: PlanStep = if aim.instead && feed is .Some(f) { d.feed(c, db, f, tests, mut filters, trail) } else {
+        let first = [i for i in 0..filters.len() if i < strict || filters[i].fits(0, width) || (filters[i].reach.high == 0 && !filters[i].reach.all) || (feed.is_none() && aim.extra.len() == 0 && !aim.whence)]
+        for i in first { filters[i].done = true }
+        let own = d.unique(name)
+        d.sources += 1
+        d.rename(0, width, own)
+        let mine = if aim.pinned.is_some() { let x = d.scan(c, db, aim.at, 0, own, tests, [], "${trail}t"); x.kind = "Tid Scan"; x.rows = 1.0; x } else { d.scans(c, db, members, 0, own, tests, first, "${trail}t") }
+        if feed is .Some(f) {
+            let right = d.feed(c, db, f, tests, mut filters, trail)
+            right.parent = "Inner"
+            let out = PlanStep { kind: "Nested Loop", join: "Inner", rows: mine.rows, width: mine.width + right.width, total: mine.total + right.total + mine.rows * right.rows * 0.01, key: "${trail}p" }
+            out.kids = [move mine, move right]
+            out
+        } else { mine }
+    }
+    let late = [tests[i].clone() for i in 0..tests.len() if !filters[i].done]
+    if late.len() > 0 { let label = if below.kind == "Nested Loop" { "Join Filter" } else { "Filter" }; d.sift(c, db, mut below, label, late); below.rows = fewer(below.rows, late); below.key = "${trail}p" }
+    for (i, n) in sets { if n is .Some(x) { let _ = d.text(c, db, x, t.columns[i].ty) } }
+    d.settle(mut below)
+    let out = changing(verb, t, db, name, move below, d.verbose, nodes.len() > 0)
+    let texts: Vec<str> = []
+    for n in nodes { texts.push(d.text(c, db, n, no_kind())) }
+    if d.verbose { out.out = move texts }
+    d.settle(mut out)
+    out
+}
+
+// -- counting ----------------------------------------------------------------
+
+/// Goes one step down while a statement is counted, and gives where it was.
+fn Ctx.tread(mut c: Ctx, step: str, anew: bool) -> str {
+    let .Some(was) = c.trace.take() else { return "" }
+    let t = was
+    let back = t.trail.clone()
+    t.trail = if anew { step.clone() } else { "$back$step" }
+    c.trace = .Some(move t)
+    back
+}
+fn Ctx.tread_back(mut c: Ctx, trail: str) { if c.trace.take() is .Some(was) { let t = was; t.trail = trail.clone(); c.trace = .Some(move t) } }
+/// Notes that the place at hand gave so many rows, out of those that it `tried`.
+fn Ctx.note(mut c: Ctx, step: str, rows: u64, tried: u64) {
+    let .Some(was) = c.trace.take() else { return }
+    let t = was
+    let key = "${t.trail}$step"
+    let r = t.ran.get(key) ?? Ran {}
+    r.loops += 1
+    r.rows += rows
+    r.tried += tried
+    t.ran.insert(move key, r)
+    c.trace = .Some(move t)
+}
+
+// -- showing it --------------------------------------------------------------
+
+/// Something with a name in the formats for programs.
+priv enum Said { Word(str), Bare(str), List(Vec<str>), Group(Vec<(str, Said)>), Steps(Vec<Said>) }
+priv fn padded(n: i64, size: u64) -> str { let s = "$n"; while s.len() < size { s = "0$s" }; s }
+priv fn two(x: f64) -> str { let n = (x * 100.0f64 + 0.5f64).to_i64(); "${n / 100}.${padded(n % 100, 2)}" }
+/// Microseconds as milliseconds.
+priv fn millis(us: i64) -> str { "${us / 1000}.${padded(us % 1000, 3)}" }
+
+/// How it is told. `took` and `planned` are microseconds, and less than 0 where there is no clock.
+struct Telling { x: ExplainSpec, ran: Option<std.Map<str, Ran>>, took: i64, planned: i64 }
+fn Telling.answer(t: Telling, db: Db, steps: Vec<PlanStep>, me: u64) -> Answer {
+    let rows: Vec<Vec<Value>> = []
+    if t.x.format == 0 {
+        for i in 0..steps.len() {
+            if i > 0 { rows.push([.Text("")]) }
+            let out = ""
+            t.lines(steps[i], 0, true, mut out)
+            if t.x.summary && t.planned >= 0 { out.push("Planning Time: ${millis(t.planned)} ms\n") }
+            if t.x.summary && t.x.analyze && t.took >= 0 { out.push("Execution Time: ${millis(t.took)} ms\n") }
+            for l in db.spelled(out, me).split("\n") { if l != "" { rows.push([.Text(l.clone())]) } }
+        }
+    } else {
+        let all: Vec<Said> = []
+        for s in steps {
+            let one: Vec<(str, Said)> = [("Plan", t.shown(s, true))]
+            if t.x.summary && t.planned >= 0 { one.push(("Planning Time", .Bare(millis(t.planned)))) }
+            if t.x.analyze { one.push(("Triggers", .Steps([]))) }
+            if t.x.summary && t.x.analyze && t.took >= 0 { one.push(("Execution Time", .Bare(millis(t.took)))) }
+            all.push(.Group(move one))
+        }
+        let out = ""
+        match t.x.format {
+            1 => { out.push("[\n"); for i in 0..all.len() { out.push("  "); as_json(all[i], 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }; out.push("]") }
+            2 => { for i in 0..all.len() { if i > 0 { out.push("\n") }; out.push("- "); as_yaml(all[i], 1, mut out) } }
+            _ => { out.push("<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n"); for s in all { out.push("  <Query>\n"); as_xml(s, 2, mut out); out.push("  </Query>\n") }; out.push("</explain>") }
+        }
+        rows.push([.Text(db.spelled(out, me))])
+    }
+    Answer { tag: "EXPLAIN", columns: t.x.columns(), rows: move rows, has_rows: true }
+}
+priv fn PlanStep.titled(s: PlanStep, verbose: bool) -> str {
+    let _ = verbose
+    let out = if s.operation != "" { "${s.operation} on" } else if s.title != "" { s.title.clone() } else { s.kind.clone() }
+    if s.join != "" && s.join != "Inner" { out = if s.kind == "Nested Loop" { "Nested Loop ${s.join} Join" } else { "Hash ${s.join} Join" } }
+    if s.index != "" { out.push(" using ${quote_name(s.index)}") }
+    let of = if s.relation != "" { s.relation.clone() } else if s.cte != "" { s.cte.clone() } else { s.call.clone() }
+    if of != "" {
+        if s.operation == "" { out.push(" on") }
+        out.push(" ${if s.schema != "" { "${quote_name(s.schema)}." } else { "" }}${quote_name(of)}")
+        if s.alias != "" && s.alias != of { out.push(" ${quote_name(s.alias)}") }
+    } else if s.alias != "" { out.push(" on ${quote_name(s.alias)}") }
+    out
+}
+/// How often a step ran and what it gave, when that was counted. Nothing is said of what was not.
+priv fn Telling.of(t: Telling, s: PlanStep) -> Option<Ran> {
+    let .Some(ran) = t.ran else { return .None }
+    if s.gave is .Some(n) { return .Some(Ran { loops: 1, rows: n }) }
+    ran.get_cloned(s.key)
+}
+priv fn Telling.lines(t: Telling, s: PlanStep, indent: u64, top: bool, mut out: str) {
+    let gap = " ".repeat(indent)
+    let under = if top { "  " } else { " ".repeat(indent + 6) }
+    out.push(if top { "" } else { "$gap->  " })
+    out.push(s.titled(t.x.verbose))
+    if t.x.costs { out.push("  (cost=${two(s.start)}..${two(s.total)} rows=${s.rows.to_i64()} width=${s.width})") }
+    let seen_ = t.of(s)
+    if t.ran.is_some() {
+        if seen_ is .Some(r) {
+            // Only the whole was timed.
+            let time = if top && t.x.timing && t.took >= 0 { "time=${millis(t.took)}..${millis(t.took)} " } else { "" }
+            out.push(" (actual ${time}rows=${two(r.rows.to_f64() / r.loops.to_f64())} loops=${r.loops})")
+        } else if t.silent(s) { out.push(" (never executed)") }
+    }
+    out.push("\n")
+    if t.x.verbose && s.out.len() > 0 { out.push("${under}Output: ${std.text.join(s.out, ", ")}\n") }
+    for n in s.notes {
+        out.push("$under${n.label}: ${std.text.join(n.texts, ", ")}\n")
+        if n.label is "Filter" && seen_ is .Some(r) { if r.tried > r.rows { out.push("${under}Rows Removed by Filter: ${(r.tried - r.rows) / r.loops}\n") } }
+    }
+    let in_ = if top { 2u64 } else { indent + 6 }
+    for k in s.kids { if k.called != "" { out.push("$under${k.called}\n"); t.lines(k, in_ + 2, false, mut out) } }
+    for k in s.kids { if k.called == "" { t.lines(k, in_, false, mut out) } }
+}
+/// Whether nothing below was counted either, so that it is sure that it did not run.
+priv fn Telling.silent(t: Telling, s: PlanStep) -> bool { s.key != "" && t.of(s).is_none() && s.kids.all({ k => t.silent(k) }) }
+priv fn Telling.shown(t: Telling, s: PlanStep, top: bool) -> Said {
+    let out: Vec<(str, Said)> = [("Node Type", .Word(s.kind.clone()))]
+    if s.strategy != "" { out.push(("Strategy", .Word(s.strategy.clone()))) }
+    if s.kind == "Aggregate" { out.push(("Partial Mode", .Word("Simple"))) }
+    if s.operation != "" { out.push(("Operation", .Word(s.operation.clone()))) }
+    if !top { out.push(("Parent Relationship", .Word(s.parent.clone()))); if s.called != "" { out.push(("Subplan Name", .Word(s.called.clone()))) } }
+    out.push(("Parallel Aware", .Bare("false")))
+    out.push(("Async Capable", .Bare("false")))
+    if s.index != "" { out.push(("Scan Direction", .Word("Forward"))); out.push(("Index Name", .Word(s.index.clone()))) }
+    if s.join != "" { out.push(("Join Type", .Word(s.join.clone()))) }
+    if s.command != "" { out.push(("Command", .Word(s.command.clone()))) }
+    for (label, v) in [("Relation Name", s.relation.clone()), ("Function Name", s.call.clone()), ("CTE Name", s.cte.clone()), ("Schema", s.schema.clone()), ("Alias", s.alias.clone())] { if v != "" { out.push((label.clone(), .Word(v.clone()))) } }
+    if t.x.costs { out.push(("Startup Cost", .Bare(two(s.start)))); out.push(("Total Cost", .Bare(two(s.total)))); out.push(("Plan Rows", .Bare("${s.rows.to_i64()}"))); out.push(("Plan Width", .Bare("${s.width}"))) }
+    let seen_ = t.of(s)
+    if t.ran.is_some() && (seen_.is_some() || t.silent(s)) {
+        let r = seen_ ?? Ran {}
+        if top && t.x.timing && t.took >= 0 { out.push(("Actual Startup Time", .Bare(millis(t.took)))); out.push(("Actual Total Time", .Bare(millis(t.took)))) }
+        out.push(("Actual Rows", .Bare(if r.loops == 0 { "0.00" } else { two(r.rows.to_f64() / r.loops.to_f64()) })))
+        out.push(("Actual Loops", .Bare("${r.loops}")))
+    }
+    out.push(("Disabled", .Bare("false")))
+    if t.x.verbose && s.out.len() > 0 { out.push(("Output", .List(s.out.clone()))) }
+    for n in s.notes {
+        out.push((n.label.clone(), if n.list { .List(n.texts.clone()) } else { .Word(std.text.join(n.texts, ", ")) }))
+        if n.label is "Filter" && seen_ is .Some(r) { out.push(("Rows Removed by Filter", .Bare("${if r.tried > r.rows { (r.tried - r.rows) / r.loops } else { 0 }}"))) }
+    }
+    if s.kids.len() > 0 {
+        let kids: Vec<Said> = []
+        for k in s.kids { if k.called != "" { kids.push(t.shown(k, false)) } }
+        for k in s.kids { if k.called == "" { kids.push(t.shown(k, false)) } }
+        out.push(("Plans", .Steps(move kids)))
+    }
+    .Group(move out)
+}
+priv fn as_json(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    match s {
+        .Word(w) => out.push(json_quote(w)),
+        .Bare(w) => out.push(w),
+        .List(ws) => out.push("[${std.text.join([json_quote(w) for w in ws], ", ")}]"),
+        .Group(all) => {
+            out.push("{\n")
+            for i in 0..all.len() { out.push("$gap  ${json_quote(all[i].0)}: "); as_json(all[i].1, deep + 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }
+            out.push("$gap}")
+        }
+        .Steps(all) => {
+            out.push("[\n")
+            for i in 0..all.len() { out.push("$gap  "); as_json(all[i], deep + 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }
+            out.push("$gap]")
+        }
+    }
+}
+/// The first thing of a group goes behind what stands on the line already.
+priv fn as_yaml(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    let .Group(all) = s else { return }
+    for i in 0..all.len() {
+        if i > 0 { out.push("\n$gap") }
+        out.push("${all[i].0}: ")
+        match all[i].1 {
+            .Word(w) => out.push(json_quote(w)),
+            .Bare(w) => out.push(w),
+            .List(ws) => for w in ws { out.push("\n$gap  - ${json_quote(w)}") },
+            .Group(_) => { out.push("\n$gap  "); as_yaml(all[i].1, deep + 1, mut out) }
+            .Steps(xs) => for x in xs { out.push("\n$gap  - "); as_yaml(x, deep + 2, mut out) },
+        }
+    }
+}
+priv fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn as_xml(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    let .Group(all) = s else { return }
+    for (label, v) in all {
+        let tag = label.replace(" ", "-")
+        match v {
+            .Word(w) | .Bare(w) => out.push("$gap<$tag>${xml_text(w)}</$tag>\n"),
+            .List(ws) => { out.push("$gap<$tag>\n"); for w in ws { out.push("$gap  <Item>${xml_text(w)}</Item>\n") }; out.push("$gap</$tag>\n") }
+            .Group(_) => { out.push("$gap<$tag>\n"); as_xml(v, deep + 1, mut out); out.push("$gap</$tag>\n") }
+            .Steps(xs) => { out.push("$gap<$tag>\n"); for x in xs { out.push("$gap  <Plan>\n"); as_xml(x, deep + 2, mut out); out.push("$gap  </Plan>\n") }; out.push("$gap</$tag>\n") }
+        }
+    }
+}
+fn return_rows(c: Ctx, db: Db, x: ExplainSpec, ran: Option<std.Map<str, Ran>>, took: i64, planned: i64, steps: Vec<PlanStep>) -> Answer {
+    Telling { x: x.clone(), ran: ran.clone(), took, planned }.answer(db, steps, c.me)
+}

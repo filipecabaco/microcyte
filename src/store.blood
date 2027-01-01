@@ -1,0 +1,852 @@
+namespace microcyte
+// One database: its tables in memory, and the log on disk that they are read from.
+//
+// A log is `MICROCY1` and then one record per transaction: its length, its CRC-32C, and its changes.
+// Waking a database replays the log. A record that was cut short by a crash is at the end, was never
+// confirmed to anyone, and is dropped. No file stays open between transactions.
+//
+// Rows carry the transaction that made them and the one that removed them, so that other connections
+// go on reading the last committed state. One transaction at a time may write to a database.
+
+const MAGIC: str = "MICROCY1"
+/// Marks a row or table that a committed transaction removed.
+const REMOVED: u64 = std.u64.MAX
+const FIRST_OID: i64 = 16384
+/// Logs smaller than this are never rewritten.
+const SMALL_LOG: u64 = 65_536
+
+/// `made_of` is the expression of a generated column, and `virtual` says that it was not to be stored. It is stored here either way.
+pub struct Column { name: str, ty: Ty, modifier: i64, not_null: bool, default: str, identity: str, note: str = "", made_of: str = "", virtual: bool = false,
+    /// Of its NOT NULL constraint: the name, the number, and letters like those of `Check`. `l` says that it was asked for in this table
+    /// and not only in one that it comes from. Without a name it gets one when the table is stored.
+    rule: str = "", rule_oid: i64 = 0, mode: str = "",
+    /// What was said about how its values are kept and counted, each as `name=value`: `storage` and `compression` with the
+    /// letter of Postgres, `statistics`, and the options `n_distinct` and `n_distinct_inherited`.
+    looks: Vec<str> = [] }
+pub struct Index {
+    name: str, oid: i64, columns: Vec<u64>, unique: bool, primary: bool, constraint: bool, constraint_oid: i64, note: str = "", places: std.Map<Vec<u8>, Vec<u64>>,
+    /// Where the rows are for one over plain columns, as `heap.blood` has it. Only the others use `places`.
+    tree: Vec<Vec<u32>> = [],
+    /// The texts of its parts when some are expressions, and those have `EXPRESSION` as their column. `filter` is its `WHERE`.
+    texts: Vec<str> = [], filter: str = "",
+    /// For those two kinds: what the texts mean, and how many rows of the table were added.
+    plan: Option<IndexPlan> = .None, filled: u64 = 0,
+    /// Columns that `INCLUDE` names. The method, when it is one that only Postgres makes use of: such an index stays empty.
+    /// What was said about each part, such as `DESC`. Letters: `n` for `NULLS NOT DISTINCT`, those of `Foreign`, `I` for the
+    /// replica identity of the table and `C` for the one that it is clustered on.
+    include: Vec<u64> = [], how: str = "", marks: Vec<str> = [], state: str = "",
+    /// What `WITH` said, each as `name=value`.
+    options: Vec<str> = [],
+    /// `SET STATISTICS` of its parts, each as `place=value`.
+    aims: Vec<str> = [],
+}
+const EXPRESSION: u64 = std.u64.MAX
+/// Letters say what is special about a constraint: `v` not valid yet, `e` not enforced, `i` not inherited, `d` deferrable,
+/// `D` deferred from the start, `f` for `MATCH FULL`.
+pub struct Check { name: str, oid: i64, text: str, state: str = "" }
+pub struct Foreign { name: str, oid: i64, columns: Vec<u64>, target: i64, target_columns: Vec<u64>, on_delete: Action, on_update: Action, only: Vec<u64> = [], state: str = "" }
+
+pub struct Schema { oid: i64, name: str, made: u64 = 0, gone: u64 = 0 }
+pub struct Table {
+    schema: i64 = PUBLIC, oid: i64, name: str, columns: Vec<Column>, indexes: Vec<Index>, checks: Vec<Check>, foreign: Vec<Foreign>,
+    /// `blocks` has the bytes of the rows, and `by` is the transaction that changed any.
+    rows: Vec<RowSpot> = [], blocks: Vec<Vec<u8>> = [], by: u64 = 0, next_row: u64 = 1, dead: u64 = 0, made: u64 = 0, gone: u64 = 0,
+    /// What `COMMENT ON` said about it.
+    note: str = "",
+    /// The connection that a temporary table belongs to, or 0, and what the end of a transaction does: `drop`, `delete` or nothing.
+    /// It is never written to the log.
+    temp: i64 = 0, ends: str = "",
+    /// `u` when it was made `UNLOGGED`, and for its replica identity `A` all, `N` nothing or `X` an index. What `WITH` said, each as `name=value`.
+    state: str = "", options: Vec<str> = [],
+    /// `v` for a view and `m` for a materialized one, with the query as `show_query` stores it. The state `p` says that
+    /// it has no rows yet that anyone could read.
+    kind: str = "", view: str = "",
+    /// The composite type of a typed table.
+    of: i64 = 0,
+}
+/// One that belongs to a column is where its table is, and goes with it.
+pub struct Sequence {
+    oid: i64, name: str, table: i64 = 0, column: str = "", schema: i64 = PUBLIC, temp: i64 = 0, kind: Kind = .Int8,
+    start: i64 = 1, by: i64 = 1, least: i64 = 1, most: i64 = std.i64.MAX, cache: i64 = 1, cycle: bool = false,
+    /// The last number, or the first one when none was taken yet.
+    last: i64 = 1, called: bool = false, note: str = "", changed: bool = false,
+    /// `version` counts changes that end with their transaction, unlike the taking of numbers.
+    version: u64 = 0, made: u64 = 0, gone: u64 = 0,
+}
+
+pub struct Db {
+    name: str, path: str,
+    /// About how many bytes of the log are about what is gone.
+    wasted: u64 = 0,
+    tables: Vec<Table> = [], sequences: Vec<Sequence> = [], next_oid: i64 = FIRST_OID,
+    /// The transaction that writes, or 0, and what it did.
+    writer: u64 = 0, writer_pid: i64 = 0, locks: Vec<Lock> = [], touched: Vec<(u64, u64)> = [], undone: u64 = 0, pending: Vec<u8> = [], last_tx: u64 = 0,
+    schemas: Vec<Schema> = [Schema { oid: PUBLIC, name: "public" }], objects: Vec<Object> = [],
+    /// Something here has an owner, rights or policies.
+    guarded: bool = false,
+    /// Whether any table comes from another, or could.
+    family: bool = false,
+    /// Whether there may be aggregates.
+    sums: bool = false,
+    /// Whether there may be operators and casts.
+    opers: bool = false,
+    casts: bool = false,
+    /// Whether there may be rules.
+    ruled: bool = false,
+    /// Where the statement at hand looks for names without a schema. Set before each, from its connection.
+    search: Vec<i64> = [PUBLIC],
+    /// The schema of the temporary tables of that connection.
+    temp: i64 = 0,
+    /// The sequences as they were before the transaction that writes.
+    was: Vec<Sequence> = [],
+    /// The length of the log.
+    size: u64 = 0,
+}
+
+fn seen(made: u64, gone: u64, me: u64) -> bool { (made == 0 || made == me) && (gone == 0 || (gone != me && gone != REMOVED)) }
+
+fn Db.table_of(db: Db, oid: i64, me: u64) -> Option<u64> { db.tables.find_index({ t => t.oid == oid && seen(t.made, t.gone, me) }) }
+fn Db.new_oid(mut db: Db) -> i64 { db.next_oid += 1; db.next_oid - 1 }
+fn Table.column(t: Table, name: str) -> Option<u64> { t.columns.find_index({ c => c.name == name }) }
+fn Table.primary(t: Table) -> Option<u64> { t.indexes.find_index({ i => i.primary }) }
+
+fn Index.new(name: str, oid: i64, move columns: Vec<u64>, unique: bool, primary: bool, constraint_oid: i64) -> Index {
+    Index { name: name.clone(), oid, columns: move columns, unique, primary, constraint: constraint_oid != 0, constraint_oid, places: std.Map.new<Vec<u8>, Vec<u64>>() }
+}
+/// The key of a row in an index. Rows with a null in it are not in the index.
+fn Index.key(i: Index, values: [Value]) -> Option<Vec<u8>> {
+    if !i.whole() || i.idle() { return .None }
+    let out: Vec<u8> = []
+    let nulls = i.state.contains("n")
+    for c in i.columns {
+        if values[c].is_null() && !nulls { return .None }
+        push_key(mut out, values[c])
+    }
+    .Some(move out)
+}
+
+fn Index.put(mut i: Index, move key: Vec<u8>, at: u64) {
+    if i.places.index_of_slice_opt(key) is .Some(found) { i.places.push_at(found, at) } else { i.places.insert(move key, [at]) }
+}
+/// Where rows with this key are, some of them perhaps no longer, when it is not one over plain columns.
+fn Index.kept(i: Index, key: Vec<u8>) -> Vec<u64> { i.places.get_cloned(key) ?? [] }
+fn Index.emptied(mut i: Index) {
+    i.places = std.Map.new<Vec<u8>, Vec<u64>>()
+    i.tree = []
+    i.plan = .None
+    i.filled = 0
+}
+/// Drops removed rows once they are many. Only between transactions, since rows move.
+priv fn Table.sweep(mut t: Table) {
+    if t.dead < 64 || t.dead * 2 < t.rows.len() { return }
+    t.tidy()
+    t.reindex()
+}
+/// The place of a row in a table whose rows are in the order of their ids.
+fn Table.place(t: Table, id: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = t.rows.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.rows[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    if low < t.rows.len() && t.rows[low].id == id { .Some(low) } else { .None }
+}
+
+// -- transactions ------------------------------------------------------------
+
+fn Db.begin(mut db: Db) -> u64 { db.last_tx += 1; db.last_tx }
+
+fn Db.insert(mut db: Db, table: u64, move values: Vec<Value>, me: u64) -> u64 {
+    let id = db.tables[table].next_row
+    let oid = db.tables[table].oid
+    let at = db.tables[table].put(id, move values, me)
+    if db.tables[table].temp == 0 { push_insert(mut db.pending, oid, id, db.tables[table].raw(at)) }
+    db.touched.push((table, at))
+    at
+}
+priv fn Table.put(mut t: Table, id: u64, move values: Vec<Value>, made: u64) -> u64 {
+    let at = t.add_row(id, values, made)
+    t.index_row(at)
+    t.next_row = id + 1
+    at
+}
+fn Db.remove(mut db: Db, table: u64, at: u64, me: u64) {
+    if db.tables[table].row_gone(at) == me { return }
+    db.tables[table].take_away(at, me)
+    let oid = db.tables[table].oid
+    let id = db.tables[table].rows[at].id
+    db.touched.push((table, at))
+    if db.tables[table].temp != 0 { return }
+    db.pending.push(4)
+    push_number(mut db.pending, oid.to_u64())
+    push_number(mut db.pending, id)
+}
+/// Gives each NOT NULL constraint of a table its name and number, and takes them from columns that have none any more.
+/// Such a name is new among the constraints of the whole schema.
+priv fn Db.settle(mut db: Db, mut t: Table, me: u64) {
+    for i in 0..t.columns.len() {
+        if !t.columns[i].not_null { t.columns[i].rule = ""; t.columns[i].rule_oid = 0; t.columns[i].mode = ""; continue }
+        if t.columns[i].rule == "" {
+            let base = "${t.name}_${t.columns[i].name}_not_null"
+            let name = base.clone()
+            let n: u64 = 0
+            while t.has_constraint(name) || db.tables.any({ x => x.schema == t.schema && x.oid != t.oid && seen(x.made, x.gone, me) && x.has_constraint(name) }) { n += 1; name = "$base$n" }
+            t.columns[i].rule = move name
+        }
+        if t.columns[i].rule_oid == 0 { t.columns[i].rule_oid = db.new_oid() }
+    }
+}
+fn Db.add_table(mut db: Db, move t: Table, me: u64) {
+    db.settle(mut t, me)
+    t.made = me
+    if t.temp == 0 { push_table(mut db.pending, t) }
+    db.tables.push(move t)
+}
+fn Db.drop_table(mut db: Db, table: u64, me: u64) {
+    db.tables[table].gone = me
+    let whole = db.tables[table].oid
+    db.drop_objects_on(whole, me)
+    if db.guarded { for q in db.sequences.clone() { if q.table == whole { db.drop_objects_on(q.oid, me) } } }
+    if db.tables[table].temp != 0 { return }
+    db.pending.push(2)
+    let oid = db.tables[table].oid
+    push_number(mut db.pending, oid.to_u64())
+}
+/// Puts another version of a table in its place. The old one stays for those who still read it.
+/// `rewritten` says that the rows changed too.
+fn Db.replace_table(mut db: Db, table: u64, move t: Table, rewritten: bool, me: u64) {
+    db.settle(mut t, me)
+    t.made = me
+    t.gone = 0
+    t.dead = 0
+    db.tables[table].gone = me
+    if t.temp != 0 { db.tables.push(move t); return }
+    if rewritten {
+        db.pending.push(6)
+        push_number(mut db.pending, t.oid.to_u64())
+    }
+    push_table(mut db.pending, t)
+    if rewritten { for p in 0..t.rows.len() { push_insert(mut db.pending, t.oid, t.rows[p].id, t.raw(p)) } }
+    db.tables.push(move t)
+}
+/// A copy of a table with the rows that `me` sees, to be changed and then put in its place.
+fn Table.version(t: Table, me: u64) -> Table {
+
+    let next: Table = Table { schema: t.schema, oid: t.oid, name: t.name.clone(), columns: t.columns.clone(), indexes: t.indexes.clone(), checks: t.checks.clone(), foreign: t.foreign.clone(), next_row: t.next_row, note: t.note.clone(), temp: t.temp, ends: t.ends.clone(), state: t.state.clone(), options: t.options.clone(), kind: t.kind.clone(), view: t.view.clone(), of: t.of }
+    for p in 0..t.rows.len() { if t.sees(p, me) { let _ = next.add_raw(t.rows[p].id, t.raw(p), 0) } }
+    next.reindex()
+    next
+}
+
+fn Db.rollback(mut db: Db, me: u64) {
+    if db.writer != me { return }
+    for i in 0..db.touched.len() {
+        let (table, at) = db.touched[i]
+        if db.tables[table].row_made(at) == me { db.tables[table].remove_row(at) } else if db.tables[table].row_gone(at) == me { db.tables[table].bring_back(at) }
+    }
+    db.schemas.retain({ s => s.made != me })
+    for i in 0..db.schemas.len() { if db.schemas[i].gone == me { db.schemas[i].gone = 0 } }
+    db.objects.retain({ o => o.made != me })
+    for i in 0..db.objects.len() { if db.objects[i].gone == me { db.objects[i].gone = 0 } }
+    db.tables.retain({ t => t.made != me })
+    for i in 0..db.tables.len() { if db.tables[i].gone == me { db.tables[i].gone = 0 } }
+    let was = std.mem.take(mut db.was)
+    db.restore_sequences(was)
+    db.finish()
+}
+/// Puts sequences back as they were defined. The numbers that were taken since stay taken.
+fn Db.restore_sequences(mut db: Db, was: Vec<Sequence>) {
+    db.sequences.retain({ q => was.any({ o => o.oid == q.oid }) })
+    for o in was {
+        if db.sequences.find_index({ q => q.oid == o.oid }) is .Some(i) { if db.sequences[i].version != o.version { db.sequences[i] = o.clone() } } else { db.sequences.push(o.clone()) }
+    }
+}
+/// Sequences go with their tables.
+fn Db.drop_sequences(mut db: Db) {
+    let owners = [t.oid for t in db.tables]
+    db.sequences.retain({ q => q.table == 0 || owners.contains(q.table) })
+}
+/// A connection ends, and its temporary tables with it. What another one is about to write goes on.
+fn Db.end_temporary(mut db: Db, pid: i64) {
+    for i in 0..db.tables.len() { if db.tables[i].temp == pid { db.tables[i].gone = REMOVED; db.tables[i].no_rows(); db.tables[i].indexes = [] } }
+    if db.writer == 0 { db.tables.retain({ t => t.gone != REMOVED }) }
+    db.sequences.retain({ q => q.temp != pid })
+    db.drop_sequences()
+}
+priv fn Db.finish(mut db: Db) {
+    db.touched.clear()
+    db.pending.clear()
+    db.writer = 0
+    db.was = []
+    db.tables.retain({ t => t.gone != REMOVED })
+    db.drop_sequences()
+    for i in 0..db.tables.len() { db.tables[i].sweep() }
+}
+/// Writes the transaction to the log, and only then shows it to others.
+fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails { SqlError } {
+    if db.writer != me { return }
+    let pid = db.writer_pid
+    for i in 0..db.tables.len() { if db.tables[i].ends == "drop" && db.tables[i].temp == pid && db.tables[i].gone == 0 { db.tables[i].gone = me } }
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].temp != 0 { db.sequences[i].changed = false; continue }
+        if db.sequences[i].gone == me { db.pending.push(12); let oid = db.sequences[i].oid; push_number(mut db.pending, oid.to_u64()) } else if db.sequences[i].changed { push_sequence(mut db.pending, db.sequences[i]); db.sequences[i].changed = false }
+    }
+    if db.pending.len() > 0 {
+        try { db.append(sync)? } catch { e => {
+            db.rollback(me)
+            fail bad("58030", "could not write database \"${db.name}\": ${e.kind}")
+        } }
+    }
+    for i in 0..db.touched.len() {
+        let (table, at) = db.touched[i]
+        if db.tables[table].row_gone(at) == me { if db.tables[table].temp == 0 { db.wasted += db.tables[table].raw(at).len() }; db.tables[table].remove_row(at) }
+        if db.tables[table].row_made(at) == me { db.tables[table].settle_row(at) }
+    }
+    db.schemas.retain({ s => s.gone != me })
+    for i in 0..db.schemas.len() { if db.schemas[i].made == me { db.schemas[i].made = 0 } }
+    db.objects.retain({ o => o.gone != me })
+    for i in 0..db.objects.len() { if db.objects[i].made == me { db.objects[i].made = 0 } }
+    for t in db.tables { if t.gone == me && t.temp == 0 { db.wasted += t.size() } }
+    db.tables.retain({ t => t.gone != me })
+    for i in 0..db.tables.len() {
+        if db.tables[i].made == me { db.tables[i].made = 0 }
+        if db.tables[i].ends == "delete" && db.tables[i].temp == pid { db.tables[i].no_rows(); db.tables[i].reindex() }
+    }
+    db.sequences.retain({ q => q.gone != me })
+    for i in 0..db.sequences.len() { if db.sequences[i].made == me { db.sequences[i].made = 0 } }
+    db.finish()
+}
+priv fn Db.append(mut db: Db, sync: std.os.SyncMode) needs { Machine } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    if db.size == 0 { out.push_bytes(MAGIC) }
+    push_record(mut out, db.pending)
+    Machine.append(db.path, db.size, out, sync)?
+    db.size += out.len()
+}
+/// A record is its length, the CRC-32C of its body, the CRC-32C of those two, and the body.
+priv const HEAD: u64 = 12
+priv fn push_record(mut out: Vec<u8>, body: [u8]) {
+    let at = out.len()
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(body))
+    let check = std.hash.crc32c(out[at..at + 8])
+    out.push_u32_le(check)
+    out.push_bytes(body)
+}
+/// The length of the body of the record at `at`, when all of it is there and nothing in it changed.
+priv fn record_at(data: [u8], at: u64) -> Option<u64> {
+    if at + HEAD > data.len() { return .None }
+    let r = std.bytes.Reader.new(data[at..at + HEAD])
+    let len = (r.u32_le() ?? 0).to_u64()
+    let crc = r.u32_le() ?? 0
+    if std.hash.crc32c(data[at..at + 8]) != (r.u32_le() ?? 0) || at + HEAD + len > data.len() || std.hash.crc32c(data[at + HEAD..at + HEAD + len]) != crc { return .None }
+    .Some(len)
+}
+
+// -- the log -----------------------------------------------------------------
+
+/// A file of which only a part is in memory: what is at `base` and after.
+struct Pages { path: str, name: str, data: Vec<u8> = [], base: u64 = 0, ended: bool = false }
+const AT_A_TIME: u64 = 65536
+/// Gets `n` bytes from `at` on, and gives how many of them there are.
+priv fn Pages.want(mut p: Pages, at: u64, n: u64) -> u64 needs { Machine } fails { SqlError } {
+    let has = p.base + p.data.len()
+    if at < p.base || at > has { p.data = []; p.base = at; p.ended = false } else if at + std.num.min(n, AT_A_TIME) > has && !p.ended && at > p.base { p.data = p.data.slice(at - p.base, p.data.len()); p.base = at }
+    while !p.ended && p.base + p.data.len() - at < n {
+        // Most databases are small, and need no more than this.
+        let size: u64 = if p.base + p.data.len() == 0 { 4096 } else { AT_A_TIME }
+        let more = Machine.read_part(p.path, p.base + p.data.len(), size) catch { e => if e.kind is .NotFound { Vec.new<u8>() } else { fail bad("58030", "could not read database \"${p.name}\": ${e.kind}") } }
+        if more.len() < size { p.ended = true }
+        if p.data.len() == 0 { p.data = move more } else { p.data.push_bytes(more) }
+    }
+    std.num.min(n, p.base + p.data.len() - at)
+}
+priv fn Pages.part(p: Pages, at: u64, n: u64) -> [u8] { p.data[at - p.base..at - p.base + n] }
+/// Takes in rows that were added and removed, up to where something else comes or one is not there whole. Gives how far that is.
+priv fn Db.replay_rows(mut db: Db, b: [u8]) -> u64 {
+    let s = Scan {}
+    let last: u64 = 0
+    let done: u64 = 0
+    while s.at < b.len() {
+        if !(b[s.at] is 3 | 4) { return done }
+        db.replay_row(mut s, b, mut last) catch { std.Malformed { .. } => return done }
+        done = s.at
+    }
+    done
+}
+/// One row that was added or removed. `last` is the table of the one before.
+priv fn Db.replay_row(mut db: Db, mut s: Scan, b: [u8], mut last: u64) fails { std.Malformed } {
+    let what = s.byte(b)?
+    let oid = s.oid(b)?
+    if last >= db.tables.len() || db.tables[last].oid != oid {
+        let .Some(at) = db.table_of(oid, 0) else { fail std.Malformed { at: s.at } }
+        last = at
+    }
+    let id = s.number(b)?
+    if what == 4 {
+        let .Some(at) = db.tables[last].place(id) else { fail std.Malformed { at: s.at } }
+        db.wasted += db.tables[last].raw(at).len()
+        db.tables[last].remove_row(at)
+        return
+    }
+    // The row stays as it is here, so nothing of it has to be made.
+    let from = s.at
+    if s.count(b)? != db.tables[last].columns.len() { fail std.Malformed { at: s.at } }
+    s.at = row_end(b, from)?
+    let _ = db.tables[last].add_raw(id, b[from..s.at], 0)
+    db.tables[last].next_row = id + 1
+}
+/// The length of the body of a record and its checksum.
+priv fn head_at(head: [u8]) -> Option<(u64, u32)> {
+    let r = std.bytes.Reader.new(head)
+    let (len, crc) = (r.u32_le() ?? 0, r.u32_le() ?? 0)
+    if std.hash.crc32c(head[0..8]) != (r.u32_le() ?? 0) { .None } else { .Some((len.to_u64(), crc)) }
+}
+/// Reads a database. A file that does not exist, or is empty, is an empty database.
+fn Db.open(name: str, path: str) -> Db needs { Machine } fails { SqlError } {
+    let db = Db { name: name.clone(), path: path.clone() }
+    let p = Pages { path: path.clone(), name: name.clone() }
+    if p.want(0, MAGIC.len())? < MAGIC.len() { return db }
+    if p.data.all({ b => b == 0 }) { let _ = p.want(0, std.u64.MAX)?; if p.data.all({ b => b == 0 }) { return db } }
+    let broken = bad("XX001", "the file of database \"$name\" is damaged")
+    if std.bytes.cmp(p.data[0..MAGIC.len()], MAGIC) != .Equal { fail move broken }
+    let at = MAGIC.len()
+    while true {
+        if p.want(at, HEAD)? < HEAD { break }
+        let .Some((len, crc)) = head_at(p.part(at, HEAD)) else { break }
+        let (from, end) = (at + HEAD, at + HEAD + len)
+        // Whether all of it is there, and as it was written.
+        let (pos, sum) = (from, 0u32)
+        while pos < end {
+            let n = std.num.min(AT_A_TIME, end - pos)
+            if p.want(pos, n)? < n { break }
+            sum = std.hash.crc32c_from(sum, p.part(pos, n))
+            pos += n
+        }
+        if pos < end || sum != crc { break }
+        pos = from
+        let wide = AT_A_TIME
+        while pos < end {
+            let n = std.num.min(wide, end - pos)
+            if p.want(pos, n)? < n { fail move broken }
+            if n == end - pos { db.replay(p.part(pos, n)) catch { std.Malformed { .. } => fail move broken }; break }
+            let used = db.replay_rows(p.part(pos, n))
+            // What is not a row is only read when all of it is there.
+            if used == 0 { wide = if p.part(pos, 1)[0] is 3 | 4 { wide * 4 } else { end - pos } } else { wide = AT_A_TIME }
+            pos += used
+        }
+        at = end
+    }
+    // Only the last record can have been cut short. With a good one after it, the file is damaged.
+    if p.want(at, 1)? > 0 {
+        let n = p.want(at, std.u64.MAX)?
+        let rest: [u8] = p.part(at, n)
+        for later in 0..n { if record_at(rest, later) is .Some(len) && len > 0 { fail move broken } }
+    }
+    p.data = []
+    db.size = at
+    db.drop_sequences()
+    for t in db.tables { if !db.schemas.any({ s => s.oid == t.schema }) { fail move broken }; for i in t.indexes { for k in 0..i.columns.len() { if i.columns[k] == EXPRESSION && (k >= i.texts.len() || i.texts[k] == "") { fail move broken } } } }
+    for i in 0..db.tables.len() { if db.tables[i].dead > 0 { db.tables[i].tidy() }; db.tables[i].trim(); db.tables[i].reindex() }
+    // Files of before these constraints had names.
+    for i in 0..db.tables.len() { if db.tables[i].columns.any({ k => k.not_null && k.rule == "" }) { let t = db.tables[i].version(0); db.settle(mut t, 0); db.tables[i].columns = std.mem.take(mut t.columns) } }
+    db
+}
+/// Whether a transaction leaves the database within `most` kB, or adds nothing to it. What is gone does not count: the log
+/// is written anew before it has more of that than of what is there.
+fn Db.has_room(db: Db, most: i64, me: u64) fails { SqlError } {
+    if most == 0 { return }
+    let size = db.size - std.num.min(db.size, db.wasted) + db.pending.len()
+    for t in db.tables { if t.temp != 0 { size += t.size() } }
+    if size <= most.to_u64() * 1024 { return }
+    // The old rows go when this is confirmed.
+    for (table, at) in db.touched { if db.tables[table].temp == 0 && db.tables[table].row_gone(at) == me { size -= std.num.min(size, db.tables[table].raw(at).len()) } }
+    if size <= most.to_u64() * 1024 { return }
+    let adds = db.touched.any({ x => db.tables[x.0].row_made(x.1) == me && db.tables[x.0].row_gone(x.1) != me }) || db.tables.any({ t => t.made == me }) || db.objects.any({ o => o.made == me })
+    if adds { fail SqlError { code: "53100", msg: "database \"${db.name}\" is full", detail: "It would take ${size / 1024} kB, and microcyte.max_database_size is $most kB.", hint: "Delete rows, or drop tables." } }
+}
+/// Writes the log anew when more of it is about what is gone than about what is there.
+fn Db.slim(mut db: Db) needs { Machine } {
+    if db.size < SMALL_LOG || db.wasted * 2 < db.size { return }
+    // When this fails, the longer log is still there.
+    db.shrink(true) catch { _ => () }
+    db.wasted = 0
+}
+/// Writes the log anew when most of it was overwritten since.
+fn Db.shrink(mut db: Db, always: bool) needs { Machine } fails { SqlError } {
+    if db.writer != 0 || db.size == 0 || (!always && db.size < SMALL_LOG) { return }
+    let body: Vec<u8> = []
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    if !db.schemas.any({ s => s.oid == PUBLIC }) { body.push(10); push_number(mut body, PUBLIC.to_u64()) }
+    for s in db.schemas { if s.oid != PUBLIC || s.name != "public" { push_schema(mut body, s.oid, s.name) } }
+    // Columns are of types, and types are of types that were there before.
+    for o in db.objects { if o.class is .Type { push_object(mut body, o) } }
+    for t in db.tables {
+        if t.temp != 0 { continue }
+        push_table(mut body, t)
+        for p in 0..t.rows.len() { if t.row_gone(p) == 0 { push_insert(mut body, t.oid, t.rows[p].id, t.raw(p)) }; if body.len() > AT_A_TIME { push_record(mut out, body); body = [] } }
+    }
+    for s in db.sequences { if s.temp == 0 { push_sequence(mut body, s) } }
+    for o in db.objects { if !o.temp && !(o.class is .Type) { push_object(mut body, o) } }
+    if !always && (out.len() + body.len()) * 2 > db.size { return }
+    push_record(mut out, body)
+    let size = out.len()
+    try { Machine.replace(db.path, out)? } catch { e => fail bad("58030", "could not write database \"${db.name}\": ${e.kind}") }
+    db.size = size
+    db.wasted = 0
+}
+
+
+fn push_number(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 { out.push((rest & 127 | 128).to_u8()); rest = rest >> 7 }
+    out.push(rest.to_u8())
+}
+fn push_text(mut out: Vec<u8>, s: str) { push_number(mut out, s.len()); out.push_bytes(s) }
+priv fn push_flag(mut out: Vec<u8>, b: bool) { out.push(if b { 1 } else { 0 }) }
+priv fn push_places(mut out: Vec<u8>, ns: Vec<u64>) { push_number(mut out, ns.len()); for n in ns { push_number(mut out, n) } }
+fn push_value(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Null => out.push(0),
+        .Bool(b) => out.push(if b { 2 } else { 1 }),
+        .Int(n) => { out.push(3); push_number(mut out, (if n < 0 { ((-(n + 1)).to_u64() << 1) | 1 } else { n.to_u64() << 1 })) }
+        .Float(f) => { out.push(4); out.push_u64_le(std.f64.to_bits(f)) }
+        .Num(d) => { out.push(5); out.push_bytes(d.to_le_bytes()) }
+        .Text(s) => { out.push(6); push_text(mut out, s) }
+        .Array(vs) => { out.push(7); push_number(mut out, vs.len()); for x in vs { push_value(mut out, x) } }
+        .Grid { sides, items } => { out.push(12); push_number(mut out, sides.len()); for s in sides { push_value(mut out, .Int(s.0)); push_value(mut out, .Int(s.1)) }; push_number(mut out, items.len()); for x in items { push_value(mut out, x) } }
+        .Bytes(b) => { out.push(8); push_number(mut out, b.len()); out.push_bytes(b) }
+        .Cased(s) => { out.push(9); push_text(mut out, s) }
+        .Padded(s) => { out.push(11); push_text(mut out, s) }
+        .Span(s) => { out.push(10); for n in [s.months, s.days, s.us] { push_value(mut out, .Int(n)) } }
+    }
+}
+priv fn push_insert(mut out: Vec<u8>, oid: i64, id: u64, row: [u8]) {
+    out.push(3)
+    push_number(mut out, oid.to_u64())
+    push_number(mut out, id)
+    out.push_bytes(row)
+}
+priv fn push_sequence(mut out: Vec<u8>, s: Sequence) {
+    out.push(11)
+    push_number(mut out, s.oid.to_u64())
+    push_text(mut out, s.name)
+    push_number(mut out, s.table.to_u64())
+    push_text(mut out, s.column)
+    push_number(mut out, s.schema.to_u64())
+    push_number(mut out, ty(s.kind).oid().to_u64())
+    for n in [s.start, s.by, s.least, s.most, s.cache, s.last] { push_value(mut out, .Int(n)) }
+    push_flag(mut out, s.cycle)
+    push_flag(mut out, s.called)
+    push_text(mut out, s.note)
+}
+/// A new schema, or the new name of one.
+fn push_schema(mut out: Vec<u8>, oid: i64, name: str) { out.push(9); push_number(mut out, oid.to_u64()); push_text(mut out, name) }
+priv fn push_table(mut out: Vec<u8>, t: Table) {
+    out.push(1)
+    push_number(mut out, t.oid.to_u64())
+    push_text(mut out, t.name)
+    push_number(mut out, t.columns.len())
+    for c in t.columns {
+        push_text(mut out, c.name)
+        push_number(mut out, c.ty.code().to_u64())
+        push_flag(mut out, c.ty.array)
+        push_value(mut out, .Int(c.modifier))
+        push_flag(mut out, c.not_null)
+        push_text(mut out, c.default)
+        push_text(mut out, c.identity)
+    }
+    push_number(mut out, t.indexes.len())
+    for i in t.indexes {
+        push_text(mut out, i.name)
+        push_number(mut out, i.oid.to_u64())
+        push_places(mut out, i.columns)
+        push_flag(mut out, i.unique)
+        push_flag(mut out, i.primary)
+        push_number(mut out, i.constraint_oid.to_u64())
+    }
+    push_number(mut out, t.checks.len())
+    for c in t.checks { push_text(mut out, c.name); push_number(mut out, c.oid.to_u64()); push_text(mut out, c.text) }
+    push_number(mut out, t.foreign.len())
+    for f in t.foreign {
+        push_text(mut out, f.name)
+        push_number(mut out, f.oid.to_u64())
+        push_places(mut out, f.columns)
+        push_number(mut out, f.target.to_u64())
+        push_places(mut out, f.target_columns)
+        out.push(action_code(f.on_delete))
+        out.push(action_code(f.on_update))
+    }
+    // What only some tables have follows: comments, the texts of indexes, and columns that `ON DELETE SET` names.
+    let notes: Vec<(u8, u64, str)> = []
+    if t.schema != PUBLIC { notes.push((6, t.schema.to_u64(), "")) }
+    if t.note != "" { notes.push((0, 0, t.note.clone())) }
+    for i in 0..t.columns.len() { if t.columns[i].note != "" { notes.push((1, i, t.columns[i].note.clone())) } }
+    for i in 0..t.indexes.len() { if t.indexes[i].note != "" { notes.push((2, i, t.indexes[i].note.clone())) } }
+    for i in 0..t.indexes.len() {
+        if t.indexes[i].filter != "" { notes.push((3, i, t.indexes[i].filter.clone())) }
+        for s in t.indexes[i].texts { notes.push((4, i, s.clone())) }
+    }
+    for i in 0..t.foreign.len() { for k in t.foreign[i].only { notes.push((5, i, t.columns[k].name.clone())) } }
+    if t.state != "" { notes.push((7, 0, t.state.clone())) }
+    for o in t.options { notes.push((16, 0, o.clone())) }
+    if t.kind != "" { notes.push((18, if t.kind == "v" { 0 } else { 1 }, t.view.clone())) }
+    for i in 0..t.indexes.len() {
+        let x = t.indexes[i]
+        if x.state != "" { notes.push((8, i, x.state.clone())) }
+        for k in x.include { notes.push((11, i, t.columns[k].name.clone())) }
+        if x.how != "" { notes.push((12, i, x.how.clone())) }
+        for m in x.marks { notes.push((13, i, m.clone())) }
+        for o in x.options { notes.push((17, i, o.clone())) }
+        for o in x.aims { notes.push((22, i, o.clone())) }
+    }
+    for i in 0..t.checks.len() { if t.checks[i].state != "" { notes.push((9, i, t.checks[i].state.clone())) } }
+    for i in 0..t.foreign.len() { if t.foreign[i].state != "" { notes.push((10, i, t.foreign[i].state.clone())) } }
+    for i in 0..t.columns.len() { if t.columns[i].made_of != "" { notes.push((if t.columns[i].virtual { 15 } else { 14 }, i, t.columns[i].made_of.clone())) } }
+    for i in 0..t.columns.len() { let k = t.columns[i]; if k.not_null { notes.push((19, i, "${k.rule_oid} ${k.mode} ${k.rule}")) } }
+    for i in 0..t.columns.len() { for s in t.columns[i].looks { notes.push((21, i, s.clone())) } }
+    if t.of != 0 { notes.push((20, t.of.to_u64(), "")) }
+    if notes.len() == 0 { return }
+    out.push(7)
+    push_number(mut out, t.oid.to_u64())
+    push_number(mut out, notes.len())
+    for (what, i, note) in notes { out.push(what); push_number(mut out, i); push_text(mut out, note) }
+}
+
+priv fn action_code(a: Action) -> u8 { match a { .NoAction => 0, .Cascade => 2, .SetNull => 3, .SetDefault => 4, .Restrict => 5 } }
+priv fn action_of(code: u8) -> Option<Action> { match code { 0 => .Some(.NoAction), 2 => .Some(.Cascade), 3 => .Some(.SetNull), 4 => .Some(.SetDefault), 5 => .Some(.Restrict), _ => .None } }
+
+/// Reads what the functions above wrote.
+struct Scan { at: u64 = 0 }
+fn Scan.byte(mut s: Scan, b: [u8]) -> u8 fails { std.Malformed } {
+    if s.at >= b.len() { fail std.Malformed { at: s.at } }
+    s.at += 1
+    b[s.at - 1]
+}
+fn Scan.number(mut s: Scan, b: [u8]) -> u64 fails { std.Malformed } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let c = s.byte(b)?.to_u64()
+        if shift > 63 { fail std.Malformed { at: s.at } }
+        n = n | ((c & 127) << shift)
+        if c < 128 { break }
+        shift += 7
+    }
+    n
+}
+/// A number of things, each of at least one byte.
+fn Scan.count(mut s: Scan, b: [u8]) -> u64 fails { std.Malformed } {
+    let n = s.number(b)?
+    if n > b.len() - s.at { fail std.Malformed { at: s.at } }
+    n
+}
+fn Scan.oid(mut s: Scan, b: [u8]) -> i64 fails { std.Malformed } { s.number(b)?.to_i64() }
+fn Scan.flag(mut s: Scan, b: [u8]) -> bool fails { std.Malformed } { s.byte(b)? != 0 }
+fn Scan.text(mut s: Scan, b: [u8]) -> str fails { std.Malformed } {
+    let n = s.count(b)?
+    s.at += n
+    std.text.from_utf8_slice(b[s.at - n..s.at])?
+}
+fn Scan.places(mut s: Scan, b: [u8]) -> Vec<u64> fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for _ in 0..s.count(b)? { out.push(s.number(b)?) }
+    out
+}
+fn Scan.value(mut s: Scan, b: [u8]) -> Value fails { std.Malformed } {
+    match s.byte(b)? {
+        0 => .Null,
+        1 => .Bool(false),
+        2 => .Bool(true),
+        3 => { let n = s.number(b)?; let half = (n >> 1).to_i64(); .Int(if n & 1 == 1 { -half - 1 } else { half }) }
+        4 | 5 => {
+            let size: u64 = if b[s.at - 1] == 4 { 8 } else { 16 }
+            if s.at + size > b.len() { fail std.Malformed { at: s.at } }
+            s.at += size
+            let part: [u8] = b[s.at - size..s.at]
+            let r = std.bytes.Reader.new(part)
+            if size == 8 { .Float(std.f64.from_bits(r.u64_le() ?? 0)) } else { .Num(decimal.Decimal.from_le_slice_exact(part)?) }
+        }
+        6 => .Text(s.text(b)?),
+        7 => { let out: Vec<Value> = []; for _ in 0..s.count(b)? { out.push(s.value(b)?) }; .Array(move out) }
+        12 => {
+            let sides: Vec<(i64, i64)> = []
+            for _ in 0..s.count(b)? {
+                let .Int(low) = s.value(b)? else { fail std.Malformed { at: s.at } }
+                let .Int(size) = s.value(b)? else { fail std.Malformed { at: s.at } }
+                sides.push((low, size))
+            }
+            let out: Vec<Value> = []
+            for _ in 0..s.count(b)? { out.push(s.value(b)?) }
+            .Grid { sides: move sides, items: move out }
+        }
+        8 => { let n = s.count(b)?; s.at += n; .Bytes(b[s.at - n..s.at].to_vec()) }
+        9 => .Cased(s.text(b)?),
+        11 => .Padded(s.text(b)?),
+        10 => {
+            let .Int(months) = s.value(b)? else { fail std.Malformed { at: s.at } }
+            let .Int(days) = s.value(b)? else { fail std.Malformed { at: s.at } }
+            let .Int(us) = s.value(b)? else { fail std.Malformed { at: s.at } }
+            .Span(Span { months, days, us })
+        }
+        _ => fail std.Malformed { at: s.at },
+    }
+}
+fn Scan.table(mut s: Scan, db: Db, b: [u8]) -> Table fails { std.Malformed } {
+    let oid = s.oid(b)?
+    let name = s.text(b)?
+    let columns: Vec<Column> = []
+    for _ in 0..s.count(b)? {
+        let name = s.text(b)?
+        let code = s.oid(b)?
+        let .Some(t) = db.type_coded(code, s.flag(b)?) else { fail std.Malformed { at: s.at } }
+        let .Int(modifier) = s.value(b)? else { fail std.Malformed { at: s.at } }
+        let not_null = s.flag(b)?
+        let default = s.text(b)?
+        columns.push(Column { name: move name, ty: t, modifier, not_null, default: move default, identity: s.text(b)? })
+    }
+    let indexes: Vec<Index> = []
+    for _ in 0..s.count(b)? {
+        let name = s.text(b)?
+        let oid = s.oid(b)?
+        let places = s.places(b)?
+        for p in places { if p >= columns.len() && p != EXPRESSION { fail std.Malformed { at: s.at } } }
+        let unique = s.flag(b)?
+        let primary = s.flag(b)?
+        indexes.push(Index.new(name, oid, move places, unique, primary, s.oid(b)?))
+    }
+    let checks: Vec<Check> = []
+    for _ in 0..s.count(b)? { let name = s.text(b)?; let oid = s.oid(b)?; checks.push(Check { name: move name, oid, text: s.text(b)? }) }
+    let foreign: Vec<Foreign> = []
+    for _ in 0..s.count(b)? {
+        let name = s.text(b)?
+        let oid = s.oid(b)?
+        let own = s.places(b)?
+        let target = s.oid(b)?
+        let theirs = s.places(b)?
+        let (deletes, updates) = (s.byte(b)?, s.byte(b)?)
+        // Files of before there were more actions have a 1 for `CASCADE` or, in the second place, for `SET NULL`.
+        if deletes == 1 && updates == 0 { deletes = 2 } else if deletes == 0 && updates == 1 { deletes = 3; updates = 0 }
+        let .Some(on_delete) = action_of(deletes) else { fail std.Malformed { at: s.at } }
+        let .Some(on_update) = action_of(updates) else { fail std.Malformed { at: s.at } }
+        foreign.push(Foreign { name: move name, oid, columns: move own, target, target_columns: move theirs, on_delete, on_update })
+    }
+    Table { oid, name: move name, columns: move columns, indexes: move indexes, checks: move checks, foreign: move foreign }
+}
+fn Db.saw(mut db: Db, oid: i64) { if oid >= db.next_oid { db.next_oid = oid + 1 } }
+priv fn Db.replay(mut db: Db, b: [u8]) fails { std.Malformed } {
+    let s = Scan {}
+    // Changes to one table come in a row, so it is looked up once.
+    let last: u64 = 0
+    while s.at < b.len() {
+        let what = s.byte(b)?
+        match what {
+            1 => {
+                let t = s.table(db, b)?
+                db.saw(t.oid)
+                for i in t.indexes { db.saw(i.oid); db.saw(i.constraint_oid) }
+                for c in t.checks { db.saw(c.oid) }
+                for f in t.foreign { db.saw(f.oid) }
+                if db.table_of(t.oid, 0) is .Some(at) {
+                    t.rows = std.mem.replace(mut db.tables[at].rows, [])
+                    t.blocks = std.mem.replace(mut db.tables[at].blocks, [])
+                    t.dead = db.tables[at].dead
+                    t.next_row = db.tables[at].next_row
+                    db.tables[at] = move t
+                } else { db.tables.push(move t) }
+            }
+            2 => { let oid = s.oid(b)?; db.tables.retain({ t => t.oid != oid }) }
+            7 => {
+                let .Some(at) = db.table_of(s.oid(b)?, 0) else { fail std.Malformed { at: s.at } }
+                for _ in 0..s.count(b)? {
+                    let kind = s.byte(b)?
+                    let i = s.number(b)?
+                    let note = s.text(b)?
+                    let limit = match kind { 0 | 6 | 7 | 16 | 18 | 20 => std.u64.MAX, 1 | 14 | 15 | 19 | 21 => db.tables[at].columns.len(), 5 | 10 => db.tables[at].foreign.len(), 9 => db.tables[at].checks.len(), 2 | 3 | 4 | 8 | 11 | 12 | 13 | 17 => db.tables[at].indexes.len(), _ => 0 }
+                    if i >= limit { fail std.Malformed { at: s.at } }
+                    // Two kinds name a column.
+                    let column = db.tables[at].column(note) ?? 0
+                    if kind is 5 | 11 && db.tables[at].column(note).is_none() { fail std.Malformed { at: s.at } }
+                    match kind {
+                        0 => db.tables[at].note = move note,
+                        1 => db.tables[at].columns[i].note = move note,
+                        2 => db.tables[at].indexes[i].note = move note,
+                        3 => db.tables[at].indexes[i].filter = move note,
+                        4 => db.tables[at].indexes[i].texts.push(move note),
+                        5 => db.tables[at].foreign[i].only.push(column),
+                        6 => db.tables[at].schema = i.to_i64(),
+                        7 => db.tables[at].state = move note,
+                        8 => db.tables[at].indexes[i].state = move note,
+                        9 => db.tables[at].checks[i].state = move note,
+                        10 => db.tables[at].foreign[i].state = move note,
+                        11 => db.tables[at].indexes[i].include.push(column),
+                        12 => db.tables[at].indexes[i].how = move note,
+                        13 => db.tables[at].indexes[i].marks.push(move note),
+                        16 => db.tables[at].options.push(move note),
+                        18 => { db.tables[at].kind = if i == 0 { "v" } else { "m" }; db.tables[at].view = move note }
+                        17 => db.tables[at].indexes[i].options.push(move note),
+                        19 => {
+                            let one = note.split_once(" ") catch { _ => fail std.Malformed { at: s.at } }
+                            let two = one.after.split_once(" ") catch { _ => fail std.Malformed { at: s.at } }
+                            let oid: i64 = std.num.parse_i64(one.before) catch { _ => fail std.Malformed { at: s.at } }
+                            db.saw(oid)
+                            db.tables[at].columns[i].rule_oid = oid
+                            db.tables[at].columns[i].mode = two.before.clone()
+                            db.tables[at].columns[i].rule = two.after.clone()
+                        }
+                        20 => db.tables[at].of = i.to_i64(),
+                        21 => db.tables[at].columns[i].looks.push(move note),
+                        22 => db.tables[at].indexes[i].aims.push(move note),
+                        _ => { db.tables[at].columns[i].made_of = move note; db.tables[at].columns[i].virtual = kind == 15 }
+                    }
+                }
+            }
+            9 => {
+                let oid = s.oid(b)?
+                let name = s.text(b)?
+                db.saw(oid)
+                if db.schemas.find_index({ x => x.oid == oid }) is .Some(i) { db.schemas[i].name = move name } else { db.schemas.push(Schema { oid, name: move name }) }
+            }
+            10 => { let oid = s.oid(b)?; db.schemas.retain({ x => x.oid != oid }) }
+            6 => { let .Some(at) = db.table_of(s.oid(b)?, 0) else { fail std.Malformed { at: s.at } }; db.tables[at].no_rows() }
+            3 | 4 => { s.at -= 1; db.replay_row(mut s, b, mut last)? }
+            5 => {
+                let oid = s.oid(b)?
+                let name = s.text(b)?
+                let table = s.oid(b)?
+                let column = s.text(b)?
+                let .Int(n) = s.value(b)? else { fail std.Malformed { at: s.at } }
+                db.saw(oid)
+                // Files of before sequences had options have only these.
+                let q = Sequence { oid, name: move name, table, column: move column, last: if n == 0 { 1 } else { n }, called: n != 0 }
+                if db.table_of(table, 0) is .Some(at) && db.tables[at].column(q.column) is .Some(k) { q.kind = db.tables[at].columns[k].ty.kind; q.most = highest(q.kind) }
+                if db.sequences.find_index({ q => q.oid == oid }) is .Some(at) { db.sequences[at] = move q } else { db.sequences.push(move q) }
+            }
+            11 => {
+                let q = Sequence { oid: s.oid(b)?, name: s.text(b)?, table: s.oid(b)?, column: s.text(b)?, schema: s.oid(b)? }
+                let .Some(t) = type_of_oid(s.oid(b)?) else { fail std.Malformed { at: s.at } }
+                q.kind = t.kind
+                let ns: Vec<i64> = []
+                for _ in 0..6 { let .Int(n) = s.value(b)? else { fail std.Malformed { at: s.at } }; ns.push(n) }
+                q.start = ns[0]
+                q.by = ns[1]
+                q.least = ns[2]
+                q.most = ns[3]
+                q.cache = ns[4]
+                q.last = ns[5]
+                q.cycle = s.flag(b)?
+                q.called = s.flag(b)?
+                q.note = s.text(b)?
+                db.saw(q.oid)
+                let oid = q.oid
+                if db.sequences.find_index({ o => o.oid == oid }) is .Some(at) { db.sequences[at] = move q } else { db.sequences.push(move q) }
+            }
+            13 => db.replay_object(mut s, b)?,
+            14 => db.replay_drop_object(mut s, b)?,
+            12 => { let oid = s.oid(b)?; db.sequences.retain({ q => q.oid != oid }) }
+            _ => fail std.Malformed { at: s.at },
+        }
+    }
+}

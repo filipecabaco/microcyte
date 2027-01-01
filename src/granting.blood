@@ -1,0 +1,140 @@
+namespace microcyte
+// How GRANT, REVOKE and the statements about roles are written.
+
+/// `GRANT ... ON ... TO` or `GRANT role TO`, or the same with REVOKE and FROM.
+fn Parser.grant(mut p: Parser, give: bool) -> Statement fails { SqlError } {
+    let only = ""
+    let option = false
+    if !give { for w in ["grant", "admin", "inherit", "set"] { if only == "" && p.sees(w) && p.sees_at(1, "option") { p.i += 2; p.need("for")?; only = w.clone() } } }
+    option = only == "grant"
+    let from = p.i
+    let rights = p.rights()?
+    if p.take("on") {
+        let g = GrantSpec { give, rights: move rights, sort: "r", option }
+        p.granted_things(mut g)?
+        return .Grant(p.grantees(move g)?)
+    }
+    // It is one about roles.
+    p.i = from
+    let r = RoleGrant { give, roles: p.role_list()?, to: [], only: if only == "grant" { "" } else { only.clone() } }
+    if only == "grant" { fail p.wrong() }
+    p.need(if give { "to" } else { "from" })?
+    r.to = p.role_list()?
+    if give && p.take("with") {
+        while true {
+            let at = p.pos().at
+            let word = p.label()?
+            let on = if p.take("option") || p.take("true") { true } else { p.need("false")?; false }
+            match word { "admin" => r.admin = .Some(on), "inherit" => r.inherit = .Some(on), "set" => r.set = .Some(on), _ => fail bad_at("42601", "unrecognized role option \"$word\"", at) }
+            if !p.take(",") { break }
+        }
+    }
+    if p.take_all(["granted", "by"]) { r.by = .Some(p.user_name()?) }
+    r.cascade = p.cascades()
+    .GrantRole(move r)
+}
+/// What is granted: words, each with columns or without. Nothing stands for everything.
+priv fn Parser.rights(mut p: Parser) -> Vec<(str, Vec<str>)> fails { SqlError } {
+    let out: Vec<(str, Vec<str>)> = []
+    if p.take("all") {
+        let _ = p.take("privileges")
+        if p.sees("(") { out.push(("all", p.names()?)) }
+        return out
+    }
+    while true {
+        let word = p.label()?
+        let columns: Vec<str> = if p.sees("(") { p.names()? } else { [] }
+        out.push((move word, move columns))
+        if !p.take(",") { break }
+    }
+    out
+}
+priv fn Parser.granted_things(mut p: Parser, mut g: GrantSpec) fails { SqlError } {
+    let at = p.pos().at
+    if p.take("all") {
+        let word = p.label()?
+        g.sort = match word { "tables" => "r", "sequences" => "S", "functions" | "procedures" | "routines" => "f", _ => { p.i -= 1; fail p.wrong() } }
+        g.word = match word { "functions" => "function", "procedures" => "procedure", _ => "routine" }
+        g.whole = true
+        p.need("in")?
+        p.need("schema")?
+        while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
+        return
+    }
+    for (w, sort) in [("function", "f"), ("procedure", "f"), ("routine", "f")] {
+        if !p.take(w) { continue }
+        g.sort = sort.clone()
+        g.word = w.clone()
+        while true { g.routines.push(p.routine_ref()?); if !p.take(",") { break } }
+        return
+    }
+    for (w, sort) in [("schema", "n"), ("database", "d"), ("language", "l")] {
+        if !p.sees(w) || p.sees_at(1, "to") || p.sees_at(1, "from") || p.sees_at(1, ",") { continue }
+        p.i += 1
+        g.sort = sort.clone()
+        while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
+        return
+    }
+    for (words, sort) in [("foreign data wrapper", "W"), ("foreign server", "V")] {
+        if !p.take_all([w.clone() for w in words.split(" ")]) { continue }
+        g.sort = sort.clone()
+        while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
+        return
+    }
+    for w in ["foreign", "tablespace", "parameter", "large"] { if p.sees(w) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { fail unsupported("GRANT and REVOKE ON ${upper(w)}", at) } }
+    if (p.sees("type") || p.sees("domain")) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { g.word = if p.sees("type") { "type" } else { "domain" }; p.i += 1; g.sort = "T" } else if p.sees("sequence") && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { p.i += 1; g.sort = "S" } else { let _ = p.take("table") }
+    g.names = p.table_names()?
+}
+priv fn Parser.grantees(mut p: Parser, move first: GrantSpec) -> GrantSpec fails { SqlError } {
+    let g = move first
+    p.need(if g.give { "to" } else { "from" })?
+    while true { let _ = p.take("group"); g.to.push(p.user_name()?); if !p.take(",") { break } }
+    if g.give && p.take_all(["with", "grant", "option"]) { g.option = true }
+    if p.take_all(["granted", "by"]) { g.by = .Some(p.user_name()?) }
+    g.cascade = p.cascades()
+    g
+}
+/// `ALTER DEFAULT PRIVILEGES`
+fn Parser.grant_later(mut p: Parser) -> Statement fails { SqlError } {
+    let roles: Vec<str> = []
+    let schemas: Vec<str> = []
+    while true {
+        if p.take_all(["for", "role"]) || p.take_all(["for", "user"]) { roles = p.role_list()?; continue }
+        if p.take_all(["in", "schema"]) { while true { schemas.push(p.name()?); if !p.take(",") { break } }; continue }
+        break
+    }
+    let give = p.take("grant")
+    if !give { p.need("revoke")? }
+    let option = !give && p.take_all(["grant", "option", "for"])
+    let rights = p.rights()?
+    p.need("on")?
+    let word = p.label()?
+    let sort = match word { "tables" => "r", "sequences" => "S", "functions" | "routines" => "f", "types" => "T", "schemas" => "n", _ => { p.i -= 1; fail p.wrong() } }
+    .GrantLater(p.grantees(GrantSpec { give, rights: move rights, sort: move sort, option, roles: move roles, schemas: move schemas })?)
+}
+/// `ALTER ROLE` and the like, after the word.
+fn Parser.alter_user(mut p: Parser, group: bool) -> Statement fails { SqlError } {
+    let everyone = !group && p.sees("all") && (p.sees_at(1, "set") || p.sees_at(1, "reset") || p.sees_at(1, "in"))
+    if everyone { p.i += 1 }
+    let name = if everyone { "*" } else { p.user_name()? }
+    if p.take_all(["rename", "to"]) { return .AlterRole { name: move name, deed: .Rename(p.name()?) } }
+    if group {
+        let gone = p.take("drop")
+        if !gone { p.need("add")? }
+        p.need("user")?
+        let who = p.role_list()?
+        return .GrantRole(RoleGrant { give: !gone, roles: [move name], to: move who, group: true })
+    }
+    let database = if p.take_all(["in", "database"]) { p.name()? } else { "*" }
+    if p.sees("set") || p.sees("reset") { return .AlterRole { name: move name, deed: p.kept_setting(database)? } }
+    if database != "*" { fail p.wrong() }
+    .Account { deed: .Alter, names: [move name], change: p.account(.None)?, if_exists: false }
+}
+/// `SET a TO b` or `RESET a`, for the connections that come.
+fn Parser.kept_setting(mut p: Parser, database: str) -> RoleDeed fails { SqlError } {
+    let at = p.pos().at
+    if p.take("reset") { return .Setting { database: database.clone(), name: if p.take("all") { "all" } else { lower(p.setting_name()?) }, value: "" } }
+    p.need("set")?
+    let .Set { name, value, local: false } = p.set()? else { fail bad_at("42601", "syntax error", at) }
+    .Setting { database: database.clone(), name: lower(name), value: value.clone() }
+}

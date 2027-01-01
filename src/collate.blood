@@ -1,0 +1,127 @@
+namespace microcyte
+// Collations of columns, domains and indexes. Texts are ordered by their bytes, whichever it is, so this is what is
+// remembered and shown about them. `Column.looks` has `collation=` and its number where it is not that of the type.
+
+const COLLATIONS: [(i64, str, str, str); 5] = [(100, "default", "d", ""), (950, "C", "c", "C"), (951, "POSIX", "c", "POSIX"), (962, "ucs_basic", "b", "C"), (811, "pg_c_utf8", "b", "C.UTF-8")]
+const USUAL: i64 = 100
+
+/// The collation that a kind has by itself, or 0 when it has none.
+fn kind_collation(k: Kind) -> i64 { if k is .Name { 950 } else if k is .Text | .Varchar | .Bpchar | .Citext { USUAL } else { 0 } }
+fn Db.type_collation(db: Db, t: Ty, me: u64) -> i64 {
+    if t.domain != 0 && db.type_object(if t.domain < 0 { 0 - t.domain } else { t.domain }, me) is .Some(i) && db.objects[i].on != 0 { return db.objects[i].on }
+    kind_collation(t.kind)
+}
+fn Db.collation_of(db: Db, k: Column, me: u64) -> i64 { let own = k.look("collation"); if own == "" { db.type_collation(k.ty, me) } else { std.num.parse_i64(own) ?? 0 } }
+/// A name with a schema has `LATE` between them.
+fn Db.collation_number(db: Db, said: str, me: u64) -> i64 fails { SqlError } {
+    let parts = [s.clone() for s in said.split(LATE)]
+    let name = parts[parts.len() - 1].clone()
+    if parts.len() == 1 { for (oid, n, _, _) in COLLATIONS { if n == name { return oid } } }
+    if db.thing(.Collation, Name { schema: if parts.len() == 1 { "" } else { parts[0].clone() }, name: name.clone() }, 0, me) is .Some(o) { return o.oid }
+    fail bad("42704", "collation \"$name\" for encoding \"UTF8\" does not exist")
+}
+/// Its schema and its name.
+fn Db.collation_named(db: Db, oid: i64, me: u64) -> (str, str) {
+    for (o, n, _, _) in COLLATIONS { if o == oid { return ("pg_catalog", n.clone()) } }
+    if db.object(.Collation, oid, me) is .Some(i) { return (db.schema_name(db.objects[i].schema), db.objects[i].name.clone()) }
+    ("", "")
+}
+/// What `looks` keeps of `COLLATE name` for a type.
+fn Db.collation_look(db: Db, t: Ty, name: str, me: u64) -> str fails { SqlError } {
+    let usual = db.type_collation(t, me)
+    if usual == 0 { fail bad("42804", "collations are not supported by type ${db.spelled(t.name(), me)}") }
+    let oid = db.collation_number(name, me)?
+    if oid == usual { "collation" } else { "collation=$oid" }
+}
+/// The same for a column that is made from what a query answers.
+fn Db.taken_collation(db: Db, t: Ty, oid: i64, me: u64) -> Vec<str> { if oid == 0 || oid == db.type_collation(t, me) { [] } else { ["collation=$oid"] } }
+/// Fails when two columns that become one have different ones.
+fn Db.same_collation(db: Db, a: Column, b: Column, what: str, me: u64) fails { SqlError } {
+    let (x, y) = (db.collation_of(a, me), db.collation_of(b, me))
+    if x != y { fail SqlError { code: "42P21", msg: "$what \"${b.name}\" has a collation conflict", detail: "\"${db.collation_named(x, me).1}\" versus \"${db.collation_named(y, me).1}\"" } }
+}
+/// The name after `COLLATE` in what is said about a part of an index, as it stands there.
+fn collation_said(mark: str) -> str { if mark.starts_with(" COLLATE ") { let rest = mark[9..mark.len()].clone(); let n: u64 = 0; let quoted = false; while n < rest.len() && (quoted || rest.byte(n) != ' ') { if rest.byte(n) == '"' { quoted = !quoted }; n += 1 }; rest[0..n].clone() } else { "" } }
+/// What is said about a part of an index, with the schema of a collation that is not found without it.
+fn Db.mark_shown(db: Db, mark: str, me: u64) -> str {
+    let said = collation_said(mark)
+    if said == "" { return mark.clone() }
+    for o in db.objects { if o.class is .Collation && seen(o.made, o.gone, me) && quote_name(o.name) == said && db.thing(.Collation, plain(o.name), 0, me).is_none() { return " COLLATE ${quote_name(db.schema_name(o.schema))}.${mark[9..mark.len()]}" } }
+    mark.clone()
+}
+fn Db.index_collation(db: Db, t: Table, i: Index, k: u64, of: Ty, me: u64) -> i64 {
+    let said = if k < i.marks.len() { collation_said(i.marks[k]) } else { "" }
+    if said != "" {
+        for (oid, n, _, _) in COLLATIONS { if quote_name(n) == said { return oid } }
+        for o in db.objects { if o.class is .Collation && seen(o.made, o.gone, me) && quote_name(o.name) == said { return o.oid } }
+    }
+    if i.columns[k] == EXPRESSION { db.type_collation(of, me) } else { db.collation_of(t.columns[i.columns[k]], me) }
+}
+/// What there is only as long as a collation is.
+fn Ctx.wearers(c: Ctx, db: Db, oid: i64) -> Vec<(str, Loss)> {
+    let out: Vec<(i64, str, Loss)> = []
+    for o in db.objects { if o.class is .Type && o.on == oid && o.numbers[0] == A_DOMAIN && seen(o.made, o.gone, c.me) { out.push((o.oid, "type ${type_mark(o.oid)}", .Type(o.oid))) } }
+    let mark = "collation=$oid"
+    for t in db.tables {
+        if !seen(t.made, t.gone, c.me) { continue }
+        let shown = relation_name(db, t.oid, c.me)
+        for k in t.columns { if k.looks.contains(mark) { out.push((t.oid, if t.kind == "" { "column ${k.name} of table $shown" } else { "${t.word()} $shown" }, if t.kind == "" { Loss.Column { table: t.oid, name: k.name.clone() } } else { .Relation(t.oid) })) } }
+        for x in t.indexes { for k in 0..x.marks.len() { if collation_said(x.marks[k]) != "" && db.index_collation(t, x, k, ty(.Text), c.me) == oid { out.push((x.oid, "index ${quote_name(x.name)}", .Index { table: t.oid, name: x.name.clone() })); break } } }
+    }
+    out.sort_by({ (a: (i64, str, Loss), b: (i64, str, Loss)) -> std.Ordering => a.0.cmp(b.0) })
+    [(x.1.clone(), x.2.clone()) for x in out]
+}
+
+// -- information_schema.columns ----------------------------------------------
+
+fn Ctx.standard_columns(c: Ctx, db: Db, x: Table, mut out: Vec<Vec<Value>>) {
+    let here: Value = .Text(c.database.clone())
+    let open = x.open_columns(db, c.me)
+    for j in 0..x.columns.len() {
+        let k = x.columns[j]
+        let size = if k.modifier < 0 && k.ty.domain > 0 && db.type_object(k.ty.domain, c.me) is .Some(i) { db.objects[i].numbers[3] } else { k.modifier }
+        let one = !k.ty.array
+        let no: Value = .Null
+        let chars: Value = if one && k.ty.kind is .Varchar | .Bpchar && size > 4 { .Int(size - 4) } else if one && k.ty.kind is .Bit | .Varbit && size > 0 { .Int(size) } else { .Null }
+        let bytes: Value = if one && k.ty.kind is .Text | .Varchar | .Bpchar { .Int(if size > 4 { 4 * (size - 4) } else { 1073741824 }) } else { .Null }
+        let digits: i64 = if !one { -1 } else { match k.ty.kind { .Int2 => 16, .Int4 => 32, .Int8 => 64, .Float4 => 24, .Float8 => 53, .Numeric => if size > 4 { (size - 4) >> 16 } else { -1 }, _ => -1 } }
+        let scale: Value = if one && k.ty.is_int() { .Int(0) } else if one && k.ty.is(.Numeric) && size > 4 { .Int(numeric_scale(size)) } else { .Null }
+        let radix: Value = if digits < 0 && !(one && k.ty.is(.Numeric)) { .Null } else { .Int(if k.ty.is(.Numeric) { 10 } else { 2 }) }
+        let parts: Value = if !one { .Null } else { match k.ty.kind { .Date => .Int(0), .Time | .Timetz | .Timestamp | .Timestamptz => .Int(if size < 0 { 6 } else { size }), .Interval => .Int(if size < 0 || size & 0xffff == 0xffff { 6 } else { size & 0xffff }), _ => .Null } }
+        let shown = format_type(k.ty.base(), size)
+        let fields: Value = if one && k.ty.is(.Interval) && shown.starts_with("interval ") { .Text(upper(shown[9..shown.len()].clone())) } else { .Null }
+        let sort = db.collation_of(k, c.me)
+        let (space, name) = if sort == USUAL { ("", "") } else { db.collation_named(sort, c.me) }
+        let (q, many): (Option<Sequence>, str) = (.None, if k.ty.array { "_" } else { "" })
+        if k.identity != "" { for s in c.sequences { if s.table == x.oid && s.column == k.name { q = .Some(s.clone()) } } }
+        let row: Vec<Value> = [here.clone(), .Text(db.schema_name(x.schema)), .Text(x.name.clone()), .Text(k.name.clone()), .Int(j.to_i64() + 1), some(shown_default(db, k.default, c.me)), yes_no(!k.not_null), .Text(standard_name(k.ty)),
+            move chars, move bytes, if digits < 0 { .Null } else { .Int(digits) }, move radix, move scale, move parts, move fields, .Null, .Null, .Null, .Null]
+        if name == "" { for _ in 0..3 { row.push(.Null) } } else { row.push(here.clone()); row.push(.Text(move space)); row.push(.Text(move name)) }
+        if k.ty.domain > 0 && db.type_object(k.ty.domain, c.me) is .Some(d) { row.push(here.clone()); row.push(.Text(db.schema_name(db.objects[d].schema))); row.push(.Text(db.objects[d].name.clone())) } else { for _ in 0..3 { row.push(.Null) } }
+        row.push(here.clone())
+        row.push(.Text(db.home_name(k.ty.id, c.me)))
+        row.push(.Text("$many${db.bare_name(k.ty, c.me)}"))
+        for _ in 0..4 { row.push(.Null) }
+        row.push(.Text("${j + 1}"))
+        row.push(yes_no(false))
+        row.push(yes_no(k.identity != ""))
+        if q is .Some(s) && k.identity != "" {
+            for v in [if k.identity == "a" { "ALWAYS" } else { "BY DEFAULT" }, "${s.start}", "${s.by}", "${s.most}", "${s.least}"] { row.push(.Text(v.clone())) }
+            row.push(yes_no(s.cycle))
+        } else { for _ in 0..5 { row.push(.Null) }; row.push(yes_no(false)) }
+        row.push(.Text(if k.made_of == "" { "NEVER" } else { "ALWAYS" }))
+        row.push(if k.made_of == "" { Value.Null } else { .Text(dressed(db, .Some(x.clone()), k.made_of, false, c.me)) })
+        row.push(yes_no(open.len() > j && open[j]))
+        out.push(move row)
+    }
+}
+/// Which columns of a table or view can be changed.
+priv fn Table.open_columns(x: Table, db: Db, me: u64) -> Vec<bool> {
+    if x.kind == "" { return [true for _ in x.columns] }
+    let none: Vec<bool> = [false for _ in x.columns]
+    if x.kind != "v" { return none }
+    let (q, _) = read_query(x.view) catch { _ => return none }
+    if fixed(q, db.own_sums(me)) != "" { return none }
+    let .Core(core) = q.body else { return none }
+    [i.x is .Column { .. } for i in core.items]
+}

@@ -1,0 +1,62 @@
+namespace microcyte
+// Savepoints, and the locks that programs ask for by number.
+
+/// Where a transaction was at a savepoint.
+pub struct Mark { me: u64, touched: u64, pending: u64, tables: u64, dropped: Vec<u64>, schemas: Vec<Schema>, sequences: Vec<Sequence>, objects: u64, dropped_objects: Vec<u64> }
+fn Db.mark(db: Db, me: u64) -> Mark {
+    Mark { me, touched: db.touched.len(), pending: db.pending.len(), schemas: db.schemas.clone(), sequences: db.sequences.clone(), objects: db.objects.len(), dropped_objects: if me == 0 { [] } else { [i for i in 0..db.objects.len() if db.objects[i].gone == me] }, tables: db.tables.len(), dropped: if me == 0 { [] } else { [i for i in 0..db.tables.len() if db.tables[i].gone == me] } }
+}
+/// Undoes what the transaction did after a mark that it made itself.
+fn Db.undo(mut db: Db, m: Mark) {
+    let me = m.me
+    db.undone += 1
+    // Backwards, since a row can have been added and then removed.
+    while db.touched.len() > m.touched {
+        let (table, at) = db.touched[db.touched.len() - 1]
+        db.touched.truncate(db.touched.len() - 1)
+        if table >= m.tables { continue }
+        if db.tables[table].row_gone(at) == me { db.tables[table].bring_back(at) } else { db.tables[table].remove_row(at) }
+    }
+    db.pending.truncate(m.pending)
+    db.schemas = m.schemas.clone()
+    db.restore_sequences(m.sequences)
+    // Every change of a table made another version of it, and those come last.
+    db.objects.truncate(m.objects)
+    for i in 0..db.objects.len() { if db.objects[i].gone == me && !m.dropped_objects.contains(i) { db.objects[i].gone = 0 } }
+    db.tables.truncate(m.tables)
+    for i in 0..db.tables.len() { if db.tables[i].gone == me && !m.dropped.contains(i) { db.tables[i].gone = 0 } }
+    db.drop_sequences()
+}
+
+/// `space` is the first number of the locks with two, and `ONE` for those with one.
+pub struct Lock { space: i64, key: i64, pid: i64, count: u64, xact: bool }
+const ONE: i64 = std.i64.MIN
+/// And this for the lock of a table, by its number.
+const TABLES: i64 = std.i64.MIN + 1
+fn holder(locks: Vec<Lock>, space: i64, key: i64, not: i64) -> i64 {
+    for l in locks { if l.space == space && l.key == key && l.pid != not { return l.pid } }
+    0
+}
+/// Fails with this code when another connection has the lock. The statement then waits and starts over.
+const WAIT: str = "WAIT"
+
+fn Ctx.lock(mut c: Ctx, f: Fun, vs: [Value]) -> Value fails { SqlError } {
+    let of: Vec<i64> = [if v is .Int(n) { n } else { 0 } for v in vs]
+    let (space, key): (i64, i64) = if of.len() == 2 { (of[0], of[1]) } else if of.len() == 1 { (ONE, of[0]) } else { (ONE, 0) }
+    if f is .UnlockAll { let me = c.pid; c.locks.retain({ l => l.pid != me || l.xact }); return .Text("") }
+    if f is .Unlock {
+        let .Some(i) = c.locks.find_index({ l => l.space == space && l.key == key && l.pid == c.pid && !l.xact }) else { return .Bool(false) }
+        c.locks[i].count -= 1
+        c.locks.retain({ l => l.count > 0 })
+        return .Bool(true)
+    }
+    let tries = f is .TryLock | .TryLockXact
+    let xact = f is .LockXact | .TryLockXact
+    if holder(c.locks, space, key, c.pid) != 0 {
+        if tries { return .Bool(false) }
+        c.wants = .Some((space, key))
+        fail bad(WAIT, "")
+    }
+    if c.locks.find_index({ l => l.space == space && l.key == key && l.pid == c.pid && l.xact == xact }) is .Some(i) { c.locks[i].count += 1 } else { c.locks.push(Lock { space, key, pid: c.pid, count: 1, xact }) }
+    if tries { .Bool(true) } else { .Text("") }
+}

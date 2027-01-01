@@ -1,0 +1,129 @@
+namespace microcyte
+// What a statement becomes once every name in it is found and every type is known.
+
+@derive(Copy, Eq) pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
+@derive(Copy, Eq) pub enum Math { Add, Sub, Mul, Div, Rem, Pow }
+@derive(Copy, Eq) pub enum Use { Scalar, Exists, In, NotIn, Array }
+
+pub enum Node {
+    Const(Value),
+    /// Only in a plan that is made to learn the types of parameters.
+    Param { n: u64, ty: Ty },
+    /// A column of the row at hand, or of the row `up` queries further out.
+    Col(u64),
+    Outer { up: u64, i: u64 },
+    And(Node, Node), Or(Node, Node), Not(Node),
+    Compare { op: Cmp, l: Node, r: Node },
+    Math { op: Math, kind: Kind, l: Node, r: Node },
+    Cast { x: Node, from_: Ty, to: Ty, modifier: i64, explicit: bool },
+    Case { arms: Vec<(Node, Node)>, other: Node },
+    Coalesce(Vec<Node>),
+    In { x: Node, list: Vec<Node>, negated: bool },
+    Sub { id: u64, query: Query, use_: Use, x: Option<Node>, correlated: bool },
+    Quantified { op: Cmp, x: Node, array: Node, all: bool },
+    /// The same for any operator: `test_` is asked of a row that holds `x` and the item.
+    Each { x: Node, array: Node, test_: Node, all: bool },
+    IsNull { x: Node, negated: bool },
+    IsBool { x: Node, want: bool, negated: bool },
+    IsDistinct { l: Node, r: Node, negated: bool },
+    Item { x: Node, i: Node },
+    List(Vec<Node>),
+    Call { f: Fun, args: Vec<Node>, types: Vec<Ty> },
+    /// A routine. `writes`: it can change the database. `many`: it gives any number of rows.
+    User { oid: i64, args: Vec<Node>, types: Vec<Ty>, ty: Ty, strict: bool, writes: bool, many: bool,
+        /// What a row that it gives looks like, where only the call says that.
+        shape: Vec<(str, Ty, i64)> },
+    /// The value of a window function, counted from the end of the row.
+    Window(u64),
+}
+pub struct OutColumn { name: str, ty: Ty, modifier: i64, table: i64 = 0, number: i64 = 0, coll: i64 = 0 }
+pub struct Sort { i: u64, desc: bool, nulls_first: bool }
+pub struct Query { columns: Vec<OutColumn>, body: Rows, order: Vec<Sort>, limit: Option<Node>, offset: Option<Node>, with_: Vec<(u64, Query)> = [],
+    /// What `WITH` calls it.
+    name: str = "" }
+pub enum Rows { Core(CorePlan), Values(Vec<Vec<Node>>), Nested(Query), Set { op: SetOp, all: bool, l: Query, r: Query },
+    /// One that reads itself: `step` reads the rows of the last round as those of the `WITH` query `id`. All that was numbered in it goes to `last`.
+    Loop { id: u64, last: u64, all: bool, first: Query, step: Query } }
+/// `targets` holds what is answered, and after `visible` what is only sorted by.
+pub struct CorePlan {
+    from_: Option<Feed>, where_: Vec<Node>, group: Option<GroupPlan>, having: Option<Node>,
+    targets: Vec<Node>, visible: u64, distinct: bool, distinct_on: u64,
+    /// Targets that give any number of rows for each one, by their place.
+    sets: Vec<SetTarget> = [],
+    windows: Vec<WindowPlan> = [],
+    /// What the columns of `from_` are called, which only EXPLAIN asks for.
+    names: Vec<Called> = [],
+}
+pub struct SetTarget { at: u64, f: SetFun, args: Vec<Node> }
+pub struct GroupPlan { keys: Vec<Node>, sums: Vec<Aggregate> }
+pub struct Aggregate { f: Sum, args: Vec<Node>, ty: Ty, distinct: bool, order: Vec<(Node, bool, bool)>, filter: Option<Node>, own: Option<OwnSum> = .None }
+
+/// Where rows come from. Each part of a join fills the columns from `base` on, `width` of them.
+pub enum Feed {
+    Table { at: u64, base: u64, width: u64 },
+    /// The rows of several tables. With 1 for `whence`, the last column is the number of the table that a row is from, and with 2 it is an
+    /// array of that and the number of the row.
+    Family { members: Vec<Heir>, whence: u64, base: u64, width: u64 },
+    System { name: str, base: u64, width: u64 },
+    Query { query: Query, base: u64, width: u64 },
+    /// The rows of a `WITH` query, which runs once however often it is read.
+    With { id: u64, base: u64, width: u64 },
+    Call { f: SetFun, args: Vec<Node>, numbered: bool, base: u64, width: u64 },
+    Join { kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64 },
+    /// The right side of a join that reads the left one. It is made anew for each row of that, which it finds as the nearest outer row.
+    Beside { feed: Feed },
+}
+fn Feed.span(f: Feed) -> (u64, u64) {
+    match f { .Beside { feed } => feed.span(), .Table { base, width, .. } => (base, width), .Family { base, width, .. } => (base, width), .System { base, width, .. } => (base, width), .Query { base, width, .. } => (base, width), .With { base, width, .. } => (base, width), .Call { base, width, .. } => (base, width), .Join { base, width, .. } => (base, width) }
+}
+
+/// Whether an expression has this very column in it.
+fn names_column(n: Node, k: u64) -> bool {
+    match n {
+        .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) => false,
+        .Col(i) => i == k,
+        .And(a, b) | .Or(a, b) => names_column(a, k) || names_column(b, k),
+        .Not(x) => names_column(x, k),
+        .Compare { l, r, .. } => names_column(l, k) || names_column(r, k),
+        .Math { l, r, .. } => names_column(l, k) || names_column(r, k),
+        .IsDistinct { l, r, .. } => names_column(l, k) || names_column(r, k),
+        .Cast { x, .. } => names_column(x, k),
+        .Case { arms, other } => arms.any({ a => names_column(a.0, k) || names_column(a.1, k) }) || names_column(other, k),
+        .Coalesce(xs) | .List(xs) => xs.any({ x => names_column(x, k) }),
+        .In { x, list, .. } => names_column(x, k) || list.any({ y => names_column(y, k) }),
+        .Sub { x, correlated, .. } => correlated || (if x is .Some(y) { names_column(y, k) } else { false }),
+        .Quantified { x, array, .. } | .Each { x, array, .. } => names_column(x, k) || names_column(array, k),
+        .IsNull { x, .. } => names_column(x, k),
+        .IsBool { x, .. } => names_column(x, k),
+        .Item { x, i } => names_column(x, k) || names_column(i, k),
+        .Call { args, .. } => args.any({ x => names_column(x, k) }),
+        .User { args, .. } => args.any({ x => names_column(x, k) }),
+    }
+}
+/// Which columns of the row at hand an expression needs: the lowest, and one past the highest. Subqueries that
+/// look at this row need all of it.
+struct Reach { low: u64 = std.u64.MAX, high: u64 = 0, all: bool = false }
+fn reach(n: Node) -> Reach { let r = Reach {}; look(n, mut r); r }
+priv fn look(n: Node, mut r: Reach) {
+    match n {
+        .Const(_) | .Param { .. } | .Outer { .. } => {}
+        .Col(i) => { r.low = std.num.min(r.low, i); r.high = std.num.max(r.high, i + 1) }
+        .Window(_) => r.all = true,
+        .And(a, b) | .Or(a, b) => { look(a, mut r); look(b, mut r) }
+        .Not(x) => look(x, mut r),
+        .Compare { l, r: right, .. } => { look(l, mut r); look(right, mut r) }
+        .Math { l, r: right, .. } => { look(l, mut r); look(right, mut r) }
+        .IsDistinct { l, r: right, .. } => { look(l, mut r); look(right, mut r) }
+        .Cast { x, .. } => look(x, mut r),
+        .Case { arms, other } => { for i in 0..arms.len() { look(arms[i].0, mut r); look(arms[i].1, mut r) }; look(other, mut r) }
+        .Coalesce(xs) | .List(xs) => for x in xs { look(x, mut r) },
+        .In { x, list, .. } => { look(x, mut r); for y in list { look(y, mut r) } }
+        .Sub { x, correlated, .. } => { if correlated { r.all = true }; if x is .Some(y) { look(y, mut r) } }
+        .Quantified { x, array, .. } | .Each { x, array, .. } => { look(x, mut r); look(array, mut r) }
+        .IsNull { x, .. } => look(x, mut r),
+        .IsBool { x, .. } => look(x, mut r),
+        .Item { x, i } => { look(x, mut r); look(i, mut r) }
+        .Call { args, .. } => for x in args { look(x, mut r) },
+        .User { args, .. } => for x in args { look(x, mut r) },
+    }
+}

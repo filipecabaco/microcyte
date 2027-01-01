@@ -1,0 +1,313 @@
+namespace microcyte
+// Row security: who sees which rows of a table, and may write which.
+//
+// The conditions of a policy are kept as the query `SELECT condition FROM table`, so that they mean the same whatever
+// happens to names. What reads a table reads it through the conditions for SELECT, which come before all that the
+// statement itself asks, or an error of its own could tell what is in a row that it may not see.
+
+/// `cmd` is `r`, `a`, `w`, `d` or `*`, as in `pg_policy`. The number 0 among `roles` is everyone.
+pub struct Policy { oid: i64 = 0, table: i64, name: str, cmd: str = "*", permissive: bool = true, roles: Vec<i64> = [], using: str = "", check: str = "" }
+pub struct PolicySpec { name: str, table: Name, pos: u64 = 0, cmd: str = "*", permissive: bool = true, roles: Vec<str> = [], using: Option<Expr> = .None, check: Option<Expr> = .None }
+/// What a row has to meet. One with a name is of the restrictive policy of that name, and the others are all of the rest.
+pub struct Bar { name: str = "", using: bool = false, node: Node }
+
+fn Object.policy(o: Object) -> Policy { Policy { oid: o.oid, table: o.on, name: o.name.clone(), cmd: o.texts[0].clone(), using: o.texts[1].clone(), check: o.texts[2].clone(), permissive: o.numbers[0] != 0, roles: o.numbers.slice(1, o.numbers.len()) } }
+fn Policy.object(p: Policy, temp: bool) -> Object {
+    let numbers: Vec<i64> = [if p.permissive { 1 } else { 0 }]
+    for r in p.roles { numbers.push(r) }
+    Object { class: .Policy, oid: p.oid, on: p.table, name: p.name.clone(), texts: [p.cmd.clone(), p.using.clone(), p.check.clone()], numbers: move numbers, temp }
+}
+/// Those of a table, or with 0 all, by their names.
+fn Db.policies(db: Db, table: i64, me: u64) -> Vec<Policy> {
+    if !db.guarded { return [] }
+    let out = [o.policy() for o in db.objects_on(.Policy, table, me)]
+    out.sort_by({ (a: Policy, b: Policy) -> std.Ordering => a.name.cmp(b.name) })
+    out
+}
+/// Whether the policies of a table count for someone.
+fn Who.policed(w: Who, db: Db, t: Table, me: u64) -> bool { t.state.contains("r") && !w.free && (t.state.contains("R") || !w.owns(db, t.oid, me)) }
+
+// -- asking ------------------------------------------------------------------
+
+/// What someone has to meet to do `cmd` with rows of a table: with those that are there, or with `check` for new ones.
+/// Nothing when no policy counts for them.
+fn Binder.bars(mut b: Binder, db: Db, t: Table, cmd: str, check: bool) -> Vec<Bar> fails { SqlError } {
+    if !b.who.policed(db, t, b.me) { return [] }
+    if !b.secure { fail bad("42501", "query would be affected by row-level security policy for table \"${t.name}\"") }
+    let oid = t.oid
+    let count: Vec<(Policy, str)> = []
+    for p in db.policies(oid, b.me) {
+        if !(p.cmd == "*" || p.cmd == cmd) || !p.roles.any({ r => b.who.roles.contains(r) }) { continue }
+        let text = if check && p.check != "" { p.check.clone() } else { p.using.clone() }
+        if text != "" { count.push((p.clone(), move text)) }
+    }
+    // Without one that lets rows in, the others need not be asked.
+    if !count.any({ p => p.0.permissive }) { return [Bar { node: .Const(.Bool(false)) }] }
+    // Those that ask nothing of other tables, in neither of their conditions, end here, however this table was come by.
+    if b.policing.contains(oid) && count.any({ p => asks_tables(p.0.using) || asks_tables(p.0.check) }) { fail bad("42P17", "infinite recursion detected in policy for relation \"${t.name}\"") }
+    b.policing.push(oid)
+    let open: Option<Node> = .None
+    let rest: Vec<Bar> = []
+    for (p, text) in count {
+        let node = b.policy_node(db, t, text)?
+        if !p.permissive { rest.push(Bar { name: p.name.clone(), node: move node }); continue }
+        open = if open.take() is .Some(o) { .Some(.Or(o.clone(), move node)) } else { .Some(move node) }
+    }
+    let _ = b.policing.pop() ?? 0
+    let out: Vec<Bar> = [Bar { node: open ?? .Const(.Bool(false)) }]
+    for r in move rest { out.push(move r) }
+    out
+}
+/// Whether there is a query in a condition, besides the one that it is kept as.
+priv fn asks_tables(text: str) -> bool {
+    if text == "" { return false }
+    let words = lex(text) catch { _ => return true }
+    [1u64 for w in words if w.token is .Word(s) && lower(s) == "select"].len() > 1
+}
+/// The condition of a policy over a row of its table.
+priv fn Binder.policy_node(mut b: Binder, db: Db, t: Table, text: str) -> Node fails { SqlError } {
+    let (x, scope, height) = policy_parts(t, text)?
+    let aside = b.step_aside()
+    b.scopes.push(move scope)
+    // Rows that a policy only looks at are not locked.
+    b.locks = false
+    b.no_sums = "policy expressions"
+    let node = b.condition(db, x, "POLICY")?
+    b.come_back(move aside, height)?
+    node
+}
+priv fn policy_parts(t: Table, text: str) -> (Expr, Scope, u64) fails { SqlError } {
+    let broken = bad("XX000", "a policy of \"${t.name}\" cannot be read")
+    let (q, height) = read_query(text)?
+    let .Core(core) = q.body else { fail move broken }
+    let .Table { alias, columns, .. } = core.from_[0] else { fail move broken }
+    let own = alias ?? ""
+    let scope = Scope {}
+    for k in 0..std.num.min(columns.len(), t.columns.len()) { scope.columns.push(ScopeColumn { table: own.clone(), name: columns[k].clone(), ty: t.columns[k].ty, modifier: t.columns[k].modifier, from_table: t.oid, number: k.to_i64() + 1 }); scope.star.push(k) }
+    (core.items[0].x.clone(), move scope, height)
+}
+fn bar_nodes(bars: Vec<Bar>, mut into: Vec<Node>) { for x in bars { conjuncts(x.node.clone(), mut into) } }
+/// The same for a table that a statement changes, which someone does with it.
+fn Ctx.bars(mut c: Ctx, db: Db, who: Who, at: u64, cmd: str, check: bool) -> Vec<Bar> fails { SqlError } {
+    if c.planning || !db.tables[at].state.contains("r") { return [] }
+    let b = c.binder()
+    b.who = who.clone()
+    b.bars(db, db.tables[at], cmd, check)?
+}
+/// Fails when a row does not meet all of these.
+fn Ctx.admitted(mut c: Ctx, db: Db, at: u64, bars: Vec<Bar>, row: Vec<Value>) needs { Machine } fails { SqlError } {
+    if bars.len() == 0 { return }
+    c.base = 0
+    for x in bars {
+        if c.truth(db, x.node, row)? { continue }
+        fail bad("42501", "new row violates row-level security policy${if x.name == "" { "" } else { " \"${x.name}\"" }}${if x.using { " (USING expression)" } else { "" }} for table \"${db.tables[at].name}\"")
+    }
+}
+/// Roles in the order of their names.
+fn Ctx.roles_named(c: Ctx, roles: Vec<i64>) -> Vec<i64> {
+    let named: Vec<(str, i64)> = [(if r == 0 { "public" } else { c.name_of(r) }, r) for r in roles]
+    named.sort_by({ (a: (str, i64), b: (str, i64)) -> std.Ordering => a.0.cmp(b.0) })
+    [n.1 for n in named]
+}
+
+// -- what an error may tell --------------------------------------------------
+//
+// An error about a row says what is in it. Where policies count for someone this could be a row that they may not see, and
+// otherwise one with columns that they may not read.
+
+/// Whether an error may say what a row of a table has in these columns. Without any, all of them are asked for.
+fn Ctx.tells(c: Ctx, db: Db, t: Table, columns: Vec<str>) -> bool {
+    if !c.who.limited && c.who.free { return true }
+    if c.who.policed(db, t, c.me) { return false }
+    if columns.len() == 0 { c.who.may(db, "r", t.oid, A_SELECT, c.me) } else { c.who.may_with(db, t, columns, A_SELECT, c.me) }
+}
+/// What an error says about a row that cannot be stored: all of it, or what they may read and what they gave themselves.
+fn Ctx.failing(c: Ctx, db: Db, t: Table, row: Vec<Value>) -> str {
+    if c.tells(db, t, []) { return "Failing row contains (${show_row(db, t, row, c.me)})." }
+    if c.who.policed(db, t, c.me) { return "" }
+    let (names, shown): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..std.num.min(row.len(), t.columns.len()) {
+        let name = t.columns[i].name.clone()
+        if !c.who.may_with(db, t, [name.clone()], A_SELECT, c.me) && !(c.given == t.oid && c.given_to.contains(name)) { continue }
+        shown.push(if row[i].is_null() { "null" } else { show_typed(db, row[i], t.columns[i].ty, c.me) })
+        names.push(move name)
+    }
+    if names.len() == 0 { "" } else { "Failing row contains (${std.text.join(names, ", ")}) = (${std.text.join(shown, ", ")})." }
+}
+
+/// Looks whether a statement may change these columns, also in all views that it goes through. Says who changes the table
+/// at the end: whoever owns the last view.
+fn Ctx.change_as(mut c: Ctx, db: Db, at: u64, columns: Vec<str>, bit: u64, instead: bool) -> Who fails { SqlError } {
+    let who = c.who.clone()
+    if c.planning { return Who {} }
+    let names = columns.clone()
+    let i = at
+    while true {
+        let t = db.tables[i]
+        if who.limited && !(if bit == A_DELETE { who.may(db, "r", t.oid, bit, c.me) } else { who.may_with(db, t, names, bit, c.me) }) { fail no_right(t.titled()) }
+        if t.kind != "v" || instead { c.given = t.oid; c.given_to = names.clone(); return who }
+        let (q, _) = read_query(t.view)?
+        let .Core(core) = q.body else { return who }
+        if core.from_.len() == 0 { return who }
+        let .Table { name, columns: own, .. } = core.from_[0] else { return who }
+        let under = db.table_of(marked(name) ?? 0, c.me) ?? return who
+        if db.guarded && !t.as_caller() { who = c.someone(db.owner_of(t.oid, c.me)) }
+        let next: Vec<str> = []
+        for n in names {
+            let k = t.column(n) ?? continue
+            if k < core.items.len() && core.items[k].x is .Column { parts, .. } && own.find_index({ o => o == parts[parts.len() - 1] }) is .Some(j) && j < db.tables[under].columns.len() { next.push(db.tables[under].columns[j].name.clone()) }
+        }
+        names = move next
+        i = under
+    }
+    who
+}
+/// Whether a view reads with the rights of whoever asks, and not with those of its owner.
+fn Table.as_caller(t: Table) -> bool { t.options.any({ o => o is "security_invoker=true" | "security_invoker=on" | "security_invoker=1" | "security_invoker=yes" }) }
+
+// -- what depends on what ----------------------------------------------------
+
+fn policy_title(db: Db, p: Policy, me: u64) -> str { "policy ${p.name} on table ${relation_name(db, p.table, me)}" }
+/// What the conditions of a policy read, apart from being about their table.
+fn policy_uses(db: Db, p: Policy, me: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for text in [p.using.clone(), p.check.clone()] {
+        if text == "" { continue }
+        let (q, _) = read_query(text) catch { _ => continue }
+        let b = Binder { me, noting: true, stored: 1 }
+        let _ = b.select(db, q) catch { _ => continue }
+        for u in b.uses { if !out.contains(u) { out.push(u) } }
+    }
+    out
+}
+/// A column went away that no policy uses.
+fn Ctx.policies_forget(mut c: Ctx, mut db: Db, oid: i64, column: u64) fails { SqlError } {
+    for p in db.policies(0, c.me) {
+        if !p.using.contains("$MARK$oid\"") && !p.check.contains("$MARK$oid\"") { continue }
+        let next = p.clone()
+        if p.using != "" { next.using = forgotten(db, p.using, oid, column, c.me)? }
+        if p.check != "" { next.check = forgotten(db, p.check, oid, column, c.me)? }
+        db.keep_policy(next, c.me)
+    }
+}
+fn Db.keep_policy(mut db: Db, p: Policy, me: u64) {
+    let temp = if db.table_of(p.table, me) is .Some(i) { db.tables[i].temp != 0 } else { false }
+    db.put_object(p.object(temp), me)
+}
+
+// -- CREATE, ALTER and DROP --------------------------------------------------
+
+/// A condition as it is kept.
+priv fn Ctx.condition_text(mut c: Ctx, db: Db, t: Table, x: Expr) -> str fails { SqlError } {
+    let first = Binder { me: c.me }
+    first.scopes.push(table_scope(t, t.name))
+    first.no_sums = "policy expressions"
+    let _ = first.condition(db, x, "POLICY")?
+    let home = if t.temp != 0 { "pg_temp" } else { db.schema_name(t.schema) }
+    let core = Core { distinct: false, distinct_on: [], items: [Item { x: x.clone(), name: .None }], from_: [.Table { name: [home, t.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None, group: [], having: .None }
+    let q = Select { ctes: [], body: .Core(move core), order: [], limit: .None, offset: .None }
+    let b = Binder { me: c.me, noting: true }
+    let _ = b.select(db, q)?
+    settled(db, q, b)?
+}
+priv fn Ctx.policy_roles(c: Ctx, names: Vec<str>, mut out: Answer) -> Vec<i64> fails { SqlError } {
+    if names.contains("public") {
+        if names.len() > 1 { out.notices.push(std.text.join(["WARNING", "0A000", "ignoring specified roles other than PUBLIC", "", "All roles are members of the PUBLIC role.", ""], SAID)) }
+        return [0]
+    }
+    if names.len() == 0 { return [0] }
+    let all: Vec<i64> = []
+    for n in names { let r = c.role_number(n)?; if !all.contains(r) { all.push(r) } }
+    all
+}
+/// The table that a policy is for.
+priv fn Ctx.policy_table(c: Ctx, db: Db, name: Name, pos: u64) -> u64 fails { SqlError } {
+    let at = db.need_table(name, pos, c.me)?
+    if db.tables[at].kind != "" { fail bad("42809", "\"${name.name}\" is not a table") }
+    at
+}
+fn Ctx.create_policy(mut c: Ctx, mut db: Db, s: PolicySpec) -> Answer fails { SqlError } {
+    let out = done("CREATE POLICY")
+    let at = c.policy_table(db, s.table, s.pos)?
+    let t = db.tables[at].clone()
+    if s.cmd is "r" | "d" && s.check.is_some() { fail bad("42601", "WITH CHECK cannot be applied to SELECT or DELETE") }
+    if s.cmd == "a" && s.using.is_some() { fail bad("42601", "only WITH CHECK expression allowed for INSERT") }
+    let roles = c.policy_roles(s.roles, mut out)?
+    let p = Policy { table: t.oid, name: s.name.clone(), cmd: s.cmd.clone(), permissive: s.permissive, roles: move roles }
+    if s.using is .Some(x) { p.using = c.condition_text(db, t, x)? }
+    if s.check is .Some(x) { p.check = c.condition_text(db, t, x)? }
+    if db.policies(t.oid, c.me).any({ o => o.name == s.name }) { fail bad("42710", "policy \"${s.name}\" for table \"${t.name}\" already exists") }
+    p.oid = db.new_oid()
+    db.keep_policy(p, c.me)
+    out
+}
+fn Ctx.need_policy(c: Ctx, db: Db, at: u64, name: str) -> Policy fails { SqlError } {
+    for p in db.policies(db.tables[at].oid, c.me) { if p.name == name { return p.clone() } }
+    fail bad("42704", "policy \"$name\" for table \"${db.tables[at].name}\" does not exist")
+}
+/// `to` renames it, and otherwise everything of `s` that was said is new.
+fn Ctx.alter_policy(mut c: Ctx, mut db: Db, s: PolicySpec, to: str) -> Answer fails { SqlError } {
+    let out = done("ALTER POLICY")
+    let at = c.policy_table(db, s.table, s.pos)?
+    let t = db.tables[at].clone()
+    let p = c.need_policy(db, at, s.name)?
+    if to != "" {
+        if db.policies(t.oid, c.me).any({ o => o.name == to }) { fail bad("42710", "policy \"$to\" for table \"${t.name}\" already exists") }
+        p.name = to.clone()
+        db.keep_policy(p, c.me)
+        return out
+    }
+    if p.cmd is "r" | "d" && s.check.is_some() { fail bad("42601", "only USING expression allowed for SELECT, DELETE") }
+    if p.cmd == "a" && s.using.is_some() { fail bad("42601", "only WITH CHECK expression allowed for INSERT") }
+    if s.roles.len() > 0 { p.roles = c.policy_roles(s.roles, mut out)? }
+    if s.using is .Some(x) { p.using = c.condition_text(db, t, x)? }
+    if s.check is .Some(x) { p.check = c.condition_text(db, t, x)? }
+    db.keep_policy(p, c.me)
+    out
+}
+fn Ctx.drop_policy(mut c: Ctx, mut db: Db, name: str, table: Name, if_exists: bool) -> Answer fails { SqlError } {
+    let out = done("DROP POLICY")
+    if if_exists && db.table(table, c.me).is_none() {
+        out.notices.push(if table.schema != "" && db.schema(table.schema, c.me).is_none() { "schema \"${table.schema}\" does not exist, skipping" } else { "relation \"${table.name}\" does not exist, skipping" })
+        return out
+    }
+    let at = c.policy_table(db, table, 0)?
+    let p = c.need_policy(db, at, name) catch { e => { if !if_exists { fail move e }; out.notices.push("policy \"$name\" for relation \"${table.name}\" does not exist, skipping"); return out } }
+    c.lose_policy(mut db, p.oid)
+    out
+}
+fn Ctx.lose_policy(mut c: Ctx, mut db: Db, oid: i64) { db.drop_objects_on(oid, c.me); db.drop_object(.Policy, oid, c.me) }
+
+// -- parsing -----------------------------------------------------------------
+
+fn Parser.create_policy(mut p: Parser) -> Statement fails { SqlError } {
+    let name = p.name()?
+    p.need("on")?
+    let pos = p.pos().at
+    let s = PolicySpec { name: move name, table: p.table_name()?, pos }
+    if p.take("as") {
+        let at = p.pos().at
+        let word = p.label()?
+        if word == "restrictive" { s.permissive = false } else if word != "permissive" { fail SqlError { code: "42601", msg: "unrecognized row security option \"$word\"", hint: "Only PERMISSIVE or RESTRICTIVE policies are supported currently.", pos: at } }
+    }
+    if p.take("for") {
+        let word = p.label()?
+        s.cmd = match word { "all" => "*", "select" => "r", "insert" => "a", "update" => "w", "delete" => "d", _ => { p.i -= 1; fail p.wrong() } }
+    }
+    p.policy_rest(mut s)?
+    .CreatePolicy(move s)
+}
+priv fn Parser.policy_rest(mut p: Parser, mut s: PolicySpec) fails { SqlError } {
+    if p.take("to") { s.roles = p.role_list()? }
+    if p.take("using") { p.need("(")?; s.using = .Some(p.expr()?); p.need(")")? }
+    if p.take_all(["with", "check"]) { p.need("(")?; s.check = .Some(p.expr()?); p.need(")")? }
+}
+fn Parser.alter_policy(mut p: Parser) -> Statement fails { SqlError } {
+    let name = p.name()?
+    p.need("on")?
+    let pos = p.pos().at
+    let s = PolicySpec { name: move name, table: p.table_name()?, pos }
+    if p.take_all(["rename", "to"]) { let to = p.name()?; return .AlterPolicy { table: s.table.clone(), spec: move s, to: move to } }
+    p.policy_rest(mut s)?
+    .AlterPolicy { table: s.table.clone(), spec: move s, to: "" }
+}

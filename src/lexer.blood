@@ -1,0 +1,142 @@
+namespace microcyte
+// Splits a statement into words.
+
+/// `Word` is an unquoted name or keyword in lower case; `Name` was quoted, and so is never a keyword.
+@derive(Eq)
+pub enum Token { Word(str), Name(str), Text(str), Number(str), Op(str), Param(u64), End }
+pub struct Placed { token: Token, from_: u64, to: u64 }
+
+priv fn starts_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_operator(c: u8) -> bool { c is '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '?' }
+
+fn lex(sql: str) -> Vec<Placed> fails { SqlError } {
+    let b: [u8] = sql
+    let n = b.len()
+    let out: Vec<Placed> = []
+    let at: u64 = 0
+    while at < n {
+        let c = b[at]
+        let from = at
+        if c is ' ' | '\t' | '\n' | '\r' { at += 1; continue }
+        if c == '-' && at + 1 < n && b[at + 1] == '-' { while at < n && b[at] != '\n' { at += 1 }; continue }
+        if c == '/' && at + 1 < n && b[at + 1] == '*' {
+            let depth: u64 = 1
+            at += 2
+            while depth > 0 {
+                if at + 1 >= n { fail bad_at("42601", "unterminated /* comment at or near \"${sql[from..n]}\"", from + 1) }
+                if b[at] == '*' && b[at + 1] == '/' { depth -= 1; at += 2 } else if b[at] == '/' && b[at + 1] == '*' { depth += 1; at += 2 } else { at += 1 }
+            }
+            continue
+        }
+        let token: Token = if c == '\'' { at += 1; Token.Text(quoted(sql, b, mut at, '\'', from)?) } else if c == '"' {
+            at += 1
+            let name = quoted(sql, b, mut at, '"', from)?
+            if name.len() == 0 { fail bad_at("42601", "zero-length delimited identifier at or near \"\"\"\"", from + 1) }
+            .Name(move name)
+        } else if c is 'b' | 'B' | 'x' | 'X' && at + 1 < n && b[at + 1] == '\'' {
+            // As if it said `"bit" '...'`, with the letter in front of the digits.
+            at += 2
+            let digits = quoted(sql, b, mut at, '\'', from)?
+            out.push(Placed { token: .Name("bit"), from_: from, to: from + 1 })
+            .Text("${if c is 'b' | 'B' { "B" } else { "X" }}$digits")
+        } else if (c == 'e' || c == 'E') && at + 1 < n && b[at + 1] == '\'' { at += 2; .Text(escaped(sql, b, mut at, from)?) } else if starts_name(c) {
+            while at < n && (starts_name(b[at]) || is_digit(b[at]) || b[at] == '$') { at += 1 }
+            let piece = sql[from..at].clone()
+            .Word(lower(piece))
+        } else if is_digit(c) || (c == '.' && at + 1 < n && is_digit(b[at + 1]) && !(at > 0 && b[at - 1] == '.')) {
+            while at < n && is_digit(b[at]) { at += 1 }
+            // `1..10` are two numbers.
+            if at < n && b[at] == '.' && !(at + 1 < n && b[at + 1] == '.') { at += 1; while at < n && is_digit(b[at]) { at += 1 } }
+            if at < n && b[at] is 'e' | 'E' {
+                let back = at
+                at += 1
+                if at < n && b[at] is '+' | '-' { at += 1 }
+                if at < n && is_digit(b[at]) { while at < n && is_digit(b[at]) { at += 1 } } else { at = back }
+            }
+            if at < n && starts_name(b[at]) {
+                while at < n && (starts_name(b[at]) || is_digit(b[at])) { at += 1 }
+                fail bad_at("42601", "trailing junk after numeric literal at or near \"${sql[from..at]}\"", from + 1)
+            }
+            .Number(sql[from..at].clone())
+        } else if c == '$' {
+            at += 1
+            if at < n && is_digit(b[at]) {
+                while at < n && is_digit(b[at]) { at += 1 }
+                .Param(std.num.parse_u64(sql[from + 1..at]) ?? 0)
+            } else {
+                while at < n && b[at] != '$' && starts_name(b[at]) { at += 1 }
+                if at >= n || b[at] != '$' { fail syntax("$", from + 1) }
+                at += 1
+                let mark: view str = sql[from..at]
+                let end = std.bytes.find(b, at, n, mark)
+                if end == n { fail bad_at("42601", "unterminated dollar-quoted string at or near \"${sql[from..n]}\"", from + 1) }
+                let body = sql[at..end].clone()
+                at = end + mark.len()
+                .Text(move body)
+            }
+        } else if c is '(' | ')' | '[' | ']' | ',' | ';' | '.' { at += 1; .Op(sql[from..at].clone()) } else if c == ':' {
+            at += 1
+            if at < n && b[at] is ':' | '=' { at += 1 }
+            .Op(sql[from..at].clone())
+        } else if is_operator(c) {
+            while at < n && is_operator(b[at]) {
+                // A comment ends an operator, and a sign belongs to the number after it.
+                if at > from && at + 1 < n && ((b[at] == '-' && b[at + 1] == '-') || (b[at] == '/' && b[at + 1] == '*')) { break }
+                at += 1
+            }
+            while at > from + 1 && b[at - 1] is '+' | '-' {
+                let keeps = false
+                for i in from..at { if b[i] is '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '?' { keeps = true } }
+                if keeps { break }
+                at -= 1
+            }
+            .Op(if sql[from..at] == "!=" { "<>" } else { sql[from..at].clone() })
+        } else { fail syntax(sql[from..from + 1], from + 1) }
+        out.push(Placed { token: move token, from_: from, to: at })
+    }
+    out.push(Placed { token: .End, from_: n, to: n })
+    out
+}
+fn syntax(near: str, pos: u64) -> SqlError { bad_at("42601", "syntax error at or near \"$near\"", pos) }
+
+priv fn quoted(sql: str, b: [u8], mut at: u64, mark: u8, from: u64) -> str fails { SqlError } {
+    let out = ""
+    while true {
+        let end = std.bytes.find_byte(b, at, b.len(), mark)
+        if end == b.len() {
+            fail bad_at("42601", "unterminated quoted ${if mark == '"' { "identifier" } else { "string" }} at or near \"${sql[from..b.len()]}\"", from + 1)
+        }
+        out.push(sql[at..end])
+        at = end + 1
+        if at < b.len() && b[at] == mark { out.push_byte(mark); at += 1 } else { break }
+    }
+    out
+}
+/// The inside of `E'..'`.
+priv fn escaped(sql: str, b: [u8], mut at: u64, from: u64) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        if at >= b.len() { fail bad_at("42601", "unterminated quoted string at or near \"${sql[from..b.len()]}\"", from + 1) }
+        let c = b[at]
+        at += 1
+        if c == '\'' { if at < b.len() && b[at] == '\'' { out.push_byte(c); at += 1; continue } else { break } }
+        if c != '\\' || at >= b.len() { out.push_byte(c); continue }
+        let e = b[at]
+        at += 1
+        match e {
+            'n' => out.push_byte(10), 't' => out.push_byte(9), 'r' => out.push_byte(13), 'b' => out.push_byte(8), 'f' => out.push_byte(12), 'v' => out.push_byte(11),
+            'x' | 'u' | 'U' => fail unsupported("a \\${std.text.from_utf8_lossy([e])} escape", from + 1),
+            _ => if is_digit(e) { fail unsupported("an octal escape", from + 1) } else { out.push_byte(e) },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+test "words" {
+    let sql = "SELECT \"A\"\"b\", 'it''s', 1.5e3 -- x\n->>$$1<=-2 /* a /* b */ */ E'\\n' $$$$q$$$$ a!=b"
+    std.test.assert_eq("lexes", try { lex(sql)?; "" } catch { e => e.msg.clone() }, "")
+    let ts = [p.token.clone() for p in lex(sql)?]
+    let want: Vec<Token> = [.Word("select"), .Name("A\"b"), .Op(","), .Text("it's"), .Op(","), .Number("1.5e3"), .Op("->>"), .Param(1), .Op("<="), .Op("-"), .Number("2"),
+        .Text("\n"), .Text("q"), .Word("a"), .Op("<>"), .Word("b"), .End]
+    assert ts == want
+}

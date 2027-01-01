@@ -1,0 +1,290 @@
+namespace microcyte
+// Extensions, and what they bring: functions, operators and operator classes that are only there once one is created.
+
+/// Those there are, with their versions and what Postgres says about them.
+const EXTENSIONS: [(str, str, str); 9] = [
+    ("plpgsql", "1.0", "PL/pgSQL procedural language"), ("citext", "1.8", "data type for case-insensitive character strings"), ("pgcrypto", "1.4", "cryptographic functions"),
+    ("uuid-ossp", "1.1", "generate universally unique identifiers (UUIDs)"), ("pg_trgm", "1.6", "text similarity measurement and index searching based on trigrams"),
+    ("unaccent", "1.1", "text search dictionary that removes accents"), ("fuzzystrmatch", "1.2", "determine similarities and distance between strings"),
+    ("btree_gin", "1.3", "support for indexing common datatypes in GIN"), ("btree_gist", "1.8", "support for indexing common datatypes in GiST"),
+]
+fn extension_note(name: str) -> str { for (n, _, what) in EXTENSIONS { if n == name { return what.clone() } }; "" }
+/// The functions of each, written as those of `SIGS`.
+priv const EXTRAS: [(str, str, str, str, Fun); 29] = [
+    ("unaccent", "unaccent", "t", "t", .Unaccent), ("unaccent", "unaccent", "Dt", "t", .Unaccent),
+    ("fuzzystrmatch", "levenshtein", "tt", "i", .Levenshtein), ("fuzzystrmatch", "levenshtein", "ttiii", "i", .Levenshtein),
+    ("fuzzystrmatch", "levenshtein_less_equal", "tti", "i", .LevenshteinUpTo), ("fuzzystrmatch", "levenshtein_less_equal", "ttiiii", "i", .LevenshteinUpTo),
+    ("fuzzystrmatch", "soundex", "t", "t", .Soundex), ("fuzzystrmatch", "difference", "tt", "i", .SoundexAlike),
+    ("pgcrypto", "digest", "tt", "y", .Digest), ("pgcrypto", "digest", "yt", "y", .Digest), ("pgcrypto", "hmac", "ttt", "y", .Hmac), ("pgcrypto", "hmac", "yyt", "y", .Hmac),
+    ("pgcrypto", "gen_random_bytes", "i", "y", .RandomBytes), ("pgcrypto", "gen_random_uuid", "", "u", .NewUuid),
+    ("uuid-ossp", "uuid_generate_v4", "", "u", .NewUuid), ("uuid-ossp", "uuid_generate_v1", "", "u", .TimeUuid), ("uuid-ossp", "uuid_generate_v1mc", "", "u", .TimeUuid),
+    ("uuid-ossp", "uuid_generate_v3", "ut", "u", .Md5Uuid), ("uuid-ossp", "uuid_generate_v5", "ut", "u", .Sha1Uuid), ("uuid-ossp", "uuid_nil", "", "u", .KnownUuid0),
+    ("uuid-ossp", "uuid_ns_dns", "", "u", .KnownUuid1), ("uuid-ossp", "uuid_ns_url", "", "u", .KnownUuid2), ("uuid-ossp", "uuid_ns_oid", "", "u", .KnownUuid3), ("uuid-ossp", "uuid_ns_x500", "", "u", .KnownUuid4),
+    ("pg_trgm", "similarity", "tt", "g", .Similarity), ("pg_trgm", "word_similarity", "tt", "g", .WordSimilarity), ("pg_trgm", "show_trgm", "t", "T", .Trigrams), ("pg_trgm", "similarity_op", "tt", "b", .Similar),
+    ("pg_trgm", "similarity_dist", "tt", "g", .Dissimilarity),
+]
+/// The one that every database has from the start.
+fn language_extension() -> Object { Object { class: .Extension, oid: 13900, schema: CATALOG, name: "plpgsql", texts: ["1.0"], numbers: [OWNER] } }
+
+fn Db.extension(db: Db, name: str, me: u64) -> Option<Object> { db.thing(.Extension, plain(name), 0, me) }
+/// A function that an extension brought, if its schema is one that is named or looked through.
+fn Db.extra_function(db: Db, n: Name, given: Vec<Ty>, me: u64) -> Option<(Fun, Vec<Ty>, Ty)> {
+    for round in 0..3 {
+        for i in 0..EXTRAS.len() {
+            let (from, name, takes, gives, f) = EXTRAS[i]
+            if name != n.name { continue }
+            let o = db.extension(from, me) ?? continue
+            if !(if n.schema == "" { db.search.contains(o.schema) } else { db.schema_name(o.schema) == n.schema }) { continue }
+            if fits(takes, given, round) is .Some(types) { return .Some((f, move types, if gives == "g" { ty(.Float4) } else { type_for(gives.byte(0), ty(.Text), ty(.Text)) })) }
+        }
+    }
+    .None
+}
+/// The function behind an operator that an extension brought.
+fn Db.extra_operator(db: Db, op: str, l: Ty, r: Ty, me: u64) -> Option<(Fun, Vec<Ty>, Ty)> {
+    if !((op == "%" || op == "<->") && (l.is_text() || l.is(.Unknown) || l.is(.Citext)) && (r.is_text() || r.is(.Unknown) || r.is(.Citext))) { return .None }
+    db.extra_function(plain(if op == "%" { "similarity_op" } else { "similarity_dist" }), [l, r], me)
+}
+fn Ctx.make_extension(c: Ctx, db: Db, s: ThingSpec, mut o: Object) -> Vec<str> fails { SqlError } {
+    let k = EXTENSIONS.find_index({ e => e.0 == s.name.name }) ?? fail SqlError { code: "0A000", msg: "extension \"${s.name.name}\" is not available", hint: "microcyte has these: ${std.text.join([e.0.clone() for e in EXTENSIONS], ", ")}." }
+    if c.who.limited { c.may_in_database(A_CREATE)? }
+    if !s.texts.any({ x => x.starts_with("schema=") }) { o.schema = db.home(plain(""), c.me)? }
+    for x in s.texts {
+        if x.starts_with("schema=") { o.schema = db.need_schema(x[7..x.len()].clone(), c.me)? }
+        if x.starts_with("version=") && x[8..x.len()] != EXTENSIONS[k].1 { fail bad("22023", "extension \"${s.name.name}\" has no installation script nor update path for version \"${x[8..x.len()]}\"") }
+    }
+    o.texts = [EXTENSIONS[k].1.clone()]
+    []
+}
+/// Something that there is only as long as an extension is, and what of the extension it needs.
+pub struct ExtensionUser { what: str, needs: str, loss: RoutineLoss }
+fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { SqlError } {
+    let out: Vec<ExtensionUser> = []
+    let near = if db.search.contains(o.schema) { "" } else { "${quote_name(db.schema_name(o.schema))}." }
+    if o.name == "unaccent" {
+        for x in db.objects { if x.class is .Config && seen(x.made, x.gone, c.me) && x.texts.any({ s => s.ends_with(":$ACCENT_DICTIONARY") || s.ends_with(",$ACCENT_DICTIONARY") || s.contains(":$ACCENT_DICTIONARY,") || s.contains(",$ACCENT_DICTIONARY,") }) { fail unsupported("DROP EXTENSION unaccent while the text search configuration ${x.name} uses it", 0) } }
+    }
+    let names: Vec<(str, str)> = []
+    for i in 0..EXTRAS.len() {
+        let (from, name, takes, _, _) = EXTRAS[i]
+        if from != o.name || name is "gen_random_uuid" | "similarity_op" | "similarity_dist" || names.any({ n => n.0 == name }) { continue }
+        names.push((name.clone(), "function $near$name(${std.text.join([type_for(l, ty(.Text), ty(.Text)).name() for l in std.bytes.of_str(takes)], ",")})"))
+    }
+    for t in db.tables {
+        if !seen(t.made, t.gone, c.me) { continue }
+        let shown = relation_name(db, t.oid, c.me)
+        if t.view != "" {
+            for (f, title) in names { if mentions(t.view, f) { out.push(ExtensionUser { what: "${t.word()} $shown", needs: title.clone(), loss: .Relation(t.oid) }); break } }
+            continue
+        }
+        for k in t.columns {
+            if o.name == "citext" && k.ty.is(.Citext) { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: "type citext", loss: .Column { table: t.oid, name: k.name.clone() } }); continue }
+            for (f, title) in names {
+                if mentions(k.default, f) { out.push(ExtensionUser { what: "default value for column ${k.name} of table $shown", needs: title.clone(), loss: .Default { table: t.oid, name: k.name.clone() } }); break }
+                if mentions(k.made_of, f) { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: title.clone(), loss: .Column { table: t.oid, name: k.name.clone() } }); break }
+            }
+        }
+        for k in t.checks { for (f, title) in names { if mentions(k.text, f) { out.push(ExtensionUser { what: "constraint ${k.name} on table $shown", needs: title.clone(), loss: .Constraint { table: t.oid, name: k.name.clone() } }); break } } }
+        for x in t.indexes {
+            let what = if x.constraint { "constraint ${x.name} on table $shown" } else { "index ${quote_name(x.name)}" }
+            let needs = ""
+            if o.name == "pg_trgm" && x.marks.any({ m => m.contains("trgm_ops") }) { needs = "operator class $near${x.how}_trgm_ops for access method ${x.how}" }
+            if (o.name == "btree_gin" && x.how == "gin") || (o.name == "btree_gist" && x.how == "gist") {
+                let plan = index_plan(db, t, x, c.me)?
+                for k in 0..plan.types.len() { let of = plan.types[k]; if needs == "" && !plain_fits(x.how, of) && !(k < x.marks.len() && x.marks[k].contains("trgm_ops")) { needs = "operator class $near${if x.how == "gin" { "" } else { "gist_" }}${short_name(of)}_ops for access method ${x.how}" } }
+            }
+            for (f, title) in names { if needs == "" && (mentions(x.filter, f) || x.texts.any({ s => mentions(s, f) })) { needs = title.clone() } }
+            if needs != "" { out.push(ExtensionUser { what: move what, needs: move needs, loss: if x.constraint { .Constraint { table: t.oid, name: x.name.clone() } } else { .Index { table: t.oid, name: x.name.clone() } } }) }
+        }
+    }
+    out
+}
+
+// -- unaccent and fuzzystrmatch ----------------------------------------------
+
+/// The dictionary of unaccent, and the template it is made of. There is only one, as an extension is there only once.
+const ACCENT_DICTIONARY: i64 = 13902
+const ACCENT_TEMPLATE: i64 = 13901
+/// A text without accents. `.None` if there is nothing to take away.
+fn unaccented(s: str) -> Option<str> {
+    let out = Vec.new<u8>()
+    let some = false
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) < 128 { out.push(s.byte(at)); at += 1; continue }
+        let d = std.text.decode_char(s, at)
+        let (low, high) = (0u64, ACCENTS.len())
+        while low < high { let mid = (low + high) / 2; if ACCENTS[mid].0 < d.c { low = mid + 1 } else { high = mid } }
+        let end = at + 1
+        while end < s.len() && s.byte(end) & 0xc0 == 0x80 { end += 1 }
+        if low < ACCENTS.len() && ACCENTS[low].0 == d.c { some = true; for b in std.bytes.of_str(ACCENTS[low].1) { out.push(b) } } else { for i in at..end { out.push(s.byte(i)) } }
+        at = end
+    }
+    if !some { return .None }
+    try { .Some(std.bytes.to_str(out)?) } catch { std.Malformed { .. } => .None }
+}
+priv fn chars_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() { let end = at + 1; while end < s.len() && s.byte(end) & 0xc0 == 0x80 { end += 1 }; out.push(s[at..end].clone()); at = end }
+    out
+}
+/// What it costs to make one text of another by putting in, taking away and changing characters.
+fn Ctx.levenshtein(mut c: Ctx, a: str, b: str, put: i64, take: i64, change: i64, most: i64) -> i64 needs { Machine } fails { SqlError } {
+    let (xs, ys) = (chars_of(a), chars_of(b))
+    let (m, n) = (xs.len().to_i64(), ys.len().to_i64())
+    let cost = if m == 0 { n * put } else if n == 0 { m * take } else { 0 }
+    if m > 0 && n > 0 {
+        if m > 255 || n > 255 { fail bad("22023", "levenshtein argument exceeds maximum length of 255 characters") }
+        let row: Vec<i64> = [i.to_i64() * take for i in 0..xs.len() + 1]
+        for j in 0..ys.len() {
+            c.step(1 + xs.len() / 8)?
+            let corner = row[0]
+            row[0] = (j + 1).to_i64() * put
+            for i in 1..xs.len() + 1 {
+                let here = std.num.min(std.num.min(row[i] + put, row[i - 1] + take), corner + if xs[i - 1] == ys[j] { 0i64 } else { change })
+                corner = row[i]
+                row[i] = here
+            }
+        }
+        cost = row[xs.len()]
+        if most >= 0 && cost > most { cost = most + 1 }
+    }
+    if cost > 2147483647 || cost < -2147483648 { fail bad("22003", "integer out of range") }
+    cost
+}
+fn soundex(s: str) -> str {
+    let codes = "01230120022455012623010202"
+    let out = ""
+    let before: u8 = 0
+    for b in std.bytes.of_str(s) {
+        let up = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        let letter = up >= 'A' && up <= 'Z'
+        let code: u8 = if letter { codes.byte((up - 'A').to_u64()) } else { up }
+        if out == "" { if letter { out.push_byte(up) } } else if letter && code != before && code != '0' { out.push_byte(code) }
+        before = code
+        if out.len() == 4 { break }
+    }
+    if out != "" { while out.len() < 4 { out.push("0") } }
+    out
+}
+/// Takes away what still needs an extension that is about to go, or refuses.
+fn Ctx.leave_extension(mut c: Ctx, mut db: Db, o: Object, cascade: bool) -> Vec<str> needs { Machine } fails { SqlError } {
+    if o.name == "plpgsql" { fail unsupported("DROP EXTENSION plpgsql", 0) }
+    let users = c.extension_users(db, o)?
+    if users.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: "cannot drop extension ${o.name} because other objects depend on it", detail: std.text.join(["${u.what} depends on ${u.needs}" for u in users], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    let also: Vec<str> = []
+    for u in users { also.push(db.spelled("drop cascades to ${u.what}", c.me)); c.lose(mut db, u.loss)? }
+    c.untie(mut db, o.oid)?
+    also
+}
+
+// -- pgcrypto and uuid-ossp --------------------------------------------------
+
+fn digest(data: Vec<u8>, how: str) -> Vec<u8> fails { SqlError } {
+    match lower(how) {
+        "md5" => std.crypto.md5(data).to_vec(), "sha1" => std.crypto.sha1(data).to_vec(), "sha256" => std.crypto.sha256(data).to_vec(), "sha384" => std.crypto.sha384(data).to_vec(), "sha512" => std.crypto.sha512(data).to_vec(),
+        "sha224" => fail unsupported("the hash algorithm sha224", 0),
+        _ => fail bad("22023", "Cannot use \"$how\": No such hash algorithm"),
+    }
+}
+fn hmac(data: Vec<u8>, key: Vec<u8>, how: str) -> Vec<u8> fails { SqlError } {
+    let block: u64 = if lower(how) is "sha384" | "sha512" { 128 } else { 64 }
+    let k = if key.len() > block { digest(key, how)? } else { key.clone() }
+    while k.len() < block { k.push(0) }
+    let inner: Vec<u8> = [x ^ 0x36 for x in k]
+    inner.push_bytes(data)
+    let outer: Vec<u8> = [x ^ 0x5c for x in k]
+    outer.push_bytes(digest(inner, how)?)
+    digest(outer, how)?
+}
+fn uuid_text(b: Vec<u8>) -> str {
+    let out: Vec<u8> = []
+    for i in 0..16 { if i is 4 | 6 | 8 | 10 { out.push('-') }; out.push_hex(b[i].to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+/// One that is made of a name in a namespace: version 3 with MD5, and 5 with SHA-1.
+fn named_uuid(space: str, name: str, version: u8) -> str {
+    let data = uuid_bytes(space)
+    data.push_bytes(name)
+    let b: Vec<u8> = if version == 3 { std.crypto.md5(data).to_vec() } else { std.crypto.sha1(data)[0..16].to_vec() }
+    b[6] = b[6] & 0x0f | version << 4
+    b[8] = b[8] & 0x3f | 0x80
+    uuid_text(b)
+}
+/// One of the time, which no two calls share, with random bytes where the address of a network card would be.
+fn time_uuid(now: i64, drawn: [u8; 32]) -> str {
+    // In steps of 100 nanoseconds since 1582.
+    let ticks = (now * 10 + 122_192_928_000_000_000).to_u64() + (drawn[8].to_u64() % 10)
+    let b: Vec<u8> = []
+    let shifts: [u64; 8] = [24, 16, 8, 0, 40, 32, 56, 48]
+    for shift in shifts { b.push((ticks >> shift & 255).to_u8()) }
+    for i in 0..8 { b.push(drawn[i]) }
+    b[6] = b[6] & 0x0f | 0x10
+    b[8] = b[8] & 0x3f | 0x80
+    b[10] = b[10] | 1
+    uuid_text(b)
+}
+fn known_uuid(n: u64) -> str { match n { 0 => "00000000-0000-0000-0000-000000000000", 1 => "6ba7b810-9dad-11d1-80b4-00c04fd430c8", 2 => "6ba7b811-9dad-11d1-80b4-00c04fd430c8", 3 => "6ba7b812-9dad-11d1-80b4-00c04fd430c8", _ => "6ba7b814-9dad-11d1-80b4-00c04fd430c8" } }
+
+// -- pg_trgm -----------------------------------------------------------------
+
+/// All pieces of three characters of the words in a text, in their order.
+priv fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<str> = []
+    let all = lower(s)
+    let at: u64 = 0
+    while at < all.len() {
+        let next = at + char_at(all[at..all.len()], 1)
+        let one = all[at..next].clone()
+        at = next
+        let b = one.byte(0)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { word.push(move one) } else { word_pieces(word, mut out); word = [] }
+    }
+    word_pieces(word, mut out)
+    out
+}
+priv fn word_pieces(word: Vec<str>, mut out: Vec<str>) {
+    if word.len() == 0 { return }
+    let all: Vec<str> = [" ", " "]
+    for w in word { all.push(w.clone()) }
+    all.push(" ")
+    for i in 0..all.len() - 2 { out.push("${all[i]}${all[i + 1]}${all[i + 2]}") }
+}
+/// Each only once.
+priv fn once(xs: Vec<str>) -> Vec<str> { let had = std.Set.new<str>(); let out: Vec<str> = []; for x in xs { if had.insert(x.clone()) { out.push(x.clone()) } }; out }
+priv fn as_set(xs: Vec<str>) -> std.Set<str> { let out = std.Set.new<str>(); for x in xs { let _ = out.insert(x.clone()) }; out }
+fn similarity(a: str, b: str) -> f64 {
+    let x = once(pieces(a))
+    let y = as_set(pieces(b))
+    let both: u64 = 0
+    for p in x { if y.contains(p) { both += 1 } }
+    if x.len() == 0 || y.len() == 0 { return 0.0 }
+    narrow(both.to_f64() / (x.len() + y.len() - both).to_f64())
+}
+/// As what a `real` can hold.
+priv fn narrow(x: f64) -> f64 { x.to_f32().to_f64() }
+/// How much the first is like the part of the second that is most like it.
+fn word_similarity(a: str, b: str) -> f64 {
+    let x = once(pieces(a))
+    let ys = pieces(b)
+    let best = 0.0
+    if x.len() == 0 { return 0.0 }
+    for i in 0..ys.len() {
+        if !x.contains(ys[i]) { continue }
+        let had = std.Set.new<str>()
+        let both: u64 = 0
+        for j in i..ys.len() {
+            if had.insert(ys[j].clone()) && x.contains(ys[j]) { both += 1 }
+            if x.contains(ys[j]) { best = std.f64.max(best, both.to_f64() / (x.len() + had.len() - both).to_f64()) }
+        }
+    }
+    narrow(best)
+}
+fn trigrams(s: str) -> Vec<str> fails { SqlError } {
+    let out = once(pieces(s))
+    for p in out { if [c for c in std.bytes.of_str(p) if c >= 128].len() > 0 { fail unsupported("show_trgm() of anything but ASCII", 0) } }
+    out.sort()
+    out
+}

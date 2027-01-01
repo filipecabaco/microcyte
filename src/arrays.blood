@@ -1,0 +1,610 @@
+namespace microcyte
+// Arrays: reading and showing them, taking parts out of them and putting parts in, and the functions for them.
+//
+// One that has one dimension and begins at 1 is an `.Array`, which is nearly all of them. Any other is a `.Grid`: where
+// each side begins and how long it is, and the items row by row. What only knows `.Array` never sees a `.Grid` as one.
+
+/// The most dimensions, and the most items, that Postgres has.
+priv const MOST_SIDES: u64 = 6
+priv const MOST_ITEMS: i64 = 134_217_727
+
+/// An array with these sides.
+fn grid(move sides: Vec<(i64, i64)>, move items: Vec<Value>) -> Value {
+    if items.len() == 0 { return .Array([]) }
+    if sides.len() == 1 && sides[0].0 == 1 { return .Array(move items) }
+    .Grid { sides: move sides, items: move items }
+}
+fn sides_of(v: Value, t: Ty) -> Vec<(i64, i64)> {
+    match v {
+        .Array(xs) => if xs.len() == 0 { Vec.new<(i64, i64)>() } else { [(if t.is_vector() { 0 } else { 1 }, xs.len().to_i64())] },
+        .Grid { sides, .. } => sides.clone(),
+        _ => Vec.new<(i64, i64)>(),
+    }
+}
+fn cells(v: Value) -> Vec<Value> { match v { .Array(xs) => xs.clone(), .Grid { items, .. } => items.clone(), _ => [] } }
+fn is_array(v: Value) -> bool { v is .Array(_) | .Grid { .. } }
+
+priv fn torn(s: str, detail: str) -> SqlError { SqlError { code: "22P02", msg: "malformed array literal: \"$s\"", detail: detail.clone() } }
+/// A number of a dimension, like `-3`.
+priv fn side_number(b: [u8], mut at: u64) -> Option<i64> fails { SqlError } {
+    let minus = at < b.len() && b[at] == '-'
+    let i = if at < b.len() && b[at] is '-' | '+' { at + 1 } else { at }
+    let from = i
+    let n: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_i64(); if n > 2_147_483_648 { fail bad("22003", "array bound is out of integer range") }; i += 1 }
+    if i == from { return .None }
+    at = i
+    .Some(if minus { -n } else { n })
+}
+priv fn is_gap(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 11 | 12 }
+/// Takes `[0:2]={{a,"b c"},{NULL,d}}` apart: the sides, and the words row by row, where `.None` is a null.
+fn split_array(s: str) -> (Vec<(i64, i64)>, Vec<Option<str>>) fails { SqlError } {
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() && is_gap(b[at]) { at += 1 }
+    let sides: Vec<(i64, i64)> = []
+    while at < b.len() && b[at] == '[' {
+        if sides.len() >= MOST_SIDES { fail bad("54000", "number of array dimensions exceeds the maximum allowed (6)") }
+        at += 1
+        while at < b.len() && is_gap(b[at]) { at += 1 }
+        let low: i64 = 1
+        let high = side_number(b, mut at)? ?? fail torn(s, "\"[\" must introduce explicitly-specified array dimensions.")
+        if at < b.len() && b[at] == ':' { at += 1; low = high; high = side_number(b, mut at)? ?? fail torn(s, "Missing array dimension value.") }
+        while at < b.len() && is_gap(b[at]) { at += 1 }
+        if at >= b.len() || b[at] != ']' { fail torn(s, "Missing \"]\" after array dimensions.") }
+        at += 1
+        if high < low { fail bad("2202E", "upper bound cannot be less than lower bound") }
+        sides.push((low, high - low + 1))
+        while at < b.len() && is_gap(b[at]) { at += 1 }
+    }
+    let fixed = sides.len() > 0
+    if fixed {
+        if at >= b.len() || b[at] != '=' { fail torn(s, "Missing \"=\" after array dimensions.") }
+        at += 1
+        while at < b.len() && is_gap(b[at]) { at += 1 }
+        if at >= b.len() || b[at] != '{' { fail torn(s, "Array contents must start with \"{\".") }
+    } else if at >= b.len() || b[at] != '{' { fail torn(s, "Array value must start with \"{\" or dimension information.") }
+    let uneven = torn(s, if fixed { "Specified array dimensions do not match array contents." } else { "Multidimensional arrays must have sub-arrays with matching dimensions." })
+    // How long each side is, or -1 while nobody knows, and how much there is of it so far.
+    let sizes: Vec<i64> = [x.1 for x in sides]
+    let counts: Vec<i64> = []
+    let depth = sizes.len()
+    let settled = fixed
+    let level: u64 = 0
+    let ended = false
+    let out: Vec<Option<str>> = []
+    while true {
+        while at < b.len() && is_gap(b[at]) { at += 1 }
+        if at >= b.len() { fail torn(s, "Unexpected end of input.") }
+        let c = b[at]
+        if c == '{' {
+            if ended { fail torn(s, "Unexpected \"{\" character.") }
+            if level >= MOST_SIDES { fail bad("54000", "number of array dimensions exceeds the maximum allowed (6)") }
+            if counts.len() > level { counts[level] = 0 } else { counts.push(0) }
+            level += 1
+            if level > depth { if settled { fail move uneven }; depth = level; sizes.push(-1) }
+            at += 1
+        } else if c == '}' {
+            if counts[level - 1] > 0 && !ended { fail torn(s, "Unexpected \"}\" character.") }
+            level -= 1
+            if sizes[level] < 0 { sizes[level] = counts[level] } else if sizes[level] != counts[level] { fail move uneven }
+            at += 1
+            if level == 0 { break }
+            counts[level - 1] += 1
+            ended = true
+        } else if c == ',' {
+            if !ended { fail torn(s, "Unexpected \",\" character.") }
+            ended = false
+            at += 1
+        } else {
+            let piece = std.bytes.Bytes.new()
+            let quoted = c == '"'
+            let plain_ = !quoted
+            if quoted {
+                at += 1
+                while at < b.len() && b[at] != '"' { if b[at] == '\\' { at += 1; if at >= b.len() { break } }; piece.push_byte(b[at]); at += 1 }
+                if at >= b.len() { fail torn(s, "Unexpected end of input.") }
+                at += 1
+                while at < b.len() && is_gap(b[at]) { at += 1 }
+                if at < b.len() && !(b[at] is ',' | '}' | '{') { fail torn(s, "Incorrectly quoted array element.") }
+            } else {
+                // Spaces in it stay, and those behind it do not.
+                let keep: u64 = 0
+                while at < b.len() && !(b[at] is ',' | '}') {
+                    if b[at] == '{' { fail torn(s, "Unexpected \"{\" character.") }
+                    if b[at] == '"' { fail torn(s, "Incorrectly quoted array element.") }
+                    let gap = is_gap(b[at])
+                    if b[at] == '\\' { at += 1; plain_ = false; gap = false; if at >= b.len() { break } }
+                    piece.push_byte(b[at])
+                    at += 1
+                    if !gap { keep = piece.len() }
+                }
+                if at >= b.len() { fail torn(s, "Unexpected end of input.") }
+                piece.truncate(keep)
+            }
+            if ended { fail torn(s, "Unexpected array element.") }
+            settled = true
+            if level != depth { fail move uneven }
+            let word = std.text.from_utf8_lossy(piece.view_of())
+            if plain_ && lower(word) == "null" { out.push(.None) } else { out.push(.Some(move word)) }
+            counts[level - 1] += 1
+            ended = true
+        }
+    }
+    while at < b.len() && is_gap(b[at]) { at += 1 }
+    if at < b.len() { fail torn(s, "Junk after closing right brace.") }
+    if sides.len() == 0 { for n in sizes { sides.push((1, n)) } }
+    (move sides, move out)
+}
+
+/// `[0:2][1:3]`
+fn sides_text(sides: Vec<(i64, i64)>) -> str { std.text.join(["[${x.0}:${x.0 + x.1 - 1}]" for x in sides], "") }
+/// An array as text, from the words of its items.
+fn grid_text(sides: Vec<(i64, i64)>, move words: Vec<str>, open: str, close: str, marks: bool) -> str {
+    let k = sides.len()
+    while k > 1 {
+        k -= 1
+        let n = sides[k].1.to_u64()
+        let next: Vec<str> = []
+        for i in 0..words.len() / n { next.push("$open${std.text.join([words[j].clone() for j in i * n..(i + 1) * n], ",")}$close") }
+        words = move next
+    }
+    "${if marks && sides.any({ x => x.0 != 1 }) { "${sides_text(sides)}=" } else { "" }}$open${std.text.join(words, ",")}$close"
+}
+fn grid_json(sides: Vec<(i64, i64)>, move items: Vec<Json>) -> Json {
+    let k = sides.len()
+    while k > 1 {
+        k -= 1
+        let n = sides[k].1.to_u64()
+        let next: Vec<Json> = []
+        for i in 0..items.len() / n { next.push(.List([items[j].clone() for j in i * n..(i + 1) * n])) }
+        items = move next
+    }
+    .List(move items)
+}
+/// As Postgres has it: the items decide, then how many there are, and then the sides.
+fn grid_order(a: Value, b: Value) -> std.Ordering {
+    let c = compare(.Array(cells(a)), .Array(cells(b)))
+    if c != .Equal { return c }
+    let (x, y) = (sides_of(a, ty(.Text)), sides_of(b, ty(.Text)))
+    if x.len() != y.len() { return x.len().cmp(y.len()) }
+    for i in 0..x.len() { if x[i].1 != y[i].1 { return x[i].1.cmp(y[i].1) } }
+    for i in 0..x.len() { if x[i].0 != y[i].0 { return x[i].0.cmp(y[i].0) } }
+    .Equal
+}
+
+// -- parts -------------------------------------------------------------------
+
+/// Where the items are that stand in these stretches: from where in each side, and how many.
+priv fn places_in_grid(sides: Vec<(i64, i64)>, parts: Vec<(i64, i64)>) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for k in 0..sides.len() {
+        let next: Vec<u64> = []
+        for p in out { for j in 0..parts[k].1 { next.push(p * sides[k].1.to_u64() + (parts[k].0 + j).to_u64()) } }
+        out = move next
+    }
+    out
+}
+fn pick(v: Value, t: Ty, at: Vec<i64>) -> Value {
+    let sides = sides_of(v, t)
+    if sides.len() != at.len() { return .Null }
+    let i: u64 = 0
+    for k in 0..at.len() {
+        let j = at[k] - sides[k].0
+        if j < 0 || j >= sides[k].1 { return .Null }
+        i = i * sides[k].1.to_u64() + j.to_u64()
+    }
+    match v { .Array(xs) => xs[i].clone(), .Grid { items, .. } => items[i].clone(), _ => .Null }
+}
+/// The bounds that stand behind the array and the new value. One that is left out is a truth value.
+priv fn spans(vs: Vec<Value>, from: u64) -> Vec<(Option<i64>, Option<i64>)> {
+    let out: Vec<(Option<i64>, Option<i64>)> = []
+    let i = from
+    while i + 1 < vs.len() {
+        let (a, b): (Option<i64>, Option<i64>) = (if vs[i] is .Int(n) { .Some(n) } else { .None }, if vs[i + 1] is .Int(n) { .Some(n) } else { .None })
+        out.push((a, b))
+        i += 2
+    }
+    out
+}
+fn slice_of(v: Value, t: Ty, wanted: Vec<(Option<i64>, Option<i64>)>) -> Value {
+    let sides = sides_of(v, t)
+    if sides.len() == 0 || sides.len() < wanted.len() { return .Array([]) }
+    let parts: Vec<(i64, i64)> = []
+    for k in 0..sides.len() {
+        let (low, high) = (sides[k].0, sides[k].0 + sides[k].1 - 1)
+        if k < wanted.len() {
+            if wanted[k].0 is .Some(n) { low = std.num.max(low, n) }
+            if wanted[k].1 is .Some(n) { high = std.num.min(high, n) }
+        }
+        if low > high { return .Array([]) }
+        parts.push((low - sides[k].0, high - low + 1))
+    }
+    let all = cells(v)
+    grid([(1i64, p.1) for p in parts], [all[i].clone() for i in places_in_grid(sides, parts)])
+}
+priv fn too_big() -> SqlError { bad("54000", "array size exceeds the maximum allowed ($MOST_ITEMS)") }
+/// Puts one item where the subscripts say. An array of one dimension grows when it has to.
+fn Ctx.put_cell(mut c: Ctx, v: Value, t: Ty, at: Vec<i64>, new: Value) -> Value fails { SqlError } {
+    let sides = sides_of(v, t)
+    if sides.len() == 0 { return grid([(n, 1i64) for n in at], [new.clone()]) }
+    if sides.len() != at.len() { fail bad("2202E", "wrong number of array subscripts") }
+    let all = cells(v)
+    if sides.len() > 1 {
+        let i: u64 = 0
+        for k in 0..at.len() {
+            let j = at[k] - sides[k].0
+            if j < 0 || j >= sides[k].1 { fail bad("2202E", "array subscript out of range") }
+            i = i * sides[k].1.to_u64() + j.to_u64()
+        }
+        all[i] = new.clone()
+        return grid(move sides, move all)
+    }
+    c.reach_out(mut sides, mut all, at[0], at[0])?
+    all[(at[0] - sides[0].0).to_u64()] = new.clone()
+    grid(move sides, move all)
+}
+/// Makes an array of one dimension have these places, with nulls in the new ones.
+priv fn Ctx.reach_out(mut c: Ctx, mut sides: Vec<(i64, i64)>, mut all: Vec<Value>, low: i64, high: i64) fails { SqlError } {
+    let (first, last) = (std.num.min(sides[0].0, low), std.num.max(sides[0].0 + sides[0].1 - 1, high))
+    if last - first + 1 > MOST_ITEMS { fail too_big() }
+    c.hold((last - first + 1 - sides[0].1).to_u64())?
+    if first < sides[0].0 { let more = Vec.filled<Value>((sides[0].0 - first).to_u64(), .Null); for x in all { more.push(x.clone()) }; all = move more }
+    while all.len().to_i64() < last - first + 1 { all.push(.Null) }
+    sides[0] = (first, last - first + 1)
+}
+fn Ctx.put_slice(mut c: Ctx, v: Value, t: Ty, wanted: Vec<(Option<i64>, Option<i64>)>, new: Value) -> Value fails { SqlError } {
+    if new.is_null() { return v.clone() }
+    let sides = sides_of(v, t)
+    let more = cells(new)
+    let backwards = bad("2202E", "upper bound cannot be less than lower bound")
+    if sides.len() == 0 {
+        let made: Vec<(i64, i64)> = []
+        let size: i64 = 1
+        for w in wanted {
+            let (.Some(low), .Some(high)) = w else { fail SqlError { code: "2202E", msg: "array slice subscript must provide both boundaries", detail: "When assigning to a slice of an empty array value, slice boundaries must be fully specified." } }
+            if high < low { if wanted.len() == 1 { return if v.is_null() { .Array([]) } else { v.clone() } }; fail move backwards }
+            size *= high - low + 1
+            if size > MOST_ITEMS { fail too_big() }
+            made.push((low, high - low + 1))
+        }
+        if more.len().to_i64() < size { fail bad("2202E", "source array too small") }
+        more.truncate(size.to_u64())
+        return grid(move made, move more)
+    }
+    if sides.len() < wanted.len() { fail bad("2202E", "wrong number of array subscripts") }
+    let bounds: Vec<(i64, i64)> = []
+    for k in 0..sides.len() {
+        let (low, high) = (sides[k].0, sides[k].0 + sides[k].1 - 1)
+        if k < wanted.len() {
+            if wanted[k].0 is .Some(n) { low = n }
+            if wanted[k].1 is .Some(n) { high = n }
+            if high < low { if sides.len() == 1 { return v.clone() }; fail move backwards }
+            if sides.len() > 1 && (low < sides[k].0 || high > sides[k].0 + sides[k].1 - 1) { fail bad("2202E", "array subscript out of range") }
+        }
+        bounds.push((low, high))
+    }
+    let all = cells(v)
+    if sides.len() == 1 { c.reach_out(mut sides, mut all, bounds[0].0, bounds[0].1)? }
+    let places = places_in_grid(sides, [(bounds[k].0 - sides[k].0, bounds[k].1 - bounds[k].0 + 1) for k in 0..sides.len()])
+    if more.len() < places.len() { fail bad("2202E", "source array too small") }
+    for i in 0..places.len() { all[places[i]] = more[i].clone() }
+    grid(move sides, move all)
+}
+/// An array of arrays, as `ARRAY[a, b]` and `array_agg` make it. `sums`: it is for the latter.
+fn stacked(vs: Vec<Value>, sums: bool) -> Value fails { SqlError } {
+    let sides: Vec<(i64, i64)> = []
+    let out: Vec<Value> = []
+    let empty = false
+    for v in vs {
+        if sums && v.is_null() { fail bad("22004", "cannot accumulate null arrays") }
+        let own = sides_of(v, ty(.Text))
+        if own.len() == 0 { if sums { fail bad("2202E", "cannot accumulate empty arrays") }; empty = true; continue }
+        if sides.len() == 0 { sides = move own; if sides.len() >= MOST_SIDES { fail bad("54000", "number of array dimensions (${sides.len() + 1}) exceeds the maximum allowed (6)") } } else if own != sides { fail bad("2202E", if sums { "cannot accumulate arrays of different dimensionality" } else { "multidimensional arrays must have array expressions with matching dimensions" }) }
+        for x in cells(v) { out.push(x.clone()) }
+    }
+    if sides.len() == 0 { return .Array([]) }
+    if empty { fail bad("2202E", "multidimensional arrays must have array expressions with matching dimensions") }
+    let whole: Vec<(i64, i64)> = [(1, vs.len().to_i64())]
+    for s in sides { whole.push((s.0, s.1)) }
+    grid(move whole, move out)
+}
+
+// -- functions ---------------------------------------------------------------
+
+priv fn alike_items(x: Value, y: Value) -> bool { if x.is_null() || y.is_null() { x.is_null() && y.is_null() } else { compare(x, y) == .Equal } }
+priv fn unlike(why: str) -> SqlError { SqlError { code: "2202E", msg: "cannot concatenate incompatible arrays", detail: why.clone() } }
+priv fn join_arrays(a: Value, b: Value, t: Ty) -> Value fails { SqlError } {
+    if a.is_null() { return b.clone() }
+    if b.is_null() { return a.clone() }
+    let (x, y) = (sides_of(a, t), sides_of(b, t))
+    if y.len() == 0 { return a.clone() }
+    if x.len() == 0 { return b.clone() }
+    let sides: Vec<(i64, i64)> = []
+    if x.len() == y.len() {
+        sides = x.clone()
+        sides[0] = (x[0].0, x[0].1 + y[0].1)
+        for i in 1..x.len() { if x[i] != y[i] { fail unlike("Arrays with differing element dimensions are not compatible for concatenation.") } }
+    } else if x.len() + 1 == y.len() {
+        sides = y.clone()
+        sides[0] = (y[0].0, y[0].1 + 1)
+        for i in 0..x.len() { if x[i] != y[i + 1] { fail unlike("Arrays with differing dimensions are not compatible for concatenation.") } }
+    } else if x.len() == y.len() + 1 {
+        sides = x.clone()
+        sides[0] = (x[0].0, x[0].1 + 1)
+        for i in 0..y.len() { if y[i] != x[i + 1] { fail unlike("Arrays with differing dimensions are not compatible for concatenation.") } }
+    } else { fail unlike("Arrays of ${x.len()} and ${y.len()} dimensions are not compatible for concatenation.") }
+    let all = cells(a)
+    for v in cells(b) { all.push(v.clone()) }
+    grid(move sides, move all)
+}
+/// What an array is made of along its first side.
+priv fn rows_of(v: Value, sides: Vec<(i64, i64)>) -> Vec<Vec<Value>> {
+    let all = cells(v)
+    let n = sides[0].1.to_u64()
+    let size = all.len() / n
+    [[all[j].clone() for j in i * size..(i + 1) * size] for i in 0..n]
+}
+priv fn from_rows(move sides: Vec<(i64, i64)>, rows: Vec<Vec<Value>>) -> Value {
+    let out: Vec<Value> = []
+    for r in rows { for x in r { out.push(x.clone()) } }
+    sides[0] = (sides[0].0, rows.len().to_i64())
+    grid(move sides, move out)
+}
+priv fn Ctx.dice(mut c: Ctx, n: u64) -> u64 { let b = c.random(); let out: u64 = 0; for i in 0..7 { out = (out << 8) | b[i].to_u64() }; out % n }
+priv fn sizes_in(v: Value, what: str) -> Vec<i64> fails { SqlError } {
+    if sides_of(v, ty(.Int4)).len() > 1 { fail SqlError { code: "2202E", msg: "wrong number of array subscripts", detail: "$what array must be one dimensional." } }
+    let out: Vec<i64> = []
+    for x in cells(v) { let .Int(n) = x else { fail bad("22004", "dimension values cannot be null") }; out.push(n) }
+    out
+}
+fn Ctx.array_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    let t = if types.len() > 0 { types[0] } else { ty(.Text) }
+    let v = vs[0].clone()
+    let sides = sides_of(v, t)
+    let n: i64 = if vs.len() > 1 && vs[1] is .Int(k) { k } else { 0 }
+    match f {
+        .ArrayToString => {
+            if v.is_null() || vs[1].is_null() { return .Null }
+            let parts: Vec<str> = []
+            for x in cells(v) { if !x.is_null() { parts.push(show_typed(db, x, t.item(), c.me)) } else if vs.len() > 2 && vs[2] is .Text(w) { parts.push(w.clone()) } }
+            .Text(std.text.join(parts, if vs[1] is .Text(w) { w.clone() } else { "" }))
+        }
+        .StringToArray => {
+            let .Text(s) = v else { return .Null }
+            let none: Option<str> = if vs.len() > 2 && vs[2] is .Text(w) { .Some(w.clone()) } else { .None }
+            let words: Vec<str> = []
+            if s != "" { if vs[1] is .Text(by) { if by == "" { words.push(s.clone()) } else { for w in s.split(by) { words.push(w.clone()) } } } else { let i: u64 = 0; while i < s.len() { let next = after(s, i); words.push(s[i..next].clone()); i = next } } }
+            .Array([if none is .Some(w) && w == x { Value.Null } else { Value.Text(x.clone()) } for x in words])
+        }
+        .ArrayNdims => if sides.len() == 0 { .Null } else { .Int(sides.len().to_i64()) },
+        .ArrayDims => if sides.len() == 0 { .Null } else { .Text(sides_text(sides)) },
+        .ArrayLength | .ArrayLower | .ArrayUpper => {
+            if n < 1 || n.to_u64() > sides.len() { return .Null }
+            let (low, size) = sides[n.to_u64() - 1]
+            .Int(match f { .ArrayLower => low, .ArrayUpper => low + size - 1, _ => size })
+        }
+        .Cardinality => .Int(cells(v).len().to_i64()),
+        .ArrayAppend | .ArrayPrepend => {
+            let front = f is .ArrayPrepend
+            let (list, item) = if front { (vs[1].clone(), vs[0].clone()) } else { (vs[0].clone(), vs[1].clone()) }
+            let sides = sides_of(list, if front { types[1] } else { t })
+            if sides.len() > 1 { fail bad("22000", "argument must be empty or one-dimensional array") }
+            c.hold(1)?
+            let all: Vec<Value> = if front { [item.clone()] } else { cells(list) }
+            if front { for x in cells(list) { all.push(x.clone()) } } else { all.push(move item) }
+            grid([(if sides.len() == 0 { 1i64 } else { sides[0].0 }, all.len().to_i64())], move all)
+        }
+        .ArrayJoin => { c.hold(cells(vs[1]).len())?; join_arrays(v, vs[1], t)? }
+        .ArrayContains => {
+            let (xs, ys) = (cells(v), cells(vs[1]))
+            c.step(xs.len() * ys.len() / 8)?
+            for y in ys { if y.is_null() || !xs.any({ x => !x.is_null() && compare(x, y) == .Equal }) { return .Bool(false) } }
+            .Bool(true)
+        }
+        .ArrayOverlap => {
+            let (xs, ys) = (cells(v), cells(vs[1]))
+            c.step(xs.len() * ys.len() / 8)?
+            .Bool(xs.any({ x => !x.is_null() && ys.any({ y => !y.is_null() && compare(x, y) == .Equal }) }))
+        }
+        .ArrayRemove => {
+            if v.is_null() { return .Null }
+            if sides.len() > 1 { fail bad("0A000", "removing elements from multidimensional arrays is not supported") }
+            let all = [x.clone() for x in cells(v) if !alike_items(x, vs[1])]
+            let low: i64 = if sides.len() == 0 { 1 } else { sides[0].0 }
+            grid([(low, all.len().to_i64())], move all)
+        }
+        .ArrayReplace => { if v.is_null() { return .Null }; grid(move sides, [if alike_items(x, vs[1]) { vs[2].clone() } else { x.clone() } for x in cells(v)]) }
+        .ArrayPosition | .ArrayPositions => {
+            if v.is_null() { return .Null }
+            if sides.len() > 1 { fail bad("0A000", "searching for elements in multidimensional arrays is not supported") }
+            let low: i64 = if sides.len() == 0 { 1 } else { sides[0].0 }
+            let from = low
+            if vs.len() > 2 { let .Int(k) = vs[2] else { fail bad("22004", "initial position must not be null") }; from = k }
+            let all = cells(v)
+            let found: Vec<Value> = []
+            for i in 0..all.len() {
+                let at = low + i.to_i64()
+                if at < from || !alike_items(all[i], vs[1]) { continue }
+                if f is .ArrayPosition { return .Int(at) }
+                found.push(.Int(at))
+            }
+            if f is .ArrayPosition { .Null } else { .Array(move found) }
+        }
+        .ArrayFill => {
+            if vs[1].is_null() || (vs.len() > 2 && vs[2].is_null()) { fail bad("22004", "dimension array or low bound array cannot be null") }
+            let sizes = sizes_in(vs[1], "Dimension")?
+            let lows: Vec<i64> = if vs.len() > 2 { sizes_in(vs[2], "Dimension")? } else { Vec.filled<i64>(sizes.len(), 1) }
+            if lows.len() != sizes.len() { fail SqlError { code: "2202E", msg: "wrong number of array subscripts", detail: "Low bound array has different size than dimensions array." } }
+            if sizes.len() > MOST_SIDES { fail bad("54000", "number of array dimensions (${sizes.len()}) exceeds the maximum allowed (6)") }
+            if sizes.len() == 0 { return .Array([]) }
+            let all: i64 = 1
+            for s in sizes { if s < 0 { fail too_big() }; all *= s; if all > MOST_ITEMS { fail too_big() } }
+            c.hold(all.to_u64())?
+            grid([(lows[i], sizes[i]) for i in 0..sizes.len()], Vec.filled<Value>(all.to_u64(), v.clone()))
+        }
+        .ArrayTrim => {
+            let most: i64 = if sides.len() == 0 { 0 } else { sides[0].1 }
+            if n < 0 || n > most { fail bad("2202E", "number of elements to trim must be between 0 and $most") }
+            if sides.len() == 0 { return v }
+            slice_of(v, t, [(.None, .Some(sides[0].0 + most - n - 1))])
+        }
+        .ArrayReverse => { if sides.len() == 0 { return v }; let rows = rows_of(v, sides); rows.reverse(); from_rows(move sides, rows) }
+        .ArrayShuffle | .ArraySample => {
+            let most: i64 = if sides.len() == 0 { 0 } else { sides[0].1 }
+            if f is .ArraySample && (n < 0 || n > most) { fail bad("22023", "sample size must be between 0 and $most") }
+            if sides.len() == 0 { return v }
+            let rows = rows_of(v, sides)
+            let many = if f is .ArraySample { n.to_u64() } else { rows.len() }
+            for i in 0..many { let j = i + c.dice(rows.len() - i); let other = rows[j].clone(); rows[j] = rows[i].clone(); rows[i] = move other }
+            rows.truncate(many)
+            if f is .ArraySample { sides[0] = (1, n) }
+            from_rows(move sides, rows)
+        }
+        .ArraySort => {
+            if sides.len() == 0 { return v }
+            let rows = rows_of(v, sides)
+            let down = vs.len() > 1 && vs[1] is .Bool(true)
+            let order = [Sort { i, desc: down, nulls_first: if vs.len() > 2 { vs[2] is .Bool(true) } else { down } } for i in 0..rows[0].len()]
+            c.step(rows.len())?
+            rows.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
+            from_rows(move sides, rows)
+        }
+        .ArrayBucket => {
+            if sides_of(vs[1], types[1]).len() > 1 { fail bad("2202E", "thresholds must be one-dimensional array") }
+            let all = cells(vs[1])
+            if all.any({ x => x.is_null() }) { fail bad("22004", "thresholds array must not contain NULLs") }
+            let (low, high): (u64, u64) = (0, all.len())
+            while low < high { let mid = (low + high) / 2; if compare(v, all[mid]) == .Less { high = mid } else { low = mid + 1 } }
+            .Int(low.to_i64())
+        }
+        .ArrayStack => stacked(cells(v), false)?,
+        .Pick => pick(v, t, [if x is .Int(k) { k } else { 0 } for x in vs.slice(1, vs.len())]),
+        .Slice => slice_of(v, t, spans(vs, 1)),
+        .PutCell | .PutSlice => {
+            for x in vs.slice(2, vs.len()) { if x.is_null() { fail bad("22004", "array subscript in assignment must not be null") } }
+            if f is .PutSlice { c.put_slice(v, t, spans(vs, 2), vs[1])? } else { c.put_cell(v, t, [if x is .Int(k) { k } else { 0 } for x in vs.slice(2, vs.len())], vs[1])? }
+        }
+        .PutField => {
+            let size: u64 = if vs[3] is .Int(k) { k.to_u64() } else { 0 }
+            let all = if v.is_null() { Vec.filled<Value>(size, .Null) } else { cells(v) }
+            while all.len() < size { all.push(.Null) }
+            if n.to_u64() < all.len() { all[n.to_u64()] = vs[2].clone() }
+            .Array(move all)
+        }
+        _ => .Null,
+    }
+}
+
+// -- what stands in a query --------------------------------------------------
+
+/// One pair of brackets: `[i]`, or `[a:b]` where either can be left out.
+priv struct Bracket { low: Option<Expr>, high: Option<Expr>, whole: bool }
+/// What the brackets stand behind, and the brackets in their order.
+priv fn unhooked(e: Expr, mut out: Vec<Bracket>) -> Expr {
+    match e {
+        .Item { x, i, .. } => { let base = unhooked(x, mut out); out.push(Bracket { low: .None, high: .Some(i.clone()), whole: false }); base }
+        .Slice { x, from_, to, .. } => { let base = unhooked(x, mut out); out.push(Bracket { low: from_.clone(), high: to.clone(), whole: true }); base }
+        _ => e.clone(),
+    }
+}
+priv fn Binder.bound_at(mut b: Binder, db: Db, e: Option<Expr>) -> Node fails { SqlError } {
+    let .Some(x) = e else { return .Const(.Bool(true)) }
+    let n = b.expr(db, x)?
+    if !db.stores(n.ty, ty(.Int4), b.me) { fail bad_at("42804", "array subscript must have type integer", place(x).at) }
+    convert(db, move n, ty(.Int4), -1, false, b.me)?
+}
+/// `x[1][2]` and `x[1:2]`, of an array with more than one dimension or of a part of one, and of `jsonb`.
+fn Binder.bracketed(mut b: Binder, db: Db, e: Expr, pos: Pos) -> Bound fails { SqlError } {
+    let all: Vec<Bracket> = []
+    let base = unhooked(e, mut all)
+    let v = b.expr(db, base)?
+    if v.ty.is(.Jsonb) && !v.ty.array {
+        for k in all {
+            if k.whole { fail bad_at("0A000", "jsonb subscript does not support slices", pos.at) }
+            let i = b.expr(db, k.high ?? Expr.Null)?
+            if !(i.ty.is_int() || i.ty.is_text() || i.ty.is(.Unknown)) { fail SqlError { code: "42804", msg: "subscript type ${i.ty.name()} is not supported", pos: pos.at, hint: "jsonb subscript must be coercible to either integer or text." } }
+            v = b.operator(db, "->", move v, move i, pos)?
+        }
+        return v
+    }
+    if !v.ty.array { fail bad_at("42804", "cannot subscript type ${v.ty.name()} because it does not support subscripting", pos.at) }
+    if all.len() > MOST_SIDES { fail bad_at("54000", "number of array dimensions (${all.len()}) exceeds the maximum allowed (6)", pos.at) }
+    let t = v.ty
+    let args: Vec<Node> = [move v.node]
+    if !all.any({ k => k.whole }) {
+        for k in all { args.push(b.bound_at(db, k.high)?) }
+        return bound(.Call { f: .Pick, args: move args, types: [t] }, t.item())
+    }
+    // Beside a slice, `[2]` is `[1:2]`.
+    for k in all { args.push(if k.whole { b.bound_at(db, k.low)? } else { .Const(.Int(1)) }); args.push(b.bound_at(db, k.high)?) }
+    bound(.Call { f: .Slice, args: move args, types: [t] }, t.item().list())
+}
+/// `x op ANY (array)` for an operator that is more than a comparison.
+fn Binder.with_each(mut b: Binder, db: Db, op: str, move v: Bound, move list: Bound, all: bool, pos: Pos) -> Bound fails { SqlError } {
+    let item = list.ty.item()
+    let left = if v.ty.is(.Unknown) { Bound { node: convert(db, move v, ty(.Text), -1, false, b.me)?, ty: ty(.Text) } } else { move v }
+    let one = b.operator(db, op, Bound { node: .Col(0), ty: left.ty, modifier: left.modifier }, bound(.Col(1), item), pos)?
+    if !one.ty.is(.Bool) { fail bad_at("42809", "op ANY/ALL (array) requires operator to yield boolean", pos.at) }
+    bound(.Each { x: move left.node, array: move list.node, test_: move one.node, all }, ty(.Bool))
+}
+
+// -- assigning to a part -----------------------------------------------------
+
+/// The new value of a column of which only a part is given: `SET a[1].b = x`. `base` is what it was.
+fn Binder.part_node(mut b: Binder, db: Db, base: Node, col: Column, path: Vec<Portion>, move x: Bound, pos: Pos) -> Node fails { SqlError } {
+    let node = b.put_part(db, base, col.ty, path, 0, move x, col.name, pos)?
+    convert(db, bound(move node, col.ty.base()), col.ty, -1, false, b.me)?
+}
+priv fn Binder.put_part(mut b: Binder, db: Db, base: Node, whole: Ty, path: Vec<Portion>, at: u64, move x: Bound, name: str, pos: Pos) -> Node fails { SqlError } {
+    let t = whole.base()
+    if path[at] is .Field(f) {
+        if !t.is(.Record) || t.array { fail bad_at("42804", "cannot assign to field \"$f\" of column \"$name\" because its type ${whole.name()} is not a composite type", pos.at) }
+        let fields = db.fields(t.id, b.me)
+        let k = fields.find_index({ y => y.0 == f }) ?? fail bad_at("42703", "cannot assign to field \"$f\" of column \"$name\" because there is no such column in data type ${whole.name()}", pos.at)
+        let (_, of, size) = fields[k].clone()
+        let new: Node = if at + 1 < path.len() {
+            let inner = b.put_part(db, .Item { x: base.clone(), i: .Const(.Int(k.to_i64() + 1)) }, of, path, at + 1, move x, f, pos)?
+            convert(db, bound(move inner, of.base()), of, -1, false, b.me)?
+        } else {
+            if !db.stores(x.ty, of, b.me) { fail SqlError { code: "42804", msg: "subfield \"$f\" is of type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at, hint: "You will need to rewrite or cast the expression." } }
+            convert(db, move x, of, size, false, b.me)?
+        }
+        return .Call { f: .PutField, args: [base.clone(), .Const(.Int(k.to_i64())), move new, .Const(.Int(fields.len().to_i64()))], types: [t] }
+    }
+    let end = at
+    let slice = false
+    while end < path.len() && path[end] is .At { whole: w, .. } { if w { slice = true }; end += 1 }
+    if t.is(.Jsonb) && !t.array { fail unsupported("assigning to a part of a jsonb", pos.at) }
+    if !t.array { fail bad_at("42804", "cannot subscript type ${whole.name()} because it does not support subscripting", pos.at) }
+    let subs: Vec<Node> = []
+    for i in at..end { if path[i] is .At { low, high, whole: w } {
+        if slice { subs.push(if w { b.bound_at(db, low)? } else { .Const(.Int(1)) }) }
+        subs.push(b.bound_at(db, high)?)
+    } }
+    let of = if slice { t } else { t.item() }
+    let new: Node = if end < path.len() {
+        if slice { fail bad_at("42804", "cannot assign to field \"${if path[end] is .Field(f) { f.clone() } else { "" }}\" of column \"$name\" because its type ${t.name()} is not a composite type", pos.at) }
+        let args: Vec<Node> = [base.clone()]
+        for s in subs { args.push(s.clone()) }
+        b.put_part(db, .Call { f: .Pick, args: move args, types: [t] }, of, path, end, move x, name, pos)?
+    } else {
+        if !db.stores(x.ty, of, b.me) { fail SqlError { code: "42804", msg: "subscripted assignment to \"$name\" requires type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at, hint: "You will need to rewrite or cast the expression." } }
+        convert(db, move x, of, -1, false, b.me)?
+    }
+    let args: Vec<Node> = [base.clone(), move new]
+    for s in subs { args.push(s.clone()) }
+    .Call { f: if slice { .PutSlice } else { .PutCell }, args: move args, types: [t] }
+}
+/// What stands behind the name of a column that gets a value: `.field`, `[1]` and `[1:2]`.
+fn Parser.path(mut p: Parser) -> Vec<Portion> fails { SqlError } {
+    let out: Vec<Portion> = []
+    while true {
+        if p.take(".") { out.push(.Field(p.label()?)); continue }
+        if !p.take("[") { break }
+        let low: Option<Expr> = if p.sees(":") { .None } else { .Some(p.expr()?) }
+        if p.take(":") { let high: Option<Expr> = if p.sees("]") { .None } else { .Some(p.expr()?) }; out.push(.At { low: move low, high: move high, whole: true }) } else { out.push(.At { low: .None, high: move low, whole: false }) }
+        p.need("]")?
+    }
+    out
+}

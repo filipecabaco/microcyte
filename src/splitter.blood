@@ -1,0 +1,331 @@
+namespace microcyte
+// Takes a text apart into words, numbers, addresses, paths and what is between them.
+// At each place a few recognisers are asked one after the other, the most special first. Each looks from where it stands and says
+// where its piece would end, or 0 when there is none of its kind there.
+
+/// What the kinds are called in `TOKENS`, by their numbers.
+const ASCII_WORD: i64 = 1
+const LETTER_WORD: i64 = 2
+const MIXED_WORD: i64 = 3
+const MAIL: i64 = 4
+const ADDRESS: i64 = 5
+const HOST: i64 = 6
+const SCIENTIFIC: i64 = 7
+const VERSION_NUMBER: i64 = 8
+const BLANK: i64 = 12
+const TAG: i64 = 13
+const PROTOCOL: i64 = 14
+const MIXED_COMPOUND: i64 = 15
+const ASCII_COMPOUND: i64 = 16
+const LETTER_COMPOUND: i64 = 17
+const ADDRESS_PATH: i64 = 18
+const FILE_PATH: i64 = 19
+const DECIMAL: i64 = 20
+const SIGNED: i64 = 21
+const UNSIGNED: i64 = 22
+const ENTITY: i64 = 23
+
+/// How far a recogniser looks for the end of a host or of the name before an `@`. Without an end, a long text of `a_a_a_…` would be read over and over.
+priv const LONGEST_NAME: u64 = 255
+/// The same for a tag.
+priv const LONGEST_TAG: u64 = 20_000
+
+// Everything that is not ASCII counts as a letter.
+priv fn letterlike(c: u8) -> bool { c >= 128 || std.text.is_ascii_alpha(c) }
+priv fn wordlike(c: u8) -> bool { c >= 128 || std.text.is_ascii_alnum(c) }
+/// The byte at a place, or 0 behind the end.
+priv fn peek_at(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
+priv fn past_alnum(b: [u8], from: u64) -> u64 { let at = from; while at < b.len() && std.text.is_ascii_alnum(b[at]) { at += 1 }; at }
+priv fn past_digits(b: [u8], from: u64) -> u64 { let at = from; while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }; at }
+priv fn past_word(b: [u8], from: u64) -> u64 { let at = from; while at < b.len() && wordlike(b[at]) { at += 1 }; at }
+priv fn all_alpha(b: [u8], from: u64, to: u64) -> bool { for i in from..to { if !std.text.is_ascii_alpha(b[i]) { return false } }; true }
+priv fn has_letter(b: [u8], from: u64, to: u64) -> bool { for i in from..to { if letterlike(b[i]) { return true } }; false }
+
+// -- addresses ----------------------------------------------------------------
+
+/// `http://`, whatever the letters are.
+priv fn protocol_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && std.text.is_ascii_alpha(b[at]) { at += 1 }
+    if at > from && peek_at(b, at) == ':' && peek_at(b, at + 1) == '/' && peek_at(b, at + 2) == '/' { at + 3 } else { 0 }
+}
+/// Names with dots between them, of which the last is two letters or more, and a port. Inside of a name there can be single `-` and `_`.
+priv fn host_end(b: [u8], from: u64) -> u64 {
+    let (at, good, first) = (from, 0u64, true)
+    while at - from < LONGEST_NAME {
+        let end = past_alnum(b, at)
+        if end == at { break }
+        if !first && end - at >= 2 && all_alpha(b, at, end) { good = end }
+        while end - from < LONGEST_NAME && peek_at(b, end) is '-' | '_' && past_alnum(b, end + 1) > end + 1 { end = past_alnum(b, end + 1) }
+        if peek_at(b, end) != '.' { break }
+        at = end + 1
+        first = false
+    }
+    if good > 0 && peek_at(b, good) == ':' && past_digits(b, good + 1) > good + 1 { past_digits(b, good + 1) } else { good }
+}
+/// The path of an address behind its host: a slash and at least one character that can be in it.
+priv fn path_end(b: [u8], from: u64) -> u64 {
+    if peek_at(b, from) != '/' { return 0 }
+    let at = from + 1
+    while at < b.len() && b[at] > 32 && b[at] < 127 && !(b[at] is '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') { at += 1 }
+    if at > from + 1 { at } else { 0 }
+}
+/// A name with single `.`, `-` or `_` in it, an `@`, and a host.
+priv fn mail_end(b: [u8], from: u64) -> u64 {
+    let at = past_alnum(b, from)
+    if at == from { return 0 }
+    while peek_at(b, at) is '.' | '-' | '_' && at - from < LONGEST_NAME {
+        let next = past_alnum(b, at + 1)
+        if next == at + 1 { return 0 }
+        at = next
+    }
+    if peek_at(b, at) == '@' { host_end(b, at + 1) } else { 0 }
+}
+
+// -- files --------------------------------------------------------------------
+
+priv fn begins_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+/// The rest of a file name. A dot belongs to it if the name goes on behind it.
+priv fn past_name(b: [u8], from: u64) -> u64 {
+    let at = from
+    // Not further, so that a long text of such names does not take long.
+    let stop = std.num.min(from + LONGEST_NAME, b.len())
+    while at < stop && (begins_name(b[at]) || b[at] == '-' || (b[at] == '.' && begins_name(peek_at(b, at + 1)))) { at += 1 }
+    at
+}
+/// Whether two dots stand here as the whole name of a folder.
+priv fn is_parent(b: [u8], at: u64) -> bool { peek_at(b, at) == '.' && peek_at(b, at + 1) == '.' && (at + 2 >= b.len() || b[at + 2] == '/' || std.text.is_ascii_space(b[at + 2])) }
+/// As many `/name` as follow each other. Gives `from` if there are none.
+priv fn past_folders(b: [u8], from: u64) -> u64 {
+    let (at, good) = (from, from)
+    let dots: u64 = 0
+    while peek_at(b, at) == '/' {
+        let name = at + 1
+        if is_parent(b, name) { at = name + 2; good = at; continue }
+        // A folder that is only a dot needs something behind it.
+        if peek_at(b, name) == '.' && peek_at(b, name + 1) == '/' && dots < 100 { at = name + 1; dots += 1; continue }
+        if peek_at(b, name) == '~' { name += 1 }
+        if !(begins_name(peek_at(b, name)) || (peek_at(b, name) == '.' && begins_name(peek_at(b, name + 1)))) { break }
+        at = past_name(b, name)
+        good = at
+    }
+    good
+}
+/// A path, or a name with a dot in it.
+priv fn file_end(b: [u8], from: u64) -> u64 {
+    let c = b[from]
+    if c == '~' {
+        if begins_name(peek_at(b, from + 1)) { return past_folders(b, past_name(b, from + 1)) }
+        let end = past_folders(b, from + 1)
+        return if end > from + 1 { end } else { 0 }
+    }
+    if c == '.' {
+        if is_parent(b, from) { return past_folders(b, from + 2) }
+        let end = past_folders(b, from + 1)
+        return if end > from + 1 { end } else { 0 }
+    }
+    if c == '/' { let end = past_folders(b, from); return if end > from { end } else { 0 } }
+    let end = past_alnum(b, from)
+    // With other letters than those of ASCII it has to have a digit too.
+    let word = past_word(b, from)
+    if word > end && word_sort(b, from, word) == MIXED_WORD { end = word }
+    if end == from { return 0 }
+    // `1.a` is a number and a word.
+    if peek_at(b, end) == '.' && begins_name(peek_at(b, end + 1)) && past_digits(b, from) != end { return past_folders(b, past_name(b, end + 1)) }
+    let far = past_folders(b, end)
+    if far > end { far } else { 0 }
+}
+
+// -- numbers ------------------------------------------------------------------
+
+/// The kind of the number that stands here and its end, or 0 and 0.
+priv fn number_at(b: [u8], from: u64) -> (i64, u64) {
+    let signed = b[from] is '-' | '+'
+    let start = if signed { from + 1 } else { from }
+    let end = past_digits(b, start)
+    if end == start { return (0i64, 0u64) }
+    let parts: u64 = 1
+    while peek_at(b, end) == '.' && past_digits(b, end + 1) > end + 1 { end = past_digits(b, end + 1); parts += 1 }
+    // What looks like a version has no sign.
+    if parts > 2 { return if signed { (0i64, 0u64) } else { (VERSION_NUMBER, end) } }
+    if peek_at(b, end) is 'e' | 'E' {
+        let power = if peek_at(b, end + 1) is '-' | '+' { end + 2 } else { end + 1 }
+        let far = past_digits(b, power)
+        if far > power { return (SCIENTIFIC, far) }
+    }
+    (if parts == 2 { DECIMAL } else if signed { SIGNED } else { UNSIGNED }, end)
+}
+
+// -- markup -------------------------------------------------------------------
+
+priv fn past_tag_name(b: [u8], from: u64) -> u64 {
+    if !(std.text.is_ascii_alpha(peek_at(b, from)) || peek_at(b, from) is '_' | ':') { return from }
+    let at = from + 1
+    while at < b.len() && (wordlike(b[at]) || b[at] is '.' | '-' | '_' | ':') { at += 1 }
+    at
+}
+/// What can be in a tag without quotes around it.
+priv fn in_tag(c: u8) -> bool { std.text.is_ascii_alnum(c) || std.text.is_ascii_space(c) || c is '-' | '_' | '.' | ':' | '/' | '=' | '#' | '%' | '&' | '?' | '~' }
+/// The end of a tag behind its name.
+priv fn past_attributes(b: [u8], from: u64) -> u64 {
+    let (at, quote) = (from, 0u8)
+    let end = std.num.min(b.len(), from + LONGEST_TAG)
+    while at < end {
+        let c = b[at]
+        if quote != 0 { if c == '\\' { at += 1 } else if c == quote { quote = 0 } }
+        else if c == '>' { return at + 1 }
+        else if c is '"' | '\'' { quote = c }
+        else if !in_tag(c) { return 0 }
+        at += 1
+    }
+    0
+}
+priv fn same_letters(b: [u8], from: u64, word: str) -> bool {
+    if from + word.len() > b.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(b[from + i]) != word.byte(i) { return false } }
+    true
+}
+priv fn tag_end(b: [u8], from: u64, comments: bool) -> u64 {
+    if same_letters(b, from, "<!--") {
+        if !comments { return 0 }
+        let at = from + 4
+        while at + 2 < b.len() { if b[at] == '-' && b[at + 1] == '-' && b[at + 2] == '>' { return at + 3 }; at += 1 }
+        return 0
+    }
+    if same_letters(b, from, "<!doctype") { return past_attributes(b, from + 9) }
+    if peek_at(b, from + 1) == '?' { return if peek_at(b, from + 2) == 'x' { past_attributes(b, from + 3) } else { 0 } }
+    let name = if peek_at(b, from + 1) == '/' { from + 2 } else { from + 1 }
+    let end = past_tag_name(b, name)
+    if end == name { return 0 }
+    let c = peek_at(b, end)
+    if c == '>' { return end + 1 }
+    if c == '/' { return if peek_at(b, end + 1) == '>' { end + 2 } else { 0 } }
+    if std.text.is_ascii_space(c) { past_attributes(b, end) } else { 0 }
+}
+/// 1 for a tag behind which there is a script or a style sheet, 2 for one that ends it, and 0 for others.
+priv fn script_tag(b: [u8], from: u64, end: u64) -> i64 {
+    let closes = b[from + 1] == '/'
+    let name = if closes { from + 2 } else { from + 1 }
+    let to = past_tag_name(b, name)
+    if !(to == name + 6 && same_letters(b, name, "script")) && !(to == name + 5 && same_letters(b, name, "style")) { return 0 }
+    if closes { 2 } else if b[end - 2] == '/' { 0 } else { 1 }
+}
+/// `&amp;`, `&#38;` or `&#x26;`.
+priv fn entity_end(b: [u8], from: u64) -> u64 {
+    let start = from + 1
+    let end = start
+    if peek_at(b, start) == '#' {
+        start = if peek_at(b, from + 2) is 'x' | 'X' { from + 3 } else { from + 2 }
+        end = start
+        if start == from + 3 { while std.text.is_ascii_hexdigit(peek_at(b, end)) { end += 1 } } else { end = past_digits(b, start) }
+    } else { end = past_tag_name(b, start) }
+    if end > start && peek_at(b, end) == ';' { end + 1 } else { 0 }
+}
+
+// -- all of it ----------------------------------------------------------------
+
+/// The pieces of a text with their kinds, and where they begin and end. What is made of several parts comes before these.
+priv struct Pieces { all: Vec<(i64, u64, u64)> }
+priv fn Pieces.put(mut p: Pieces, kind: i64, from: u64, to: u64) -> u64 { p.all.push((kind, from, to)); to }
+
+priv fn word_sort(b: [u8], from: u64, to: u64) -> i64 {
+    if all_alpha(b, from, to) { return ASCII_WORD }
+    for i in from..to { if std.text.is_ascii_digit(b[i]) { return MIXED_WORD } }
+    LETTER_WORD
+}
+/// A word with hyphens, and then its parts. 0 if the word here has none. A part has a letter in it: `a-1` is a word and a number.
+priv fn Pieces.compound(mut p: Pieces, b: [u8], from: u64) -> u64 {
+    let first = past_word(b, from)
+    if !has_letter(b, from, first) { return 0 }
+    let parts: Vec<(u64, u64)> = [(from, first)]
+    let end = first
+    while peek_at(b, end) == '-' {
+        let to = past_word(b, end + 1)
+        if !has_letter(b, end + 1, to) { break }
+        parts.push((end + 1, to))
+        end = to
+    }
+    if parts.len() < 2 { return 0 }
+    // The widest of the kinds of its parts.
+    let sort = ASCII_WORD
+    for (a, z) in parts { sort = std.num.max(sort, word_sort(b, a, z)) }
+    let _ = p.put(if sort == ASCII_WORD { ASCII_COMPOUND } else if sort == LETTER_WORD { LETTER_COMPOUND } else { MIXED_COMPOUND }, from, end)
+    for (a, z) in parts {
+        if a > from { let _ = p.put(BLANK, a - 1, a) }
+        // The kinds of parts are numbered the other way round.
+        let _ = p.put(12 - word_sort(b, a, z), a, z)
+    }
+    end
+}
+/// What begins with a letter or a digit. Gives its end.
+priv fn Pieces.wordy(mut p: Pieces, b: [u8], at: u64) -> u64 {
+    let scheme = protocol_end(b, at)
+    if scheme > 0 { return p.put(PROTOCOL, at, scheme) }
+    let mail = mail_end(b, at)
+    if mail > 0 { return p.put(MAIL, at, mail) }
+    let (kind, number) = number_at(b, at)
+    if kind == SCIENTIFIC { return p.put(kind, at, number) }
+    let host = host_end(b, at)
+    if host > 0 {
+        let path = path_end(b, host)
+        if path == 0 { return p.put(HOST, at, host) }
+        let _ = p.put(ADDRESS, at, path)
+        let _ = p.put(HOST, at, host)
+        return p.put(ADDRESS_PATH, host, path)
+    }
+    if kind == DECIMAL || kind == VERSION_NUMBER { return p.put(kind, at, number) }
+    let file = file_end(b, at)
+    if file > 0 { return p.put(FILE_PATH, at, file) }
+    let end = past_word(b, at)
+    if kind == UNSIGNED && end == number { return p.put(kind, at, number) }
+    let compound = p.compound(b, at)
+    if compound > 0 { return compound }
+    p.put(word_sort(b, at, end), at, end)
+}
+/// Whether something other than a blank could begin with this character.
+priv fn may_begin(c: u8) -> bool { wordlike(c) || c is '<' | '&' | '-' | '+' | '/' }
+
+priv fn pieces_of(b: [u8]) -> Vec<(i64, u64, u64)> {
+    let p = Pieces { all: [] }
+    let at: u64 = 0
+    // Inside of a script there are only tags and blanks.
+    let script = false
+    // Behind a compound a hyphen is not a sign.
+    let joined = false
+    // Once a comment had no end, no other has one.
+    let comments = true
+    while at < b.len() {
+        let c = b[at]
+        let after = joined
+        joined = false
+        if c == '<' {
+            let end = tag_end(b, at, comments)
+            if end > 0 {
+                let how = script_tag(b, at, end)
+                if how != 0 { script = how == 1 }
+                at = p.put(TAG, at, end)
+                continue
+            }
+            if same_letters(b, at, "<!--") { comments = false }
+        }
+        if script {
+            let end = at + 1
+            while end < b.len() && b[end] != '<' { end += 1 }
+            at = p.put(BLANK, at, end)
+            continue
+        }
+        if wordlike(c) {
+            at = p.wordy(b, at)
+            joined = p.all[p.all.len() - 1].0 is 9 | 10 | 11
+            continue
+        }
+        if c == '&' { let end = entity_end(b, at); if end > 0 { at = p.put(ENTITY, at, end); continue } }
+        if c == '+' || c == '-' && !after { let (kind, end) = number_at(b, at); if kind != 0 { at = p.put(kind, at, end); continue } }
+        if c is '/' | '.' | '~' { let end = file_end(b, at); if end > 0 { at = p.put(FILE_PATH, at, end); continue } }
+        let end = at + 1
+        while end < b.len() && !may_begin(b[end]) { end += 1 }
+        at = p.put(BLANK, at, end)
+    }
+    p.all
+}
+fn split_text(text: str) -> Vec<(i64, str)> { [(kind, text[a..z].clone()) for (kind, a, z) in pieces_of(text)] }

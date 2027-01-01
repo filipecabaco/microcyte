@@ -1,0 +1,122 @@
+namespace microcyte
+// The sockets around the server: one thread that waits for all of them. A connection that has nothing to do keeps no buffers.
+
+priv enum Moved { Some, Nothing, Gone }
+priv fn moved(e: std.sys.IoError) -> Moved { match e.kind { .WouldBlock => .Nothing, .Other(n) => if n == std.os.EINTR { .Nothing } else { .Gone }, _ => .Gone } }
+priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Moved = try { if std.sys.Net.recv_upto(f, mut into, 65_536)? == 0 { .Gone } else { .Some } } catch { e => moved(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+/// Sends what there is. False when the other side is gone.
+priv fn Conn.flush(mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(c.fd)
+    let at: u64 = 0
+    let gone = false
+    while at < c.outbox.len() && !gone {
+        let step: Moved = try { at += std.sys.Net.send_from(f, c.outbox, at)?; .Some } catch { e => moved(e) }
+        match step { .Some => {}, .Nothing => break, .Gone => { gone = true } }
+    }
+    let _ = std.os.into_raw(move f)
+    if gone { return false }
+    if at == c.outbox.len() { c.outbox = std.bytes.Bytes.new() } else { c.outbox.consume(at) }
+    if c.inbox.len() == 0 { c.inbox = std.bytes.Bytes.new() }
+    let writing = c.outbox.len() > 0
+    if writing == c.writing { return true }
+    c.writing = writing
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try { std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.fd.to_u64() }, interest)?; true } catch { _ => false }
+}
+priv fn close_socket(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+priv fn Server.accept(mut s: Server, mut poll: std.sys.Poller, listener: i32, own: str) needs { std.sys.Net, std.sys.Poll, Machine } {
+    while true {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { return }
+        let fd = std.os.into_raw(move client)
+        let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+        if !watched { close_socket(fd); continue }
+        s.join(fd, own)
+        let now = Machine.now()
+        if s.conns.remove(fd) is .Some(c) { c.since = now; s.conns.insert(fd, move c) }
+        s.strangers.push((fd, now))
+    }
+}
+priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, readable: bool) needs { std.sys.Net, std.sys.Poll, Machine } {
+    let .Some(c) = s.conns.remove(fd) else { return }
+    let here = true
+    c.yields = false
+    if readable && !c.writing {
+        match receive(fd, mut c.inbox) { .Gone => { here = false }, _ => {} }
+        if s.overfull(c) { here = false }
+    }
+    while here {
+        if !c.parked { s.work(mut c) }
+        let before = c.outbox.len()
+        here = c.flush(mut poll)
+        // What was held back because the client did not read goes on now.
+        if before < FULL || c.outbox.len() > 0 { break }
+    }
+    if here && !(c.closing && c.outbox.len() == 0) {
+        if !c.parked { c.since_when = Machine.now() }
+        s.arm(mut c)
+        s.conns.insert(fd, move c)
+        return
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_socket(fd)
+    s.part(mut c)
+}
+
+
+/// Closes connections that take too long to say who they are, so that they cannot use up all there may be.
+priv fn Server.show_out(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
+    let now = Machine.now()
+    let left: Vec<(i32, i64)> = []
+    for (fd, since) in std.mem.take(mut s.strangers) {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        // The number may have gone to a later connection.
+        if c.since != since || !(c.phase is .Hello | .Proving) { s.conns.insert(fd, move c); continue }
+        if now - since < LOGIN_TIME { s.conns.insert(fd, move c); left.push((fd, since)); continue }
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_socket(fd)
+    }
+    s.strangers = move left
+}
+
+/// How long there is nothing to do but to wait for sockets, in nanoseconds.
+priv fn Server.patience(s: Server) -> Option<u64> needs { Machine } {
+    if s.later.len() > 0 { return .Some(0) }
+    let most: Option<u64> = if s.strangers.len() > 0 { .Some(2_000_000_000) } else { .None }
+    let .Some((at, _)) = s.timers.peek_cloned() else { return most }
+    let left = std.num.max(-at - Machine.now(), 0).to_u64() * 1000
+    .Some(std.num.min(left, most ?? left))
+}
+
+/// Serves until waiting for sockets fails.
+fn Server.run(mut s: Server) needs { std.sys.Net, std.sys.Poll, Machine } fails { std.sys.IoError } {
+    let listener = s.listener
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let looked = Machine.now()
+    while true {
+        if s.strangers.len() > 0 && Machine.now() - looked > 1_000_000 { looked = Machine.now(); s.show_out(mut poll) }
+        for fd in std.mem.take(mut s.fresh) { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))? }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, s.patience())?
+        for i in 0..ready.len() {
+            let e = ready[i]
+            if e.token.raw == LISTENER { s.accept(mut poll, listener, ""); continue }
+            let fd = e.token.raw.to_i32()
+            if s.doors.get_cloned(fd) is .Some(name) { s.accept(mut poll, fd, name); continue }
+            s.serve_one(mut poll, fd, e.readable || e.hangup)
+            while s.next_freed() is .Some(id) { s.serve_one(mut poll, id, false) }
+        }
+        if s.timers.len() > 0 { s.expire(Machine.now()) }
+        for fd in std.mem.take(mut s.later) { s.serve_one(mut poll, fd, false) }
+        while s.next_freed() is .Some(id) { s.serve_one(mut poll, id, false) }
+    }
+}

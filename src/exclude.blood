@@ -1,0 +1,178 @@
+namespace microcyte
+// EXCLUDE constraints: no two rows for which all of some operators are true.
+//
+// Such a constraint is kept as an index with the letter `x`, whose operators stand at the end of the marks of its parts. It
+// has no entries of its own: a row that is stored is held against all others.
+
+pub struct ExcludeSpec { name: str, how: str, parts: Vec<IndexPart>, include: Vec<str>, options: Vec<str>, where_: Option<Expr>, filter: str, state: str, pos: u64 }
+
+/// After `EXCLUDE`.
+fn Parser.exclude(mut p: Parser, name: str) -> Change fails { SqlError } {
+    let pos = p.pos().at
+    let s = ExcludeSpec { name: name.clone(), how: "", parts: [], include: [], options: [], where_: .None, filter: "", state: "x", pos }
+    if p.take("using") { s.how = p.method()? }
+    p.excluding = true
+    s.parts = p.index_parts()?
+    p.excluding = false
+    s.include = if p.take("include") { p.names()? } else { [] }
+    if p.sees("with") && p.sees_at(1, "(") { p.i += 1; s.options = p.storage("index", true)? }
+    if p.take_all(["using", "index", "tablespace"]) { p.tablespace()? }
+    if p.take("where") {
+        p.need("(")?
+        let from = p.words[p.i].from_
+        s.where_ = .Some(p.expr()?)
+        s.filter = p.default_text(from)
+        p.need(")")?
+    }
+    s.state.push(p.attributes("EXCLUDE")?)
+    .AddExclude(move s)
+}
+/// The method of an index.
+fn Parser.method(mut p: Parser) -> str fails { SqlError } {
+    let how = p.label()?
+    if how == "btree" { return "" }
+    if !(how is "hash" | "gin" | "gist" | "brin" | "spgist") { fail bad("42704", "access method \"$how\" does not exist") }
+    how
+}
+/// `WITH &&` after a part.
+fn Parser.with_operator(mut p: Parser) -> str fails { SqlError } {
+    p.need("with")?
+    let inside = p.take("operator")
+    if inside { p.need("(")?; if p.sees_at(1, ".") { p.i += 2 } }
+    let .Op(op) = p.words[p.i].token else { fail p.wrong() }
+    let op = op.clone()
+    p.i += 1
+    if inside { p.need(")")? }
+    op
+}
+
+/// The operator family that a btree index of this type uses.
+priv fn family_of(t: Ty) -> str {
+    if t.array { return "array_ops" }
+    match t.kind { .Range => "range_ops", .Int2 | .Int4 | .Int8 => "integer_ops", .Text | .Varchar | .Name => "text_ops", .Date | .Timestamp | .Timestamptz => "datetime_ops", .Float4 | .Float8 => "float_ops", _ => "${short_name(t)}_ops" }
+}
+/// What is said about a part of an index, without the operator of a constraint.
+fn bare_mark(m: str) -> str { if m.contains(" WITH ") { m.split(" WITH ")[0].clone() } else { m.clone() } }
+fn operator_of(m: str) -> str { let parts = [s.clone() for s in m.split(" WITH ")]; parts[parts.len() - 1].clone() }
+
+fn Ctx.add_exclude(mut c: Ctx, mut db: Db, mut t: Table, s: ExcludeSpec) needs { Machine } fails { SqlError } {
+    near_only(t, "exclusion")?
+    let index = Index.new("", 0, [], false, false, db.new_oid())
+    index.constraint = true
+    index.how = s.how.clone()
+    index.state = s.state.clone()
+    index.options = s.options.clone()
+    if s.how is "gin" | "brin" { fail bad("0A000", "access method \"${s.how}\" does not support exclusion constraints") }
+    let special = s.where_.is_some() || s.parts.any({ p => p.x.is_some() })
+    for p in s.parts {
+        if p.x is .Some(e) { let _ = index_part(db, t, e, c.me)?; index.columns.push(EXPRESSION); index.texts.push(db.fixed_text(p.text, c.me)?) } else { index.columns.push(t.column(p.column) ?? fail bad("42703", "column \"${p.column}\" named in key does not exist")); if special { index.texts.push("") } }
+        index.marks.push(p.mark.clone())
+    }
+    if special { index.filter = if s.filter == "" { "" } else { db.fixed_text(s.filter, c.me)? } }
+    for n in s.include { index.include.push(t.column(n) ?? fail bad("42703", "column \"$n\" does not exist")) }
+    let ops = [operator_of(m) for m in index.marks]
+    index.marks = [bare_mark(m) for m in index.marks]
+    suits(db, t, mut index, c.me)?
+    let plan = index_plan(db, t, index, c.me)?
+    for k in 0..ops.len() {
+        let whole = plan.types[k]
+        let of = if whole.array { "anyarray" } else if whole.is(.Range) { "anyrange" } else { whole.name() }
+        if ops[k] is "<" | "<=" | ">" | ">=" | "@>" | "<@" | "<<" | ">>" | "-" | "/" { fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not commutative", detail: "Only commutative operators can be used in exclusion constraints." } }
+        if s.how is "" | "hash" && ops[k] != "=" { fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not a member of operator family \"${family_of(whole)}\"", detail: "The exclusion operator must be related to the index operator class for the constraint." } }
+        index.marks[k].push(" WITH ${ops[k]}")
+    }
+    index.name = if s.name != "" { s.name.clone() } else { free_name(db, t, "${t.name}_${std.text.join(part_names(t, index), "_")}${std.text.join(["_$n" for n in s.include], "")}_excl", c.me) }
+    if relation_in(db, t.schema, index.name, c.me).is_some() || t.indexes.any({ i => i.name == index.name }) { fail bad("42P07", "relation \"${index.name}\" already exists") }
+    if t.has_constraint(index.name) { fail bad("42710", "constraint \"${index.name}\" for relation \"${t.name}\" already exists") }
+    index.oid = db.new_oid()
+    t.indexes.push(move index)
+    let n = t.indexes.len() - 1
+    // Rows that are there already.
+    let trial = c.clash_test(db, t, n)?
+    for p in 0..t.rows.len() {
+        if !t.sees(p, c.me) { continue }
+        no_empty(t, t.indexes[n], t.values_at(p))?
+        if c.clash(db, t, trial, t.values_at(p), .Some(p), true)? is .Some(q) {
+            fail SqlError { code: "23P01", msg: "could not create exclusion constraint \"${t.indexes[n].name}\"", detail: "Key ${c.excluded_key(db, t, n, t.values_at(q))} conflicts with key ${c.excluded_key(db, t, n, t.values_at(p))}.", table: t.name.clone(), space: t.schema, constraint: t.indexes[n].name.clone() }
+        }
+    }
+}
+fn Ctx.excluded_key(mut c: Ctx, db: Db, t: Table, n: u64, row: Vec<Value>) -> str needs { Machine } {
+    let plan: IndexPlan = index_plan(db, t, t.indexes[n], c.me) catch { _ => return "" }
+    c.base = 0
+    let out: Vec<str> = []
+    for k in 0..plan.parts.len() { let v: Value = c.eval(db, plan.parts[k], row) catch { _ => Value.Null }; out.push(if v.is_null() { "null" } else { show_typed(db, v, plan.types[k], c.me) }) }
+    "(${std.text.join([t.part_text(t.indexes[n], k) for k in 0..plan.parts.len()], ", ")})=(${std.text.join(out, ", ")})"
+}
+/// What is asked of two rows: their keys, whether they count, and the operators over both keys, one after the other.
+pub struct ClashTest { plan: IndexPlan, tests: Vec<Node> }
+fn Ctx.clash_test(mut c: Ctx, db: Db, t: Table, n: u64) -> ClashTest fails { SqlError } {
+    let i = t.indexes[n]
+    let plan = index_plan(db, t, i, c.me)?
+    let b = binder(c.me)
+    let s = Scope {}
+    for side in ["l", "r"] { for k in 0..plan.types.len() { s.columns.push(ScopeColumn { table: "", name: "$side$k", ty: plan.types[k], modifier: -1 }) } }
+    b.scopes.push(move s)
+    let tests: Vec<Node> = []
+    for k in 0..plan.types.len() { tests.push(b.condition(db, .Binary { op: operator_of(i.marks[k]), l: .Column { parts: ["l$k"], pos: Pos {} }, r: .Column { parts: ["r$k"], pos: Pos {} }, pos: Pos {} }, "EXCLUDE")?) }
+    ClashTest { plan: move plan, tests: move tests }
+}
+/// The place of a row that may not be there together with this one. `but` is that of the row itself, and `before` looks only at those in front of it.
+fn Ctx.clash(mut c: Ctx, db: Db, t: Table, x: ClashTest, row: Vec<Value>, but: Option<u64>, before: bool) -> Option<u64> needs { Machine } fails { SqlError } {
+    let mine = c.clash_key(db, x, row)?
+    let .Some(own) = mine else { return .None }
+    let end = if before { but ?? t.rows.len() } else { t.rows.len() }
+    for p in 0..end {
+        if but == .Some(p) || !t.sees(p, c.me) { continue }
+        c.step(1)?
+        let .Some(other) = c.clash_key(db, x, t.values_at(p))? else { continue }
+        let both = own.clone()
+        for v in other { both.push(v.clone()) }
+        let hit = true
+        for n in x.tests { if !c.truth(db, n, both)? { hit = false; break } }
+        if hit { return .Some(p) }
+    }
+    .None
+}
+/// The key of a row, unless a part of it is null or the constraint is not about it.
+priv fn Ctx.clash_key(mut c: Ctx, db: Db, x: ClashTest, row: Vec<Value>) -> Option<Vec<Value>> needs { Machine } fails { SqlError } {
+    c.base = 0
+    for f in x.plan.filter { if !c.truth(db, f, row)? { return .None } }
+    let out: Vec<Value> = []
+    for n in x.plan.parts { let v = c.eval(db, n, row)?; if v.is_null() { return .None }; out.push(move v) }
+    .Some(move out)
+}
+fn clash_error(t: Table, n: u64, own: str, other: str) -> SqlError {
+    SqlError { code: "23P01", msg: "conflicting key value violates exclusion constraint \"${t.indexes[n].name}\"", detail: if own == "" { "Key conflicts with existing key." } else { "Key $own conflicts with existing key $other." }, table: t.name.clone(), space: t.schema, constraint: t.indexes[n].name.clone() }
+}
+
+// -- keys over time ----------------------------------------------------------
+
+/// `PRIMARY KEY (id, during WITHOUT OVERLAPS)`: the last column is a range, and no two rows with the same rest may meet in it.
+/// It is kept as an exclusion constraint with the letter `w` besides.
+fn Ctx.add_key_over(mut c: Ctx, mut db: Db, mut t: Table, k: KeySpec) needs { Machine } fails { SqlError } {
+    if k.columns.len() < 2 { fail bad("42601", "constraint using WITHOUT OVERLAPS needs at least two columns") }
+    let places: Vec<u64> = [t.column(n) ?? fail bad("42703", "column \"$n\" named in key does not exist") for n in k.columns]
+    let last = k.columns[k.columns.len() - 1].clone()
+    let of = t.columns[places[places.len() - 1]].ty
+    if !of.is(.Range) { fail if of.name().ends_with("multirange") { unsupported("WITHOUT OVERLAPS on a multirange", 0) } else { bad("42804", "column \"$last\" in WITHOUT OVERLAPS is not a range or multirange type") } }
+    if k.primary {
+        if t.primary().is_some() { fail bad("42P16", "multiple primary keys for table \"${t.name}\" are not allowed") }
+        for i in places { no_nulls(t, i)?; t.columns[i].not_null = true }
+    }
+    let all = k.columns.clone()
+    for n in k.include { all.push(n.clone()) }
+    let name = if k.name != "" { k.name.clone() } else { free_name(db, t, if k.primary { "${t.name}_pkey" } else { "${t.name}_${std.text.join(all, "_")}_key" }, c.me) }
+    let parts: Vec<IndexPart> = []
+    for i in 0..k.columns.len() { parts.push(IndexPart { column: k.columns[i].clone(), mark: if i + 1 == k.columns.len() { " WITH &&" } else { " WITH =" } }) }
+    c.add_exclude(mut db, mut t, ExcludeSpec { name: move name, how: "gist", parts: move parts, include: k.include.clone(), options: k.options.clone(), where_: .None, filter: "", state: "x${k.state}", pos: 0 })?
+    let n = t.indexes.len() - 1
+    t.indexes[n].primary = k.primary
+}
+fn Index.over(i: Index) -> bool { i.state.contains("w") }
+/// An empty range would meet no other, so that none may be in such a key.
+fn no_empty(t: Table, i: Index, row: Vec<Value>) fails { SqlError } {
+    if !i.over() { return }
+    let at = i.columns[i.columns.len() - 1]
+    if row[at] is .Array(r) && !flag_of(r, 0) { fail SqlError { code: "23514", msg: "empty WITHOUT OVERLAPS value found in column \"${t.columns[at].name}\" in relation \"${t.name}\"" } }
+}

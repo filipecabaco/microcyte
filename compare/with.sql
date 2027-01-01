@@ -1,0 +1,18 @@
+with r as (select gen_random_uuid() u) select (select u from r) = (select u from r);
+with r as (select g, random() x from generate_series(1,3) g) select count(*) from r a join r b on a.x = b.x and a.g = b.g;
+create table wt(id serial primary key, n int, t text); insert into wt(n,t) values (1,'a'),(2,'b'),(3,'c');
+with a as (select * from wt where n > 1), b(k) as (select n from a), c as (select k*2 as z from b union all select n from a) select * from c order by 1;
+with a as (select n from wt) select (with b as (select max(n) m from a) select m from b), n from a order by n;
+with a as (select n from wt) select w.n, (select count(*) from a where a.n <= w.n) from wt w order by 1;
+with a as (select 1 x), b as (select 1/0) select x from a;
+with wt as (select n from wt where n = 1) select * from wt;
+with a as (select 1) , a as (select 2) select 1;
+with a(x,y) as (select 1) select 1;
+with a as (select 'x' as s) select s || 'y', pg_typeof(s) from a;
+select * from (with a as (select 5 v) select v from a) q join (with a as (select 5 v) select v from a) r using (v);
+select n from wt where n in (with a as (select 2 v) select v from a) or exists (with a as (select 3 q) select 1 from a where q = wt.n) order by 1;
+update wt set n = (select 10) where n = (select 1) returning n, (select 7), (select n from wt w where w.id = wt.id);
+insert into wt(n) with a as (select 5 v) select v from a union all select v+1 from a returning n, (select 9);
+delete from wt where n = (select 5) returning (select 'gone'), n;
+with a as (select n from wt limit 2) select count(*) from a x, a y, a z;
+drop table wt;

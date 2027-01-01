@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Microcyte brand</title><link rel="icon" href="icon.svg">
+<style>
+:root{--ink:#2B0A11;--glass:#FBF3EC;--red:#C4142F;--deep:#8A0D22;--plasma:#F0B429}
+*{box-sizing:border-box;margin:0}body{font:17px/1.55 ui-sans-serif,system-ui,sans-serif;background:var(--glass);color:var(--ink)}
+main{max-width:1000px;margin:auto;padding:0 24px}
+.hero{position:relative;overflow:hidden;border-bottom:1px solid #2B0A1122}.hero canvas{position:absolute;inset:0;width:100%;height:100%}
+.hero main{position:relative;padding-top:72px;padding-bottom:88px}.hero img{width:min(420px,90%);display:block}
+h1{font-size:clamp(34px,6vw,60px);line-height:1.05;letter-spacing:-.03em;max-width:11em;margin:44px 0 16px;text-wrap:balance}.hero p{max-width:30em;font-size:19px}
+h2{font-size:26px;letter-spacing:-.02em;margin:64px 0 12px}p{max-width:62ch}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:16px;margin-top:20px}
+.box img{max-width:100%}.box{border-radius:10px;padding:28px;display:grid;place-items:center;min-height:170px;border:1px solid #2B0A1122}.box.d{background:var(--ink)}.box.r{background:var(--red)}
+.sw{border-radius:10px;padding:80px 16px 14px;font-size:14px;border:1px solid #2B0A1122}.sw b{display:block;font-size:16px}
+code{font:15px ui-monospace,monospace}table{border-collapse:collapse;margin-top:16px;width:100%}td,th{text-align:left;padding:10px 16px 10px 0;border-bottom:1px solid #2B0A1122;vertical-align:top}footer{margin:72px 0 40px;font-size:14px}
+@media(max-width:900px){.hero main{padding-bottom:210px}.hero canvas{top:auto;bottom:0;height:160px}}
+</style>
+<div class="hero"><canvas aria-hidden="true"></canvas><main><img src="logo.svg" alt="Microcyte"><h1>A million databases in one drop.</h1><p>A drop of blood holds millions of cells. One Microcyte process holds a million small databases that speak Postgres, one for each agent.</p></main></div>
+<main>
+<h2>The idea</h2><p>A microcyte is an unusually small red blood cell. Here it is a database: one file, one port, and next to no cost while nobody uses it. Red blood cells gave up their nucleus to carry more oxygen, and Microcyte keeps only what an agent needs. It is written in Blood, so the name fits twice.</p>
+<table><tr><th>In blood</th><th>In Microcyte</th></tr><tr><td>A cell</td><td>One database: one file, one port</td></tr><tr><td>The drop</td><td>One process that holds all of them</td></tr><tr><td>The yellow cell</td><td>Yours: the one that is awake</td></tr></table>
+<h2>Logo</h2><p>The drop is full of cells, and one of them is awake. In the name, the dot of the i is that cell. Below 32 pixels use the icon: a whole drop with that one cell.</p>
+<div class="row"><div class="box"><img src="logo.svg" width="170" alt="Logo on light"></div><div class="box d"><img src="logo-dark.svg" width="170" alt="Logo on dark"></div><div class="box"><img src="mark.svg" height="120" alt="Mark"></div><div class="box"><span><img src="icon.svg" width="64" alt="Icon"> <img src="icon.svg" width="32" alt=""> <img src="icon.svg" width="16" alt=""></span></div></div>
+<h2>Colours</h2><div class="row"><div class="sw" style="background:#C4142F;color:#fff"><b>Arterial</b>#C4142F<br>The drop, links, buttons</div><div class="sw" style="background:#8A0D22;color:#fff"><b>Venous</b>#8A0D22<br>Sleeping cells, hover</div><div class="sw" style="background:#F0B429"><b>Plasma</b>#F0B429<br>What is awake, and nothing else</div><div class="sw" style="background:#2B0A11;color:#FBF3EC"><b>Clot</b>#2B0A11<br>Text, dark background</div><div class="sw"><b>Glass</b>#FBF3EC<br>The slide under it all</div></div>
+<h2>Look</h2><p>A blood smear under a microscope: pale glass, flat round cells, a lot of space. No splatter, dripping, fangs, needles or horror. Text is set in the system's own sans serif, and code in its monospace.</p>
+<h2>Voice</h2><p>Plain and exact. Give the number and say how it was measured. The blood stays in the name and the pictures: commands, settings and errors use the words of Postgres, because programs read them.</p>
+<table><tr><td>Tagline</td><td>A million databases in one drop.</td></tr><tr><td>One sentence</td><td>Microcyte runs a million small databases that speak Postgres in one process.</td></tr><tr><td>Proof</td><td>1,000,000 sleeping databases: 1.3 MB of memory, about 4 KB of disk each.</td></tr></table>
+<footer>Microcyte is not part of the PostgreSQL project, nor of Blood.</footer></main>
+<script>
+const c=document.querySelector("canvas"),g=c.getContext("2d");
+function draw(){const w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio;c.width=w*d;c.height=h*d;g.scale(d,d);let s=7;const rnd=()=>(s=s*16807%2147483647)/2147483647,put=[];
+for(let i=0;i<5000&&put.length<260;i++){const r=9+rnd()*7,x=rnd()*w,y=rnd()*h;if(w>900&&x<Math.min(w*.62,700)+(w-1000)/2)continue;if(put.some(p=>Math.hypot(p[0]-x,p[1]-y)<p[2]+r+2))continue;put.push([x,y,r])}
+put.forEach(([x,y,r],i)=>{const on=i==20;g.fillStyle=on?"#F0B429":"#C4142F";g.globalAlpha=on?1:.16+.5*(x/w)**3;g.beginPath();g.arc(x,y,r,0,7);g.fill();g.fillStyle=on?"#C98A0C":"#8A0D22";g.beginPath();g.arc(x,y,r*.4,0,7);g.fill()})}
+draw();addEventListener("resize",draw)</script></html>

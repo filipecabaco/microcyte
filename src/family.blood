@@ -1,0 +1,1262 @@
+namespace microcyte
+// Tables that others come from: partitions, and tables that inherit.
+//
+// Every one of them has rows of its own. A query of a table reads those that come from it too, a row that is stored in a
+// table with partitions goes to the one that it belongs in, and a change of columns, constraints or indexes goes down.
+//
+// Two kinds of objects say who belongs to whom. A `Kin` belongs to the child: its parent, how (`HEIR`, `PART`, or `TWIN` for
+// an index of a partition that comes from one of the whole table), and for a partition its bound. A `Split` belongs to a
+// table with partitions: `range`, `list` or `hash`, and the parts of its key.
+
+const HEIR: i64 = 0
+const PART: i64 = 1
+const TWIN: i64 = 2
+
+/// An end of a range.
+pub enum Rim { Least, At(Value), Most }
+pub enum Limit { Default, List(Vec<Value>), Range { from_: Vec<Rim>, to: Vec<Rim> }, Hash { by: i64, left: i64 } }
+/// A bound as it is written.
+pub enum BoundSpec { Default, List(Vec<Expr>), Range { from_: Vec<Expr>, to: Vec<Expr> }, Hash { by: i64, left: i64 } }
+pub struct SplitSpec { how: str, parts: Vec<IndexPart>, pos: u64 = 0 }
+
+// -- who belongs to whom -----------------------------------------------------
+
+/// The tables that come from this one, the ones that were there first in front.
+fn Db.kin_of(db: Db, oid: i64, me: u64) -> Vec<Object> { if !db.family { return [] }; [o.clone() for o in db.objects if o.class is .Kin && o.numbers[1] != TWIN && o.numbers[0] == oid && seen(o.made, o.gone, me)] }
+/// The tables that this one comes from.
+fn Db.parents_of(db: Db, oid: i64, me: u64) -> Vec<Object> { if !db.family { return [] }; [o.clone() for o in db.objects if o.class is .Kin && o.numbers[1] != TWIN && o.on == oid && seen(o.made, o.gone, me)] }
+fn Db.split_of(db: Db, oid: i64, me: u64) -> Option<Object> { if !db.family { return .None }; for o in db.objects { if o.class is .Split && o.on == oid && seen(o.made, o.gone, me) { return .Some(o.clone()) } }; .None }
+/// What makes a table a partition.
+fn Db.part_of(db: Db, oid: i64, me: u64) -> Option<Object> { for o in db.parents_of(oid, me) { if o.numbers[1] == PART { return .Some(o.clone()) } }; .None }
+/// A table and all that it is a part of.
+fn Db.wholes(db: Db, oid: i64, me: u64) -> Vec<i64> {
+    let out: Vec<i64> = [oid]
+    while db.family { let .Some(o) = db.part_of(out[out.len() - 1], me) else { break }; out.push(o.numbers[0]) }
+    out
+}
+/// The index of the whole table that an index of a partition comes from.
+fn Db.twin_of(db: Db, index: i64, me: u64) -> Option<i64> { if !db.family { return .None }; for o in db.objects { if o.class is .Kin && o.numbers[1] == TWIN && o.numbers[2] == index && seen(o.made, o.gone, me) { return .Some(o.numbers[0]) } }; .None }
+priv fn Db.twins(db: Db, index: i64, me: u64) -> Vec<i64> { [o.numbers[2] for o in db.objects if o.class is .Kin && o.numbers[1] == TWIN && o.numbers[0] == index && seen(o.made, o.gone, me)] }
+fn Db.has_twins(db: Db, index: i64, me: u64) -> bool { db.twins(index, me).len() > 0 }
+/// The rows of `pg_partition_tree`.
+fn Db.part_tree(db: Db, oid: i64, level: i64, me: u64, mut out: Vec<Vec<Value>>) {
+    let work: Vec<(i64, i64)> = [(oid, level)]
+    let i: u64 = 0
+    while i < work.len() {
+        let (at, deep) = work[i]
+        let whole = db.part_of(at, me)
+        out.push([.Int(at), if whole is .Some(o) { .Int(o.numbers[0]) } else { .Null }, .Bool(db.split_of(at, me).is_none()), .Int(deep)])
+        for o in db.kin_of(at, me) { if o.numbers[1] == PART { work.push((o.on, deep + 1)) } }
+        i += 1
+    }
+}
+/// What rows of a partition have to meet, as a condition. Some of these have no text here.
+fn Db.part_rule(db: Db, oid: i64, me: u64) -> str {
+    let out: Vec<str> = []
+    let at = oid
+    while db.part_of(at, me) is .Some(o) {
+        let whole = o.numbers[0]
+        let s = db.split_of(whole, me) ?? break
+        let t = db.tables[db.table_of(whole, me) ?? break]
+        let types = key_types(db, s, t, me)
+        let i = split_index(s, t)
+        let names = [t.part_text(i, k) for k in 0..i.columns.len()]
+        match limit_of(o, types) {
+            .Default => return "",
+            .Hash { by, left } => first_in(mut out, "satisfies_hash_partition('$whole'::oid, $by, $left, ${std.text.join(names, ", ")})"),
+            .List(vs) => {
+                let given = [typed_text(v, types[0]) for v in vs if !v.is_null()]
+                let hit = if given.len() == 1 { "(${names[0]} = ${given[0]})" } else { "(${names[0]} = ANY (ARRAY[${std.text.join(given, ", ")}]))" }
+                first_in(mut out, if given.len() == 0 { "(${names[0]} IS NULL)" } else if given.len() < vs.len() { "((${names[0]} IS NULL) OR $hit)" } else { "(${names[0]} IS NOT NULL) AND $hit" })
+            }
+            .Range { from_, to } => {
+                if names.len() != 1 { return "" }
+                let parts: Vec<str> = ["(${names[0]} IS NOT NULL)"]
+                if from_[0] is .At(v) { parts.push("(${names[0]} >= ${typed_text(v, types[0])})") }
+                if to[0] is .At(v) { parts.push("(${names[0]} < ${typed_text(v, types[0])})") }
+                first_in(mut out, std.text.join(parts, " AND "))
+            }
+        }
+        at = whole
+    }
+    if out.len() == 0 { return "" }
+    let all = std.text.join(out, " AND ")
+    if all.contains(" AND ") { "($all)" } else { all }
+}
+priv fn typed_text(v: Value, t: Ty) -> str { let s = bound_value(v, t); if s.starts_with("'") { "$s::${format_type(t, -1)}" } else { s } }
+priv fn Db.add_kin(mut db: Db, child: i64, parent: i64, how: i64, more: i64, move texts: Vec<str>, temp: bool, me: u64) {
+    let oid = db.new_oid()
+    db.put_object(Object { class: .Kin, oid, on: child, numbers: [parent, how, more], texts: move texts, temp }, me)
+}
+
+/// One table of a family. `map` says where the columns of the first one are here, and is empty when they are at the same places.
+pub struct Heir { at: u64, map: Vec<u64> }
+fn column_map(from: Table, to: Table) -> Vec<u64> {
+    let out = [to.column(k.name) ?? 0 for k in from.columns]
+    let same = true
+    for i in 0..out.len() { if out[i] != i { same = false } }
+    if same { [] } else { out }
+}
+/// A row of a member as the first table has it.
+fn Heir.lift(m: Heir, row: Vec<Value>, width: u64) -> Vec<Value> { if m.map.len() == 0 { if row.len() == width { row.clone() } else { row.slice(0, width) } } else { [row[k].clone() for k in m.map] } }
+/// The other way: a row for the member. What only it has comes from `was`.
+fn Heir.lower(m: Heir, row: Vec<Value>, was: Vec<Value>, width: u64) -> Vec<Value> {
+    if m.map.len() == 0 && row.len() == width { return row.clone() }
+    let out = if was.len() == width { was.clone() } else { Vec.filled<Value>(width, .Null) }
+    for i in 0..row.len() { let k = if m.map.len() == 0 { i } else { m.map[i] }; out[k] = row[i].clone() }
+    out
+}
+/// The tables whose rows are read for this one. One with partitions has none itself.
+fn Db.members(db: Db, at: u64, me: u64) -> Vec<Heir> {
+    let out: Vec<Heir> = [Heir { at, map: [] }]
+    if !db.family { return out }
+    if db.split_of(db.tables[at].oid, me).is_some() { out = [] }
+    db.gather(at, at, me, mut out)
+    out
+}
+priv fn Db.gather(db: Db, root: u64, at: u64, me: u64, mut out: Vec<Heir>) {
+    let kids = db.kin_of(db.tables[at].oid, me)
+    if db.split_of(db.tables[at].oid, me) is .Some(s) { kids = in_order(kids, key_types(db, s, db.tables[at], me)) }
+    for o in kids {
+        let .Some(i) = db.table_of(o.on, me) else { continue }
+        // With several parents a table can come from the first one in several ways.
+        if out.any({ m => m.at == i }) { continue }
+        if db.split_of(o.on, me).is_none() { out.push(Heir { at: i, map: column_map(db.tables[root], db.tables[i]) }) }
+        db.gather(root, i, me, mut out)
+    }
+}
+/// All tables below this one.
+fn Db.below_table(db: Db, oid: i64, me: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !db.family { return out }
+    let work: Vec<i64> = [oid]
+    let i: u64 = 0
+    while i < work.len() { for o in db.kin_of(work[i], me) { if !work.contains(o.on) { work.push(o.on); out.push(o.on) } }; i += 1 }
+    out
+}
+
+// -- keys and bounds ---------------------------------------------------------
+
+/// The parts of a key as an index has them.
+fn split_index(o: Object, t: Table) -> Index {
+    let i = Index.new("", 0, [], false, false, 0)
+    for k in 1..o.texts.len() {
+        let s = o.texts[k].clone()
+        if s.starts_with("c:") { i.columns.push(t.column(s[2..s.len()]) ?? 0); i.texts.push("") } else { i.columns.push(EXPRESSION); i.texts.push(s[2..s.len()].clone()) }
+    }
+    i
+}
+priv fn key_nodes(db: Db, o: Object, t: Table, me: u64) -> (Vec<Node>, Vec<Ty>) fails { SqlError } {
+    let (nodes, types): (Vec<Node>, Vec<Ty>) = ([], [])
+    for k in 1..o.texts.len() {
+        let s = o.texts[k].clone()
+        if s.starts_with("c:") { let i = t.column(s[2..s.len()]) ?? fail bad("42703", "column \"${s[2..s.len()]}\" does not exist"); nodes.push(.Col(i)); types.push(t.columns[i].ty); continue }
+        let b = binder(me)
+        b.scopes.push(table_scope(t, t.name))
+        let text = s[2..s.len()].clone()
+        let e = parse_expr(text)?
+        let x = b.expr(db, e)?
+        types.push(x.ty)
+        nodes.push(move x.node)
+    }
+    (move nodes, move types)
+}
+priv fn key_types(db: Db, o: Object, t: Table, me: u64) -> Vec<Ty> { let all = try key_nodes(db, o, t, me); if all is .Ok(x) { x.1.clone() } else { [] } }
+/// `RANGE (a, lower(b))`
+fn Db.split_text(db: Db, oid: i64, me: u64) -> Option<str> {
+    let o = db.split_of(oid, me) ?? return .None
+    let t = db.tables[db.table_of(oid, me) ?? return .None]
+    let i = split_index(o, t)
+    .Some("${upper(o.texts[0])} (${std.text.join([t.part_text(i, k) for k in 0..i.columns.len()], ", ")})")
+}
+fn bound_text(o: Object) -> str { if o.numbers[1] == PART { o.texts[0].clone() } else { "" } }
+
+/// A bound with its values as text, after the text that is shown. `limit_of` reads it back.
+priv fn limit_texts(l: Limit, types: Vec<Ty>) -> Vec<str> {
+    let out: Vec<str> = [limit_text(l, types)]
+    match l {
+        .Default => out.push("d"),
+        .Hash { by, left } => { out.push("h"); out.push("$by"); out.push("$left") }
+        .List(vs) => { out.push("l"); for v in vs { out.push(if v.is_null() { "n" } else { "v${show_value(v, types[0])}" }) } }
+        .Range { from_, to } => { out.push("r"); rims(from_, types, mut out); rims(to, types, mut out) }
+    }
+    out
+}
+priv fn rims(side: Vec<Rim>, types: Vec<Ty>, mut out: Vec<str>) { for i in 0..side.len() { out.push(match side[i] { .Least => "-", .Most => "+", .At(v) => "v${show_value(v, types[i])}" }) } }
+priv fn limit_text(l: Limit, types: Vec<Ty>) -> str {
+    match l {
+        .Default => "DEFAULT",
+        .Hash { by, left } => "FOR VALUES WITH (modulus $by, remainder $left)",
+        .List(vs) => "FOR VALUES IN (${std.text.join([bound_value(v, types[0]) for v in vs], ", ")})",
+        .Range { from_, to } => "FOR VALUES FROM (${edges_text(from_, types)}) TO (${edges_text(to, types)})",
+    }
+}
+priv fn edges_text(e: Vec<Rim>, types: Vec<Ty>) -> str { std.text.join([match e[i] { .Least => "MINVALUE", .Most => "MAXVALUE", .At(v) => bound_value(v, types[i]) } for i in 0..e.len()], ", ") }
+priv fn bound_value(v: Value, t: Ty) -> str {
+    if v.is_null() { return "NULL" }
+    let s = show_value(v, t)
+    if t.is(.Bool) { return if v is .Bool(true) { "true" } else { "false" } }
+    if (t.is_int() || t.is(.Numeric) || t.is(.Float8) || t.is(.Float4)) && !s.starts_with("-") && s != "NaN" && s != "Infinity" { return s }
+    "'${s.replace("'", "''")}'"
+}
+fn limit_of(o: Object, types: Vec<Ty>) -> Limit {
+    if o.texts.len() < 2 { return .Default }
+    let values = [o.texts[k].clone() for k in 2..o.texts.len()]
+    match o.texts[1] {
+        "h" => .Hash { by: std.num.parse_i64(values[0]) ?? 1, left: std.num.parse_i64(values[1]) ?? 0 },
+        "l" => .List([kept_value(s, types, 0) for s in values]),
+        "r" => { let half = values.len() / 2; .Range { from_: [kept_edge(values[i], types, i) for i in 0..half], to: [kept_edge(values[half + i], types, i) for i in 0..half] } }
+        _ => .Default,
+    }
+}
+priv fn kept_value(s: str, types: Vec<Ty>, i: u64) -> Value { if s == "n" || i >= types.len() { return .Null }; let text = s[1..s.len()].clone(); let v = try parse_value(text, types[i]); if v is .Ok(x) { x.clone() } else { .Null } }
+priv fn kept_edge(s: str, types: Vec<Ty>, i: u64) -> Rim { if s == "-" { .Least } else if s == "+" { .Most } else { .At(kept_value(s, types, i)) } }
+
+priv fn edge_order(a: Rim, b: Rim) -> std.Ordering {
+    match a {
+        .Least => if b is .Least { .Equal } else { .Less },
+        .Most => if b is .Most { .Equal } else { .Greater },
+        .At(x) => match b { .Least => .Greater, .Most => .Less, .At(y) => compare(x, y) },
+    }
+}
+priv fn edges_order(a: Vec<Rim>, b: Vec<Rim>) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let o = edge_order(a[i], b[i])
+        if o != .Equal { return o }
+        // After an end that is open, nothing else counts.
+        if !(a[i] is .At(_)) { return .Equal }
+    }
+    .Equal
+}
+/// The order in which Postgres has the partitions: by their bounds, and the default one last.
+priv fn in_order(move kids: Vec<Object>, types: Vec<Ty>) -> Vec<Object> {
+    let all: Vec<(Limit, Object)> = [(limit_of(o, types), o.clone()) for o in kids]
+    all.sort_by({ (a: (Limit, Object), b: (Limit, Object)) -> std.Ordering => limits_order(a.0, b.0) })
+    [x.1.clone() for x in all]
+}
+priv fn limits_order(a: Limit, b: Limit) -> std.Ordering {
+    if a is .Default || b is .Default { return if !(b is .Default) { .Greater } else if !(a is .Default) { .Less } else { .Equal } }
+    if a is .Range { from_: x, .. } && b is .Range { from_: y, .. } { return edges_order(x, y) }
+    if a is .List(x) && b is .List(y) { return edge_order(least_of(x), least_of(y)) }
+    if a is .Hash { by: x, left: p } && b is .Hash { by: y, left: q } { return if x != y { x.cmp(y) } else { p.cmp(q) } }
+    .Equal
+}
+priv fn least_of(vs: Vec<Value>) -> Rim {
+    let out: Rim = .Most
+    for v in vs { if !v.is_null() && edge_order(.At(v.clone()), out) == .Less { out = .At(v.clone()) } }
+    out
+}
+/// Whether a key is inside of a bound. Nothing is inside of the default one, which takes what is left.
+priv fn Limit.holds(l: Limit, key: Vec<Value>, types: Vec<Ty>) -> bool fails { SqlError } {
+    match l {
+        .Default => false,
+        .List(vs) => vs.any({ v => if v.is_null() || key[0].is_null() { v.is_null() && key[0].is_null() } else { compare(v, key[0]) == .Equal } }),
+        .Range { from_, to } => {
+            if key.any({ v => v.is_null() }) { return false }
+            let k: Vec<Rim> = [.At(v.clone()) for v in key]
+            edges_order(from_, k) != .Greater && edges_order(k, to) == .Less
+        }
+        .Hash { by, left } => remainder(hash_row(key, types)?, by.to_u64()) == left.to_u64(),
+    }
+}
+priv fn remainder(h: u64, by: u64) -> u64 { h % by }
+
+// -- the hash of Postgres ----------------------------------------------------
+
+/// `hash_bytes_extended` of Bob Jenkins, as Postgres has it, over words of the machine that are little endian.
+@overflow(wrap) priv fn rotated(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
+@overflow(wrap) priv fn mixed(move s: [u32; 3]) -> [u32; 3] {
+    let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
+    a = a - c; a = a ^ rotated(c, 4); c = c + b
+    b = b - a; b = b ^ rotated(a, 6); a = a + c
+    c = c - b; c = c ^ rotated(b, 8); b = b + a
+    a = a - c; a = a ^ rotated(c, 16); c = c + b
+    b = b - a; b = b ^ rotated(a, 19); a = a + c
+    c = c - b; c = c ^ rotated(b, 4); b = b + a
+    [a, b, c]
+}
+@overflow(wrap) priv fn finished(move s: [u32; 3]) -> u64 {
+    let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
+    c = c ^ b; c = c - rotated(b, 14)
+    a = a ^ c; a = a - rotated(c, 11)
+    b = b ^ a; b = b - rotated(a, 25)
+    c = c ^ b; c = c - rotated(b, 16)
+    a = a ^ c; a = a - rotated(c, 4)
+    b = b ^ a; b = b - rotated(a, 14)
+    c = c ^ b; c = c - rotated(b, 24)
+    (b.to_u64() << 32) | c.to_u64()
+}
+priv const SEED_HIGH: u32 = 0x7A5B2236
+priv const SEED_LOW: u32 = 0x7996DCFD
+@overflow(wrap) priv fn hash_bytes(k: Vec<u8>) -> u64 {
+    let first: u32 = 0x9e3779b9u32 + k.len().to_u32() + 3923095u32
+    let s: [u32; 3] = mixed([first + SEED_HIGH, first + SEED_LOW, first])
+    let at: u64 = 0
+    while k.len() - at >= 12 {
+        s = mixed([s[0] + word_at(k, at, 4), s[1] + word_at(k, at + 4, 4), s[2] + word_at(k, at + 8, 4)])
+        at += 12
+    }
+    // The lowest byte of the last word is that of the length.
+    let left = k.len() - at
+    finished([s[0] + word_at(k, at, std.num.min(left, 4)), s[1] + (if left > 4 { word_at(k, at + 4, std.num.min(left - 4, 4)) } else { 0u32 }), s[2] + (if left > 8 { word_at(k, at + 8, left - 8) << 8 } else { 0u32 })])
+}
+priv fn word_at(k: Vec<u8>, at: u64, size: u64) -> u32 { let out: u32 = 0; for i in 0..size { out = out | (k[at + i].to_u32() << (8 * i).to_u32()) }; out }
+@overflow(wrap) priv fn hash_word(k: u32) -> u64 {
+    let first: u32 = 0x9e3779b9u32 + 4u32 + 3923095u32
+    let s = mixed([first + SEED_HIGH, first + SEED_LOW, first])
+    finished([s[0] + k, s[1], s[2]])
+}
+/// The same 64 bits, without a sign.
+priv fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { ~((-(n + 1)).to_u64()) } }
+@overflow(wrap) priv fn hash_long(n: i64) -> u64 { let u = bits_of(n); let low = (u & 0xffff_ffff).to_u32(); let high = (u >> 32).to_u32(); hash_word(low ^ (if n >= 0 { high } else { ~high })) }
+@overflow(wrap) priv fn combined(a: u64, b: u64) -> u64 { a ^ (b + 0x49a0f4dd15e5a8e3u64 + (a << 54) + (a >> 7)) }
+priv fn hash_row(key: Vec<Value>, types: Vec<Ty>) -> u64 fails { SqlError } {
+    let out: u64 = 0
+    for i in 0..key.len() {
+        let t = types[i]
+        let h: u64 = match key[i] {
+            .Null => continue,
+            // Postgres counts days and microseconds from the year 2000.
+            .Int(n) if t.is(.Date) => hash_word((bits_of(n - 10957) & 0xffff_ffff).to_u32()),
+            .Int(n) if t.is(.Timestamp) || t.is(.Timestamptz) => hash_long(n - 946684800000000),
+            .Int(n) => if t.is(.Int2) || t.is(.Int4) || t.is(.Date) || t.is(.Oid) || t.is(.Enum) { hash_word((bits_of(n) & 0xffff_ffff).to_u32()) } else if t.is(.Int8) || t.is(.Timestamp) || t.is(.Timestamptz) || t.is(.Time) { hash_long(n) } else { fail unhashed(t) },
+            .Bool(on) => hash_word(if on { 1 } else { 0 }),
+            .Text(s) => if t.is(.Uuid) { hash_bytes(uuid_bytes(s)) } else if t.is_text() { hash_bytes(std.bytes.of_str(s)) } else { fail unhashed(t) },
+            .Padded(s) => hash_bytes(std.bytes.of_str(unpadded(s))),
+            .Bytes(v) => hash_bytes(v.clone()),
+            _ => fail unhashed(t),
+        }
+        out = combined(out, h)
+    }
+    out
+}
+fn uuid_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for c in std.bytes.of_str(s) {
+        if c == '-' { continue }
+        let d: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if high is .Some(h) { out.push(h * 16 + d); high = .None } else { high = .Some(d) }
+    }
+    out
+}
+priv fn unhashed(t: Ty) -> SqlError { unsupported("PARTITION BY HASH over type ${t.name()}", 0) }
+
+// -- where a row belongs -----------------------------------------------------
+
+/// A table with partitions and what is below, to find the place of rows. The first one is that of the statement.
+pub struct Branch { at: u64, split: bool, nodes: Vec<Node>, types: Vec<Ty>, kids: Vec<(Limit, u64)>, member: Heir }
+/// The keys are read from rows as the first table has them.
+fn Db.branches(db: Db, root: u64, me: u64) -> Vec<Branch> fails { SqlError } {
+    let out: Vec<Branch> = []
+    let work: Vec<u64> = [root]
+    let i: u64 = 0
+    while i < work.len() {
+        let t = db.tables[work[i]]
+        let b = Branch { at: work[i], split: false, nodes: [], types: [], kids: [], member: Heir { at: work[i], map: column_map(db.tables[root], t) } }
+        if db.split_of(t.oid, me) is .Some(s) {
+            b.split = true
+            let (nodes, types) = key_nodes(db, s, db.tables[root], me)?
+            for o in db.kin_of(t.oid, me) { if db.table_of(o.on, me) is .Some(k) { b.kids.push((limit_of(o, types), work.len())); work.push(k) } }
+            b.nodes = move nodes
+            b.types = move types
+        }
+        out.push(move b)
+        i += 1
+    }
+    out
+}
+priv fn Ctx.key_of_row(mut c: Ctx, db: Db, nodes: Vec<Node>, row: Vec<Value>) -> Vec<Value> needs { Machine } fails { SqlError } { c.base = 0; let out: Vec<Value> = []; for n in nodes { out.push(c.eval(db, n, row)?) }; out }
+priv fn shown_keys(db: Db, o: Object, t: Table, key: Vec<Value>, types: Vec<Ty>, me: u64) -> str {
+    let i = split_index(o, t)
+    "(${std.text.join([t.part_text(i, k) for k in 0..i.columns.len()], ", ")}) = (${std.text.join([if key[k].is_null() { "null" } else { show_typed(db, key[k], types[k], me) } for k in 0..key.len()], ", ")})"
+}
+/// The place among the branches of the partition that a row belongs in.
+fn Ctx.route(mut c: Ctx, db: Db, all: Vec<Branch>, row: Vec<Value>) -> u64 needs { Machine } fails { SqlError } {
+    let i: u64 = 0
+    while all[i].split {
+        c.step(1)?
+        let key = c.key_of_row(db, all[i].nodes, row)?
+        let (hit, rest): (Option<u64>, Option<u64>) = (.None, .None)
+        for (limit, k) in all[i].kids { if limit is .Default { rest = .Some(k) } else if limit.holds(key, all[i].types)? { hit = .Some(k); break } }
+        i = hit ?? rest ?? {
+            let t = db.tables[all[i].at]
+            let o = db.split_of(t.oid, c.me) ?? fail bad("XX000", "a table without a key")
+            fail SqlError { code: "23514", msg: "no partition of relation \"${t.name}\" found for row", detail: if c.tells(db, t, []) || c.tells(db, t, split_index(o, t).names_in(t)) { "Partition key of the failing row contains ${shown_keys(db, o, t, key, all[i].types, c.me)}." } else { "" }, table: t.name.clone(), space: t.schema }
+        }
+    }
+    i
+}
+/// What the rows of a partition have to meet, for one table that it is a part of. With the default one, that is what the others do not have.
+pub struct Fence { nodes: Vec<Node>, types: Vec<Ty>, limit: Limit, others: Vec<Limit> }
+priv fn Db.fences_of(db: Db, at: u64, me: u64) -> Vec<Fence> fails { SqlError } {
+    let out: Vec<Fence> = []
+    let oid = db.tables[at].oid
+    while db.part_of(oid, me) is .Some(o) {
+        let whole = o.numbers[0]
+        let s = db.split_of(whole, me) ?? break
+        let (nodes, types) = key_nodes(db, s, db.tables[at], me)?
+        let limit = limit_of(o, types)
+        let others: Vec<Limit> = if limit is .Default { [limit_of(k, types) for k in db.kin_of(whole, me) if k.on != oid] } else { [] }
+        out.push(Fence { nodes: move nodes, types: move types, limit: move limit, others: move others })
+        oid = whole
+    }
+    out
+}
+priv fn Ctx.inside_of(mut c: Ctx, db: Db, all: Vec<Fence>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+    for f in all {
+        let key = c.key_of_row(db, f.nodes, row)?
+        if f.limit is .Default { for o in f.others { if o.holds(key, f.types)? { return false } } } else if !f.limit.holds(key, f.types)? { return false }
+    }
+    true
+}
+/// Fails for a row that does not belong in a partition.
+fn Ctx.fenced(mut c: Ctx, db: Db, at: u64, row: Vec<Value>) needs { Machine } fails { SqlError } {
+    if !db.family { return }
+    let i = c.fences.find_index({ f => f.0 == at }) ?? { c.fences.push((at, db.fences_of(at, c.me)?)); c.fences.len() - 1 }
+    if c.fences[i].1.len() == 0 { return }
+    let all = c.fences[i].1.clone()
+    if c.inside_of(db, all, row)? { return }
+    let t = db.tables[at]
+    fail SqlError { code: "23514", msg: "new row for relation \"${t.name}\" violates partition constraint", detail: c.failing(db, t, row), table: t.name.clone(), space: t.schema }
+}
+
+// -- CREATE TABLE ------------------------------------------------------------
+
+/// Reads `FOR VALUES ...` or `DEFAULT`.
+fn Parser.bound_spec(mut p: Parser) -> BoundSpec fails { SqlError } {
+    if p.take("default") { return .Default }
+    p.need("for")?
+    p.need("values")?
+    if p.take("in") { return .List(p.bound_values()?) }
+    if p.take("from") { let from_ = p.bound_values()?; p.need("to")?; return .Range { from_: move from_, to: p.bound_values()? } }
+    p.need("with")?
+    p.need("(")?
+    let (by, left): (i64, i64) = (-1, -1)
+    while true {
+        let at = p.pos().at
+        let word = p.label()?
+        let n = p.whole_number()?
+        if word == "modulus" { by = n } else if word == "remainder" { left = n } else { fail bad_at("42601", "unrecognized hash partition bound specification \"$word\"", at) }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    if by < 0 { fail bad("42601", "modulus for hash partition must be specified") }
+    if left < 0 { fail bad("42601", "remainder for hash partition must be specified") }
+    if by == 0 { fail bad("42P16", "modulus for hash partition must be an integer value greater than zero") }
+    if left >= by { fail bad("42P16", "remainder for hash partition must be less than modulus") }
+    .Hash { by, left }
+}
+priv fn Parser.bound_values(mut p: Parser) -> Vec<Expr> fails { SqlError } { p.need("(")?; let out: Vec<Expr> = []; while true { out.push(p.expr()?); if !p.take(",") { break } }; p.need(")")?; out }
+/// `PARTITION BY RANGE (a, (b + 1))`
+fn Parser.split_spec(mut p: Parser) -> SplitSpec fails { SqlError } {
+    let pos = p.pos().at
+    p.need("partition")?
+    p.need("by")?
+    let at = p.pos().at
+    let how = lower(p.label()?)
+    if !(how is "range" | "list" | "hash") { fail bad_at("22023", "unrecognized partitioning strategy \"$how\"", at) }
+    SplitSpec { how, parts: p.index_parts()?, pos }
+}
+/// The key of a new table with partitions.
+fn Ctx.keep_split(mut c: Ctx, mut db: Db, t: Table, s: SplitSpec) fails { SqlError } {
+    if s.how == "list" && s.parts.len() > 1 { fail bad("42P17", "cannot use \"list\" partition strategy with more than one column") }
+    if s.parts.len() > 32 { fail bad("54011", "cannot partition using more than 32 columns") }
+    let texts: Vec<str> = [s.how.clone()]
+    for x in s.parts {
+        if x.x is .Some(e) {
+            let used = lex(x.text)?
+            let b = binder(c.me)
+            b.scopes.push(table_scope(t, t.name))
+            b.no_sums = "partition key expressions"
+            let got = b.expr(db, e)?
+            if got.is_row() || got.ty.is(.Unknown) { fail bad("42P16", "partition key column ${texts.len()} has pseudo-type ${if got.is_row() { "record" } else { "unknown" }}") }
+            for k in 0..t.columns.len() { if t.columns[k].made_of != "" && uses(got.node, k) { fail SqlError { code: "42P17", msg: "cannot use generated column in partition key", detail: "Column \"${t.columns[k].name}\" is a generated column." } } }
+            if !used.any({ w => w.token is .Word(n) | .Name(n) && t.column(n).is_some() }) { fail bad("42P17", "cannot use constant expression as partition key") }
+            let node = index_part(db, t, e, c.me) catch { e => fail if e.code == "42P17" { bad("42P17", "functions in partition key expression must be marked IMMUTABLE") } else { move e } }
+            let _ = node
+            texts.push("x:${db.fixed_text(x.text, c.me)?}")
+            continue
+        }
+        if is_system_column(x.column) { fail bad("42P17", "cannot use system column \"${x.column}\" in partition key") }
+        if t.column(x.column).is_none() && x.column == t.name {
+            for k in t.columns { if k.made_of != "" { fail SqlError { code: "42P17", msg: "cannot use generated column in partition key", detail: "Column \"${k.name}\" is a generated column." } } }
+            fail unsupported("a whole row as a partition key", 0)
+        }
+        let k = t.column(x.column) ?? fail bad("42703", "column \"${x.column}\" named in partition key does not exist")
+        let class = class_said(x.mark)
+        if class != "" {
+            let how = if s.how == "hash" { "hash" } else { "btree" }
+            let asked = Index.new("", 0, [k], false, false, 0)
+            asked.how = how.clone()
+            asked.marks = [x.mark.clone()]
+            suits(db, t, mut asked, c.me)?
+        }
+        if t.columns[k].made_of != "" { fail SqlError { code: "42P17", msg: "cannot use generated column in partition key", detail: "Column \"${x.column}\" is a generated column." } }
+        if !t.columns[k].ty.sorts() { fail SqlError { code: "42704", msg: if s.how == "hash" { "data type ${t.columns[k].ty.name()} has no default operator class for access method \"hash\"" } else { "data type ${t.columns[k].ty.name()} has no default operator class for access method \"btree\"" }, hint: "You must specify a ${if s.how == "hash" { "hash" } else { "btree" }} operator class or define a default ${if s.how == "hash" { "hash" } else { "btree" }} operator class for the data type." } }
+        texts.push("c:${x.column}")
+    }
+    let o = Object { class: .Split, oid: db.new_oid(), on: t.oid, texts: move texts, temp: t.temp != 0 }
+    let (_, types) = key_nodes(db, o, t, c.me)?
+    if s.how == "hash" { for k in types { if !(k.is_int() || k.is_text() || k.is(.Date) || k.is(.Timestamp) || k.is(.Timestamptz) || k.is(.Uuid) || k.is(.Bool) || k.is(.Bytea) || k.is(.Bpchar) || k.is(.Oid)) { fail unhashed(k) } } }
+    db.put_object(move o, c.me)
+}
+/// A constraint that is to hold in all partitions can only be looked at in each of them when the key is in it.
+fn need_key(db: Db, t: Table, index: Index, me: u64) fails { SqlError } {
+    if !index.unique && !index.over() { return }
+    let .Some(s) = db.split_of(t.oid, me) else { return }
+    let what = if index.primary { "PRIMARY KEY" } else { "UNIQUE" }
+    for k in 1..s.texts.len() {
+        let part = s.texts[k].clone()
+        if part.starts_with("x:") { fail SqlError { code: "0A000", msg: "unsupported ${if index.constraint { "$what constraint" } else { "unique index" }} with partition key definition", detail: "$what constraints cannot be used when partition keys include expressions." } }
+        let name = part[2..part.len()].clone()
+        if !index.columns.contains(t.column(name) ?? EXPRESSION) { fail SqlError { code: "0A000", msg: "unique constraint on partitioned table must include all partitioning columns", detail: "$what constraint on table \"${t.name}\" lacks column \"$name\" which is part of the partition key." } }
+    }
+}
+/// The values of a bound, made of what is written. Everything in it is a constant.
+priv fn Ctx.limit(mut c: Ctx, mut db: Db, whole: Table, spec: BoundSpec) -> (Limit, Vec<Ty>) needs { Machine } fails { SqlError } {
+    let s = db.split_of(whole.oid, c.me) ?? fail bad("42P17", "\"${whole.name}\" is not partitioned")
+    let (_, types) = key_nodes(db, s, whole, c.me)?
+    let index = split_index(s, whole)
+    let names = [whole.part_text(index, k) for k in 0..index.columns.len()]
+    let how = s.texts[0].clone()
+    let out: Limit = match spec {
+        .Default => { if how == "hash" { fail bad("42P16", "a hash-partitioned table may not have a default partition") }; .Default }
+        .Hash { by, left } => { if how != "hash" { fail bad("42P16", "invalid bound specification for a $how partition") }; .Hash { by, left } }
+        .List(vs) => {
+            if how != "list" { fail bad("42P16", "invalid bound specification for a $how partition") }
+            let out: Vec<Value> = []
+            for e in vs { let v = c.bound_of(mut db, e, types[0], names[0])?; if !out.any({ o => (o.is_null() && v.is_null()) || (!o.is_null() && !v.is_null() && compare(o, v) == .Equal) }) { out.push(move v) } }
+            .List(move out)
+        }
+        .Range { from_, to } => {
+            if how != "range" { fail bad("42P16", "invalid bound specification for a $how partition") }
+            if from_.len() != types.len() { fail bad("42P16", "FROM must specify exactly one value per partitioning column") }
+            if to.len() != types.len() { fail bad("42P16", "TO must specify exactly one value per partitioning column") }
+            .Range { from_: c.edges(mut db, from_, types, names)?, to: c.edges(mut db, to, types, names)? }
+        }
+    }
+    (move out, move types)
+}
+priv fn Ctx.edges(mut c: Ctx, mut db: Db, es: Vec<Expr>, types: Vec<Ty>, names: Vec<str>) -> Vec<Rim> needs { Machine } fails { SqlError } {
+    let out: Vec<Rim> = []
+    for i in 0..es.len() {
+        if es[i] is .Column { parts, .. } && parts.len() == 1 && parts[0] is "minvalue" | "maxvalue" { out.push(if parts[0] == "minvalue" { .Least } else { .Most }); continue }
+        if i > 0 && !(out[i - 1] is .At(_)) { fail bad("42804", if out[i - 1] is .Least { "every bound following MINVALUE must also be MINVALUE" } else { "every bound following MAXVALUE must also be MAXVALUE" }) }
+        let v = c.bound_of(mut db, es[i], types[i], names[i])?
+        if v.is_null() { fail bad("22004", "cannot specify NULL in range bound") }
+        out.push(.At(move v))
+    }
+    for i in 1..out.len() { if !(out[i - 1] is .At(_)) && edge_order(out[i - 1], out[i]) != .Equal { fail bad("42804", if out[i - 1] is .Least { "every bound following MINVALUE must also be MINVALUE" } else { "every bound following MAXVALUE must also be MAXVALUE" }) } }
+    out
+}
+priv fn Ctx.bound_of(mut c: Ctx, mut db: Db, e: Expr, t: Ty, name: str) -> Value needs { Machine } fails { SqlError } {
+    let b = c.binder()
+    b.scopes.push(Scope {})
+    b.no_sums = "partition bound"
+    let x = b.expr(db, e)?
+    let from = x.ty
+    let node = assignable(db, move x, Column { name: name.clone(), ty: t, modifier: -1, not_null: false, default: "", identity: "" }, Pos {}, c.me) catch { e => fail if from.is(.Unknown) { move e } else { bad("42804", "specified value cannot be cast to type ${t.name()} for column \"$name\"") } }
+    c.base = 0
+    c.compute(mut db, node, [])?
+}
+/// Fails when a bound takes something that another partition has, or takes nothing.
+priv fn fits_beside(db: Db, whole: Table, name: str, limit: Limit, types: Vec<Ty>, me: u64) fails { SqlError } {
+    if limit is .Range { from_, to } && edges_order(from_, to) != .Less { fail SqlError { code: "42P17", msg: "empty range bound specified for partition \"$name\"", detail: "Specified lower bound (${edges_text(from_, types)}) is greater than or equal to upper bound (${edges_text(to, types)})." } }
+    let all = in_order(db.kin_of(whole.oid, me), types)
+    if limit is .Hash { by, .. } {
+        // Each modulus has to go into the next one.
+        let (below, above): (Option<(i64, str)>, Option<(i64, str)>) = (.None, .None)
+        for o in all { if limit_of(o, types) is .Hash { by: b, .. } { let n = if db.table_of(o.on, me) is .Some(i) { db.tables[i].name.clone() } else { "" }; if b <= by { below = .Some((b, move n)) } else if above.is_none() { above = .Some((b, move n)) } } }
+        let wrong = SqlError { code: "42P17", msg: "every hash partition modulus must be a factor of the next larger modulus" }
+        if below is .Some((b, n)) && by % b != 0 { wrong.detail = "The new modulus $by is not divisible by $b, the modulus of existing partition \"$n\"."; fail move wrong }
+        if above is .Some((b, n)) && b % by != 0 { wrong.detail = "The new modulus $by is not a factor of $b, the modulus of existing partition \"$n\"."; fail move wrong }
+    }
+    for o in all {
+        let other = if db.table_of(o.on, me) is .Some(i) { db.tables[i].name.clone() } else { continue }
+        let there = limit_of(o, types)
+        if limit is .Default { if there is .Default { fail bad("42P17", "partition \"$name\" conflicts with existing default partition \"$other\"") }; continue }
+        let hit = match limit {
+            .Default => false,
+            .List(vs) => if there is .List(xs) { vs.any({ v => xs.any({ x => if v.is_null() || x.is_null() { v.is_null() && x.is_null() } else { compare(v, x) == .Equal } }) }) } else { false },
+            .Range { from_, to } => if there is .Range { from_: f, to: t } { edges_order(from_, t) == .Less && edges_order(f, to) == .Less } else { false },
+            .Hash { by, left } => if there is .Hash { by: b, left: l } {
+                let small = std.num.min(by, b)
+                left % small == l % small
+            } else { false },
+        }
+        if hit { fail bad("42P17", "partition \"$name\" would overlap partition \"$other\"") }
+    }
+}
+/// The rows that are in the default partition may not belong in a new one.
+priv fn Ctx.not_in_default(mut c: Ctx, db: Db, whole: Table, limit: Limit, but: i64) needs { Machine } fails { SqlError } {
+    let s = db.split_of(whole.oid, c.me) ?? return
+    for o in db.kin_of(whole.oid, c.me) {
+        if !(limit_of(o, []) is .Default) || o.on == but { continue }
+        let .Some(d) = db.table_of(o.on, c.me) else { continue }
+        for m in db.members(d, c.me) {
+            let (nodes, types) = key_nodes(db, s, db.tables[m.at], c.me)?
+            for r in 0..db.tables[m.at].rows.len() {
+                if !db.tables[m.at].sees(r, c.me) { continue }
+                c.step(1)?
+                let key = c.key_of_row(db, nodes, db.tables[m.at].values_at(r))?
+                if limit.holds(key, types)? { fail SqlError { code: "23514", msg: "updated partition constraint for default partition \"${db.tables[m.at].name}\" would be violated by some row", table: db.tables[m.at].name.clone(), space: db.tables[m.at].schema } }
+            }
+        }
+    }
+}
+/// The columns and checks that a new table gets from those it comes from.
+/// `said` are the columns that the table is given itself.
+fn Ctx.inherit(mut c: Ctx, mut db: Db, mut t: Table, parents: Vec<Name>, said: Vec<ColumnSpec>, part: bool) -> Vec<i64> fails { SqlError } {
+    let oids: Vec<i64> = []
+    for n in parents {
+        let at = db.need_target(n, 0, c.me)?
+        let p = db.tables[at].clone()
+        if p.kind != "" { fail bad("42809", if part { "\"${n.name}\" is not partitioned" } else { "inherited relation \"${n.name}\" is not a table or foreign table" }) }
+        if !c.who.owns(db, p.oid, c.me) { fail not_owner(p.titled()) }
+        if part { if db.split_of(p.oid, c.me).is_none() { fail bad("42P17", "\"${n.name}\" is not partitioned") } } else {
+            if db.split_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from partitioned table \"${n.name}\"") }
+            if db.part_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from partition \"${n.name}\"") }
+        }
+        if oids.contains(p.oid) { fail bad("42P07", "relation \"${n.name}\" would be inherited from more than once") }
+        if p.temp != 0 && t.temp == 0 { fail bad("42809", if part { "cannot create a permanent relation as partition of temporary relation \"${n.name}\"" } else { "cannot inherit from temporary relation \"${n.name}\"" }) }
+        if part && p.temp == 0 && t.temp != 0 { fail bad("42809", "cannot create a temporary relation as partition of permanent relation \"${n.name}\"") }
+        for k in p.columns {
+            if t.column(k.name) is .Some(i) {
+                c.said.push("merging multiple inherited definitions of column \"${k.name}\"")
+                merge_column(db, mut t, i, k, c.me, said.any({ s => s.name == k.name && (s.made_of.is_some() || s.default.is_some()) }))?
+                continue
+            }
+            let next = k.clone()
+            next.note = ""
+            next.looks = [s.clone() for s in k.looks if s.starts_with("storage=") || s.starts_with("compression=") || s.starts_with("collation=")]
+            next.rule_oid = 0
+            next.mode = ""
+            if k.mode.contains("i") { next.not_null = false; next.rule = "" }
+            if next.not_null { next.mode = "~" }
+            if !part { next.identity = "" }
+            t.columns.push(move next)
+        }
+        for k in p.checks {
+            if k.state.contains("i") { continue }
+            if t.checks.find_index({ x => x.name == k.name }) is .Some(i) {
+                if t.checks[i].text != k.text { fail bad("42710", "check constraint name \"${k.name}\" appears multiple times but with different expressions") }
+                // Enforced by one of them is enforced.
+                if !k.state.contains("e") { t.checks[i].state = t.checks[i].state.replace("e", "") }
+                continue
+            }
+            let next = k.clone()
+            next.oid = db.new_oid()
+            next.state = "${k.state.replace("l", "").replace("v", "")}~"
+            t.checks.push(move next)
+        }
+        oids.push(p.oid)
+    }
+    oids
+}
+priv fn sort_made(virtual: bool) -> str { if virtual { "VIRTUAL" } else { "STORED" } }
+/// The same column of two tables that another comes from. `own` says that it has a default or expression of its own.
+priv fn merge_column(db: Db, mut t: Table, i: u64, k: Column, me: u64, own: bool) fails { SqlError } {
+    if (t.columns[i].made_of == "") != (k.made_of == "") || (k.made_of != "" && t.columns[i].virtual != k.virtual) { fail bad("42804", "inherited column \"${k.name}\" has a generation conflict") }
+    if k.made_of != "" && t.columns[i].made_of != k.made_of && !own { fail SqlError { code: "42611", msg: "column \"${k.name}\" inherits conflicting generation expressions", hint: "To resolve the conflict, specify a generation expression explicitly." } }
+    if k.default != "" && t.columns[i].default != "" && t.columns[i].default != k.default && !own { fail SqlError { code: "42611", msg: "column \"${k.name}\" inherits conflicting default values", hint: "To resolve the conflict, specify a default explicitly." } }
+    if t.columns[i].ty != k.ty || t.columns[i].modifier != k.modifier { fail SqlError { code: "42804", msg: "inherited column \"${k.name}\" has a type conflict", detail: "${format_type(t.columns[i].ty, t.columns[i].modifier)} versus ${format_type(k.ty, k.modifier)}" } }
+    db.same_collation(t.columns[i], k, "inherited column", me)?
+    if k.not_null && !k.mode.contains("i") && !t.columns[i].not_null { t.columns[i].not_null = true; t.columns[i].rule = k.rule.clone(); t.columns[i].mode = "~" }
+    if t.columns[i].default == "" { t.columns[i].default = k.default.clone() }
+    let (a, b) = (t.columns[i].look("storage"), k.look("storage"))
+    if a != "" && b != "" && a != b { fail SqlError { code: "42804", msg: "inherited column \"${k.name}\" has a storage parameter conflict", detail: "${storage_word(a)} versus ${storage_word(b)}" } }
+    if a == "" && b != "" { t.columns[i].looks.push("storage=$b") }
+    merge_packing(mut t, i, k)?
+}
+fn inherited_rule(column: str) -> SqlError { SqlError { code: "42804", msg: "cannot define not-null constraint with NO INHERIT on column \"$column\"", detail: "The column has an inherited not-null constraint." } }
+fn storage_word(s: str) -> str { match s { "p" => "PLAIN", "e" => "EXTERNAL", "m" => "MAIN", _ => "EXTENDED" } }
+priv fn merge_packing(mut t: Table, i: u64, k: Column) fails { SqlError } {
+    let (a, b) = (t.columns[i].look("compression"), k.look("compression"))
+    if b == "" { return }
+    if a == "" { t.columns[i].looks.push("compression=$b") } else if a != b { fail SqlError { code: "42804", msg: "column \"${k.name}\" has a compression method conflict", detail: "${if a == "p" { "pglz" } else { "lz4" }} versus ${if b == "p" { "pglz" } else { "lz4" }}" } }
+}
+/// One of the things that `looks` has, or nothing.
+fn Column.look(k: Column, what: str) -> str { for s in k.looks { if s.starts_with("$what=") { return s[what.len() + 1..s.len()].clone() } }; "" }
+/// A column that a table gets itself and also inherits.
+fn merge_own(db: Db, mut t: Table, from: u64, mut said: Vec<str>, me: u64) fails { SqlError } {
+    let own: Vec<Column> = [t.columns[i].clone() for i in from..t.columns.len()]
+    while t.columns.len() > from { let _ = t.columns.pop() ?? return }
+    for k in own {
+        let .Some(i) = t.column(k.name) else { t.columns.push(k.clone()); continue }
+        if i >= from { fail bad("42701", "column \"${k.name}\" specified more than once") }
+        said.push("merging column \"${k.name}\" with inherited definition")
+        if t.columns[i].ty != k.ty || t.columns[i].modifier != k.modifier { fail SqlError { code: "42804", msg: "column \"${k.name}\" has a type conflict", detail: "${format_type(t.columns[i].ty, t.columns[i].modifier)} versus ${format_type(k.ty, k.modifier)}" } }
+        db.same_collation(t.columns[i], k, "column", me)?
+        if k.not_null {
+            if k.mode.contains("i") && t.columns[i].mode.contains("~") { fail inherited_rule(k.name) }
+            t.columns[i].not_null = true
+            t.columns[i].rule = k.rule.clone()
+            t.columns[i].mode = k.mode.clone()
+        }
+        let made = t.columns[i].made_of != ""
+        if made && k.default != "" { fail bad("42611", "column \"${k.name}\" inherits from generated column but specifies default") }
+        if made && k.identity != "" { fail bad("42611", "column \"${k.name}\" inherits from generated column but specifies identity") }
+        if k.made_of != "" {
+            own_made(t.columns[i], k.name, k.virtual)?
+            t.columns[i].made_of = k.made_of.clone()
+        }
+        if k.identity != "" { t.columns[i].identity = k.identity.clone(); t.columns[i].not_null = true; t.columns[i].default = "" }
+        if k.default != "" { t.columns[i].default = k.default.clone() }
+        if t.columns[i].look("storage") == "" && k.look("storage") != "" { t.columns[i].looks.push("storage=${k.look("storage")}") }
+        merge_packing(mut t, i, k)?
+    }
+}
+/// Fails unless a generated column may have this one as its parent.
+priv fn own_made(above: Column, name: str, virtual: bool) fails { SqlError } {
+    if above.made_of == "" { fail SqlError { code: "42611", msg: "child column \"$name\" specifies generation expression", hint: "A child table column cannot be generated unless its parent column is." } }
+    if above.virtual != virtual { fail SqlError { code: "42611", msg: "column \"$name\" inherits from generated column of different kind", detail: "Parent column is ${sort_made(above.virtual)}, child column is ${sort_made(virtual)}." } }
+}
+/// What stands about a column of a partition: more constraints, and another default.
+fn Ctx.own_column(mut c: Ctx, mut db: Db, mut t: Table, spec: ColumnSpec) fails { SqlError } {
+    let i = t.column(spec.name) ?? fail bad("42703", "column \"${spec.name}\" does not exist")
+    if spec.nullable && spec.not_null { fail bad("42601", "conflicting NULL/NOT NULL declarations for column \"${spec.name}\" of table \"${t.name}\"") }
+    if spec.ruled { t.columns[i].not_null = true; t.columns[i].rule = spec.rule.clone(); t.columns[i].mode = "${spec.mode}l" }
+    if spec.identity != "" { fail bad("0A000", "identity columns are not supported on partitions") }
+    if spec.made_of.is_some() { own_made(t.columns[i], spec.name, spec.virtual)?; t.columns[i].made_of = db.fixed_text(spec.made_text, c.me)? }
+    if spec.default.is_some() && t.columns[i].made_of != "" { fail bad("42611", "column \"${spec.name}\" inherits from generated column but specifies default") }
+    if spec.default is .Some(e) { t.columns[i].default = numbered(db, e, c.me)? ?? db.fixed_text(spec.default_text, c.me)?; let _ = default_node(db, 0, t.columns[i], c.me)? }
+}
+/// Makes a table that is there one of the partitions of another.
+fn Ctx.make_part(mut c: Ctx, mut db: Db, at: u64, whole: i64, spec: BoundSpec) needs { Machine } fails { SqlError } {
+    let name = db.tables[at].name.clone()
+    let oid = db.tables[at].oid
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    let (limit, types) = c.limit(mut db, w, spec)?
+    fits_beside(db, w, name, limit, types, c.me)?
+    if !(limit is .Default) { c.not_in_default(db, w, limit, oid)? }
+    db.add_kin(oid, whole, PART, 0, limit_texts(limit, types), db.tables[at].temp != 0, c.me)
+    c.fences = []
+    // What is in it already has to belong there.
+    for m in db.members(at, c.me) {
+        let all = db.fences_of(m.at, c.me)?
+        for r in 0..db.tables[m.at].rows.len() {
+            if !db.tables[m.at].sees(r, c.me) { continue }
+            c.step(1)?
+            if !c.inside_of(db, all, db.tables[m.at].values_at(r))? { fail SqlError { code: "23514", msg: "partition constraint of relation \"${db.tables[m.at].name}\" is violated by some row", table: db.tables[m.at].name.clone(), space: db.tables[m.at].schema } }
+        }
+    }
+}
+/// `own` are the columns that a table has for itself, whether it gets them too or not.
+fn Ctx.make_heirs(mut c: Ctx, mut db: Db, t: Table, parents: Vec<i64>, own: Vec<str>) { for i in 0..parents.len() { db.add_kin(t.oid, parents[i], HEIR, i.to_i64() + 1, own.clone(), t.temp != 0, c.me) } }
+
+// -- what goes down ----------------------------------------------------------
+
+/// Whether an index of a partition is what one of the whole table asks for.
+priv fn same_index(a: Table, x: Index, b: Table, y: Index) -> bool {
+    if x.unique != y.unique || x.how != y.how || x.columns.len() != y.columns.len() || x.include.len() != y.include.len() || x.filter != y.filter || x.marks != y.marks || x.plain_state().replace("o", "") != y.plain_state().replace("o", "") { return false }
+    if x.constraint && !(y.constraint && x.primary == y.primary) { return false }
+    for i in 0..x.columns.len() { if a.part_text(x, i) != b.part_text(y, i) { return false } }
+    for i in 0..x.include.len() { if a.columns[x.include[i]].name != b.columns[y.include[i]].name { return false } }
+    true
+}
+fn places_in(a: Table, b: Table, places: Vec<u64>) -> Vec<u64> { [if k == EXPRESSION { k } else { b.column(a.columns[k].name) ?? 0 } for k in places] }
+/// Gives a partition the indexes, foreign keys and checks of the whole table that it does not have yet, and so on below it.
+fn Ctx.level(mut c: Ctx, mut db: Db, whole: i64, child: i64) needs { Machine } fails { SqlError } {
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    let at = db.table_of(child, c.me) ?? return
+    let part = db.split_of(whole, c.me).is_some()
+    let t = db.tables[at].version(c.me)
+    let changed = false
+    for k in w.checks {
+        if k.state.contains("i") || t.checks.any({ x => x.name == k.name }) { continue }
+        let next = k.clone()
+        next.oid = db.new_oid()
+        next.state = k.state.replace("l", "")
+        t.checks.push(move next)
+        if !k.state.contains("v") { c.recheck(db, t, t.checks.len() - 1)? }
+        changed = true
+    }
+    for k in w.columns {
+        if !k.not_null || k.mode.contains("i") { continue }
+        let i = t.column(k.name) ?? continue
+        if t.columns[i].not_null {
+            let rule = if t.columns[i].rule == "" { "${t.name}_${k.name}_not_null" } else { t.columns[i].rule.clone() }
+            if t.columns[i].mode.contains("i") { fail SqlError { code: "55000", msg: "cannot change NO INHERIT status of NOT NULL constraint \"$rule\" on relation \"${t.name}\"", hint: "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT." } }
+            if t.columns[i].mode.contains("v") && !k.mode.contains("v") { no_nulls(t, i)?; t.columns[i].mode = t.columns[i].mode.replace("v", ""); changed = true }
+            continue
+        }
+        if !k.mode.contains("v") { no_nulls(t, i)? }
+        t.columns[i].not_null = true
+        t.columns[i].rule = if t.has_constraint(k.rule) { "" } else { k.rule.clone() }
+        t.columns[i].mode = if k.mode.contains("v") { "v" } else { "" }
+        changed = true
+    }
+    let proven: Vec<i64> = []
+    if part {
+        for x in w.indexes {
+            if x.state.contains("o") { continue }
+            let had = db.twins(x.oid, c.me)
+            if t.indexes.any({ y => had.contains(y.oid) }) { continue }
+            if t.indexes.find_index({ y => same_index(w, x, t, y) && db.twin_of(y.oid, c.me).is_none() }) is .Some(i) { let own = t.indexes[i].oid; db.add_kin(child, x.oid, TWIN, own, [], t.temp != 0, c.me); continue }
+            if x.primary && t.primary().is_some() { fail bad("42P16", "multiple primary keys for table \"${t.name}\" are not allowed") }
+            let next = Index.new("", 0, places_in(w, t, x.columns), x.unique, x.primary, if x.constraint { db.new_oid() } else { 0 })
+            next.texts = x.texts.clone()
+            next.filter = x.filter.clone()
+            next.include = places_in(w, t, x.include)
+            next.how = x.how.clone()
+            next.marks = x.marks.clone()
+            next.state = x.plain_state()
+            next.options = x.options.clone()
+            let names = part_names(t, next)
+            for k in next.include { names.push(t.columns[k].name.clone()) }
+            next.name = free_name(db, t, if x.primary { "${t.name}_pkey" } else { "${t.name}_${std.text.join(names, "_")}_${if x.state.contains("x") && !x.over() { "excl" } else if x.constraint { "key" } else { "idx" }}" }, c.me)
+            next.oid = db.new_oid()
+            need_key(db, t, next, c.me)?
+            if x.primary { for k in next.columns { can_be_key(t, k, c.me)?; no_nulls(t, k)?; t.columns[k].not_null = true } }
+            let own = next.oid
+            if next.whole() { add_index(db, mut t, move next, c.me)? } else { t.indexes.push(move next); c.fill_new(db, mut t)? }
+            db.add_kin(child, x.oid, TWIN, own, [], t.temp != 0, c.me)
+            changed = true
+        }
+        for f in w.foreign {
+            let columns = places_in(w, t, f.columns)
+            if t.foreign.find_index({ g => g.target == f.target && g.columns == columns && g.target_columns == f.target_columns }) is .Some(j) {
+                let had = t.foreign[j].state.clone()
+                if f.state.contains("e") != had.contains("e") { fail bad("42P17", "constraint \"${f.name}\" enforceability conflicts with constraint \"${t.foreign[j].name}\" on relation \"${t.name}\"") }
+                // What was let pass for the part alone has to be so for the whole.
+                if had.contains("v") && !had.contains("e") && !f.state.contains("v") { t.foreign[j].state = had.replace("v", ""); proven.push(t.foreign[j].oid); changed = true }
+                continue
+            }
+            let next = f.clone()
+            next.oid = db.new_oid()
+            next.columns = move columns
+            next.only = places_in(w, t, f.only)
+            if t.has_constraint(f.name) { next.name = free_name(db, t, "${t.name}_${std.text.join([t.columns[k].name.clone() for k in next.columns], "_")}_fkey", c.me) }
+            proven.push(next.oid)
+            t.foreign.push(move next)
+            changed = true
+        }
+    }
+    if changed {
+        t.reindex()
+        c.fill_new(db, mut t)?
+        db.replace_table(at, move t, false, c.me)
+        for f in proven { c.prove(db, Later { table: child, constraint: f })? }
+    }
+    for o in db.kin_of(child, c.me) { c.level(mut db, child, o.on)? }
+}
+/// Whether a table gets a check from one of those it comes from, other than `but`.
+fn Db.gets_check(db: Db, child: i64, name: str, but: i64, me: u64) -> bool {
+    for o in db.parents_of(child, me) { if o.numbers[0] != but && db.table_of(o.numbers[0], me) is .Some(i) && db.tables[i].checks.any({ k => k.name == name && !k.state.contains("i") }) { return true } }
+    false
+}
+/// What keeps a check from being the same as another of its name, if anything does.
+fn check_clash(mine: Check, valid: bool, enforced: bool) -> str {
+    if mine.state.contains("i") { return "non-inherited" }
+    if valid && mine.state.contains("v") && !mine.state.contains("e") { return "NOT VALID" }
+    if enforced && mine.state.contains("e") { return "NOT ENFORCED" }
+    ""
+}
+/// Gives new checks of a table to one that comes from it, where they may go together with its own.
+priv fn Ctx.give_checks(mut c: Ctx, mut db: Db, parent: i64, child: i64, news: Vec<Check>, mut out: Answer) needs { Machine } fails { SqlError } {
+    let at = db.table_of(child, c.me) ?? return
+    let part = db.part_of(child, c.me).is_some()
+    let t = db.tables[at].version(c.me)
+    let rest: Vec<Check> = []
+    for k in news {
+        if k.state.contains("i") { continue }
+        if t.has_constraint(k.name) {
+            let i = t.checks.find_index({ x => x.name == k.name && x.text == k.text }) ?? fail bad("42710", "constraint \"${k.name}\" for relation \"${t.name}\" already exists")
+            let clash = check_clash(t.checks[i], !k.state.contains("v") && !k.state.contains("e"), !k.state.contains("e"))
+            if clash != "" { fail bad("42P17", "constraint \"${k.name}\" conflicts with $clash constraint on relation \"${t.name}\"") }
+            out.notices.push("merging constraint \"${k.name}\" with inherited definition")
+            if !part && !t.checks[i].state.contains("l") && !db.gets_check(child, k.name, parent, c.me) { t.checks[i].state.push("l") }
+            continue
+        }
+        let next = k.clone()
+        next.oid = db.new_oid()
+        next.state = k.state.replace("l", "")
+        t.checks.push(move next)
+        if !k.state.contains("v") { c.recheck(db, t, t.checks.len() - 1)? }
+        rest.push(k.clone())
+    }
+    t.reindex()
+    c.fill_new(db, mut t)?
+    db.replace_table(at, move t, false, c.me)
+    if rest.len() > 0 { for o in db.kin_of(child, c.me) { c.give_checks(mut db, child, o.on, rest, mut out)? } }
+}
+/// Takes away below what a table no longer has: indexes by their link, and the rest by its name.
+fn Ctx.shed(mut c: Ctx, mut db: Db, before: Table, oid: i64) needs { Machine } fails { SqlError } {
+    let now = db.tables[db.table_of(oid, c.me) ?? return].clone()
+    let indexes = [x.oid for x in before.indexes if !now.indexes.any({ y => y.oid == x.oid })]
+    let checks = [x.name.clone() for x in before.checks if !x.state.contains("i") && !now.checks.any({ y => y.oid == x.oid })]
+    let foreign = [x.clone() for x in before.foreign if !now.foreign.any({ y => y.oid == x.oid })]
+    let nullable = [x.name.clone() for x in before.columns if x.not_null && !x.mode.contains("i") && now.columns.any({ y => y.name == x.name && !y.not_null })]
+    if indexes.len() + checks.len() + foreign.len() + nullable.len() == 0 { return }
+    let gone: Vec<i64> = []
+    for i in indexes { for x in db.twins(i, c.me) { gone.push(x) } }
+    for o in db.kin_of(oid, c.me) {
+        let at = db.table_of(o.on, c.me) ?? continue
+        let was = db.tables[at].clone()
+        let t = db.tables[at].version(c.me)
+        t.indexes.retain({ x => !gone.contains(x.oid) })
+        let part = db.part_of(o.on, c.me).is_some()
+        let stays: Vec<str> = [n.clone() for n in checks if !part && t.checks.any({ x => x.name == n && x.state.contains("l") }) || db.gets_check(o.on, n, oid, c.me)]
+        t.checks.retain({ x => !checks.contains(x.name) || stays.contains(x.name) })
+        for i in 0..t.columns.len() {
+            if !nullable.contains(t.columns[i].name) || t.columns[i].mode.contains("l") || t.primary() is .Some(p) && t.indexes[p].columns.contains(i) { continue }
+            // Another table that it comes from may ask for it too.
+            let column = t.columns[i].name.clone()
+            let others = db.parents_of(o.on, c.me).any({ q => q.numbers[0] != oid && db.table_of(q.numbers[0], c.me) is .Some(j) && db.tables[j].columns.any({ k => k.name == column && k.not_null && !k.mode.contains("i") }) })
+            if !others { t.columns[i].not_null = false }
+        }
+        t.foreign.retain({ x => !foreign.any({ f => f.target == x.target && f.name == x.name }) })
+        for k in db.objects.clone() { if k.class is .Kin && k.numbers[1] == TWIN && gone.contains(k.numbers[2]) && seen(k.made, k.gone, c.me) { db.drop_object(.Kin, k.oid, c.me) } }
+        t.reindex()
+        c.fill_new(db, mut t)?
+        db.replace_table(at, move t, false, c.me)
+        c.shed(mut db, was, o.on)?
+    }
+}
+/// The rest of `CREATE INDEX` and `DROP INDEX`, for the partitions.
+fn Ctx.pass_down(mut c: Ctx, mut db: Db, before: Table, oid: i64) needs { Machine } fails { SqlError } {
+    if !db.family { return }
+    c.shed(mut db, before, oid)?
+    for o in db.kin_of(oid, c.me) { c.level(mut db, oid, o.on)? }
+}
+
+// -- ALTER TABLE -------------------------------------------------------------
+
+priv fn renamed_key(texts: Vec<str>, was: str, to: str) -> Vec<str> { [if s == "c:$was" { "c:$to" } else if s.starts_with("x:") { let text = s[2..s.len()].clone(); "x:${renamed(text, was, to)}" } else { s.clone() } for s in texts] }
+priv fn inherited(from: Vec<Table>, n: str) -> bool { from.any({ p => p.column(n).is_some() }) }
+
+/// Changes a table, and those that come from it.
+fn Ctx.alter_table(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let .AlterTable { name, changes, if_exists, pos, word } = s else { return done("") }
+    let joins = changes.any({ x => x is .Attach { .. } | .Detach { .. } | .Inherit { .. } })
+    if !joins && !db.family { return c.alter_one(mut db, s)? }
+    let .Some(found) = db.table(name, c.me) else { return c.alter_one(mut db, s)? }
+    let oid = db.tables[found].oid
+    if joins {
+        // One after the other: what a table is like has to be known before it goes together with another.
+        let out = done("ALTER ${upper(word)}")
+        for x in changes {
+            if x is .Attach { .. } && changes.len() > 1 || x is .Detach { .. } && changes.len() > 1 { fail bad("42601", "syntax error at or near \",\"") }
+            let more: Answer = match x {
+                .Attach { part, spec } => { c.attach(mut db, oid, part, spec)?; done("") }
+                .Detach { part, how } => { c.detach(mut db, oid, part, how)?; done("") }
+                .Inherit { parent, on } => { c.join_parent(mut db, oid, parent, on)?; done("") }
+                _ => c.alter_table(mut db, .AlterTable { name: name.clone(), changes: [x.clone()], if_exists, pos, word: word.clone() })?,
+            }
+            for n in more.notices { out.notices.push(n.clone()) }
+        }
+        return out
+    }
+    let before = db.tables[found].clone()
+    let kids = db.kin_of(oid, c.me)
+    let split = db.split_of(oid, c.me)
+    for x in changes { may_change(db, before, x, name.only, kids.len() > 0, split, c.me)? }
+    if name.only { for x in changes { if x is .AddKey(k) && k.primary {
+        for o in kids { if db.table_of(o.on, c.me) is .Some(i) { for n in k.columns { if db.tables[i].column(n) is .Some(j) { can_be_key(db.tables[i], j, c.me)? } } } }
+    } } }
+    let out: Answer = if name.only && split.is_some() && changes.any({ x => x is .AddKey(_) }) {
+        // Each partition gets its own, and `ALTER INDEX ... ATTACH PARTITION` puts them together.
+        let own: Vec<Change> = []
+        for x in changes { if x is .AddKey(k) { let next = k.clone(); if kids.len() > 0 { next.state.push("o") }; own.push(.AddKey(move next)) } else { own.push(x.clone()) } }
+        c.alter_one(mut db, .AlterTable { name: name.clone(), changes: move own, if_exists, pos, word: word.clone() })?
+    } else { c.alter_one(mut db, s)? }
+    c.fences = []
+    let now = db.table_of(oid, c.me) ?? return out
+    for x in db.tables[now].indexes { if !before.indexes.any({ y => y.oid == x.oid }) { need_key(db, db.tables[now], x, c.me)? } }
+    if split is .Some(o) {
+        let next = o.clone()
+        for x in changes { if x is .RenameColumn { name: was, to } { next.texts = renamed_key(next.texts, was, to) } }
+        if next.texts != o.texts { db.put_object(move next, c.me) }
+    }
+    if name.only { return out }
+    let went: Vec<i64> = []
+    for o in kids { c.follow(mut db, oid, o.on, changes, mut out, mut went)? }
+    let news: Vec<Check> = []
+    if db.table_of(oid, c.me) is .Some(i) { news = [k.clone() for k in db.tables[i].checks if !before.checks.any({ x => x.oid == k.oid })] }
+    if news.len() > 0 { for o in kids { c.give_checks(mut db, oid, o.on, news, mut out)? } }
+    c.pass_down(mut db, before, oid)?
+    out
+}
+/// Whether a NOT NULL constraint of a table also comes from one of these.
+fn Table.rule_from(t: Table, from: Vec<Table>, name: str) -> bool { t.columns.any({ k => k.not_null && k.rule == name && from.any({ p => p.columns.any({ y => y.name == k.name && y.not_null && !y.mode.contains("i") }) }) }) }
+/// Fails if a table below this one also gets a column from elsewhere, which would not change with it.
+priv fn all_below(db: Db, t: Table, column: str, word: str, me: u64) fails { SqlError } {
+    let all = db.below_table(t.oid, me)
+    for child in all {
+        if child == t.oid { continue }
+        for o in db.parents_of(child, me) {
+            if o.numbers[0] == t.oid || all.contains(o.numbers[0]) { continue }
+            let .Some(i) = db.table_of(o.numbers[0], me) else { continue }
+            if db.tables[i].column(column).is_none() { continue }
+            let of = if word == "alter" && db.table_of(child, me) is .Some(j) { " of relation \"${db.tables[j].name}\"" } else { "" }
+            fail bad("42P16", "cannot $word inherited column \"$column\"$of")
+        }
+    }
+}
+/// Whether a change may be made to a table that comes from another, or that others come from.
+priv fn may_change(db: Db, t: Table, x: Change, only: bool, kids: bool, split: Option<Object>, me: u64) fails { SqlError } {
+    let parents = db.parents_of(t.oid, me)
+    let from = [db.tables[i].clone() for i in [db.table_of(o.numbers[0], me) ?? 0 for o in parents]]
+
+    let part = db.part_of(t.oid, me).is_some()
+    if x is .AddColumn { .. } && part { fail bad("42809", "cannot add column to a partition") }
+    match x {
+        .AddIdentity { .. } => { if part { fail bad("42P16", "cannot add identity to a column of a partition") }; if only && kids && split.is_some() { fail SqlError { code: "42P16", msg: "cannot add identity to a column of only the partitioned table", hint: "Do not specify the ONLY keyword." } } }
+        .SetIdentity { .. } => { if part { fail bad("42P16", "cannot change identity column of a partition") }; if only && kids && split.is_some() { fail SqlError { code: "42P16", msg: "cannot change identity column of only the partitioned table", hint: "Do not specify the ONLY keyword." } } }
+        .DropIdentity { .. } => { if part { fail bad("42P16", "cannot drop identity from a column of a partition") }; if only && kids && split.is_some() { fail SqlError { code: "42P16", msg: "cannot drop identity from a column of only the partitioned table", hint: "Do not specify the ONLY keyword." } } }
+        .DropExpression { name, .. } => {
+            if from.any({ p => if p.column(name) is .Some(k) { p.columns[k].made_of != "" } else { false } }) { fail bad("42P16", "cannot drop generation expression from inherited column") }
+            if only && kids { fail bad("42P16", "ALTER TABLE / DROP EXPRESSION must be applied to child tables too") }
+        }
+        .DropColumn { name, .. } => if inherited(from, name) { fail bad("42P16", "cannot drop inherited column \"$name\"") },
+        .SetType { name, .. } => { if inherited(from, name) { fail bad("42P16", "cannot alter inherited column \"$name\"") }; if !only { all_below(db, t, name, "alter", me)? } }
+        .RenameColumn { name, .. } => { if inherited(from, name) { fail bad("42P16", "cannot rename inherited column \"$name\"") }; if !only { all_below(db, t, name, "rename", me)? } }
+        .SetNotNull { name, on } => if !on && from.any({ p => if p.column(name) is .Some(k) { p.columns[k].not_null && !p.columns[k].mode.contains("i") } else { false } }) {
+            if part { fail bad("42P16", "column \"$name\" is marked NOT NULL in parent table") }
+            if t.column(name) is .Some(k) && t.columns[k].not_null { fail bad("42P16", "cannot drop inherited constraint \"${if t.columns[k].rule == "" { "${t.name}_${name}_not_null" } else { t.columns[k].rule.clone() }}\" of relation \"${t.name}\"") }
+        },
+        .RenameConstraint { name, .. } => if t.rule_from(from, name) || from.any({ p => p.checks.any({ k => k.name == name && !k.state.contains("i") }) && t.checks.any({ k => k.name == name }) }) { fail bad("42P16", "cannot rename inherited constraint \"$name\"") },
+        .AlterConstraint { name, state } => if state is "i" | "I" && t.rule_from(from, name) { fail bad("55000", "cannot alter inherited constraint \"$name\" on relation \"${t.name}\"") },
+        .DropConstraint { name, .. } => {
+            let hit = t.rule_from(from, name) || from.any({ p => p.checks.any({ k => k.name == name && !k.state.contains("i") }) }) || t.indexes.any({ i => i.constraint && i.name == name && db.twin_of(i.oid, me).is_some() })
+            if !hit && db.part_of(t.oid, me).is_some() { for f in t.foreign { if f.name == name && from.any({ p => p.foreign.any({ g => g.target == f.target && places_in(p, t, g.columns) == f.columns }) }) { hit = true } } }
+            if hit { fail bad("42P16", "cannot drop inherited constraint \"$name\" of relation \"${t.name}\"") }
+        }
+        _ => {}
+    }
+    if split is .Some(o) {
+        let (word, column) = match x { .DropColumn { name, .. } => ("drop", name.clone()), .SetType { name, .. } => ("alter", name.clone()), _ => ("", "") }
+        if word != "" {
+            if o.texts.contains("c:$column") { fail bad("42P16", "cannot $word column \"$column\" because it is part of the partition key of relation \"${t.name}\"") }
+            for i in 1..o.texts.len() { if o.texts[i].starts_with("x:") && lex(o.texts[i][2..o.texts[i].len()])?.any({ w => w.token is .Word(n) | .Name(n) && n == column }) { fail bad("42P16", "cannot $word column \"$column\" because it is part of the partition key of relation \"${t.name}\"") } }
+        }
+        if x is .AddCheck(k) && k.state.contains("i") { fail bad("42P16", "cannot add NO INHERIT constraint to partitioned table \"${t.name}\"") }
+        if x is .Turn(.Options(_)) { fail SqlError { code: "42809", msg: "cannot specify storage parameters for a partitioned table", hint: "Specify storage parameters for its leaf partitions instead." } }
+        if x is .Turn(.Logged(on)) { fail SqlError { code: "42809", msg: "ALTER action SET ${if on { "" } else { "UN" }}LOGGED cannot be performed on relation \"${t.name}\"", detail: "This operation is not supported for partitioned tables." } }
+    }
+    if !only || !kids { return }
+    match x {
+        .AddColumn { .. } => fail bad("42P16", "column must be added to child tables too"),
+        .DropColumn { .. } => if split.is_some() { fail SqlError { code: "42P16", msg: "cannot drop column from only the partitioned table when partitions exist", hint: "Do not specify the ONLY keyword." } },
+        .RenameColumn { name, .. } => fail bad("42P16", "inherited column \"$name\" must be renamed in child tables too"),
+        .SetType { name, .. } => fail bad("42P16", "type of inherited column \"$name\" must be changed in child tables too"),
+        .AddCheck(k) => if !k.state.contains("i") { fail bad("42P16", "constraint must be added to child tables too") },
+        .SetNotNull { on, name } => if on { if t.column(name) is .Some(k) && t.columns[k].not_null && t.columns[k].mode.contains("v") { fail SqlError { code: "42P16", msg: "constraint must be validated on child tables too", hint: "Do not specify the ONLY keyword." } }; fail SqlError { code: "42P16", msg: "constraint must be added to child tables too", hint: "Do not specify the ONLY keyword." } },
+        .DropConstraint { .. } => if split.is_some() { fail SqlError { code: "42P16", msg: "cannot remove constraint from only the partitioned table when partitions exist", hint: "Do not specify the ONLY keyword." } },
+        .AddForeign(f) => if split.is_some() { fail bad("42809", "cannot use ONLY for foreign key on partitioned table \"${t.name}\" referencing relation \"${f.table.name}\"") },
+        _ => {}
+    }
+}
+/// Whether a table has a column for itself too, besides getting it from one table.
+fn Db.keeps_column(db: Db, child: i64, column: str, but: i64, me: u64) -> bool {
+    for o in db.parents_of(child, me) {
+        if o.numbers[1] == HEIR && o.texts.contains(column) { return true }
+        if o.numbers[0] != but && db.table_of(o.numbers[0], me) is .Some(i) && db.tables[i].column(column).is_some() { return true }
+    }
+    false
+}
+/// Repeats in a table what was done to the columns of one that it comes from, and so on below.
+priv fn Ctx.follow(mut c: Ctx, mut db: Db, parent: i64, child: i64, changes: Vec<Change>, mut out: Answer, mut went: Vec<i64>) needs { Machine } fails { SqlError } {
+    let again = went.contains(child)
+    went.push(child)
+    let p = db.tables[db.table_of(parent, c.me) ?? return].clone()
+    let at = db.table_of(child, c.me) ?? return
+    let t = db.tables[at].clone()
+    let same: Vec<Change> = []
+    let marks: Vec<(str, str)> = []
+    for x in changes {
+        match x {
+            .AddColumn { spec, .. } => {
+                let k = p.column(spec.name) ?? continue
+                if t.column(spec.name) is .Some(i) {
+                    if t.columns[i].ty != p.columns[k].ty || t.columns[i].modifier != p.columns[k].modifier { fail SqlError { code: "42804", msg: "child table \"${t.name}\" has different type for column \"${spec.name}\"" } }
+                    out.notices.push("merging definition of column \"${spec.name}\" for child \"${t.name}\"")
+                    continue
+                }
+                let next = ColumnSpec { name: spec.name.clone(), ty: spec.ty, named: spec.named.clone(), modifier: spec.modifier, not_null: p.columns[k].not_null && !p.columns[k].mode.contains("i"), rule: if t.has_constraint(p.columns[k].rule) { "" } else { p.columns[k].rule.clone() }, made_of: spec.made_of.clone(), made_text: spec.made_text.clone(), virtual: spec.virtual, looks: spec.looks.clone() }
+                let default = p.columns[k].default.clone()
+                if p.columns[k].identity != "" {
+                    for q in c.sequences { if q.table == parent && q.column == spec.name { default = "nextval('${q.oid}'::regclass)" } }
+                    if db.part_of(child, c.me).is_some() { marks.push((spec.name.clone(), p.columns[k].identity.clone())) }
+                }
+                if default != "" { next.default = .Some(parse_expr(default)?); next.default_text = move default }
+                same.push(.AddColumn { spec: move next, if_missing: false })
+            }
+            .DropColumn { name, cascade, .. } => {
+                if t.column(name).is_none() || db.keeps_column(child, name, parent, c.me) { continue }
+                same.push(.DropColumn { name: name.clone(), if_exists: true, cascade })
+            }
+            .RenameColumn { .. } | .SetDefault { .. } | .SetType { .. } | .SetExpression { .. } | .DropExpression { .. } => if !again { same.push(x.clone()) },
+            .Look { said, .. } => if said[0].starts_with("statistics") || said[0].starts_with("storage") { same.push(x.clone()) },
+            .RenameConstraint { name, .. } => if t.checks.any({ k => k.name == name }) || t.columns.any({ k => k.rule == name && k.not_null }) { same.push(x.clone()) },
+            .ValidateConstraint(name) => if t.has_constraint(name) { same.push(x.clone()) },
+            .AlterConstraint { name, .. } => if t.foreign.any({ f => f.name == name }) { same.push(x.clone()) },
+            .AddIdentity { name, always, .. } => if db.part_of(child, c.me).is_some() { marks.push((name.clone(), if always { "a" } else { "d" })) },
+            .SetIdentity { name, how, .. } => if how != "" && db.part_of(child, c.me).is_some() { marks.push((name.clone(), how.clone())) },
+            .DropIdentity { name, .. } => if db.part_of(child, c.me).is_some() { marks.push((name.clone(), "")) },
+            _ => {}
+        }
+    }
+    if same.len() > 0 {
+        let more = c.alter_one(mut db, .AlterTable { name: Name { schema: db.schema_name(t.schema), name: t.name.clone() }, changes: same.clone(), if_exists: false, pos: 0, word: "table" })?
+        for n in more.notices { if n.contains("drop cascades") { out.notices.push(n.clone()) } }
+    }
+    if marks.len() > 0 {
+        let at = db.table_of(child, c.me) ?? return
+        let next = db.tables[at].version(c.me)
+        for (n, how) in marks { if next.column(n) is .Some(k) { next.columns[k].identity = how.clone(); next.columns[k].default = "" } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    for x in changes { if x is .RenameColumn { name, to } {
+        for o in db.parents_of(child, c.me) { if o.numbers[1] == HEIR && o.texts.contains(name) { let next = o.clone(); next.texts = [if n == name { to.clone() } else { n.clone() } for n in o.texts]; db.put_object(move next, c.me) } }
+        if db.split_of(child, c.me) is .Some(o) { let next = o.clone(); next.texts = renamed_key(o.texts, name, to); db.put_object(move next, c.me) }
+    } }
+    // Below it, only what happened to it.
+    let rest: Vec<Change> = []
+    for x in changes { if x is .DropColumn { name, .. } && !same.any({ y => y is .DropColumn { name: n, .. } && n == name }) { continue }; rest.push(x.clone()) }
+    for o in db.kin_of(child, c.me) { c.follow(mut db, child, o.on, rest, mut out, mut went)? }
+}
+/// Whether a table that is there can come from another: it has to have all that this one has.
+priv fn can_join(db: Db, p: Table, t: Table, part: bool, me: u64) fails { SqlError } {
+    if p.oid == t.oid || db.below_table(t.oid, me).contains(p.oid) { fail SqlError { code: "42P07", msg: "circular inheritance not allowed", detail: "\"${p.name}\" is already a child of \"${t.name}\"." } }
+    if p.temp != 0 && t.temp == 0 { fail bad("42809", if part { "cannot attach a permanent relation as partition of temporary relation \"${p.name}\"" } else { "cannot inherit from temporary relation \"${p.name}\"" }) }
+    if part && p.temp == 0 && t.temp != 0 { fail bad("42809", "cannot attach a temporary relation as partition of permanent relation \"${p.name}\"") }
+    if part { for k in t.columns { if p.column(k.name).is_none() { fail SqlError { code: "42804", msg: "table \"${t.name}\" contains column \"${k.name}\" not found in parent \"${p.name}\"", detail: "The new partition may contain only the columns present in parent." } } } }
+    for k in p.columns {
+        let i = t.column(k.name) ?? fail bad("42804", "child table is missing column \"${k.name}\"")
+        if t.columns[i].ty != k.ty || t.columns[i].modifier != k.modifier { fail bad("42804", "child table \"${t.name}\" has different type for column \"${k.name}\"") }
+        if db.collation_of(t.columns[i], me) != db.collation_of(k, me) { fail bad("42P21", "child table \"${t.name}\" has different collation for column \"${k.name}\"") }
+        if k.not_null && !k.mode.contains("i") && !t.columns[i].not_null { fail bad("42804", "column \"${k.name}\" in child table \"${t.name}\" must be marked NOT NULL") }
+        if k.not_null && !k.mode.contains("i") {
+            let rule = if t.columns[i].rule == "" { "${t.name}_${k.name}_not_null" } else { t.columns[i].rule.clone() }
+            if t.columns[i].mode.contains("i") { fail bad("42P16", "constraint \"$rule\" conflicts with non-inherited constraint on child table \"${t.name}\"") }
+            if t.columns[i].mode.contains("v") && !k.mode.contains("v") { fail bad("42P16", "constraint \"$rule\" conflicts with NOT VALID constraint on child table \"${t.name}\"") }
+        }
+        if k.made_of != "" && t.columns[i].made_of != "" { own_made(k, k.name, t.columns[i].virtual)? }
+        if k.made_of != "" && t.columns[i].made_of == "" { fail bad("42804", "column \"${k.name}\" in child table must be a generated column") }
+        if k.made_of == "" && t.columns[i].made_of != "" { fail bad("42804", "column \"${k.name}\" in child table must not be a generated column") }
+        if part && t.columns[i].identity != "" { fail SqlError { code: "42P16", msg: "table \"${t.name}\" being attached contains an identity column \"${k.name}\"", detail: "The new partition may not contain an identity column." } }
+    }
+    for k in p.checks {
+        if k.state.contains("i") { continue }
+        let i = t.checks.find_index({ x => x.name == k.name }) ?? fail bad("42804", "child table is missing constraint \"${k.name}\"")
+        if t.checks[i].text != k.text { fail bad("42804", "child table \"${t.name}\" has different definition for check constraint \"${k.name}\"") }
+        let clash = check_clash(t.checks[i], !k.state.contains("v"), !k.state.contains("e"))
+        if clash != "" { fail bad("42P17", "constraint \"${k.name}\" conflicts with $clash constraint on child table \"${t.name}\"") }
+    }
+}
+/// A trigger for each row that sees all rows of a statement would see those of other tables too.
+priv fn no_between(db: Db, t: Table, part: bool, me: u64) fails { SqlError } {
+    for g in db.triggers(t.oid, me) {
+        if !g.each || (g.old == "" && g.new == "") { continue }
+        fail if part { SqlError { code: "55000", msg: "trigger \"${g.name}\" prevents table \"${t.name}\" from becoming a partition", detail: "ROW triggers with transition tables are not supported on partitions." } } else { SqlError { code: "55000", msg: "trigger \"${g.name}\" prevents table \"${t.name}\" from becoming an inheritance child", detail: "ROW triggers with transition tables are not supported in inheritance hierarchies." } }
+    }
+}
+priv fn Ctx.attach(mut c: Ctx, mut db: Db, whole: i64, part: Name, spec: BoundSpec) needs { Machine } fails { SqlError } {
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    if db.split_of(whole, c.me).is_none() { fail SqlError { code: "42809", msg: "ALTER action ATTACH PARTITION cannot be performed on relation \"${w.name}\"", detail: "This operation is not supported for ${w.word()}s." } }
+    let at = db.need_target(part, 0, c.me)?
+    let t = db.tables[at].clone()
+    if !c.who.owns(db, t.oid, c.me) { fail not_owner(t.titled()) }
+    if t.kind != "" { fail SqlError { code: "42809", msg: "ALTER action ATTACH PARTITION cannot be performed on relation \"${t.name}\"", detail: "This operation is not supported for ${t.word()}s." } }
+    if db.part_of(t.oid, c.me).is_some() { fail bad("42809", "\"${t.name}\" is already a partition") }
+    if db.parents_of(t.oid, c.me).len() > 0 { fail bad("42809", "cannot attach inheritance child as partition") }
+    if db.split_of(t.oid, c.me).is_none() && db.kin_of(t.oid, c.me).len() > 0 { fail bad("42809", "cannot attach inheritance parent as partition") }
+    can_join(db, w, t, true, c.me)?
+    no_between(db, t, true, c.me)?
+    c.make_part(mut db, at, whole, spec)?
+    if w.columns.any({ k => k.identity != "" }) {
+        let next = db.tables[at].version(c.me)
+        for k in w.columns { if k.identity != "" && next.column(k.name) is .Some(i) { next.columns[i].identity = k.identity.clone() } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    c.level(mut db, whole, t.oid)?
+}
+priv fn Ctx.detach(mut c: Ctx, mut db: Db, whole: i64, part: Name, how: str) needs { Machine } fails { SqlError } {
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    if db.split_of(whole, c.me).is_none() { fail SqlError { code: "42809", msg: "ALTER action DETACH PARTITION cannot be performed on relation \"${w.name}\"", detail: "This operation is not supported for ${w.word()}s." } }
+    if how == "CONCURRENTLY" && db.kin_of(whole, c.me).any({ o => limit_of(o, []) is .Default }) { fail bad("55000", "cannot detach partitions concurrently when a default partition exists") }
+    let t = db.tables[db.need_target(part, 0, c.me)?].clone()
+    let o = db.part_of(t.oid, c.me) ?? Object { class: .Kin, oid: 0, numbers: [0, 0, 0] }
+    if o.numbers[0] != whole { fail bad("42P01", "relation \"${t.name}\" is not a partition of relation \"${w.name}\"") }
+    if how == "FINALIZE" { fail SqlError { code: "55000", msg: "cannot complete detaching partition \"${t.name}\"", detail: "There's no pending concurrent detach." } }
+    db.drop_object(.Kin, o.oid, c.me)
+    for k in db.objects.clone() { if k.class is .Kin && k.numbers[1] == TWIN && k.on == t.oid && seen(k.made, k.gone, c.me) { db.drop_object(.Kin, k.oid, c.me) } }
+    c.fences = []
+    if t.columns.any({ k => k.identity != "" }) {
+        let at = db.table_of(t.oid, c.me) ?? return
+        let next = db.tables[at].version(c.me)
+        for i in 0..next.columns.len() { next.columns[i].identity = "" }
+        db.replace_table(at, move next, false, c.me)
+    }
+    // Rows that something points at may not leave like this.
+    for x in db.tables { if seen(x.made, x.gone, c.me) { for f in x.foreign { if f.target == whole && !f.state.contains("e") { c.prove(db, Later { table: x.oid, constraint: f.oid, parent: true })? } } } }
+}
+priv fn Ctx.join_parent(mut c: Ctx, mut db: Db, child: i64, parent: Name, on: bool) fails { SqlError } {
+    let t = db.tables[db.table_of(child, c.me) ?? return].clone()
+    let p = db.tables[db.need_target(parent, 0, c.me)?].clone()
+    let all = db.parents_of(child, c.me)
+    if db.part_of(child, c.me).is_some() { fail bad("42809", "cannot change inheritance of a partition") }
+    if db.split_of(child, c.me).is_some() { fail bad("42809", "cannot change inheritance of partitioned table") }
+    if !on {
+        let o = all.find_index({ o => o.numbers[0] == p.oid }) ?? fail bad("42P01", "relation \"${p.name}\" is not a parent of relation \"${t.name}\"")
+        db.drop_object(.Kin, all[o].oid, c.me)
+        return
+    }
+    if !c.who.owns(db, p.oid, c.me) { fail not_owner(p.titled()) }
+    if p.kind != "" { fail SqlError { code: "42809", msg: "ALTER action INHERIT cannot be performed on relation \"${p.name}\"", detail: "This operation is not supported for ${p.word()}s." } }
+    if db.split_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from partitioned table \"${p.name}\"") }
+    if db.part_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from a partition") }
+    if all.any({ o => o.numbers[0] == p.oid }) { fail bad("42P07", "relation \"${p.name}\" would be inherited from more than once") }
+    can_join(db, p, t, false, c.me)?
+    no_between(db, t, false, c.me)?
+    // What it had before stays its own, also when this parent goes away again.
+    let own = [k.name.clone() for k in t.checks if !k.state.contains("l") && p.checks.any({ x => x.name == k.name && !x.state.contains("i") }) && !db.gets_check(child, k.name, 0, c.me)]
+    if own.len() > 0 && db.table_of(child, c.me) is .Some(at) {
+        let next = db.tables[at].version(c.me)
+        for i in 0..next.checks.len() { if own.contains(next.checks[i].name) { next.checks[i].state.push("l") } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    db.add_kin(child, p.oid, HEIR, all.len().to_i64() + 1, [k.name.clone() for k in p.columns], t.temp != 0, c.me)
+}
+/// `ALTER INDEX i ATTACH PARTITION x`
+fn Ctx.attach_index(mut c: Ctx, mut db: Db, name: Name, part: Name) fails { SqlError } {
+    let (i, k) = db.index(name, c.me) ?? fail bad("42P01", "relation \"${name.shown()}\" does not exist")
+    let (j, l) = db.index(part, c.me) ?? fail bad("42P01", "relation \"${part.shown()}\" does not exist")
+    let (w, t) = (db.tables[i].clone(), db.tables[j].clone())
+    let (x, y) = (w.indexes[k].clone(), t.indexes[l].clone())
+    if db.split_of(w.oid, c.me).is_none() { fail bad("42809", "\"${x.name}\" is not a partitioned index") }
+    let there = db.twin_of(y.oid, c.me)
+    if there == .Some(x.oid) { return }
+    let wrong = "cannot attach index \"${y.name}\" as a partition of index \"${x.name}\""
+    if there.is_some() { fail SqlError { code: "55000", msg: wrong, detail: "Index \"${y.name}\" is already attached to another index." } }
+    if !db.kin_of(w.oid, c.me).any({ o => o.on == t.oid }) { fail SqlError { code: "55000", msg: wrong, detail: "Index \"${y.name}\" is not an index on any partition of table \"${w.name}\"." } }
+    if !same_index(w, x, t, y) { fail SqlError { code: "42P17", msg: wrong, detail: "The index definitions do not match." } }
+    let had = db.twins(x.oid, c.me)
+    if t.indexes.any({ z => had.contains(z.oid) }) { fail SqlError { code: "55000", msg: wrong, detail: "Another index \"${t.indexes[t.indexes.find_index({ z => had.contains(z.oid) }) ?? 0].name}\" is already attached for partition \"${t.name}\"." } }
+    db.add_kin(t.oid, x.oid, TWIN, y.oid, [], t.temp != 0, c.me)
+    // With one in each partition, it is whole.
+    let have = db.twins(x.oid, c.me)
+    for o in db.kin_of(w.oid, c.me) { if db.table_of(o.on, c.me) is .Some(m) && !db.tables[m].indexes.any({ z => have.contains(z.oid) }) { return } }
+    let next = db.tables[i].version(c.me)
+    next.indexes[k].state = next.indexes[k].state.replace("o", "")
+    db.replace_table(i, move next, false, c.me)
+}
+/// The place in a partition of the index that comes from one of a table above it.
+fn Db.twin_place(db: Db, index: i64, at: u64, me: u64) -> Option<u64> {
+    for i in 0..db.tables[at].indexes.len() {
+        let x = db.tables[at].indexes[i].oid
+        while x != index { x = db.twin_of(x, me) ?? break }
+        if x == index { return .Some(i) }
+    }
+    .None
+}
+/// Tables with all that come from them.
+fn Db.with_kin(db: Db, oids: Vec<i64>, me: u64) -> Vec<i64> {
+    let out = oids.clone()
+    if db.family { for o in oids { for x in db.below_table(o, me) { if !out.contains(x) { out.push(x) } } } }
+    out
+}
+fn index_name(db: Db, oid: i64, me: u64) -> str { for t in db.tables { if seen(t.made, t.gone, me) { for x in t.indexes { if x.oid == oid { return quote_name(x.name) } } } }; "" }
+priv fn first_in(mut list: Vec<str>, move s: str) { let rest = std.mem.take(mut list); list.push(move s); for x in rest { list.push(x.clone()) } }

@@ -1,0 +1,86 @@
+-- LATERAL, and functions in FROM that read the tables before them.
+create table a (id int primary key, n int, tags text[]);
+create table b (id int primary key, a_id int references a, v text);
+insert into a values (1, 2, '{x,y}'), (2, 0, '{}'), (3, 3, '{z}'), (4, null, null);
+insert into b values (10, 1, 'p'), (11, 1, 'q'), (12, 3, 'r'), (13, 3, 's'), (14, 3, 't');
+select a.id, g from a, generate_series(1, a.n) g order by 1, 2;
+select a.id, g from a, lateral generate_series(1, a.n) g order by 1, 2;
+select a.id, g from a cross join lateral generate_series(1, n) as g order by 1, 2;
+select a.id, g from a left join generate_series(1, a.n) g on true order by 1, 2;
+select a.id, g from a left join lateral generate_series(1, a.n) g on g > 1 order by 1, 2;
+select a.id, t, o from a, unnest(a.tags) with ordinality as u(t, o) order by 1, 3;
+select a.id, x.v from a, lateral (select b.v from b where b.a_id = a.id order by b.id desc limit 1) x order by 1;
+select a.id, x.v from a left join lateral (select b.v from b where b.a_id = a.id order by b.id desc limit 2) x on true order by 1, 2;
+select a.id, x.c, x.top from a cross join lateral (select count(*) c, max(v) top from b where a_id = a.id) x order by 1;
+select a.id, x.w, y.z from a, lateral (select a.n * 2 as w) x, lateral (select x.w + a.id as z) y order by 1;
+select a.id, b.id, x.s from a join b on b.a_id = a.id, lateral (select a.id + b.id as s) x where x.s > 11 order by 1, 2;
+select a.id, q.bid, q.s from a, (b as c(bid, aid, v) cross join lateral (select a.id * 100 + c.bid as s) x) as q where false;
+select a.id, c.id, x.s from a, (b c cross join lateral (select a.id * 100 + c.id as s) x) where c.a_id = a.id order by 1, 2;
+select a.id, x.* from a, lateral (values (a.id, a.n), (a.id * 10, a.n * 10)) x(p, q) order by 1, 2;
+select a.id, (select string_agg(g::text, ',') from generate_series(1, a.n) g) from a order by 1;
+select a.id, (select max(y.k) from b, lateral (select b.id * a.id as k) y where b.a_id = a.id) from a order by 1;
+select a.id from a where exists (select 1 from unnest(a.tags) t where t = 'y') order by 1;
+select a.id, x.z from a, lateral (select z from (select a.id + 1 as z) i where z > 2) x order by 1;
+select a.id, x.k from a, lateral (select (select count(*) from b where b.a_id = a.id) as k) x order by 1;
+select a.id, x.k from a, lateral (select count(*) filter (where b.id > 10 + a.id) k from b) x order by 1;
+select a.id, x.m from a, lateral (select sum(g) over (order by g) m from generate_series(1, a.n) g) x order by 1, 2;
+select a.id, x.m from a, lateral (select a.id m union all select a.n) x order by 1, 2;
+select g, h from generate_series(1, 3) g, generate_series(g, 3) h order by 1, 2;
+select count(*) from a x, a y, lateral (select 1 where x.id < y.id) z;
+-- what it can't see
+select * from a, (select a.id) x;
+select * from (select a.id) x, a;
+select * from lateral (select b.id) x, b;
+select * from a full join lateral (select a.id) x on true;
+select * from a right join lateral generate_series(1, a.n) x on true;
+select * from a, generate_series(1, nope) g;
+select * from a, generate_series(1, a.nope) g;
+select * from a, lateral b;
+select * from lateral a;
+-- statements that change rows
+update b set v = v || x.n from a, lateral (select a.n * 10 as n) x where b.a_id = a.id and a.id = 1 returning b.id, b.v, x.n;
+update b set v = 'u' from lateral (select b.id) x;
+delete from b using a, generate_series(1, a.n) g where b.a_id = a.id and g = 3 returning b.id, g;
+insert into b select 100 + a.id * 10 + g, a.id, 'n' || g from a, generate_series(1, a.n) g returning *;
+-- in functions
+create function kids(p int) returns table (id int, v text) language sql stable as $$ select b.id, b.v from b where b.a_id = p order by b.id $$;
+create function twice(p int) returns setof int language plpgsql as $$ begin return next p; return next p * 2; end $$;
+create function one(p int, out lo int, out hi int) language sql as $$ select p, p * 10 $$;
+select a.id, k.* from a, kids(a.id) k order by 1, 2;
+select a.id, k.* from a left join kids(a.id) k on true order by 1, 2;
+select a.id, t from a, twice(a.id) t order by 1, 2;
+select a.id, o.lo, o.hi from a, one(a.id) o order by 1;
+select a.id, k.v, t from a, kids(a.id) k, twice(k.id) t order by 1, 2, 3;
+do $$ declare r record; s text := ''; begin for r in select a.id, g from a, generate_series(1, a.n) g order by 1, 2 loop s := s || r.id || r.g || ' '; end loop; raise notice '%', s; end $$;
+-- in views
+create view v1 as select a.id, x.v from a, lateral (select b.v from b where b.a_id = a.id limit 1) x;
+create view v2 as select a.id, g.g from a, generate_series(1, a.n) g(g);
+create view v3 as select a.id, t.t, t.o from a left join lateral unnest(a.tags) with ordinality t(t, o) on true;
+create view v4 as select a.id, k.v from a cross join lateral kids(a.id) k;
+select pg_get_viewdef('v1'::regclass);
+select pg_get_viewdef('v2'::regclass);
+select pg_get_viewdef('v3'::regclass);
+select pg_get_viewdef('v4'::regclass);
+select * from v2 order by 1, 2;
+select * from v3 order by 1, 3;
+alter table a rename to aa;
+alter table aa rename n to many;
+select pg_get_viewdef('v1'::regclass);
+select pg_get_viewdef('v2'::regclass);
+select * from v2 order by 1, 2;
+select count(*) from v1;
+drop function kids;
+create materialized view m1 as select aa.id, g from aa, generate_series(1, aa.many) g;
+select * from m1 order by 1, 2;
+-- keys, as tools ask for them
+select c.conname, k.ord, att.attname from pg_constraint c cross join lateral unnest(c.conkey) with ordinality k(attnum, ord) join pg_attribute att on att.attrelid = c.conrelid and att.attnum = k.attnum where c.contype in ('p', 'f') and c.conrelid in ('aa'::regclass, 'b'::regclass) order by 1, 2;
+prepare p(int) as select aa.id, g from aa, generate_series($1, aa.many) g order by 1, 2;
+execute p(2);
+-- names of sequences
+create table ids (a int not null, b int generated always as identity (sequence name ids_b start with 5));
+alter table ids alter a add generated by default as identity (sequence name public.my_a increment by 2);
+alter table ids add c int generated always as identity (sequence name my_a);
+insert into ids default values returning *;
+insert into ids default values returning *;
+select pg_get_serial_sequence('ids', 'a'), pg_get_serial_sequence('ids', 'b');
+create sequence s1 sequence name s2;

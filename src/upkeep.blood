@@ -1,0 +1,219 @@
+namespace microcyte
+// What keeps a server in order: VACUUM and ANALYZE, ALTER SYSTEM, what databases are like, and what goes with an extension.
+
+/// `tables` with the columns that were named, and whether to look at those.
+pub struct VacuumSpec { tables: Vec<Name> = [], columns: Vec<Vec<str>> = [], analyze: bool = false }
+
+// -- reading -----------------------------------------------------------------
+
+priv const VACUUM_WORDS: [str; 15] = ["verbose", "analyze", "skip_locked", "buffer_usage_limit", "freeze", "full", "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "analyse"]
+/// `(full, parallel 2)`: each option with what it says, which is empty for nothing.
+fn Parser.upkeep_options(mut p: Parser, word: str) -> Vec<(str, str)> fails { SqlError } {
+    let out: Vec<(str, str)> = []
+    p.need("(")?
+    while true {
+        let pos = p.pos().at
+        let name = p.label()?
+        let value = if p.sees(",") || p.sees(")") { "" } else { lower(p.loose()?) }
+        let known = false
+        for w in VACUUM_WORDS { if w == name { known = true } }
+        if word == "analyze" { known = name is "verbose" | "skip_locked" | "buffer_usage_limit" }
+        if !known { fail bad_at("42601", "unrecognized ${upper(word)} option \"$name\"", pos) }
+        match name {
+            "parallel" => {
+                let n: i64 = std.num.parse_i64(value) catch { _ => fail bad_at("42601", "parallel option requires a value between 0 and 1024", pos) }
+                if n < 0 || n > 1024 { fail bad_at("42601", "parallel workers for vacuum must be between 0 and 1024", pos) }
+            }
+            "buffer_usage_limit" => if value == "" { fail bad_at("42601", "buffer_usage_limit option requires a valid value", pos) },
+            "index_cleanup" if value == "auto" => {}
+            _ => if value != "" && switch_of(value).is_none() { fail bad_at("42601", "$name requires a Boolean value", pos) },
+        }
+        out.push((name.clone(), if value != "" && switch_of(value) is .Some(false) { "off" } else { value }))
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+fn Parser.vacuum(mut p: Parser) -> Statement fails { SqlError } {
+    let s = VacuumSpec {}
+    let options: Vec<(str, str)> = []
+    if p.sees("(") { options = p.upkeep_options("vacuum")? } else { for w in ["full", "freeze", "verbose"] { if p.take(w) { options.push((w.clone(), "")) } }; if p.take("analyze") || p.take("analyse") { options.push(("analyze", "")) } }
+    s.analyze = options.any({ o => o.0 is "analyze" | "analyse" && o.1 != "off" })
+    if options.any({ o => o.0 == "full" && o.1 != "off" }) && options.any({ o => o.0 == "parallel" && o.1 != "0" }) { fail bad("0A000", "VACUUM FULL cannot be performed in parallel") }
+    p.upkeep_tables(mut s)?
+    if !s.analyze && s.columns.any({ c => c.len() > 0 }) { fail bad("0A000", "ANALYZE option must be specified when a column list is provided") }
+    .Vacuum(move s)
+}
+/// Tables with the columns that are named for each.
+fn Parser.upkeep_tables(mut p: Parser, mut s: VacuumSpec) fails { SqlError } {
+    if !(p.words[p.i].token is .Word(_) | .Name(_)) { return }
+    while true {
+        let _ = p.take("only")
+        s.tables.push(p.table_name()?)
+        s.columns.push(if p.sees("(") { p.names()? } else { [] })
+        if !p.take(",") { break }
+    }
+}
+/// Looks whether the tables and columns are there. Gives what is to be said.
+fn Db.upkeep(db: Db, s: VacuumSpec, word: str, me: u64) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    for i in 0..s.tables.len() {
+        let t = db.tables[db.need_target(s.tables[i], 0, me)?]
+        if t.kind == "v" || t.is_far() { out.push("WARNING:skipping \"${t.name}\" --- cannot $word non-tables or special system tables"); continue }
+        for c in s.columns[i] { if t.column(c).is_none() { fail bad("42703", "column \"$c\" of relation \"${t.name}\" does not exist") } }
+    }
+    out
+}
+fn Parser.load(mut p: Parser) -> Statement fails { SqlError } {
+    let file = p.literal()?
+    if !(file is "plpgsql" | "$$libdir/plpgsql") { fail bad("58P01", "could not access file \"$file\": No such file or directory") }
+    .Nothing("LOAD")
+}
+/// `ALTER SYSTEM SET a = b` and `RESET a`.
+fn Parser.alter_system(mut p: Parser) -> Statement fails { SqlError } {
+    let deed = p.kept_setting("*")?
+    let .Setting { name, value, .. } = deed else { fail p.wrong() }
+    .AlterRole { name: "*", deed: .System { name: name.clone(), value: value.clone() } }
+}
+/// `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b` and `IS_TEMPLATE b`.
+fn Parser.database_look(mut p: Parser, name: str) -> Statement fails { SqlError } {
+    let _ = p.take("with")
+    let options: Vec<(str, str)> = []
+    while true {
+        let pos = p.pos().at
+        let what = if p.take_all(["connection", "limit"]) { "@limit" } else if p.take("allow_connections") { "@open" } else if p.take("is_template") { "@template" } else if p.words[p.i].token is .Word(w) { if options.len() == 0 || !(p.words[p.i].token is .End) { fail bad_at("42601", "option \"$w\" not recognized", pos) }; "" } else { break }
+        let _ = p.take("=")
+        if options.any({ o => o.0 == what }) { fail bad_at("42601", "conflicting or redundant options", pos) }
+        if what == "@limit" {
+            let minus = p.take("-")
+            let n = p.whole_number()? * (if minus { -1 } else { 1 })
+            if n < -1 { fail bad_at("22023", "invalid connection limit: $n", pos) }
+            options.push((what, if n == -1 { "" } else { "$n" }))
+        } else {
+            let v = lower(p.loose()?)
+            let on = switch_of(v) ?? fail bad_at("42601", "${if what == "@open" { "allow_connections" } else { "is_template" }} requires a Boolean value", pos)
+            let kept = if on == (what == "@open") { "" } else if on { "on" } else { "off" }
+            options.push((what, move kept))
+        }
+    }
+    if options.len() == 0 { fail p.wrong() }
+    .AlterRole { name: "*", deed: .Shape { database: name.clone(), options: move options } }
+}
+/// `ALTER TABLE ALL IN TABLESPACE a OWNED BY b SET TABLESPACE c`: there is one tablespace, so that nothing moves.
+fn Parser.all_in_tablespace(mut p: Parser, what: str) -> Option<Statement> fails { SqlError } {
+    if !p.take_all(["all", "in", "tablespace"]) { return .None }
+    p.tablespace()?
+    if p.take_all(["owned", "by"]) { let _ = p.role_list()? }
+    p.need("set")?
+    p.need("tablespace")?
+    p.tablespace()?
+    let _ = p.take("nowait")
+    .Some(.Nothing("ALTER $what"))
+}
+fn Parser.alter_tablespace(mut p: Parser) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    p.tablespace()?
+    let sets = p.take("set")
+    if !sets && !p.take("reset") { fail unsupported("this ALTER TABLESPACE", pos) }
+    p.need("(")?
+    while true {
+        let name = p.label()?
+        if !(name is "random_page_cost" | "seq_page_cost" | "effective_io_concurrency" | "maintenance_io_concurrency") { fail bad("22023", "unrecognized parameter \"$name\"") }
+        if sets && p.take("=") { let _ = p.loose()? }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    .Nothing("ALTER TABLESPACE")
+}
+fn Parser.drop_tablespace(mut p: Parser) -> Statement fails { SqlError } {
+    let if_exists = p.if_exists()
+    let pos = p.pos().at
+    let name = p.name()?
+    if name is "pg_default" | "pg_global" { fail unsupported("dropping the tablespace \"$name\"", pos) }
+    if !if_exists { fail bad("42704", "tablespace \"$name\" does not exist") }
+    .Say { tag: "DROP TABLESPACE", notice: "tablespace \"$name\" does not exist, skipping" }
+}
+fn no_language(name: str) -> SqlError { bad("42704", "language \"$name\" does not exist") }
+/// `CREATE LANGUAGE x`, which is `CREATE EXTENSION x` in Postgres too.
+fn Parser.create_language(mut p: Parser, replace: bool) -> Statement fails { SqlError } {
+    let _ = p.take("trusted")
+    let _ = p.take("procedural")
+    p.need("language")?
+    let pos = p.pos().at
+    let name = p.name()?
+    if p.take("handler") { fail unsupported("a language with a handler of its own", pos) }
+    .MakeThing(ThingSpec { class: .Extension, name: plain(name), if_missing: replace, pos })
+}
+fn Parser.alter_language(mut p: Parser) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    let name = p.name()?
+    if !(name is "plpgsql" | "sql" | "c" | "internal") { fail no_language(name) }
+    fail unsupported("ALTER LANGUAGE", pos)
+}
+fn Parser.drop_language(mut p: Parser) -> Statement fails { SqlError } {
+    let if_exists = p.if_exists()
+    let name = p.name()?
+    if name == "plpgsql" { fail SqlError { code: "2BP01", msg: "cannot drop language plpgsql because extension plpgsql requires it", hint: "You can drop extension plpgsql instead." } }
+    if name is "sql" | "c" | "internal" { fail bad("2BP01", "cannot drop language $name because it is required by the database system") }
+    if !if_exists { fail no_language(name) }
+    .Say { tag: "DROP LANGUAGE", notice: "language \"$name\" does not exist, skipping" }
+}
+/// `x DEPENDS ON EXTENSION y`, if that is what comes. Otherwise nothing is read.
+fn Parser.tie(mut p: Parser, what: str) -> Option<Statement> fails { SqlError } {
+    let mark = p.i
+    let name = plain("")
+    let on = plain("")
+    let target: Option<RoutineRef> = .None
+    let found: Result<(), SqlError> = try {
+        if what == "trigger" { name = plain(p.name()?); p.need("on")?; on = p.table_name()? } else if what is "index" | "materialized view" { name = p.table_name()? } else { target = .Some(p.routine_ref()?) }
+    }
+    if found is .Ok(_) {
+        let off = p.sees("no") && p.sees_at(1, "depends")
+        if off { p.i += 1 }
+        if p.take_all(["depends", "on", "extension"]) { return .Some(.Tie { what: what.clone(), name: move name, on: move on, target: move target, extension: p.name()?, off }) }
+    }
+    p.i = mark
+    .None
+}
+
+// -- doing -------------------------------------------------------------------
+
+fn Ctx.tie(mut c: Ctx, mut db: Db, what: str, name: Name, on: Name, target: Option<RoutineRef>, extension: str, off: bool) -> Answer fails { SqlError } {
+    let oid: i64 = match what {
+        "trigger" => { let at = db.need_target(on, 0, c.me)?; (db.trigger_named(db.tables[at].oid, name.name, c.me) ?? fail bad("42704", "trigger \"${name.name}\" for table \"${db.tables[at].name}\" does not exist")).oid }
+        "index" => { let (i, k) = db.index(name, c.me) ?? fail bad("42P01", "relation \"${name.shown()}\" does not exist"); db.tables[i].indexes[k].oid }
+        "materialized view" => db.tables[db.need_target(name, 0, c.me)?].oid,
+        _ => { let r = c.need_routine(db, what, target ?? fail bad("42601", "syntax error"))?; r.oid }
+    }
+    let e = db.thing(.Extension, plain(extension), 0, c.me) ?? if extension == "plpgsql" { language_extension() } else { fail bad("42704", "extension \"$extension\" does not exist") }
+    let there = [o.oid for o in db.objects_on(.Tied, oid, c.me) if o.numbers[0] == e.oid]
+    if off { for o in there { db.drop_object(.Tied, o, c.me) } } else if there.len() == 0 {
+        let n = db.new_oid()
+        db.put_object(Object { class: .Tied, oid: n, name: what.clone(), on: oid, numbers: [e.oid] }, c.me)
+    }
+    done("ALTER ${upper(what)}")
+}
+/// Takes away what said that it depends on an extension that goes.
+fn Ctx.untie(mut c: Ctx, mut db: Db, extension: i64) needs { Machine } fails { SqlError } {
+    let all = [o.clone() for o in db.objects if o.class is .Tied && o.numbers[0] == extension && seen(o.made, o.gone, c.me)]
+    for o in all {
+        match o.name {
+            "trigger" => if db.object(.Trigger, o.on, c.me).is_some() { c.lose_trigger(mut db, o.on) },
+            "index" => { let at: Option<(u64, u64)> = .None; for i in 0..db.tables.len() { if seen(db.tables[i].made, db.tables[i].gone, c.me) { if db.tables[i].indexes.find_index({ x => x.oid == o.on }) is .Some(k) { at = .Some((i, k)) } } }; if at is .Some((i, k)) { let n = Name { schema: db.schema_name(db.tables[i].schema), name: db.tables[i].indexes[k].name.clone() }; let _ = c.drop_indexes(mut db, [move n], false, true)? } }
+            "materialized view" => if db.table_of(o.on, c.me).is_some() { let _ = c.drop_oids(mut db, [o.on]) },
+            _ => if db.routine(o.on, c.me).is_some() { let _ = c.drop_routine_oid(mut db, o.on)? },
+        }
+        if db.object(.Tied, o.oid, c.me).is_some() { db.drop_object(.Tied, o.oid, c.me) }
+    }
+}
+/// What `ALTER DATABASE` said about a database, or nothing: `@limit`, `@open`, `@template` and `@note`.
+fn Users.look_of(u: Users, database: str, what: str) -> str { for (d, r, k, v) in u.settings { if d == database && r == "*" && k == what { return v.clone() } }; "" }
+/// The trigger function that comes with Postgres.
+const NO_NEWS: i64 = 1291
+const NO_NEWS_NAME: str = "suppress_redundant_updates_trigger"
+fn no_news(t: Trigger, op: i64, old: Option<Vec<Value>>, new: Option<Vec<Value>>) -> Value fails { SqlError } {
+    let wrong = if op != ON_UPDATE { "on update" } else if t.timing != 0 { "before update" } else if !t.each { "for each row" } else { "" }
+    if wrong != "" { fail bad("39P01", "$NO_NEWS_NAME: must be called $wrong") }
+    if old is .Some(a) && new is .Some(b) { for i in 0..a.len() { if a[i].is_null() != b[i].is_null() || (!a[i].is_null() && compare(a[i], b[i]) != .Equal) { return .Array(b.clone()) } } }
+    .Null
+}
