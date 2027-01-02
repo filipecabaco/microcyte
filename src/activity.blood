@@ -9,7 +9,7 @@ pub struct Busy { pid: i64, user: str, number: i64 = 10, all: bool = false, app:
     behind: i64 = 0, wants: Option<(i64, i64)> = .None, shares: bool = false }
 
 /// Whether a text may ask who is connected.
-fn asks_busy(sql: str) -> bool { let w = lower(sql); ["pg_stat_activity", "pg_stat_replication", "pg_stat_ssl", "pg_terminate_backend", "pg_cancel_backend", "pg_blocking_pids", "pg_locks"].any({ x => w.contains(x) }) }
+fn asks_busy(sql: str) -> bool { let w = lower(sql); ["pg_stat_activity", "pg_stat_replication", "pg_stat_ssl", "pg_terminate_backend", "pg_cancel_backend", "pg_blocking_pids", "pg_locks", "pg_stat_get_backend"].any({ x => w.contains(x) }) }
 
 fn Conn.busy(c: Conn) -> Busy {
     let s = c.session
@@ -153,15 +153,15 @@ priv fn lock_row(home: Value, l: Lock, since: Value) -> Option<Vec<Value>> {
         text(if kind == "relation" { MODES[mode] } else if l.shared { "ShareLock" } else { "ExclusiveLock" }), .Bool(l.count > 0), .Bool(false), since.clone()])
 }
 /// `pg_blocking_pids`: one waits for one other at most.
-fn Ctx.blockers(c: Ctx, pid: i64) -> Value fails { SqlError } {
-    let .Some(all) = c.busy else { fail unsupported("pg_blocking_pids inside of a function", 0) }
+fn Ctx.blockers(mut c: Ctx, pid: i64) -> Value needs { Machine } fails { SqlError } {
+    let all = c.others("pg_blocking_pids")?
     .Array([Value.Int(b.behind) for b in all if b.pid == pid && b.behind > 0])
 }
 /// `pg_terminate_backend` and `pg_cancel_backend`.
-fn Ctx.kill(mut c: Ctx, whole: bool, vs: Vec<Value>) -> Value fails { SqlError } {
+fn Ctx.kill(mut c: Ctx, whole: bool, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
     let pid = int_of(vs[0])
     if vs.len() > 1 && int_of(vs[1]) < 0 { fail bad("22003", "\"timeout\" must not be negative") }
-    let .Some(all) = c.busy else { fail unsupported("${if whole { "pg_terminate_backend" } else { "pg_cancel_backend" }} inside of a function", 0) }
+    let all = c.others(if whole { "pg_terminate_backend" } else { "pg_cancel_backend" })?
     let .Some(i) = all.find_index({ b => b.pid == pid }) else { c.said.push("WARNING:PID $pid is not a PostgreSQL backend process"); return .Bool(false) }
     let b = all[i].clone()
     if c.who.limited {
@@ -178,5 +178,20 @@ fn Ctx.kill(mut c: Ctx, whole: bool, vs: Vec<Value>) -> Value fails { SqlError }
     .Bool(true)
 }
 /// The server only makes the list when it sees that the statement asks for it.
-fn Ctx.may_see(c: Ctx, name: str) fails { SqlError } { if c.busy.is_none() && !c.planning && asks_busy(name) { fail unsupported("$name inside of a function", 0) } }
+fn Ctx.may_see(mut c: Ctx, name: str) needs { Machine } fails { SqlError } { if c.busy.is_none() && !c.planning && asks_busy(name) { let _ = c.others(name)? } }
+/// Who is connected. The server tells when the text of a statement asks for that. Where it is only asked inside of a function, the statement
+/// starts over and is told.
+fn Ctx.others(mut c: Ctx, what: str) -> Vec<Busy> needs { Machine } fails { SqlError } {
+    if c.busy is .Some(all) { return all.clone() }
+    if !c.may_ask || c.curious || !Machine.wakes() { fail unsupported("$what inside of a function", 0) }
+    c.curious = true
+    c.wants = .Some((NAP, Machine.now()))
+    fail bad(WAIT, "")
+}
+/// What `pg_stat_get_backend_pid` and its like say about one connection, which goes by its place among all: a column of `pg_stat_activity`.
+fn Ctx.backend_fact(mut c: Ctx, column: u8, place: i64) -> Value needs { Machine } fails { SqlError } {
+    let _ = c.others("pg_stat_get_backend_pid")?
+    let rows = c.busy_rows("pg_stat_activity")?
+    if place < 1 || place.to_u64() > rows.len() { .Null } else { rows[place.to_u64() - 1][column.to_u64()].clone() }
+}
 priv fn time_or_none(us: i64) -> Value { if us == 0 { .Null } else { .Int(us) } }

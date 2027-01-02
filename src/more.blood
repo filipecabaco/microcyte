@@ -22,6 +22,8 @@ namespace microcyte
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
     PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
     // Replication.
+    /// A column of `pg_stat_activity`, and nothing at all.
+    Backend(u8), Forget,
     LsnNow, LsnDiff, LsnPlus, LsnMinus, SlotDrop, Emit, XidNow, XidHad, SnapNow, SnapMin, SnapMax, SnapSees, XidAge, Asked, EndBackend, CancelBackend, Sleep, SleepUntil, Blockers,
     /// Whether two rows are the same in every detail.
     SameImage,
@@ -29,7 +31,13 @@ namespace microcyte
     Sent,
 }
 
-priv const MORE: [(str, str, str, Fun); 319] = [
+priv const MORE: [(str, str, str, Fun); 331] = [
+    ("pg_stat_get_backend_dbid", "i", "o", .Plus(.Backend(0))), ("pg_stat_get_backend_pid", "i", "i", .Plus(.Backend(2))), ("pg_stat_get_backend_userid", "i", "o", .Plus(.Backend(4))),
+    ("pg_stat_get_backend_client_addr", "i", "4", .Plus(.Backend(7))), ("pg_stat_get_backend_client_port", "i", "i", .Plus(.Backend(9))),
+    ("pg_stat_get_backend_start", "i", "z", .Plus(.Backend(10))), ("pg_stat_get_backend_xact_start", "i", "z", .Plus(.Backend(11))),
+    ("pg_stat_get_backend_activity_start", "i", "z", .Plus(.Backend(12))), ("pg_stat_get_backend_wait_event_type", "i", "t", .Plus(.Backend(14))),
+    ("pg_stat_get_backend_wait_event", "i", "t", .Plus(.Backend(15))), ("pg_stat_get_backend_activity", "i", "t", .Plus(.Backend(20))),
+    ("pg_stat_clear_snapshot", "", "v", .Plus(.Forget)),
     ("boolsend", "b", "y", .Plus(.Sent)), ("int2send", "6", "y", .Plus(.Sent)), ("int4send", "i", "y", .Plus(.Sent)), ("int8send", "I", "y", .Plus(.Sent)),
     ("textsend", "t", "y", .Plus(.Sent)), ("varcharsend", "t", "y", .Plus(.Sent)), ("byteasend", "y", "y", .Plus(.Sent)), ("float4send", "g", "y", .Plus(.Sent)),
     ("float8send", "f", "y", .Plus(.Sent)), ("numeric_send", "n", "y", .Plus(.Sent)), ("uuid_send", "u", "y", .Plus(.Sent)), ("date_send", "d", "y", .Plus(.Sent)),
@@ -193,7 +201,7 @@ fn same_image(a: Value, b: Value) -> bool {
     }
 }
 priv fn parts_of(v: Value) -> Vec<Value> { if v is .Loose(xs) { [x.1.clone() for x in xs] } else { cells(v) } }
-fn More.wavers(f: More) -> bool { f is .Asked | .Sleep | .SleepUntil | .Blockers | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .LocalNow | .LocalTime | .TimeNow | .MakeZoned | .MomentFrom | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
+fn More.wavers(f: More) -> bool { f is .Asked | .Sleep | .SleepUntil | .Blockers | .Backend(_) | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .LocalNow | .LocalTime | .TimeNow | .MakeZoned | .MomentFrom | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
 
 // -- numbers -----------------------------------------------------------------
 
@@ -879,6 +887,9 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .Asked => .Int(c.asked),
         .SleepUntil => { if vs[0] is .Int(t) { let now = c.clock(); if c.napped < c.naps.len() { c.nap(1)? } else { c.nap(t - now)? } }; .Text("") }
         .Blockers => c.blockers(int_of(vs[0]))?,
+        .Backend(k) => c.backend_fact(k, int_of(vs[0]))?,
+        // What it shows is as new as the statement.
+        .Forget => .Text(""),
         .SameImage => {
             let (x, y) = (parts_of(vs[0]), parts_of(vs[1]))
             for i in 0..std.num.min(x.len(), y.len()) {

@@ -89,7 +89,7 @@ cluster pt using pti;
 cluster pt;
 alter table pt alter b set storage main;
 alter table pt replica identity full;
-select relname, relreplident from pg_class where relname in ('pt','pt1','p','mv');
+select relname, relreplident from pg_class where relname in ('pt','pt1','p','mv') order by 1;
 select attrelid::regclass, attstorage from pg_attribute where attname='b' and attrelid in ('pt'::regclass,'pt1'::regclass) order by 1;
 alter table pt alter b set statistics 5;
 create type r1 as range(subtype=int, multirange_type_name=mm);

@@ -470,7 +470,7 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
             let parts = name.split_once(" ") catch { _ => std.text.Pair { before: "", after: "" } }
             let oid = std.num.parse_i64(parts.before) ?? 0
             c.may_see(name)?
-            let rows = system_rows(c, db, if oid == 0 { name.clone() } else { parts.after.clone() })
+            let rows = if name == "pg_stats" { c.stats_rows(db)? } else { system_rows(c, db, if oid == 0 { name.clone() } else { parts.after.clone() }) }
             if oid != 0 { for r in 0..rows.len() { rows[r].push(.Int(oid)) } }
             rows
         }
@@ -760,6 +760,9 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             if wrong is .Some(e) { if !(vs.len() > 3 && vs[3] is .Bool(true)) || !e.code.starts_with("22") { fail e.clone() } }
             for j in found { out.push([.Text(j.show())]) }
         }
+        .Backends => for i in 0..c.others("pg_stat_get_backend_idset")?.len() { out.push([.Int(i.to_i64() + 1)]) },
+        // A transaction here keeps no list of its savepoints that could be too short.
+        .Savepoints => out.push(if c.backend_fact(2, int_of(vs[0]))?.is_null() { [.Null, .Null] } else { [.Int(0), .Bool(false)] }),
         .Grants => if vs[0] is .Array(xs) { for x in xs { for g in c.grants_in(words_of(x))? { out.push(g.clone()) } } },
         .Caughts => if vs[0] is .Text(s) && vs[1] is .Text(p) {
             let (i, all) = c.flagged(p, if vs.len() > 2 && vs[2] is .Text(w) { w } else { "" }, "regexp_matches", true)?

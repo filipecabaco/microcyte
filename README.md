@@ -115,7 +115,7 @@ another one has changed waits for that one to end, as in Postgres, and so do key
 `wal_level` is always `logical`. Temporary slots with `pgoutput`, `test_decoding` and the JSON of `wal2json` (format 2), read by the
 functions (`pg_logical_slot_get_changes` and its relatives) or over a connection with `replication=database`. Publications with
 column lists, row filters, schemas and `publish_via_partition_root`, and `REPLICA IDENTITY`. `pg_stat_activity`,
-`pg_stat_replication`, `pg_terminate_backend`.
+`pg_stat_replication`, the `pg_stat_get_backend_*` functions, `pg_terminate_backend`.
 
 - A slot ends with its connection, or with an error on it, as temporary ones do in Postgres. Permanent ones are refused.
 - What a slot has not read yet stays in memory, up to 64 MB for a database. Beyond that the slowest slot is lost, as with
@@ -241,6 +241,11 @@ Something that is not supported is an error that says so, not another answer.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
 - `pg_locks` shows only locks that somebody asked for: advisory ones, and those who wait. `pg_stat_user_tables` has the rows of each
   table, and does not count scans and changes.
+- `pg_stats` is counted when somebody asks, as if `ANALYZE` had just run, from up to 30,000 rows of each table. It has no rows for
+  expression indexes, nor a second one (`inherited`) for tables with partitions or children, and nothing about the elements of arrays.
+  For `jsonb` the width is a guess, and there is no histogram or correlation.
+- `pg_stat_get_backend_subxact` always says 0 savepoints. The connections can be asked for inside of functions and triggers, though
+  not in a trigger put off until the end of the transaction, nor in WebAssembly. That is an error.
 - `max_connections` says 10000. There is no such limit.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
   during a statement: it ends after 20 million steps.

@@ -1,0 +1,161 @@
+namespace microcyte
+// What `pg_stats` tells about the values of each column. Postgres counts them with ANALYZE and keeps that. Here they are counted
+// when somebody asks, and nothing is kept.
+
+/// From so many rows of a table, or from all when it has fewer. Which ones is left to chance, but to the same chance each time.
+priv const SAMPLE: u64 = 30_000
+/// The most values that are listed, and into how many parts the others are divided.
+priv const MOST_COMMON: u64 = 100
+/// Values that take more bytes are only counted.
+priv const WIDE: u64 = 1024
+
+/// How many bytes Postgres needs for a value, without packing it.
+priv fn stored_width(db: Db, v: Value, t: Ty, me: u64) -> u64 {
+    let size = t.size()
+    if size > 0 { return size.to_u64() }
+    let bytes: u64 = match v {
+        .Text(s) | .Cased(s) | .Padded(s) => s.len(),
+        .Bytes(b) => if t.kind is .Inet | .Cidr { if b.len() > 16 { 18 } else { 6 } } else { b.len() },
+        .Num(d) => 2 + numeric_width(d.to_str()),
+        .Array(xs) => {
+            let each = t.item()
+            let sum: u64 = if xs.len() == 0 { 12 } else { 20 }
+            for x in xs { if !x.is_null() { let n = stored_width(db, x, each, me); sum += if each.size() > 0 { n } else { (n + 6) / 4 * 4 } } }
+            sum
+        }
+        _ => show_typed(db, v, t, me).len(),
+    }
+    bytes + (if bytes < 127 { 1 } else { 4 })
+}
+/// The digits of a number go in groups of four, from the point to both sides.
+priv fn numeric_width(s: str) -> u64 {
+    let w = s.replace("-", "").split_once(".") catch { _ => std.text.Pair { before: s.replace("-", ""), after: "" } }
+    let whole = w.before
+    while whole.starts_with("0") { whole = whole[1..whole.len()].clone() }
+    let part = w.after
+    while part.ends_with("0") { part = part[0..part.len() - 1].clone() }
+    let left = (whole.len() + 3) / 4
+    let right = (part.len() + 3) / 4
+    // Groups of zeros at either end are not kept.
+    if left == 0 { let k: u64 = 0; while k + 4 <= part.len() && part[k..k + 4] == "0000" { right -= 1; k += 4 } }
+    if right == 0 { let k = whole.len(); while k >= 4 && whole[k - 4..k] == "0000" { left -= 1; k -= 4 } }
+    (left + right) * 2
+}
+priv fn real(x: f64) -> Value { .Float(x.to_f32().to_f64()) }
+
+/// The rows of `pg_stats`, without what this role may not read. Nobody learns values there that a policy could hide.
+fn Ctx.stats_rows(mut c: Ctx, db: Db) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if c.stats is .Some(had) { return had.clone() }
+    let out: Vec<Vec<Value>> = []
+    for at in 0..db.tables.len() {
+        let t = db.tables[at]
+        if !t.there(c.me) || !(t.kind is "" | "m") || t.is_far() || c.who.policed(db, t, c.me) { continue }
+        let many: u64 = 0
+        c.step(t.rows.len())?
+        for p in 0..t.rows.len() { if t.sees(p, c.me) { many += 1 } }
+        if many == 0 { continue }
+        for k in 0..t.columns.len() {
+            let col = t.columns[k]
+            if col.virtual || col.look("statistics") == "0" || !c.who.may_with(db, t, [col.name.clone()], A_SELECT, c.me) { continue }
+            let held = c.held
+            let row = c.column_stats(db, at, k, many)?
+            c.held = held
+            c.hold(row.len() + ROW_COST)?
+            out.push(move row)
+        }
+    }
+    c.stats = .Some(out.clone())
+    out
+}
+priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let t = db.tables[at]
+    let ty_ = t.columns[k].ty.base()
+    let taken = std.num.min(many, SAMPLE)
+    let vals: Vec<(Value, u64)> = []
+    let (left, n, nulls, wide, bytes): (u64, u64, u64, u64, u64) = (many, 0, 0, 0, 0)
+    let dice: u64 = 0x9e3779b97f4a7c15
+    for p in 0..t.rows.len() {
+        if !t.sees(p, c.me) { continue }
+        // Each row has the chance that fills the sample with the rows that are left.
+        left -= 1
+        dice = dice ^ dice << 13
+        dice = dice ^ dice >> 7
+        dice = dice ^ dice << 17
+        if (dice >> 1) % (left + 1) >= taken - n { continue }
+        n += 1
+        let some = t.some_values(p, k, k + 1)
+        let v: Value = if k < some.len() { some[k].clone() } else { .Null }
+        if v.is_null() { nulls += 1; continue }
+        let size = stored_width(db, v, ty_, c.me)
+        c.step(4 + size / 64)?
+        bytes += size
+        if size > WIDE { wide += 1; continue }
+        c.hold(2 + size / VALUE_SIZE)?
+        vals.push((move v, n - nulls))
+    }
+    let filled = n - nulls
+    let none: Value = .Null
+    let row: Vec<Value> = [.Text(db.schema_name(t.schema)), text(t.name), text(t.columns[k].name), .Bool(false), real(nulls.to_f64() / n.to_f64()),
+        .Int(if ty_.size() > 0 { ty_.size() } else if filled == 0 { 0 } else { (bytes / filled).to_i64() })]
+    // Values of some types cannot be told apart.
+    if filled == 0 || !ty_.sorts() { row.push(.Float(0.0)); for _ in 7..17 { row.push(none.clone()) }; return row }
+    c.step(vals.len() * 8)?
+    vals.sort_by({ (a: (Value, u64), b: (Value, u64)) -> std.Ordering => { let o = compare(a.0, b.0); if o == .Equal { a.1.cmp(b.1) } else { o } } })
+    // Each value, as where it begins and how often it is there.
+    let groups: Vec<(u64, u64)> = []
+    for i in 0..vals.len() {
+        let last = groups.len()
+        if last > 0 && compare(vals[i].0, vals[groups[last - 1].0].0) == .Equal { groups[last - 1].1 += 1 } else { groups.push((i, 1)) }
+    }
+    let singles = [g for g in groups if g.1 == 1].len() + wide
+    let distinct = groups.len() + wide
+    let share = 1.0 - (nulls.to_f64() / n.to_f64()).to_f32().to_f64()
+    let total = many.to_f64()
+    let all: f64 = if distinct == singles { total * share } else if n == many || singles == 0 { distinct.to_f64() } else {
+        // How many there are in the whole table, after Haas and Stokes.
+        let (m, f, d) = (filled.to_f64(), singles.to_f64(), distinct.to_f64())
+        std.f64.round(m * d / (m - f + f * m / (total * share)))
+    }
+    let grows = all > total / 10.0
+    row.push(real(if grows { -(all / total) } else { all }))
+    // The common ones: all of them when they are few. Then those that are there more than once, and in a sample clearly more often than others.
+    let common: Vec<(u64, u64)> = []
+    if !grows && wide == 0 && groups.len() <= MOST_COMMON { common = groups.clone() } else if distinct > singles {
+        common = [g for g in groups if g.1 > 1]
+    }
+    common.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => { let o = b.1.cmp(a.1); if o == .Equal { a.0.cmp(b.0) } else { o } } })
+    common.truncate(MOST_COMMON)
+    if n < many && common.len() < groups.len() {
+        // So often as the last one could a value that is no more common than the rest be in the sample by chance.
+        let listed: u64 = 0
+        for g in common { listed += g.1 }
+        while common.len() > 0 {
+            let last = common[common.len() - 1].1
+            let usual = (filled - listed).to_f64() / std.f64.max(all - common.len().to_f64(), 1.0)
+            if last.to_f64() > usual + 4.0 * std.f64.sqrt(usual) + 1.0 { break }
+            listed -= last
+            common.truncate(common.len() - 1)
+        }
+    }
+    if common.len() == 0 { row.push(none.clone()); row.push(none.clone()) } else {
+        row.push(.Array([Value.Text(show_typed(db, vals[g.0].0, ty_, c.me)) for g in common]))
+        row.push(.Array([real(g.1.to_f64() / n.to_f64()) for g in common]))
+    }
+    // The others, divided into parts with as many in each.
+    let named: std.Map<u64, bool> = std.Map.new()
+    for g in common { named.insert(g.0, true) }
+    let rest: Vec<u64> = []
+    for g in groups { if !named.contains(g.0) { for i in g.0..g.0 + g.1 { rest.push(i) } } }
+    let bounds = std.num.min(groups.len() - common.len(), MOST_COMMON + 1)
+    // The order of `jsonb` is not that of its text.
+    let ordered = !ty_.is(.Jsonb)
+    row.push(if bounds < 2 || !ordered { none.clone() } else { .Array([Value.Text(show_typed(db, vals[rest[i * (rest.len() - 1) / (bounds - 1)]].0, ty_, c.me)) for i in 0..bounds]) })
+    // Whether larger values are further back in the table.
+    let (x, y, xx, yy, xy): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..vals.len() { let (a, b) = (i.to_f64(), vals[i].1.to_f64()); x += a; y += b; xx += a * a; yy += b * b; xy += a * b }
+    let m = vals.len().to_f64()
+    let spread = (m * xx - x * x) * (m * yy - y * y)
+    row.push(if !ordered || vals.len() < 2 { none.clone() } else { real((m * xy - x * y) / std.f64.sqrt(spread)) })
+    for _ in 11..17 { row.push(none.clone()) }
+    row
+}

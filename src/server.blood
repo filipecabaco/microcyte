@@ -199,7 +199,7 @@ priv fn Conn.looks(mut c: Conn, sql: str) {
 }
 /// Finds what the next statement can ask for of the databases that its connection sees.
 priv fn Server.look_around(mut s: Server, c: Conn) needs { Machine } fails { SqlError } {
-    s.shared.busy = if c.nosy { .Some(s.busy(c)) } else { .None }
+    s.shared.busy = if c.nosy || c.session.curious { .Some(s.busy(c)) } else { .None }
     if c.around is .Nothing { return }
     let by = c.session.acting()
     let names: Vec<str> = [c.own.clone()]

@@ -41,6 +41,7 @@ priv fn system_layout(name: str) -> str {
         "pg_depend" => "classid:o objid:o objsubid:i refclassid:o refobjid:o refobjsubid:i deptype:c",
         "pg_sequence" => "seqrelid:o seqtypid:o seqstart:I seqincrement:I seqmax:I seqmin:I seqcache:I seqcycle:b",
         "pg_tables" => "schemaname:N tablename:N tableowner:N tablespace:N hasindexes:b hasrules:b hastriggers:b rowsecurity:b",
+        "pg_stats" => "schemaname:N tablename:N attname:N inherited:b null_frac:g avg_width:i n_distinct:g most_common_vals:T most_common_freqs:G histogram_bounds:T correlation:g most_common_elems:T most_common_elem_freqs:G elem_count_histogram:G range_length_histogram:T range_empty_frac:g range_bounds_histogram:T",
         "pg_indexes" => "schemaname:N tablename:N indexname:N tablespace:N indexdef:t",
         "pg_settings" => "name:t setting:t unit:t context:t vartype:t min_val:t max_val:t enumvals:T",
         "pg_prepared_statements" => "name:t statement:t prepare_time:z parameter_types:R result_types:R from_sql:b generic_plans:I custom_plans:I",
@@ -126,7 +127,7 @@ fn system_columns(name: str) -> Option<Vec<OutColumn>> {
             'o' => ty(.Oid), 'p' => ty(.Regproc), 'N' => ty(.Name), 'i' => ty(.Int4), 's' => ty(.Int2), 'I' => ty(.Int8), 'f' => ty(.Float8), 'b' => ty(.Bool),
             'c' => ty(.Char), 'n' => array_of(.Int2), 'x' => vector_of(.Int2), 'X' => vector_of(.Oid), 'O' => array_of(.Oid), 'T' => array_of(.Text),
             'M' => array_of(.Name), 'R' => array_of(.Regtype), 'z' => ty(.Timestamptz), 'l' => ty(.Lsn), 'u' => ty(.Xid), 'a' => ty(.Inet), 'v' => ty(.Interval),
-            'm' => ty(.Numeric), _ => ty(.Text),
+            'm' => ty(.Numeric), 'g' => ty(.Float4), 'G' => array_of(.Float4), _ => ty(.Text),
         }
         out.push(OutColumn { name: word[0..at].clone(), ty: t, modifier: -1 })
     }

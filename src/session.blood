@@ -29,7 +29,7 @@ pub struct Session {
     shares: bool = false, owes: bool = false,
     /// The `lock_timeout` that the statement which waits has set itself.
     patience: Option<i64> = .None,
-    naps: Vec<i64> = [], looks: Vec<i64> = [],
+    naps: Vec<i64> = [], looks: Vec<i64> = [], curious: bool = false,
     /// How many of its waits took too long, and whether the last one can be caught.
     lapsed: u64 = 0, guarded: bool = false,
     /// As in `Ctx`.
@@ -387,6 +387,8 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     c.params = std.mem.take(mut s.params)
     c.naps = std.mem.take(mut s.naps)
     c.looks = std.mem.take(mut s.looks)
+    c.may_ask = true
+    c.curious = s.curious
     c.lapses = s.lapsed
     c.text = s.text.clone()
     c.copied = std.mem.take(mut s.copied)
@@ -442,6 +444,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     // While it waits it keeps the rows that it has already.
     if result is .Err(e) { if e.code != WAIT { db.unclaim(s.pid, claimed) } }
     s.guarded = c.guarded
+    s.curious = c.curious && result is .Err(e) && e.code == WAIT
     if !(result is .Err(e) && e.code == WAIT) { s.lapsed = 0 }
 
     // What it did is confirmed or undone before it goes on.

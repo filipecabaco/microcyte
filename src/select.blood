@@ -820,7 +820,7 @@ fn set_function(name: str) -> Option<SetFun> {
     .Some(match name {
         "json_to_record" | "jsonb_to_record" | "json_populate_record" | "jsonb_populate_record" => SetFun.JsonRows(false, false),
         "json_to_recordset" | "jsonb_to_recordset" | "json_populate_recordset" | "jsonb_populate_recordset" => .JsonRows(true, false),
-        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces,
+        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "pg_stat_get_backend_idset" => .Backends, "pg_stat_get_backend_subxact" => .Savepoints, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces,
         "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series,
         "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts,
         "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems,
@@ -885,6 +885,12 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
             if !t.is_int() && !t.is(.Numeric) { fail move wrong }
             for a in move all { nodes.push(b.turn(db, move a, t)?) }
             gives.push(one(shown, t))
+        }
+        .Backends => { if all.len() != 0 { fail move wrong }; gives.push(one(shown, ty(.Int4))) }
+        .Savepoints => {
+            if all.len() != 1 || !turns_into(types[0], ty(.Int4)) { fail move wrong }
+            nodes.push(b.turn(db, all[0].clone(), ty(.Int4))?)
+            for (n, t) in [("subxact_count", ty(.Int4)), ("subxact_overflowed", ty(.Bool))] { gives.push(one(n, t)) }
         }
         .Channels => { if all.len() != 0 { fail move wrong }; gives.push(one(shown, ty(.Text))) }
         .Dropped | .Commands => {
