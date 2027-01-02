@@ -31,17 +31,23 @@ priv fn Binder.recursion(mut b: Binder, db: Db, c: Cte) -> Option<Query> fails {
     if b.itself.times == 0 { return .None }
     if b.itself.times > 1 { fail bad_at("42P19", "recursive reference to query \"${c.name}\" must not appear more than once", c.pos.at) }
     if step.body is .Core(k) && k.group.is_some() { fail bad_at("42P19", "aggregate functions are not allowed in a recursive query's recursive term", c.pos.at) }
-    for (some_, what) in [(c.query.order.len() > 0, "ORDER BY"), (c.query.offset.is_some(), "OFFSET"), (c.query.limit.is_some(), "LIMIT")] { if some_ { fail bad_at("0A000", "$what in a recursive query is not implemented", c.pos.at) } }
+    for (some_, what) in [(c.query.order.len() > 0, "ORDER BY"), (c.query.offset.is_some(), "OFFSET"), (c.query.limit.is_some(), "LIMIT")] {
+        if some_ { fail bad_at("0A000", "$what in a recursive query is not implemented", c.pos.at) }
+    }
     if step.columns.len() != columns.len() { fail bad_at("42601", "each UNION query must have the same number of columns", c.pos.at) }
     let types = [k.ty for k in columns]
     for i in 0..types.len() {
         let (mine, other) = (types[i], step.columns[i].ty)
         let both = common_type([mine, other]) ?? fail bad_at("42804", "UNION types ${mine.name()} and ${other.name()} cannot be matched", c.pos.at)
-        if both != mine.base() { fail SqlError { code: "42804", msg: "recursive query \"${c.name}\" column ${i + 1} has type ${mine.name()} in non-recursive term but type ${both.name()} overall", hint: "Cast the output of the non-recursive term to the correct type.", pos: c.pos.at } }
+        if both != mine.base() {
+            fail SqlError { code: "42804",
+                msg: "recursive query \"${c.name}\" column ${i + 1} has type ${mine.name()} in non-recursive term but type ${both.name()} overall",
+                hint: "Cast the output of the non-recursive term to the correct type.", pos: c.pos.at }
+        }
     }
     if !all { for t in types { if !t.hashes() { fail SqlError { code: "0A000", msg: "could not implement recursive UNION", detail: "All column datatypes must be hashable." } } } }
     retype(db, mut step, types, b.me)?
-    .Some(Query { columns: move columns, body: .Loop { id, last: b.ids, all, first: move first, step: move step }, order: [], limit: .None, offset: .None })
+    .Some(Query { columns: move columns, body: .Loop { id, last: b.ids, all, first: move first, step: move step } })
 }
 /// One more place where a query reads itself.
 fn Binder.reads_itself(mut b: Binder, name: str, pos: Pos) fails { SqlError } {

@@ -30,7 +30,11 @@ fn read_tables(name: str, s: str) -> Vec<(str, str)> fails { SqlError } {
         if i > 0 && i < b.len() && b[i - 1] == '\\' && odd_slashes(b, i) { let k = parts.len() - 1; if b[i] == '*' { parts[k].push_byte('\\') }; parts[k].push_byte(b[i]); continue }
         if i == b.len() || b[i] == ',' {
             let words = [std.text.from_utf8_lossy(p.view_of()) for p in parts]
-            if words.len() == 2 && words[0] != "" && words[1] != "" { out.push((words[0].clone(), words[1].clone())) } else if words.any({ w => w != "" }) { fail bad("22023", "could not parse value \"$s\" for parameter \"$name\"") }
+            if words.len() == 2 && words[0] != "" && words[1] != "" {
+                out.push((words[0].clone(), words[1].clone()))
+            } else if words.any({ w => w != "" }) {
+                fail bad("22023", "could not parse value \"$s\" for parameter \"$name\"")
+            }
             parts = [std.bytes.Bytes.new()]
         } else if b[i] == '.' { parts.push(std.bytes.Bytes.new()) } else if b[i] != ' ' && b[i] != '\\' { let k = parts.len() - 1; parts[k].push_byte(b[i]) }
     }
@@ -87,17 +91,35 @@ fn read_asks(plugin: str, all: Vec<(str, Option<str>)>) -> Asks fails { SqlError
                 "include-empty-transaction" => { a.empties = said_yes(name, v)? }
                 "numeric-data-types-as-string" => { a.quoted = said_yes(name, v)? }
                 "write-in-chunks" => { let _ = said_yes(name, v)? }
-                "pretty-print" | "include-lsn" | "include-origin" | "include-column-positions" | "include-not-null" | "partition-root" | "filter-origins" => if name == "filter-origins" { if s != "" { fail unsupported("the option \"$name\" of wal2json", 0) } } else if said_yes(name, v)? { fail unsupported("the option \"$name\" of wal2json", 0) },
+                "pretty-print" | "include-lsn" | "include-origin" | "include-column-positions" | "include-not-null" | "partition-root" | "filter-origins" => if name == "filter-origins" {
+                    if s != "" { fail unsupported("the option \"$name\" of wal2json", 0) }
+                } else if said_yes(name, v)? {
+                    fail unsupported("the option \"$name\" of wal2json", 0)
+                },
                 "include-unchanged-toast" => fail bad("22023", "parameter \"include-unchanged-toast\" was deprecated"),
                 "actions" => if v.is_some() {
                     a.actions = 0
-                    for w in listed(s) { a.actions = a.actions | (match w { "insert" => 1, "update" => 2, "delete" => 4, "truncate" => 8, _ => fail bad("22023", "could not parse value \"$w\" for parameter \"actions\"") }) }
+                    for w in listed(s) {
+                        a.actions = a.actions | (match w {
+                            "insert" => 1, "update" => 2, "delete" => 4, "truncate" => 8,
+                            _ => fail bad("22023", "could not parse value \"$w\" for parameter \"actions\""),
+                        })
+                    }
                 },
                 "filter-tables" => { a.without = read_tables(name, s)? }
                 "add-tables" => { a.only = read_tables(name, s)? }
                 "filter-msg-prefixes" => { a.hush = listed(s) }
                 "add-msg-prefixes" => { a.hear = listed(s) }
-                "format-version" => { version = s.clone(); if !(s is "1" | "2") { fail if whole_number(s) is .Some(n) { bad("22023", "client sent format_version=$n but we only support format ${if n > 2 { "2 or lower" } else { "1 or higher" }}") } else { move wrong } } }
+                "format-version" => {
+                    version = s.clone()
+                    if !(s is "1" | "2") {
+                        fail if whole_number(s) is .Some(n) {
+                            bad("22023", "client sent format_version=$n but we only support format ${if n > 2 { "2 or lower" } else { "1 or higher" }}")
+                        } else {
+                            move wrong
+                        }
+                    }
+                }
                 _ => fail bad("22023", "option \"$name\" = \"${if v is .Some(w) { w } else { "(null)" }}\" is unknown"),
             },
         }
@@ -174,7 +196,11 @@ priv fn by_place(all: Vec<u64>) -> Vec<u64> { let out = all.clone(); out.sort();
 priv fn Teller.type_word(t: Teller, db: Db, k: Column, me: u64) -> str {
     if !t.asks.types { return "" }
     let size = if t.asks.sizes { k.modifier } else { -1 }
-    let name = if k.ty.domain > 0 && !t.asks.bare_domains { if db.type_object(k.ty.domain, me) is .Some(i) { db.objects[i].name.clone() } else { "???" } } else { db.spelled(format_type(if t.asks.bare_domains { k.ty.base() } else { k.ty }, size), me) }
+    let name = if k.ty.domain > 0 && !t.asks.bare_domains {
+        if db.type_object(k.ty.domain, me) is .Some(i) { db.objects[i].name.clone() } else { "???" }
+    } else {
+        db.spelled(format_type(if t.asks.bare_domains { k.ty.base() } else { k.ty }, size), me)
+    }
     ",\"type\":${json_quote(name)}"
 }
 priv fn Teller.fields(t: Teller, db: Db, s: Shape, which: Vec<u64>, row: Vec<Value>, more: bool, me: u64) -> str {
@@ -204,13 +230,19 @@ priv fn Teller.word(t: Teller, db: Db, v: Value, k: Ty, me: u64) -> str {
 
 priv fn plain_change(db: Db, n: News, d: Passage, x: Happening, me: u64) -> str {
     if x.kind == 'M' { return "message: transactional: ${if d.loose { "0" } else { "1" }} prefix: ${x.word}, sz: ${x.now.len()} content:${std.text.from_utf8_lossy(x.now)}" }
-    if x.kind == 'T' { return "table ${std.text.join([n.shapes[k].title() for k in x.others], ", ")}: TRUNCATE:${if x.flags & 2 != 0 { " restart_seqs" } else { "" }}${if x.flags & 1 != 0 { " cascade" } else { "" }}${if x.flags == 0 { " (no-flags)" } else { "" }}" }
+    if x.kind == 'T' {
+        return "table ${std.text.join([n.shapes[k].title() for k in x.others], ", ")}: TRUNCATE:${if x.flags & 2 != 0 { " restart_seqs" } else { "" }}${if x.flags & 1 != 0 { " cascade" } else { "" }}${if x.flags == 0 { " (no-flags)" } else { "" }}"
+    }
     let s = n.shapes[x.shape]
     let all = [i for i in 0..s.columns.len() if !s.columns[i].virtual]
     let head = "table ${n.shapes[x.shape].title()}:"
     match x.kind {
         'I' => "$head INSERT:${plain_row(db, s, all, x.now, false, me)}",
-        'U' => if x.had { "$head UPDATE: old-key:${plain_row(db, s, by_place(s.known), x.was, true, me)} new-tuple:${plain_row(db, s, all, x.now, false, me)}" } else { "$head UPDATE:${plain_row(db, s, all, x.now, false, me)}" },
+        'U' => if x.had {
+            "$head UPDATE: old-key:${plain_row(db, s, by_place(s.known), x.was, true, me)} new-tuple:${plain_row(db, s, all, x.now, false, me)}"
+        } else {
+            "$head UPDATE:${plain_row(db, s, all, x.now, false, me)}"
+        },
         _ => if x.had { "$head DELETE:${plain_row(db, s, by_place(s.known), x.was, true, me)}" } else { "$head DELETE: (no-tuple-data)" },
     }
 }
@@ -239,7 +271,10 @@ priv fn Teller.route(mut t: Teller, mut c: Ctx, db: Db, s: Shape, shape: u64) ->
     let columns: Option<Vec<str>> = .None
     let listed_by: u64 = 0
     for name in t.asks.books {
-        let .Some(i) = db.objects.find_index({ o => o.class is .Publication && o.name == name && seen(o.made, o.gone, c.me) }) else { c.said.push("WARNING:skipped loading publication \"$name\"\nDETAIL:The publication does not exist at this point in the WAL.\nHINT:Create the publication if it does not exist."); continue }
+        let .Some(i) = db.objects.find_index({ o => o.class is .Publication && o.name == name && o.there(c.me) }) else {
+            c.said.push("WARNING:skipped loading publication \"$name\"\nDETAIL:The publication does not exist at this point in the WAL.\nHINT:Create the publication if it does not exist.")
+            continue
+        }
         let p = db.objects[i]
         for (at, texts) in published(db, p, c.me) {
             let oid = db.tables[at].oid

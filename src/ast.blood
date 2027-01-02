@@ -46,7 +46,7 @@ pub enum Expr {
 @derive(Eq) pub struct Arm { when: Expr, then: Expr }
 @derive(Eq) pub struct Order { x: Expr, desc: bool, nulls_first: bool }
 
-@derive(Eq) pub struct Select { ctes: Vec<Cte>, body: Body, order: Vec<Order>, limit: Option<Expr>, offset: Option<Expr> }
+@derive(Eq) pub struct Select { ctes: Vec<Cte> = [], body: Body, order: Vec<Order> = [], limit: Option<Expr> = .None, offset: Option<Expr> = .None }
 @derive(Eq) pub struct Cte { name: str, columns: Vec<str>, query: Select, height: u64, pos: Pos, recursive: bool = false }
 @derive(Eq) pub enum Body {
     Core(Core),
@@ -56,7 +56,7 @@ pub enum Expr {
 }
 @derive(Copy, Eq) pub enum SetOp { Union, Intersect, Except }
 @derive(Eq) pub struct Core {
-    distinct: bool, distinct_on: Vec<Expr>, items: Vec<Item>, from_: Vec<Source>, where_: Option<Expr>, group: Vec<Expr>, having: Option<Expr>, windows: Vec<NamedWindow> = [],
+    distinct: bool = false, distinct_on: Vec<Expr> = [], items: Vec<Item>, from_: Vec<Source>, where_: Option<Expr>, group: Vec<Expr> = [], having: Option<Expr> = .None, windows: Vec<NamedWindow> = [],
 }
 @derive(Eq) pub struct Item { x: Expr, name: Option<str> }
 @derive(Copy, Eq) pub enum JoinKind { Inner, Left, Right, Full }
@@ -232,7 +232,8 @@ pub enum Statement {
     Say { tag: str, notice: str },
     /// `x DEPENDS ON EXTENSION y`. `off` is for `NO DEPENDS`.
     Tie { what: str, name: Name, on: Name, target: Option<RoutineRef>, extension: str, off: bool },
-    CreateSum(SumSpec), CreateRoutine(RoutineSpec), AlterRoutine { what: str, target: RoutineRef, deed: RoutineDeed }, DropRoutine { what: str, names: Vec<RoutineRef>, if_exists: bool, cascade: bool }, CommentRoutine { what: str, target: RoutineRef, text: str },
+    CreateSum(SumSpec), CreateRoutine(RoutineSpec), AlterRoutine { what: str, target: RoutineRef, deed: RoutineDeed },
+    DropRoutine { what: str, names: Vec<RoutineRef>, if_exists: bool, cascade: bool }, CommentRoutine { what: str, target: RoutineRef, text: str },
     Do { at: u64, body: str, language: str }, CallRoutine(Expr),
     /// COMMIT or ROLLBACK in a routine, and what goes on after it in the next transaction.
     Turn { keeps: bool, chain: bool }, Resume,

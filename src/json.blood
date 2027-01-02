@@ -104,7 +104,7 @@ priv fn JsonReader.number(mut r: JsonReader, b: [u8]) -> str fails { SqlError } 
 }
 priv fn JsonReader.digits(mut r: JsonReader, b: [u8]) fails { SqlError } {
     let from = r.at
-    while r.at < b.len() && b[r.at] >= '0' && b[r.at] <= '9' { r.at += 1 }
+    while r.at < b.len() && is_digit(b[r.at]) { r.at += 1 }
     if r.at == from { fail r.wrong(b) }
 }
 /// Goes past a text, and tells whether anything in it is written in another way.
@@ -263,7 +263,7 @@ priv fn JsonReader.hex(mut r: JsonReader, b: [u8]) -> u32 fails { SqlError } {
     for _ in 0..4 {
         if r.at >= b.len() { fail r.wrong(b) }
         let c = b[r.at]
-        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail r.wrong(b) }
+        let d = hex_of(c) ?? fail r.wrong(b)
         n = n * 16 + d.to_u32()
         r.at += 1
     }
@@ -384,4 +384,4 @@ fn Json.contains(a: Json, b: Json) -> bool {
         _ => a.show() == b.show(),
     }
 }
-priv fn is_word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+priv fn is_word_byte(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }

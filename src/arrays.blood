@@ -22,7 +22,6 @@ fn sides_of(v: Value, t: Ty) -> Vec<(i64, i64)> {
     }
 }
 fn cells(v: Value) -> Vec<Value> { match v { .Array(xs) => xs.clone(), .Grid { items, .. } => items.clone(), _ => [] } }
-fn is_array(v: Value) -> bool { v is .Array(_) | .Grid { .. } }
 
 priv fn torn(s: str, detail: str) -> SqlError { SqlError { code: "22P02", msg: "malformed array literal: \"$s\"", detail: detail.clone() } }
 /// A number of a dimension, like `-3`.
@@ -31,7 +30,7 @@ priv fn side_number(b: [u8], mut at: u64) -> Option<i64> fails { SqlError } {
     let i = if at < b.len() && b[at] is '-' | '+' { at + 1 } else { at }
     let from = i
     let n: i64 = 0
-    while i < b.len() && b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_i64(); if n > 2_147_483_648 { fail bad("22003", "array bound is out of integer range") }; i += 1 }
+    while i < b.len() && is_digit(b[i]) { n = n * 10 + (b[i] - '0').to_i64(); if n > 2_147_483_648 { fail bad("22003", "array bound is out of integer range") }; i += 1 }
     if i == from { return .None }
     at = i
     .Some(if minus { -n } else { n })
@@ -262,7 +261,10 @@ fn Ctx.put_slice(mut c: Ctx, v: Value, t: Ty, wanted: Vec<(Option<i64>, Option<i
         let made: Vec<(i64, i64)> = []
         let size: i64 = 1
         for w in wanted {
-            let (.Some(low), .Some(high)) = w else { fail SqlError { code: "2202E", msg: "array slice subscript must provide both boundaries", detail: "When assigning to a slice of an empty array value, slice boundaries must be fully specified." } }
+            let (.Some(low), .Some(high)) = w else {
+                fail SqlError { code: "2202E", msg: "array slice subscript must provide both boundaries",
+                    detail: "When assigning to a slice of an empty array value, slice boundaries must be fully specified." }
+            }
             if high < low { if wanted.len() == 1 { return if v.is_null() { .Array([]) } else { v.clone() } }; fail move backwards }
             size *= high - low + 1
             if size > MOST_ITEMS { fail too_big() }
@@ -300,7 +302,13 @@ fn stacked(vs: Vec<Value>, sums: bool) -> Value fails { SqlError } {
         if sums && v.is_null() { fail bad("22004", "cannot accumulate null arrays") }
         let own = sides_of(v, ty(.Text))
         if own.len() == 0 { if sums { fail bad("2202E", "cannot accumulate empty arrays") }; empty = true; continue }
-        if sides.len() == 0 { sides = move own; if sides.len() >= MOST_SIDES { fail bad("54000", "number of array dimensions (${sides.len() + 1}) exceeds the maximum allowed (6)") } } else if own != sides { fail bad("2202E", if sums { "cannot accumulate arrays of different dimensionality" } else { "multidimensional arrays must have array expressions with matching dimensions" }) }
+        if sides.len() == 0 {
+            sides = move own
+            if sides.len() >= MOST_SIDES { fail bad("54000", "number of array dimensions (${sides.len() + 1}) exceeds the maximum allowed (6)") }
+        } else if own != sides {
+            fail bad("2202E",
+                if sums { "cannot accumulate arrays of different dimensionality" } else { "multidimensional arrays must have array expressions with matching dimensions" })
+        }
         for x in cells(v) { out.push(x.clone()) }
     }
     if sides.len() == 0 { return .Array([]) }
@@ -374,7 +382,14 @@ fn Ctx.array_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) ->
             let .Text(s) = v else { return .Null }
             let none: Option<str> = if vs.len() > 2 && vs[2] is .Text(w) { .Some(w.clone()) } else { .None }
             let words: Vec<str> = []
-            if s != "" { if vs[1] is .Text(by) { if by == "" { words.push(s.clone()) } else { for w in s.split(by) { words.push(w.clone()) } } } else { let i: u64 = 0; while i < s.len() { let next = after(s, i); words.push(s[i..next].clone()); i = next } } }
+            if s != "" {
+                if vs[1] is .Text(by) {
+                    if by == "" { words.push(s.clone()) } else { for w in s.split(by) { words.push(w.clone()) } }
+                } else {
+                    let i: u64 = 0
+                    while i < s.len() { let next = after(s, i); words.push(s[i..next].clone()); i = next }
+                }
+            }
             .Array([if none is .Some(w) && w == x { Value.Null } else { Value.Text(x.clone()) } for x in words])
         }
         .ArrayNdims => if sides.len() == 0 { .Null } else { .Int(sides.len().to_i64()) },
@@ -512,7 +527,7 @@ priv fn Binder.bound_at(mut b: Binder, db: Db, e: Option<Expr>) -> Node fails { 
     let .Some(x) = e else { return .Const(.Bool(true)) }
     let n = b.expr(db, x)?
     if !db.stores(n.ty, ty(.Int4), b.me) { fail bad_at("42804", "array subscript must have type integer", place(x).at) }
-    convert(db, move n, ty(.Int4), -1, false, b.me)?
+    b.turn(db, move n, ty(.Int4))?
 }
 /// `x[1][2]` and `x[1:2]`, of an array with more than one dimension or of a part of one, and of `jsonb`.
 fn Binder.bracketed(mut b: Binder, db: Db, e: Expr, pos: Pos) -> Bound fails { SqlError } {
@@ -523,7 +538,10 @@ fn Binder.bracketed(mut b: Binder, db: Db, e: Expr, pos: Pos) -> Bound fails { S
         for k in all {
             if k.whole { fail bad_at("0A000", "jsonb subscript does not support slices", pos.at) }
             let i = b.expr(db, k.high ?? Expr.Null)?
-            if !(i.ty.is_int() || i.ty.is_text() || i.ty.is(.Unknown)) { fail SqlError { code: "42804", msg: "subscript type ${i.ty.name()} is not supported", pos: pos.at, hint: "jsonb subscript must be coercible to either integer or text." } }
+            if !(i.ty.is_int() || i.ty.is_text() || i.ty.is(.Unknown)) {
+                fail SqlError { code: "42804", msg: "subscript type ${i.ty.name()} is not supported", pos: pos.at,
+                    hint: "jsonb subscript must be coercible to either integer or text." }
+            }
             v = b.operator(db, "->", move v, move i, pos)?
         }
         return v
@@ -543,7 +561,7 @@ fn Binder.bracketed(mut b: Binder, db: Db, e: Expr, pos: Pos) -> Bound fails { S
 /// `x op ANY (array)` for an operator that is more than a comparison.
 fn Binder.with_each(mut b: Binder, db: Db, op: str, move v: Bound, move list: Bound, all: bool, pos: Pos) -> Bound fails { SqlError } {
     let item = list.ty.item()
-    let left = if v.ty.is(.Unknown) { Bound { node: convert(db, move v, ty(.Text), -1, false, b.me)?, ty: ty(.Text) } } else { move v }
+    let left = if v.ty.is(.Unknown) { Bound { node: b.turn(db, move v, ty(.Text))?, ty: ty(.Text) } } else { move v }
     let one = b.operator(db, op, Bound { node: .Col(0), ty: left.ty, modifier: left.modifier }, bound(.Col(1), item), pos)?
     if !one.ty.is(.Bool) { fail bad_at("42809", "op ANY/ALL (array) requires operator to yield boolean", pos.at) }
     bound(.Each { x: move left.node, array: move list.node, test_: move one.node, all }, ty(.Bool))
@@ -554,7 +572,7 @@ fn Binder.with_each(mut b: Binder, db: Db, op: str, move v: Bound, move list: Bo
 /// The new value of a column of which only a part is given: `SET a[1].b = x`. `base` is what it was.
 fn Binder.part_node(mut b: Binder, db: Db, base: Node, col: Column, path: Vec<Portion>, move x: Bound, pos: Pos) -> Node fails { SqlError } {
     let node = b.put_part(db, base, col.ty, path, 0, move x, col.name, pos)?
-    convert(db, bound(move node, col.ty.base()), col.ty, -1, false, b.me)?
+    b.turn(db, bound(move node, col.ty.base()), col.ty)?
 }
 priv fn Binder.put_part(mut b: Binder, db: Db, base: Node, whole: Ty, path: Vec<Portion>, at: u64, move x: Bound, name: str, pos: Pos) -> Node fails { SqlError } {
     let t = whole.base()
@@ -565,9 +583,12 @@ priv fn Binder.put_part(mut b: Binder, db: Db, base: Node, whole: Ty, path: Vec<
         let (_, of, size) = fields[k].clone()
         let new: Node = if at + 1 < path.len() {
             let inner = b.put_part(db, .Item { x: base.clone(), i: .Const(.Int(k.to_i64() + 1)) }, of, path, at + 1, move x, f, pos)?
-            convert(db, bound(move inner, of.base()), of, -1, false, b.me)?
+            b.turn(db, bound(move inner, of.base()), of)?
         } else {
-            if !db.stores(x.ty, of, b.me) { fail SqlError { code: "42804", msg: "subfield \"$f\" is of type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at, hint: "You will need to rewrite or cast the expression." } }
+            if !db.stores(x.ty, of, b.me) {
+                fail SqlError { code: "42804", msg: "subfield \"$f\" is of type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at,
+                    hint: "You will need to rewrite or cast the expression." }
+            }
             convert(db, move x, of, size, false, b.me)?
         }
         return .Call { f: .PutField, args: [base.clone(), .Const(.Int(k.to_i64())), move new, .Const(.Int(fields.len().to_i64()))], types: [t] }
@@ -589,8 +610,11 @@ priv fn Binder.put_part(mut b: Binder, db: Db, base: Node, whole: Ty, path: Vec<
         for s in subs { args.push(s.clone()) }
         b.put_part(db, .Call { f: .Pick, args: move args, types: [t] }, of, path, end, move x, name, pos)?
     } else {
-        if !db.stores(x.ty, of, b.me) { fail SqlError { code: "42804", msg: "subscripted assignment to \"$name\" requires type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at, hint: "You will need to rewrite or cast the expression." } }
-        convert(db, move x, of, -1, false, b.me)?
+        if !db.stores(x.ty, of, b.me) {
+            fail SqlError { code: "42804", msg: "subscripted assignment to \"$name\" requires type ${of.name()} but expression is of type ${x.ty.name()}", pos: pos.at,
+                hint: "You will need to rewrite or cast the expression." }
+        }
+        b.turn(db, move x, of)?
     }
     let args: Vec<Node> = [base.clone(), move new]
     for s in subs { args.push(s.clone()) }
@@ -603,7 +627,12 @@ fn Parser.path(mut p: Parser) -> Vec<Portion> fails { SqlError } {
         if p.take(".") { out.push(.Field(p.label()?)); continue }
         if !p.take("[") { break }
         let low: Option<Expr> = if p.sees(":") { .None } else { .Some(p.expr()?) }
-        if p.take(":") { let high: Option<Expr> = if p.sees("]") { .None } else { .Some(p.expr()?) }; out.push(.At { low: move low, high: move high, whole: true }) } else { out.push(.At { low: .None, high: move low, whole: false }) }
+        if p.take(":") {
+            let high: Option<Expr> = if p.sees("]") { .None } else { .Some(p.expr()?) }
+            out.push(.At { low: move low, high: move high, whole: true })
+        } else {
+            out.push(.At { low: .None, high: move low, whole: false })
+        }
         p.need("]")?
     }
     out

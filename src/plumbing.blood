@@ -2,7 +2,9 @@ namespace microcyte
 // Things that are kept and shown and that nothing here follows from: dictionaries and what a configuration does with words,
 // conversions, access methods, and subscriptions, which never connect.
 
-pub const ENCODINGS: [str; 42] = ["SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL", "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252", "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250", "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004"]
+pub const ENCODINGS: [str; 42] = ["SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL", "LATIN1", "LATIN2", "LATIN3", "LATIN4",
+    "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252", "ISO_8859_5", "ISO_8859_6",
+    "ISO_8859_7", "ISO_8859_8", "WIN1250", "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004"]
 priv fn bare(s: str) -> str { lower(s).replace("_", "").replace("-", "").replace(" ", "") }
 /// The number of an encoding, or -1.
 fn encoding_number(name: str) -> i64 {
@@ -14,13 +16,16 @@ fn encoding_name(i: i64) -> str { if i >= 0 && i < 42 { ENCODINGS[i.to_u64()].cl
 /// Whether Postgres has a function of this name that turns texts of one encoding into another.
 priv fn converts(name: str) -> bool {
     let sides = name.split_once("_to_") catch { _ => return false }
-    let ends: Vec<str> = ["big5", "euc_tw", "mic", "utf8", "euc_cn", "euc_jis_2004", "shift_jis_2004", "euc_jp", "sjis", "euc_kr", "gb18030", "gbk", "iso8859_1", "iso8859", "iso", "koi8r", "win1251", "win866", "johab", "koi8u", "latin1", "latin2", "latin3", "latin4", "win1250", "uhc", "win"]
+    let ends: Vec<str> = ["big5", "euc_tw", "mic", "utf8", "euc_cn", "euc_jis_2004", "shift_jis_2004", "euc_jp", "sjis", "euc_kr", "gb18030", "gbk", "iso8859_1",
+        "iso8859", "iso", "koi8r", "win1251", "win866", "johab", "koi8u", "latin1", "latin2", "latin3", "latin4", "win1250", "uhc", "win"]
     ends.contains(sides.before) && ends.contains(sides.after) && sides.before != sides.after
 }
 
 /// The kinds of words that the one parser finds.
 const TOKENS: [(str, str); 23] = [("asciiword", "Word, all ASCII"), ("word", "Word, all letters"), ("numword", "Word, letters and digits"), ("email", "Email address"), ("url", "URL"), ("host", "Host"), ("sfloat", "Scientific notation"), ("version", "Version number"),
-    ("hword_numpart", "Hyphenated word part, letters and digits"), ("hword_part", "Hyphenated word part, all letters"), ("hword_asciipart", "Hyphenated word part, all ASCII"), ("blank", "Space symbols"), ("tag", "XML tag"), ("protocol", "Protocol head"), ("numhword", "Hyphenated word, letters and digits"),
+    ("hword_numpart", "Hyphenated word part, letters and digits"), ("hword_part", "Hyphenated word part, all letters"),
+    ("hword_asciipart", "Hyphenated word part, all ASCII"), ("blank", "Space symbols"), ("tag", "XML tag"), ("protocol", "Protocol head"),
+    ("numhword", "Hyphenated word, letters and digits"),
     ("asciihword", "Hyphenated word, all ASCII"), ("hword", "Hyphenated word, all letters"), ("url_path", "URL path"), ("file", "File or path name"), ("float", "Decimal notation"), ("int", "Signed integer"), ("uint", "Unsigned integer"), ("entity", "XML entity")]
 const SIMPLE_DICTIONARY: i64 = 3765
 priv const STEMS: i64 = 13300
@@ -32,7 +37,7 @@ fn method_number(db: Db, name: str, me: u64) -> Option<(i64, str)> {
 }
 fn Db.methods(db: Db, me: u64) -> Vec<(i64, str)> {
     let out: Vec<(i64, str)> = [(METHODS[i].0, METHODS[i].1.clone()) for i in 0..METHODS.len()]
-    for o in db.objects { if o.class is .Access && seen(o.made, o.gone, me) { out.push((o.oid, o.name.clone())) } }
+    for o in db.objects { if o.class is .Access && o.there(me) { out.push((o.oid, o.name.clone())) } }
     out
 }
 /// What Postgres says about things that are built in.
@@ -190,7 +195,9 @@ fn Ctx.make_plumbing(mut c: Ctx, db: Db, s: ThingSpec, mut o: Object, mut out: A
             let ends: Vec<i64> = []
             for i in 0..2 { let e = encoding_number(s.texts[i]); if e < 0 { fail bad("42704", "${if i == 0 { "source" } else { "destination" }} encoding \"${s.texts[i]}\" does not exist") }; ends.push(e) }
             if !converts(s.table.name) || !(s.table.schema is "" | "pg_catalog") { fail bad("42883", "function ${s.table.shown()}(integer, integer, cstring, internal, integer, boolean) does not exist") }
-            if s.replace && db.objects.any({ x => x.class is .Conversion && x.schema == o.schema && x.numbers[1] == ends[0] && x.numbers[2] == ends[1] && x.numbers[3] == 1 && seen(x.made, x.gone, c.me) }) { fail bad("42710", "default conversion for ${encoding_name(ends[0])} to ${encoding_name(ends[1])} already exists") }
+            if s.replace && db.objects.any({ x => x.class is .Conversion && x.schema == o.schema && x.numbers[1] == ends[0] && x.numbers[2] == ends[1] && x.numbers[3] == 1 && x.there(c.me) }) {
+                fail bad("42710", "default conversion for ${encoding_name(ends[0])} to ${encoding_name(ends[1])} already exists")
+            }
             for e in ends { o.numbers.push(e) }
             o.numbers.push(if s.replace { 1 } else { 0 })
             o.texts = [s.table.name.clone()]
@@ -260,7 +267,10 @@ fn Ctx.map_words(c: Ctx, db: Db, mut o: Object, how: str, tokens: Vec<str>, name
     for j in 0..kinds.len() {
         let k = kinds[j]
         let there = o.texts.find_index({ s => s.starts_with("$k:") })
-        if how == "add" && there.is_some() { fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_config_map_index\"", detail: "Key (mapcfg, maptokentype, mapseqno)=(${o.oid}, $k, 1) already exists." } }
+        if how == "add" && there.is_some() {
+            fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_config_map_index\"",
+                detail: "Key (mapcfg, maptokentype, mapseqno)=(${o.oid}, $k, 1) already exists." }
+        }
         if how == "drop" && there.is_none() {
             let msg = "mapping for token type \"${tokens[j]}\" does not exist"
             if !quiet { fail bad("42704", msg) }
@@ -302,16 +312,33 @@ priv fn names_once(names: [str]) fails { SqlError } { for i in 0..names.len() { 
 /// Whether libpq could read how to connect.
 priv fn connects_with(s: str) fails { SqlError } {
     if s.starts_with("postgres://") || s.starts_with("postgresql://") { return }
-    for w in s.split(" ") { if w.trim().len() > 0 && !w.contains("=") && !s.contains("'") && !s.contains(" =") && !s.contains("= ") { fail bad("42601", "invalid connection string syntax: missing \"=\" after \"${w.trim()}\" in connection info string\n") } }
+    for w in s.split(" ") {
+        if w.trim().len() > 0 && !w.contains("=") && !s.contains("'") && !s.contains(" =") && !s.contains("= ") {
+            fail bad("42601", "invalid connection string syntax: missing \"=\" after \"${w.trim()}\" in connection info string\n")
+        }
+    }
 }
 priv fn switch_said(name: str, v: str) -> bool fails { SqlError } { match lower(v) { "true" | "on" | "1" => true, "false" | "off" | "0" => false, _ => fail bad("42601", "$name requires a Boolean value") } }
 priv fn set_subscription(mut o: Object, said: Vec<(str, str, str)>) fails { SqlError } {
     for (how, k, v) in said {
         match k {
             "slot_name" => o.texts[1] = if how == "none" { "" } else { v.clone() },
-            "synchronous_commit" => { if !(v is "on" | "off" | "local" | "remote_write" | "remote_apply" | "true" | "false") { fail bad("22023", "invalid value for parameter \"synchronous_commit\": \"$v\"") }; o.texts[2] = v.clone() }
+            "synchronous_commit" => {
+                if !(v is "on" | "off" | "local" | "remote_write" | "remote_apply" | "true" | "false") {
+                    fail bad("22023", "invalid value for parameter \"synchronous_commit\": \"$v\"")
+                }
+                o.texts[2] = v.clone()
+            }
             "origin" => { if !(lower(v) is "any" | "none") { fail bad("22023", "unrecognized origin value: \"$v\"") }; o.texts[3] = lower(v) }
-            "streaming" => o.numbers[3] = if how == "drop" { 116 } else if lower(v) == "parallel" { 112 } else if switch_said(k, v) catch { _ => fail bad("42601", "streaming requires a Boolean value or \"parallel\"") } { 116 } else { 102 },
+            "streaming" => o.numbers[3] = if how == "drop" {
+                116
+            } else if lower(v) == "parallel" {
+                112
+            } else if switch_said(k, v) catch {
+                _ => fail bad("42601", "streaming requires a Boolean value or \"parallel\""),
+            } { 116 } else {
+                102
+            },
             "two_phase" => o.numbers[4] = if how == "drop" || switch_said(k, v)? { 112 } else { 100 },
             "binary" | "disable_on_error" | "password_required" | "run_as_owner" | "failover" => {
                 let at: u64 = match k { "binary" => 2, "disable_on_error" => 5, "password_required" => 6, "run_as_owner" => 7, _ => 8 }
@@ -360,10 +387,19 @@ fn change_subscription(mut o: Object, how: str, names: Vec<str>, said: Vec<(str,
             let next = [o.texts[i].clone() for i in 0..o.texts.len() if i < 4 || how != "set"]
             for n in names {
                 let at = next.slice(4, next.len()).find_index({ x => x == n })
-                if how == "drop" { let i = at ?? fail bad("42P17", "publication \"$n\" is not in subscription \"${o.name}\""); let _ = next.remove(i + 4) ?? continue } else { if at.is_some() { fail bad("42710", "publication \"$n\" is already in subscription \"${o.name}\"") }; next.push(n.clone()) }
+                if how == "drop" {
+                    let i = at ?? fail bad("42P17", "publication \"$n\" is not in subscription \"${o.name}\"")
+                    let _ = next.remove(i + 4) ?? continue
+                } else {
+                    if at.is_some() { fail bad("42710", "publication \"$n\" is already in subscription \"${o.name}\"") }
+                    next.push(n.clone())
+                }
             }
             if next.len() == 4 { fail bad("55000", "cannot drop all the publications from a subscription") }
-            if refreshes { fail SqlError { code: "55000", msg: "ALTER SUBSCRIPTION with refresh is not allowed for disabled subscriptions", hint: "Use ALTER SUBSCRIPTION ... SET PUBLICATION ... WITH (refresh = false)." } }
+            if refreshes {
+                fail SqlError { code: "55000", msg: "ALTER SUBSCRIPTION with refresh is not allowed for disabled subscriptions",
+                    hint: "Use ALTER SUBSCRIPTION ... SET PUBLICATION ... WITH (refresh = false)." }
+            }
             o.texts = move next
         }
     }
@@ -387,7 +423,10 @@ fn Ctx.word_things(c: Ctx, db: Db, s: ThingSpec, mut o: Object) fails { SqlError
         let good = false
         for w in WORD_FUNCTIONS { if w.1 == v && w.2 == k { good = true } }
         if !good {
-            let takes = match k { "start" => "internal, integer", "gettoken" => "internal, internal, internal", "headline" => "internal, internal, tsquery", "lexize" => "internal, internal, internal, internal", _ => "internal" }
+            let takes = match k {
+                "start" => "internal, integer", "gettoken" => "internal, internal, internal", "headline" => "internal, internal, tsquery",
+                "lexize" => "internal, internal, internal, internal", _ => "internal",
+            }
             if db.routines_named(plain(v), c.me).len() > 0 { fail unsupported("a $word of functions that somebody made", 0) }
             fail bad("42883", "function $v($takes) does not exist")
         }
@@ -399,8 +438,11 @@ fn Ctx.word_things(c: Ctx, db: Db, s: ThingSpec, mut o: Object) fails { SqlError
 priv fn Object.part_number(o: Object, what: str) -> Value { for t in o.texts { if t.starts_with("$what=") { return .Int(handler_number(t[what.len() + 1..t.len()].clone())) } }; .Int(0) }
 fn Ctx.plumbing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
     let out: Vec<Vec<Value>> = []
-    let sort: Class = match name { "pg_ts_dict" => .Dictionary, "pg_ts_config_map" => .Config, "pg_conversion" => .Conversion, "pg_ts_template" => .WordTemplate, "pg_ts_parser" => .WordParser, "pg_am" => .Access, _ => .Subscription }
-    let all = [o.clone() for o in db.objects if o.class == sort && seen(o.made, o.gone, c.me)]
+    let sort: Class = match name {
+        "pg_ts_dict" => .Dictionary, "pg_ts_config_map" => .Config, "pg_conversion" => .Conversion, "pg_ts_template" => .WordTemplate, "pg_ts_parser" => .WordParser,
+        "pg_am" => .Access, _ => .Subscription,
+    }
+    let all = [o.clone() for o in db.objects if o.class == sort && o.there(c.me)]
     match name {
         "pg_ts_template" => {
             out.push([.Int(3727), .Text("simple"), .Int(CATALOG), .Int(3725), .Int(3726)])
@@ -417,9 +459,22 @@ fn Ctx.plumbing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         }
         "pg_ts_dict" => {
             out.push([.Int(SIMPLE_DICTIONARY), .Text("simple"), .Int(CATALOG), .Int(OWNER), .Int(3727), .Null])
-            for i in 1..TEXT_CONFIGS.len() { let l = TEXT_CONFIGS[i].clone(); out.push([.Int(STEMS + i.to_i64()), .Text("${l}_stem"), .Int(CATALOG), .Int(OWNER), .Int(13640), .Text("language = '$l'${if has_stopwords(l) { ", stopwords = '$l'" } else { "" }}")]) }
+            for i in 1..TEXT_CONFIGS.len() {
+                let l = TEXT_CONFIGS[i].clone()
+                out.push([.Int(STEMS + i.to_i64()), .Text("${l}_stem"), .Int(CATALOG), .Int(OWNER), .Int(13640),
+                    .Text("language = '$l'${if has_stopwords(l) { ", stopwords = '$l'" } else { "" }}")])
+            }
             if db.extension("unaccent", c.me) is .Some(x) { out.push([.Int(ACCENT_DICTIONARY), .Text("unaccent"), .Int(x.schema), .Int(x.numbers[0]), .Int(ACCENT_TEMPLATE), .Text("rules = 'unaccent'")]) }
-            for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), .Int(if o.numbers.len() > 1 { o.numbers[1] } else if o.texts[0] == "simple" { 3727 } else { 13640 }), if o.texts.len() == 1 { .Null } else { .Text(std.text.join([{ let x = o.texts[i].split_once("=") catch { _ => std.text.Pair { before: "", after: "" } }; "${quote_name(x.before)} = '${x.after.replace("'", "''")}'" } for i in 1..o.texts.len()], ", ")) }]) }
+            for o in all {
+                out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]),
+                    .Int(if o.numbers.len() > 1 { o.numbers[1] } else if o.texts[0] == "simple" { 3727 } else { 13640 }),
+                    if o.texts.len() == 1 {
+                        .Null
+                    } else {
+                        .Text(std.text.join([{ let x = o.texts[i].split_once("=") catch { _ => std.text.Pair { before: "", after: "" } }; "${quote_name(x.before)} = '${x.after.replace("'", "''")}'" } for i in 1..o.texts.len()],
+                            ", "))
+                    }])
+            }
         }
         "pg_ts_config_map" => {
             let each: Vec<(i64, Vec<str>)> = [(i, mapping_built(n)) for (i, n) in config_names()]

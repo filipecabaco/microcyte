@@ -91,14 +91,22 @@ priv fn CopySpec.form(s: CopySpec, names: Vec<str>) -> CopyForm fails { SqlError
             "freeze" => { frozen = says_yes(name, v)? }
             "header" => { f.header = if lower(text) == "match" { 2 } else if says_yes(name, v) catch { _ => fail bad("42601", "header requires a Boolean value or \"match\"") } { 1 } else { 0 } }
             "delimiter" | "null" | "default" | "quote" | "escape" => { if !(v is .Word(_)) { fail bad("42601", "$name requires a parameter") }; texts.push((name.clone(), text)) }
-            "force_quote" | "force_not_null" | "force_null" => { if !(v is .Star | .List(_)) { fail bad_at("22023", "argument to option \"$name\" must be a list of column names", pos) }; lists.push((name.clone(), v.clone())) }
+            "force_quote" | "force_not_null" | "force_null" => {
+                if !(v is .Star | .List(_)) { fail bad_at("22023", "argument to option \"$name\" must be a list of column names", pos) }
+                lists.push((name.clone(), v.clone()))
+            }
             "encoding" => { if !(lower(text) is "utf8" | "utf-8" | "unicode") { fail unsupported("COPY in the encoding \"$text\"", pos) } }
             "on_error" => {
                 if !s.reads { fail bad_at("22023", "COPY ON_ERROR cannot be used with COPY TO", pos) }
                 f.skips = match lower(text) { "ignore" => true, "stop" => false, _ => fail bad_at("22023", "COPY ON_ERROR \"$text\" not recognized", pos) }
             }
             "log_verbosity" => { f.loud = match lower(text) { "verbose" => 1, "default" => 0, "silent" => -1, _ => fail bad_at("22023", "COPY LOG_VERBOSITY \"$text\" not recognized", pos) } }
-            "reject_limit" => { let n = std.num.parse_i64(text) catch { _ => fail bad("22P02", "invalid input syntax for type bigint: \"$text\"") }; if n <= 0 { fail bad("22023", "REJECT_LIMIT ($n) must be greater than zero") }; f.most = n.to_u64(); limited = true }
+            "reject_limit" => {
+                let n = std.num.parse_i64(text) catch { _ => fail bad("22P02", "invalid input syntax for type bigint: \"$text\"") }
+                if n <= 0 { fail bad("22023", "REJECT_LIMIT ($n) must be greater than zero") }
+                f.most = n.to_u64()
+                limited = true
+            }
             _ => fail bad_at("42601", "option \"$name\" not recognized", pos),
         }
     }
@@ -130,7 +138,10 @@ priv fn CopySpec.form(s: CopySpec, names: Vec<str>) -> CopyForm fails { SqlError
     if f.header == 2 && !s.reads { fail bad("0A000", "cannot use \"match\" with HEADER in COPY TO") }
     if frozen && !s.reads { fail bad("22023", "COPY FREEZE cannot be used with COPY TO") }
     if whole.is_some() && !s.reads { fail bad("22023", "COPY DEFAULT cannot be used with COPY TO") }
-    if whole is .Some(w) { if w.contains(d) { fail bad("22023", "COPY delimiter character must not appear in the DEFAULT specification") }; if w == f.nothing { fail bad("22023", "NULL specification and DEFAULT specification cannot be the same") } }
+    if whole is .Some(w) {
+        if w.contains(d) { fail bad("22023", "COPY delimiter character must not appear in the DEFAULT specification") }
+        if w == f.nothing { fail bad("22023", "NULL specification and DEFAULT specification cannot be the same") }
+    }
     if f.binary && f.skips { fail bad("42601", "only ON_ERROR STOP is allowed in BINARY mode") }
     if limited && !f.skips { fail bad("22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE") }
     f.default = move whole
@@ -148,7 +159,7 @@ priv fn Ctx.copied_table(mut c: Ctx, db: Db, s: CopySpec) -> (u64, Vec<u64>) fai
     let t = db.tables[at]
     let out: Vec<u64> = []
     for n in s.columns {
-        let i = t.column(n) ?? fail bad("42703", "column \"$n\" of relation \"${t.name}\" does not exist")
+        let i = t.column(n) ?? fail no_column(n, t.name)
         if t.columns[i].made_of != "" { fail SqlError { code: "42P10", msg: "column \"$n\" is a generated column", detail: "Generated columns cannot be used in COPY." } }
         if out.contains(i) { fail bad("42701", "column \"$n\" specified more than once") }
         out.push(i)
@@ -165,7 +176,9 @@ fn Ctx.copy_out(mut c: Ctx, mut db: Db, s: CopySpec) -> Answer needs { Machine }
     if s.reads { return c.copy_ready(db, s)? }
     if s.query is .Some(q) {
         let inner = beyond_with(q)
-        if inner is .Insert { returning, .. } | .Update { returning, .. } | .Delete { returning, .. } | .Merge { returning, .. } { if returning.len() == 0 { let _ = s.form([])?; fail bad("0A000", "COPY query must have a RETURNING clause") } }
+        if inner is .Insert { returning, .. } | .Update { returning, .. } | .Delete { returning, .. } | .Merge { returning, .. } {
+            if returning.len() == 0 { let _ = s.form([])?; fail bad("0A000", "COPY query must have a RETURNING clause") }
+        }
         let _ = CopySpec { table: .None, columns: [], query: .None, reads: false, options: [o.clone() for o in s.options if !o.0.starts_with("force_")], where_: .None, pos: 0 }.form([])?
         let a = c.run(mut db, q)?
         return a.as_copy(s.form([k.name.clone() for k in a.columns])?)
@@ -212,7 +225,12 @@ fn say_copied(mut out: std.bytes.Bytes, db: Db, a: Answer, me: u64) fails { SqlE
     if f.reads { return }
     say_copying(mut out, f)
     if f.binary { let m = open_message(mut out, 'd'); for b in COPY_MARK { out.push_byte(b) }; push_i32(mut out, 0); push_i32(mut out, 0); close_message(mut out, m) }
-    if f.header > 0 { let m = open_message(mut out, 'd'); for i in 0..a.columns.len() { if i > 0 { out.push_byte(f.delimiter) }; f.write(mut out, a.columns[i].name, false, a.columns.len() == 1) }; out.push_byte('\n'); close_message(mut out, m) }
+    if f.header > 0 {
+        let m = open_message(mut out, 'd')
+        for i in 0..a.columns.len() { if i > 0 { out.push_byte(f.delimiter) }; f.write(mut out, a.columns[i].name, false, a.columns.len() == 1) }
+        out.push_byte('\n')
+        close_message(mut out, m)
+    }
     for r in a.rows {
         let m = open_message(mut out, 'd')
         if f.binary { push_i16(mut out, a.columns.len().to_i64()) }
@@ -252,7 +270,9 @@ priv fn CopyForm.write(f: CopyForm, mut out: std.bytes.Bytes, s: str, forced: bo
 priv fn Ctx.copy_ready(mut c: Ctx, db: Db, s: CopySpec) -> Answer fails { SqlError } {
     let (at, places) = c.copied_table(db, s)?
     let t = db.tables[at]
-    if t.kind == "v" && !c.watch(db, at, ON_INSERT, []).has(2, true) { fail SqlError { code: "42809", msg: "cannot copy to view \"${t.name}\"", hint: "To enable copying to a view, provide an INSTEAD OF INSERT trigger." } }
+    if t.kind == "v" && !c.watch(db, at, ON_INSERT, []).has(2, true) {
+        fail SqlError { code: "42809", msg: "cannot copy to view \"${t.name}\"", hint: "To enable copying to a view, provide an INSTEAD OF INSERT trigger." }
+    }
     if t.kind == "m" { fail bad("42809", "cannot copy to materialized view \"${t.name}\"") }
     c.may_change(db, t, [t.columns[i].name.clone() for i in places], A_INSERT)?
     if c.bars(db, c.who.clone(), at, "a", true)?.len() > 0 { fail SqlError { code: "0A000", msg: "COPY FROM not supported with row-level security", hint: "Use INSERT statements instead." } }
@@ -277,7 +297,10 @@ fn Ctx.copy_rows(mut c: Ctx, mut db: Db, s: CopySpec) -> Answer needs { Machine 
     c.handed = .Some(move h)
     c.handed_at = .None
     let .Some(name) = s.table else { fail unsupported("this COPY", 0) }
-    let got: Result<Answer, SqlError> = try c.insert(mut db, .Insert { table: name.clone(), alias: .None, columns: [t.columns[i].name.clone() for i in places], paths: [], source: .None, conflict: .Fail, returning: [], pos: s.pos, over: "system" })
+    let got: Result<Answer,
+    SqlError> = try c.insert(mut db,
+        .Insert { table: name.clone(), alias: .None, columns: [t.columns[i].name.clone() for i in places], paths: [], source: .None, conflict: .Fail, returning: [],
+            pos: s.pos, over: "system" })
     c.handed = .None
     let a = match move got {
         .Ok(a) => a,
@@ -302,7 +325,8 @@ priv fn shortened(data: Vec<u8>, from: u64, to: u64) -> str { if to - from > 100
 priv struct Lines { at: u64 = 0, number: u64 = 0, ends: u64 = 0 }
 priv fn CopyForm.stray(f: CopyForm, newline: bool) -> SqlError {
     let what = if newline { "newline" } else { "carriage return" }
-    SqlError { code: "22P04", msg: "${if f.csv { "unquoted" } else { "literal" }} $what found in data", hint: if f.csv { "Use quoted CSV field to represent $what." } else { "Use \"${if newline { "\\n" } else { "\\r" }}\" to represent $what." } }
+    SqlError { code: "22P04", msg: "${if f.csv { "unquoted" } else { "literal" }} $what found in data",
+        hint: if f.csv { "Use quoted CSV field to represent $what." } else { "Use \"${if newline { "\\n" } else { "\\r" }}\" to represent $what." } }
 }
 /// The next line without its end, which in CSV can go over several lines.
 priv fn Lines.next(mut l: Lines, d: Vec<u8>, f: CopyForm) -> Option<(u64, u64)> fails { SqlError } {
@@ -350,7 +374,7 @@ priv fn whole_text(move b: Vec<u8>) -> str fails { SqlError } {
     std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
 }
 priv fn octal(b: u8) -> bool { b >= '0' && b <= '7' }
-priv fn hex_of(b: u8) -> Option<u8> { if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None } }
+fn hex_of(b: u8) -> Option<u8> { if is_digit(b) { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None } }
 priv fn CopyForm.parts(f: CopyForm, d: Vec<u8>, from: u64, to: u64) -> Vec<Part2> fails { SqlError } {
     let out: Vec<Part2> = []
     let i = from
@@ -423,7 +447,10 @@ priv fn Ctx.read_rows(mut c: Ctx, db: Db, t: Table, places: Vec<u64>, f: CopyFor
                 if parts.len() != places.len() { h.wrong = .Some(SqlError { code: "22P04", msg: "wrong number of fields in header line: got ${parts.len()}, expected ${places.len()}", context: move shown }); break }
                 for k in 0..parts.len() {
                     let want = t.columns[places[k]].name.clone()
-                    let wrong = match parts[k].text { .None => "column name mismatch in header line field ${k + 1}: got null value (\"${f.nothing}\"), expected \"$want\"", .Some(s) => if s == want { "" } else { "column name mismatch in header line field ${k + 1}: got \"$s\", expected \"$want\"" } }
+                    let wrong = match parts[k].text {
+                        .None => "column name mismatch in header line field ${k + 1}: got null value (\"${f.nothing}\"), expected \"$want\"",
+                        .Some(s) => if s == want { "" } else { "column name mismatch in header line field ${k + 1}: got \"$s\", expected \"$want\"" },
+                    }
                     if wrong != "" { h.wrong = .Some(SqlError { code: "22P04", msg: move wrong, context: shown.clone() }); break }
                 }
                 if h.wrong.is_some() { break }
@@ -438,7 +465,10 @@ priv fn Ctx.read_rows(mut c: Ctx, db: Db, t: Table, places: Vec<u64>, f: CopyFor
             let col = t.columns[places[k]]
             if k >= parts.len() { h.wrong = .Some(SqlError { code: "22P04", msg: "missing data for column \"${col.name}\"", context: move shown }); break }
             if parts[k].default {
-                if col.default == "" && col.identity == "" { h.wrong = .Some(SqlError { code: "22P04", msg: "unexpected default marker in COPY data", detail: "Column \"${col.name}\" has no default value.", context: move shown }); break }
+                if col.default == "" && col.identity == "" {
+                    h.wrong = .Some(SqlError { code: "22P04", msg: "unexpected default marker in COPY data", detail: "Column \"${col.name}\" has no default value.", context: move shown })
+                    break
+                }
                 row.push(.None)
                 continue
             }
@@ -455,7 +485,12 @@ priv fn Ctx.read_rows(mut c: Ctx, db: Db, t: Table, places: Vec<u64>, f: CopyFor
                     if f.skips && (out.code.starts_with("22") || out.code is "23514" | "23502") {
                         h.skipped += 1
                         skip = true
-                        if f.most > 0 && h.skipped > f.most { h.wrong = .Some(SqlError { code: "22P02", msg: "skipped more than REJECT_LIMIT (${f.most}) rows due to data type incompatibility", context: "$here, column ${col.name}: $what" }) } else if f.loud > 0 { c.said.push("skipping row due to data type incompatibility at line ${l.number} for column \"${col.name}\": $what") }
+                        if f.most > 0 && h.skipped > f.most {
+                            h.wrong = .Some(SqlError { code: "22P02", msg: "skipped more than REJECT_LIMIT (${f.most}) rows due to data type incompatibility",
+                                context: "$here, column ${col.name}: $what" })
+                        } else if f.loud > 0 {
+                            c.said.push("skipping row due to data type incompatibility at line ${l.number} for column \"${col.name}\": $what")
+                        }
                         break
                     }
                     out.pos = 0

@@ -3,8 +3,10 @@ namespace microcyte
 
 /// Words that say too little to be looked for.
 priv const DROPPED: [str; 127] = [
-    "a", "an", "the", "and", "or", "nor", "but", "so", "if", "than", "because", "as", "until", "while", "no", "not", "only", "both", "each", "few", "more", "most", "other", "some", "such", "any", "all", "own", "same", "too", "very", "just", "now", "once", "again", "further", "then",
-    "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves",
+    "a", "an", "the", "and", "or", "nor", "but", "so", "if", "than", "because", "as", "until", "while", "no", "not", "only", "both", "each", "few", "more", "most",
+    "other", "some", "such", "any", "all", "own", "same", "too", "very", "just", "now", "once", "again", "further", "then",
+    "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her", "hers",
+    "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves",
     "this", "that", "these", "those", "here", "there", "when", "where", "why", "how", "what", "which", "who", "whom",
     "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "do", "does", "did", "doing", "will", "should", "can",
     "in", "on", "at", "by", "with", "about", "against", "between", "into", "through", "during", "before", "after", "above", "below", "to", "from", "up", "down", "out", "off", "over", "under", "of", "for",

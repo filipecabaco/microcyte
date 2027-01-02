@@ -4,7 +4,12 @@ namespace microcyte
 /// Whether nothing but names stands between the brackets here.
 priv fn plain_names(p: Parser) -> bool {
     if p.sees_at(1, ")") { return false }
-    for i in p.i + 1..p.words.len() { match p.words[i].token { .Op(o) => { if o == ")" { return true }; if o != "," || i == p.i + 1 { return false } }, .Word(_) | .Name(_) => { if p.words[i - 1].token is .Word(_) | .Name(_) { return false } }, _ => return false } }
+    for i in p.i + 1..p.words.len() {
+        match p.words[i].token {
+            .Op(o) => { if o == ")" { return true }; if o != "," || i == p.i + 1 { return false } },
+            .Word(_) | .Name(_) => { if p.words[i - 1].token is .Word(_) | .Name(_) { return false } }, _ => return false,
+        }
+    }
     false
 }
 fn Parser.create_table(mut p: Parser, move life: Life) -> Statement fails { SqlError } {
@@ -18,7 +23,10 @@ fn Parser.create_table(mut p: Parser, move life: Life) -> Statement fails { SqlE
         if p.take("(") {
             while true {
                 if p.starts_constraint() {
-                    match p.constraint()? { .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()), .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {} }
+                    match p.constraint()? {
+                        .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()),
+                        .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {},
+                    }
                 } else {
                     let c = ColumnSpec { name: p.name()?, ty: ty(.Unknown), pos: p.pos().at }
                     let _ = p.take_all(["with", "options"])
@@ -44,7 +52,8 @@ fn Parser.create_table(mut p: Parser, move life: Life) -> Statement fails { SqlE
             let run = p.execute(.None)?
             let empty = p.with_data()?
             let .Execute { name: of, args, pos: at, .. } = run else { fail p.wrong() }
-            return .Execute { name: of.clone(), args: args.clone(), pos: at, into: .Some(.CreateTableAs { name: move name, names: move names, query: move nothing, if_missing, empty, life: move life, tag: "CREATE TABLE AS" }) }
+            return .Execute { name: of.clone(), args: args.clone(), pos: at,
+                into: .Some(.CreateTableAs { name: move name, names: move names, query: move nothing, if_missing, empty, life: move life, tag: "CREATE TABLE AS" }) }
         }
         p.no_changes = "microcyte does not support CREATE TABLE AS with a WITH that changes data"
         let query = p.select()?
@@ -69,11 +78,19 @@ fn Parser.create_table(mut p: Parser, move life: Life) -> Statement fails { SqlE
                 if !adds && !p.take("excluding") { break }
                 let what = p.label()?
                 if !(what is "all" | "comments" | "compression" | "constraints" | "defaults" | "generated" | "identity" | "indexes" | "statistics" | "storage") { p.i -= 1; fail p.wrong() }
-                let each: Vec<str> = if what == "all" { ["comments", "compression", "constraints", "defaults", "generated", "identity", "indexes", "statistics", "storage"] } else { [what] }; for w in each { with_.retain({ x => x != w }); if adds { with_.push(w.clone()) } }
+                let each: Vec<str> = if what == "all" {
+                    ["comments", "compression", "constraints", "defaults", "generated", "identity", "indexes", "statistics", "storage"]
+                } else {
+                    [what]
+                }
+                for w in each { with_.retain({ x => x != w }); if adds { with_.push(w.clone()) } }
             }
             likes.push(LikeSpec { at: columns.len(), table: move table, with_: move with_, pos })
         } else if p.starts_constraint() {
-            match p.constraint()? { .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()), .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {} }
+            match p.constraint()? {
+                .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()),
+                .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {},
+            }
         } else { columns.push(p.column_spec()?) }
         if !p.take(",") { break }
     }
@@ -100,8 +117,8 @@ fn Parser.create_view(mut p: Parser, replace: bool, materialized: bool, move lif
         // It is short for a view of a `WITH RECURSIVE` query with the same name.
         if name.schema != "" && name.name == "" { fail p.wrong() }
         let items = [Item { x: .Column { parts: [n.clone()], pos: Pos {} }, name: .None } for n in columns]
-        let core = Core { distinct: false, distinct_on: [], items: move items, from_: [.Table { name: [name.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None, group: [], having: .None }
-        query = Select { ctes: [Cte { name: name.name.clone(), columns: columns.clone(), query: move query, height: p.height, pos: at, recursive: true }], body: .Core(move core), order: [], limit: .None, offset: .None }
+        let core = Core { items: move items, from_: [.Table { name: [name.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None }
+        query = Select { ctes: [Cte { name: name.name.clone(), columns: columns.clone(), query: move query, height: p.height, pos: at, recursive: true }], body: .Core(move core) }
     }
     let empty = false
     if materialized { empty = p.with_data()? } else if p.take("with") {
@@ -181,14 +198,21 @@ priv const STORAGE: [(str, str, str, i64, i64); 35] = [
     ("autovacuum_vacuum_insert_threshold", "ht", "i", -2, 2147483647), ("autovacuum_analyze_threshold", "h", "i", 0, 2147483647), ("autovacuum_vacuum_cost_limit", "ht", "i", 1, 10000),
     ("autovacuum_freeze_min_age", "ht", "i", 0, 1000000000), ("autovacuum_multixact_freeze_min_age", "ht", "i", 0, 1000000000), ("autovacuum_freeze_max_age", "ht", "i", 100000, 2000000000),
     ("autovacuum_multixact_freeze_max_age", "ht", "i", 10000, 2000000000), ("autovacuum_freeze_table_age", "ht", "i", 0, 2000000000), ("autovacuum_multixact_freeze_table_age", "ht", "i", 0, 2000000000),
-    ("autovacuum_vacuum_cost_delay", "ht", "r", -1, 100), ("autovacuum_vacuum_scale_factor", "ht", "r", 0, 100), ("autovacuum_vacuum_insert_scale_factor", "ht", "r", 0, 100), ("autovacuum_analyze_scale_factor", "h", "r", 0, 100),
-    ("deduplicate_items", "i", "b", 0, 0), ("fastupdate", "i", "b", 0, 0), ("gin_pending_list_limit", "i", "i", 64, 2147483647), ("buffering", "i", "e", 0, 0), ("pages_per_range", "i", "i", 1, 131072), ("autosummarize", "i", "b", 0, 0),
+    ("autovacuum_vacuum_cost_delay", "ht", "r", -1, 100), ("autovacuum_vacuum_scale_factor", "ht", "r", 0, 100),
+    ("autovacuum_vacuum_insert_scale_factor", "ht", "r", 0, 100), ("autovacuum_analyze_scale_factor", "h", "r", 0, 100),
+    ("deduplicate_items", "i", "b", 0, 0), ("fastupdate", "i", "b", 0, 0), ("gin_pending_list_limit", "i", "i", 64, 2147483647), ("buffering", "i", "e", 0, 0),
+    ("pages_per_range", "i", "i", 1, 131072), ("autosummarize", "i", "b", 0, 0),
     ("siglen", "i", "i", 1, 2024), ("numranges", "i", "i", 1, 4096),
     ("security_barrier", "v", "b", 0, 0), ("security_invoker", "v", "b", 0, 0), ("check_option", "v", "e", 0, 0),
 ]
 /// Whether all of some options can be said about a relation of a sort.
 fn storage_of(said: Vec<str>, sort: str) fails { SqlError } {
-    for s in said { let name = s.split("=")[0].clone(); if s.contains("=") && !name.starts_with("toast.") && !STORAGE.any({ o => o.0 == name && o.1.contains(sort) }) { fail bad("22023", "unrecognized parameter \"$name\"") } }
+    for s in said {
+        let name = s.split("=")[0].clone()
+        if s.contains("=") && !name.starts_with("toast.") && !STORAGE.any({ o => o.0 == name && o.1.contains(sort) }) {
+            fail bad("22023", "unrecognized parameter \"$name\"")
+        }
+    }
 }
 /// Fails unless a value is one that the option can have.
 priv fn storage_value(k: u64, value: str) fails { SqlError } {
@@ -197,10 +221,18 @@ priv fn storage_value(k: u64, value: str) fails { SqlError } {
         "b" => if !(value is "true" | "false" | "on" | "off" | "yes" | "no" | "0" | "1" | "t" | "f") { fail bad("22023", "invalid value for boolean option \"$name\": $value") },
         "i" | "r" => {
             let n: f64 = std.num.parse_f64(value) catch { _ => fail bad("22023", "invalid value for ${if sort == "i" { "integer" } else { "floating point" }} option \"$name\": $value") }
-            if n < least.to_f64() || n > most.to_f64() { let tail = if sort == "r" { ".000000" } else { "" }; fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$name\"", detail: "Valid values are between \"$least$tail\" and \"$most$tail\"." } }
+            if n < least.to_f64() || n > most.to_f64() {
+                let tail = if sort == "r" { ".000000" } else { "" }
+                fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$name\"",
+                    detail: "Valid values are between \"$least$tail\" and \"$most$tail\"." }
+            }
         }
         _ => {
-            let (good, all) = match name { "check_option" => (value is "local" | "cascaded", "\"local\" and \"cascaded\""), "buffering" => (value is "on" | "off" | "auto" | "true" | "false", "\"on\", \"off\", and \"auto\""), _ => (value is "on" | "off" | "auto" | "true" | "false" | "yes" | "no" | "0" | "1", "\"on\", \"off\", and \"auto\"") }
+            let (good, all) = match name {
+                "check_option" => (value is "local" | "cascaded", "\"local\" and \"cascaded\""),
+                "buffering" => (value is "on" | "off" | "auto" | "true" | "false", "\"on\", \"off\", and \"auto\""),
+                _ => (value is "on" | "off" | "auto" | "true" | "false" | "yes" | "no" | "0" | "1", "\"on\", \"off\", and \"auto\""),
+            }
             if !good { fail SqlError { code: "22023", msg: "invalid value for enum option \"$name\": $value", detail: "Valid values are $all." } }
         }
     }
@@ -241,7 +273,12 @@ fn Parser.constraint(mut p: Parser) -> Change fails { SqlError } {
         return .AddKey(move k)
     }
     if p.sees("check") { return .AddCheck(p.check(name)?) }
-    if p.take("foreign") { p.need("key")?; let (columns, over) = p.names_over()?; if over { let f = p.references(name, move columns)?; f.state.push("P"); return .AddForeign(move f) }; return .AddForeign(p.references(name, move columns)?) }
+    if p.take("foreign") {
+        p.need("key")?
+        let (columns, over) = p.names_over()?
+        if over { let f = p.references(name, move columns)?; f.state.push("P"); return .AddForeign(move f) }
+        return .AddForeign(p.references(name, move columns)?)
+    }
     if p.take("exclude") { return p.exclude(name)? }
     if p.take_all(["not", "null"]) { let column = p.name()?; return .AddRule(RuleSpec { name: move name, column: move column, state: p.attributes("NOT NULL")? }) }
     fail p.wrong()
@@ -324,7 +361,19 @@ fn Parser.references(mut p: Parser, name: str, move columns: Vec<str>) -> Foreig
         let deletes = p.take("delete")
         if !deletes { p.need("update")? }
         let sets = p.sees("set")
-        let what: Action = if p.take_all(["no", "action"]) { .NoAction } else if p.take("restrict") { .Restrict } else if p.take("cascade") { .Cascade } else if p.take_all(["set", "null"]) { .SetNull } else if p.take_all(["set", "default"]) { .SetDefault } else { fail p.wrong() }
+        let what: Action = if p.take_all(["no", "action"]) {
+            .NoAction
+        } else if p.take("restrict") {
+            .Restrict
+        } else if p.take("cascade") {
+            .Cascade
+        } else if p.take_all(["set", "null"]) {
+            .SetNull
+        } else if p.take_all(["set", "default"]) {
+            .SetDefault
+        } else {
+            fail p.wrong()
+        }
         if sets && p.sees("(") {
             if !deletes { fail bad_at("0A000", "a column list with SET ${if what is .SetNull { "NULL" } else { "DEFAULT" }} is only supported for ON DELETE actions", p.pos().at) }
             f.only = p.names()?
@@ -342,7 +391,16 @@ fn Parser.column_spec(mut p: Parser) -> ColumnSpec fails { SqlError } {
     let name = p.name()?
     let pos = p.pos().at
     let serial = true
-    let kind: Kind = if p.take("serial") || p.take("serial4") { Kind.Int4 } else if p.take("bigserial") || p.take("serial8") { .Int8 } else if p.take("smallserial") || p.take("serial2") { .Int2 } else { serial = false; .Text }
+    let kind: Kind = if p.take("serial") || p.take("serial4") {
+        Kind.Int4
+    } else if p.take("bigserial") || p.take("serial8") {
+        .Int8
+    } else if p.take("smallserial") || p.take("serial2") {
+        .Int2
+    } else {
+        serial = false
+        .Text
+    }
     let c = ColumnSpec { name: move name, ty: ty(kind), serial, not_null: serial }
     if !serial { let (t, modifier, named) = p.type_name()?; c.ty = t; c.modifier = modifier; c.named = move named; c.pos = pos }
     p.column_rest(mut c)?
@@ -497,7 +555,12 @@ fn Parser.index_parts(mut p: Parser) -> Vec<IndexPart> fails { SqlError } {
             part.text = p.default_text(from)
         } else { part.column = p.name()? }
         if p.take("collate") { let name = p.label()?; if p.take(".") { name = p.label()? }; p.known_collation(name); part.mark.push(" COLLATE ${quote_name(name)}") }
-        if !(p.sees("asc") || p.sees("desc") || p.sees("nulls") || p.sees("with") || p.sees(",") || p.sees(")")) { let name = p.label()?; if p.take(".") { name = p.label()? }; part.mark.push(" $name"); if p.sees("(") { let _ = p.storage("index", true)? } }
+        if !(p.sees("asc") || p.sees("desc") || p.sees("nulls") || p.sees("with") || p.sees(",") || p.sees(")")) {
+            let name = p.label()?
+            if p.take(".") { name = p.label()? }
+            part.mark.push(" $name")
+            if p.sees("(") { let _ = p.storage("index", true)? }
+        }
         let desc = p.take("desc")
         if !desc { let _ = p.take("asc") }
         if desc { part.mark.push(" DESC") }
@@ -733,11 +796,13 @@ priv fn Parser.column_change(mut p: Parser, here: u64) -> Change fails { SqlErro
                 p.need("=")?
                 let minus = p.take("-")
                 if !minus { let _ = p.take("+") }
-                let .Number(n) = p.words[p.i].token else { fail p.wrong() }
+                let n = p.digits()?
                 let value = if minus { "-$n" } else { n.clone() }
-                p.i += 1
-                let size: f64 = std.num.parse_f64(value) catch { _ => fail bad("22023", "invalid value for floating point option \"$option\": $value") }
-                if size < -1.0 { fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$option\"", detail: "Valid values are between \"-1.000000\" and \"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000\"." } }
+                                let size: f64 = std.num.parse_f64(value) catch { _ => fail bad("22023", "invalid value for floating point option \"$option\": $value") }
+                if size < -1.0 {
+                    fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$option\"",
+                        detail: "Valid values are between \"-1.000000\" and \"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000\"." }
+                }
                 said.push("$option=$value")
             } else { said.push(move option) }
             if !p.take(",") { break }
@@ -785,12 +850,22 @@ fn Parser.tend(mut p: Parser, word: str) -> Statement fails { SqlError } {
     if word == "reindex" {
         let what = p.label()?
         let _ = p.take("concurrently")
-        match what { "table" => out.0.push(p.table_name()?), "index" => out.1.push(p.table_name()?), "schema" => { let _ = p.name()? }, "database" | "system" => if p.words[p.i].token is .Word(_) | .Name(_) { let _ = p.name()? }, _ => { p.i -= 1; fail p.wrong() } }
+        match what {
+            "table" => out.0.push(p.table_name()?), "index" => out.1.push(p.table_name()?), "schema" => { let _ = p.name()? },
+            "database" | "system" => if p.words[p.i].token is .Word(_) | .Name(_) { let _ = p.name()? }, _ => { p.i -= 1; fail p.wrong() },
+        }
     } else {
         let _ = p.take("verbose")
         if p.words[p.i].token is .Word(_) | .Name(_) {
             let first = p.table_name()?
-            if word == "cluster" && p.take("using") { out.1.push(Name { schema: first.schema.clone(), name: p.name()? }) } else if word == "cluster" && p.take("on") { out.1.push(move first); first = p.table_name()? } else if p.sees("(") { let _ = p.names()? }
+            if word == "cluster" && p.take("using") {
+                out.1.push(Name { schema: first.schema.clone(), name: p.name()? })
+            } else if word == "cluster" && p.take("on") {
+                out.1.push(move first)
+                first = p.table_name()?
+            } else if p.sees("(") {
+                let _ = p.names()?
+            }
             out.0.push(move first)
         }
     }

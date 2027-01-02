@@ -63,7 +63,11 @@ fn compute(op: Math, k: Kind, a: Value, b: Value, z: Zone) -> Value fails { SqlE
         }
         (.Int(day), .Array(pair)) => .Int(if is_endless(day) { day } else { day_start(day)?.checked_add(int_of(pair[0])) ?? fail out_of_range(ty(k)) }),
         // Between two moments, in days and time. Between two times of day there is less than a day.
-        (.Int(x), .Int(y)) if k is .Interval => { if is_endless(x) || is_endless(y) { if x == y { fail span_range() }; fail unsupported("an infinite interval", 0) }; let us = x.checked_sub(y) ?? fail span_range(); .Span(Span { days: us / DAY_US, us: us % DAY_US }) }
+        (.Int(x), .Int(y)) if k is .Interval => {
+            if is_endless(x) || is_endless(y) { if x == y { fail span_range() }; fail unsupported("an infinite interval", 0) }
+            let us = x.checked_sub(y) ?? fail span_range()
+            .Span(Span { days: us / DAY_US, us: us % DAY_US })
+        }
         (.Int(x), .Int(y)) => {
             let wide = out_of_range(ty(k))
             if k is .Date && (is_endless(x) || is_endless(y)) { return .Int(if is_endless(x) { x } else { y }) }
@@ -91,7 +95,8 @@ fn compute(op: Math, k: Kind, a: Value, b: Value, z: Zone) -> Value fails { SqlE
         (.Float(x), .Float(y)) => {
             let sound = std.f64.is_finite(x) && std.f64.is_finite(y)
             if op is .Div && y == 0.0 { fail bad("22012", "division by zero") }
-            finite(match op { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => x / y, .Rem => fail bad("42883", "operator does not exist: double precision % double precision"), .Pow => power(x, y)? }, sound)?.narrow(k)?
+            finite(match op { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => x / y, .Rem => fail bad("42883", "operator does not exist: double precision % double precision"), .Pow => power(x, y)? },
+                sound)?.narrow(k)?
         }
         _ => .Null,
     }
@@ -154,7 +159,8 @@ fn fit(v: Value, t: Ty, modifier: i64, explicit: bool) -> Value fails { SqlError
             let scale = numeric_scale(modifier)
             let out = numeric_round(d, scale)?
             if !out.is_zero() && std.bytes.find_byte(out.abs().to_str(), 0, out.abs().to_str().len(), '.').to_i64() > precision - scale && (precision > scale || !out.abs().to_str().starts_with("0")) {
-                fail SqlError { code: "22003", msg: "numeric field overflow", detail: "A field with precision $precision, scale $scale must round to an absolute value less than ${if precision == scale { "1" } else { "10^${precision - scale}" }}." }
+                fail SqlError { code: "22003", msg: "numeric field overflow",
+                    detail: "A field with precision $precision, scale $scale must round to an absolute value less than ${if precision == scale { "1" } else { "10^${precision - scale}" }}." }
             }
             .Num(out)
         }
@@ -299,7 +305,7 @@ priv fn six_digits(f: f64) -> str {
 priv fn fifteen_digits(f: f64) -> str {
     let s = show_float(f)
     let digits: u64 = 0
-    for c in std.bytes.of_str(s) { if c == 'e' { break }; if c >= '0' && c <= '9' { digits += 1 } }
+    for c in std.bytes.of_str(s) { if c == 'e' { break }; if is_digit(c) { digits += 1 } }
     if digits <= 15 || s.contains("e") { return s }
     let point = std.bytes.find_byte(s, 0, s.len(), '.')
     let before = if s.starts_with("-") { point - 1 } else { point }
@@ -353,7 +359,17 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
         .Null => .Null,
         .Bool(b) => .Bool(b),
         .Bytes(_) | .Cased(_) | .Padded(_) | .Span(_) => .Str(show_value(v, t)),
-        .Int(n) => if t.is(.Time) { .Str(show_time(n)) } else if t.is(.Timestamptz) { .Str(db.zone.get().show(n, true)) } else if t.is(.Timestamp) { .Str(show_when(n, "T", "")) } else if t.is(.Date) { .Str(show_date(n)) } else { .Num("$n") },
+        .Int(n) => if t.is(.Time) {
+            .Str(show_time(n))
+        } else if t.is(.Timestamptz) {
+            .Str(db.zone.get().show(n, true))
+        } else if t.is(.Timestamp) {
+            .Str(show_when(n, "T", ""))
+        } else if t.is(.Date) {
+            .Str(show_date(n))
+        } else {
+            .Num("$n")
+        },
         .Float(f) => if std.f64.is_finite(f) { .Num(parse_numeric(show_float(f))?.to_str()) } else { .Str(show_float(f)) },
         .Num(d) => .Num(d.to_str()),
         .Text(s) => if t.is_json() { Json.parse(s)? } else { .Str(s.clone()) },

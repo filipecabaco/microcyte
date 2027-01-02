@@ -82,7 +82,6 @@ fn Parser.drop_operator(mut p: Parser) -> Statement fails { SqlError } {
     .DropOperator { all: move all, if_exists, cascade: p.cascades() }
 }
 fn Parser.alter_operator(mut p: Parser) -> Statement fails { SqlError } {
-
     let target = p.oper_ref()?
     if p.take_all(["owner", "to"]) { return .AlterOperator { target: move target, turn: .Owner(p.user_name()?) } }
     p.need("set")?
@@ -131,7 +130,8 @@ fn Parser.comment_cast(mut p: Parser) -> Statement fails { SqlError } {
 // -- operators ---------------------------------------------------------------
 
 priv fn half(db: Db, n: Vec<i64>, at: u64) -> Ty { if n[at] == 0 { ty(.Unknown) } else { db.type_coded(n[at], n[at + 1] != 0) ?? ty(.Unknown) } }
-priv fn Object.oper(o: Object, db: Db) -> Oper { Oper { oid: o.oid, schema: o.schema, name: o.name.clone(), left: half(db, o.numbers, 1), right: half(db, o.numbers, 3), gives: half(db, o.numbers, 5), how: o.texts[0].clone() } }
+priv fn Object.oper(o: Object, db: Db) -> Oper { Oper { oid: o.oid, schema: o.schema, name: o.name.clone(), left: half(db, o.numbers, 1), right: half(db, o.numbers, 3), gives: half(db, o.numbers, 5),
+    how: o.texts[0].clone() } }
 priv fn side(t: Ty) -> str { if t.is(.Unknown) { "NONE" } else { format_type(t, -1) } }
 /// `operator +(integer,integer)`, as in a list of what depends on something.
 fn Db.oper_title(db: Db, o: Object, me: u64) -> str {
@@ -145,10 +145,15 @@ fn Db.oper_visible(db: Db, o: Object, me: u64) -> bool {
 }
 /// The one of a schema with this name between types of these codes.
 priv fn Db.oper_at(db: Db, schema: i64, name: str, n: Vec<i64>, me: u64) -> Option<Object> {
-    for o in db.objects { if o.class is .Operator && o.schema == schema && o.name == name && o.numbers[1] == n[1] && o.numbers[2] == n[2] && o.numbers[3] == n[3] && o.numbers[4] == n[4] && seen(o.made, o.gone, me) { return .Some(o.clone()) } }
+    for o in db.objects {
+        if o.class is .Operator && o.schema == schema && o.name == name && o.numbers[1] == n[1] && o.numbers[2] == n[2] && o.numbers[3] == n[3] && o.numbers[4] == n[4] && o.there(me) {
+            return .Some(o.clone())
+        }
+    }
     .None
 }
-priv fn no_oper(r: OperRef, left: Ty, right: Ty) -> SqlError { bad("42883", "operator does not exist: ${if left.is(.Unknown) { "" } else { "${left.name()} " }}${if r.schema == "" { "" } else { "${r.schema}." }}${r.name} ${right.name()}") }
+priv fn no_oper(r: OperRef, left: Ty, right: Ty) -> SqlError { bad("42883",
+    "operator does not exist: ${if left.is(.Unknown) { "" } else { "${left.name()} " }}${if r.schema == "" { "" } else { "${r.schema}." }}${r.name} ${right.name()}") }
 priv fn Ctx.oper_types(c: Ctx, db: Db, r: OperRef) -> (Ty, Ty) fails { SqlError } {
     let left = if r.left is .Some(a) { db.arg_meant(a, c.me)?.base() } else { ty(.Unknown) }
     let right = if r.right is .Some(a) { db.arg_meant(a, c.me)?.base() } else { ty(.Unknown) }
@@ -164,7 +169,9 @@ fn Ctx.need_oper(c: Ctx, db: Db, r: OperRef) -> Object fails { SqlError } {
     let n = coded(left, right)
     let spaces: Vec<i64> = if r.schema == "" { db.search.clone() } else { [db.need_schema(r.schema, c.me)?] }
     for s in spaces { if db.oper_at(s, r.name, n, c.me) is .Some(o) { return o } }
-    if r.schema is "" | "pg_catalog" && is_built(db, r.name, left, right, c.me) { fail SqlError { code: "2BP01", msg: "cannot change operator ${r.name}(${side(left)},${side(right)}) because it is required by the database system" } }
+    if r.schema is "" | "pg_catalog" && is_built(db, r.name, left, right, c.me) {
+        fail SqlError { code: "2BP01", msg: "cannot change operator ${r.name}(${side(left)},${side(right)}) because it is required by the database system" }
+    }
     fail no_oper(r, left, right)
 }
 /// Whether every database has such an operator, for just these types.
@@ -192,7 +199,7 @@ priv fn Ctx.exact(c: Ctx, db: Db, n: Name, types: Vec<Ty>) -> (str, Ty) fails { 
         if db.writes(r, c.me) { fail unsupported("an operator or a cast whose function writes", 0) }
         return ("#${r.oid}", r.gives)
     }
-    if db.routines_named(n, c.me).len() > 0 { fail bad("42883", "function ${n.shown()}(${std.text.join([t.name() for t in types], ", ")}) does not exist") }
+    if db.routines_named(n, c.me).len() > 0 { fail bad("42883", "function ${n.shown()}(${type_names(types)}) does not exist") }
     let (how, gives, _) = c.step_of(db, n, types)?
     (move how, gives)
 }
@@ -208,8 +215,16 @@ fn Ctx.create_operator(mut c: Ctx, mut db: Db, s: OperSpec) -> Answer fails { Sq
     let schema = db.home(Name { schema: s.at.schema.clone(), name: s.at.name.clone() }, c.me)?
     let types: Vec<Ty> = if unary { [right] } else { [left, right] }
     let (how, gives) = c.exact(db, call, types)?
-    if unary { for (k, what) in [("commutator", "can have commutators"), ("join", "can have join selectivity"), ("merges", "can merge join"), ("hashes", "can hash")] { if s.options.any({ o => o.0 == k && o.1 != "false" }) { fail bad("42P13", "only binary operators $what") } } }
-    if !gives.is(.Bool) { for (k, what) in [("negator", "can have negators"), ("restrict", "can have restriction selectivity"), ("join", "can have join selectivity"), ("merges", "can merge join"), ("hashes", "can hash")] { if s.options.any({ o => o.0 == k && !(o.1 is "" | "false") }) { fail bad("42P13", "only boolean operators $what") } } }
+    if unary {
+        for (k, what) in [("commutator", "can have commutators"), ("join", "can have join selectivity"), ("merges", "can merge join"), ("hashes", "can hash")] {
+            if s.options.any({ o => o.0 == k && o.1 != "false" }) { fail bad("42P13", "only binary operators $what") }
+        }
+    }
+    if !gives.is(.Bool) {
+        for (k, what) in [("negator", "can have negators"), ("restrict", "can have restriction selectivity"), ("join", "can have join selectivity"), ("merges", "can merge join"), ("hashes", "can hash")] {
+            if s.options.any({ o => o.0 == k && !(o.1 is "" | "false") }) { fail bad("42P13", "only boolean operators $what") }
+        }
+    }
     let o = Object { class: .Operator, oid: 0, schema, name: s.at.name.clone(), texts: [move how, "", ""], numbers: coded(left, right) }
     o.numbers[0] = c.who.number
     o.numbers.push(gives.code())
@@ -232,7 +247,10 @@ priv fn Ctx.oper_options(mut c: Ctx, mut db: Db, mut o: Object, xs: Vec<(str, st
         match k {
             "restrict" => o.texts[1] = v.clone(),
             "join" => o.texts[2] = v.clone(),
-            "hashes" | "merges" => { if !(v is "true" | "false" | "on" | "off" | "1" | "0") { fail bad("42601", "$k requires a Boolean value") }; o.numbers[if k == "hashes" { 7 } else { 8 }] = if v is "true" | "on" | "1" { 1 } else { 0 } }
+            "hashes" | "merges" => {
+                if !(v is "true" | "false" | "on" | "off" | "1" | "0") { fail bad("42601", "$k requires a Boolean value") }
+                o.numbers[if k == "hashes" { 7 } else { 8 }] = if v is "true" | "on" | "1" { 1 } else { 0 }
+            }
             "commutator" | "negator" => {
                 if v == "" { continue }
                 let turned = k == "commutator"
@@ -246,7 +264,8 @@ priv fn Ctx.oper_options(mut c: Ctx, mut db: Db, mut o: Object, xs: Vec<(str, st
                     o.numbers[place] = o.oid
                     continue
                 }
-                let other = db.oper_at(schema, name, codes, c.me) ?? Object { class: .Operator, oid: db.new_oid(), schema, name: name.clone(), texts: ["", "", ""], numbers: [c.who.number, codes[1], codes[2], codes[3], codes[4], 0, 0, 0, 0, 0, 0] }
+                let other = db.oper_at(schema, name, codes, c.me) ?? Object { class: .Operator, oid: db.new_oid(), schema, name: name.clone(), texts: ["", "", ""],
+                    numbers: [c.who.number, codes[1], codes[2], codes[3], codes[4], 0, 0, 0, 0, 0, 0] }
                 o.numbers[place] = other.oid
                 if other.numbers[place] == 0 { other.numbers[place] = o.oid; db.put_object(move other, c.me) }
             }
@@ -299,7 +318,7 @@ fn Ctx.drop_operators(mut c: Ctx, mut db: Db, all: Vec<OperRef>, if_exists: bool
     for o in gone {
         let users = c.oper_users(db, o)
         let title = db.oper_title(o, c.me)
-        if users.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: if gone.len() == 1 { "cannot drop $title because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join([db.spelled("${u.what} depends on $title", c.me) for u in users], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+        if users.len() > 0 && !cascade { fail in_use(title, gone.len(), std.text.join([db.spelled("${u.what} depends on $title", c.me) for u in users], "\n")) }
         for l in c.drop_oper_oid(mut db, o.oid)? { also.push(l.clone()) }
     }
     say_also(mut out, also)
@@ -311,7 +330,7 @@ fn Ctx.drop_oper_oid(mut c: Ctx, mut db: Db, oid: i64) -> Vec<str> needs { Machi
     let .Some(at) = db.object(.Operator, oid, c.me) else { return also }
     for u in c.oper_users(db, db.objects[at]) { also.push(db.spelled("drop cascades to ${u.what}", c.me)); c.lose(mut db, u.loss)? }
     for o in db.objects.clone() {
-        if !(o.class is .Operator) || o.oid == oid || !seen(o.made, o.gone, c.me) || !(o.numbers[9] == oid || o.numbers[10] == oid) { continue }
+        if !(o.class is .Operator) || o.oid == oid || !o.there(c.me) || !(o.numbers[9] == oid || o.numbers[10] == oid) { continue }
         let next = o.clone()
         for k in 9..11 { if next.numbers[k] == oid { next.numbers[k] = 0 } }
         db.put_object(move next, c.me)
@@ -337,7 +356,7 @@ fn Ctx.oper_users(c: Ctx, db: Db, o: Object) -> Vec<RoutineUser> {
     let needs = if o.class is .Operator { db.oper_title(o, c.me) } else { "" }
     let hit: (i64, i64) = (o.oid, 0)
     for t in db.tables {
-        if !seen(t.made, t.gone, c.me) { continue }
+        if !t.there(c.me) { continue }
         let shown = relation_name(db, t.oid, c.me)
         if t.kind != "" {
             let uses: Vec<(i64, i64)> = if t.view.contains(mark) { view_uses(db, t, c.me) catch { _ => [] } } else { [] }
@@ -345,19 +364,45 @@ fn Ctx.oper_users(c: Ctx, db: Db, o: Object) -> Vec<RoutineUser> {
             continue
         }
         for k in t.columns {
-            if k.default.contains(mark) && k.default != "" && text_uses(db, t, k.default, c.me).contains(hit) { out.push(RoutineUser { oid: t.oid, what: "default value for column ${k.name} of table $shown", loss: .Default { table: t.oid, name: k.name.clone() }, needs: needs.clone() }) }
-            if k.made_of.contains(mark) && k.made_of != "" && text_uses(db, t, k.made_of, c.me).contains(hit) { out.push(RoutineUser { oid: t.oid, what: "column ${k.name} of table $shown", loss: .Column { table: t.oid, name: k.name.clone() }, needs: needs.clone() }) }
+            if k.default.contains(mark) && k.default != "" && text_uses(db, t, k.default, c.me).contains(hit) {
+                out.push(RoutineUser { oid: t.oid, what: "default value for column ${k.name} of table $shown", loss: .Default { table: t.oid, name: k.name.clone() },
+                    needs: needs.clone() })
+            }
+            if k.made_of.contains(mark) && k.made_of != "" && text_uses(db, t, k.made_of, c.me).contains(hit) {
+                out.push(RoutineUser { oid: t.oid, what: "column ${k.name} of table $shown", loss: .Column { table: t.oid, name: k.name.clone() }, needs: needs.clone() })
+            }
         }
-        for k in t.checks { if k.text.contains(mark) && text_uses(db, t, k.text, c.me).contains(hit) { out.push(RoutineUser { oid: k.oid, what: "constraint ${k.name} on table $shown", loss: .Constraint { table: t.oid, name: k.name.clone() }, needs: needs.clone() }) } }
-        for x in t.indexes { if x.filter.contains(mark) && x.filter != "" && text_uses(db, t, x.filter, c.me).contains(hit) || x.texts.any({ s => s != "" && s.contains(mark) && text_uses(db, t, s, c.me).contains(hit) }) { out.push(RoutineUser { oid: x.oid, what: "index ${quote_name(x.name)}", loss: .Index { table: t.oid, name: x.name.clone() }, needs: needs.clone() }) } }
+        for k in t.checks {
+            if k.text.contains(mark) && text_uses(db, t, k.text, c.me).contains(hit) {
+                out.push(RoutineUser { oid: k.oid, what: "constraint ${k.name} on table $shown", loss: .Constraint { table: t.oid, name: k.name.clone() }, needs: needs.clone() })
+            }
+        }
+        for x in t.indexes {
+            if x.filter.contains(mark) && x.filter != "" && text_uses(db, t, x.filter, c.me).contains(hit) || x.texts.any({ s => s != "" && s.contains(mark) && text_uses(db, t, s, c.me).contains(hit) }) {
+                out.push(RoutineUser { oid: x.oid, what: "index ${quote_name(x.name)}", loss: .Index { table: t.oid, name: x.name.clone() }, needs: needs.clone() })
+            }
+        }
     }
     for x in db.objects {
-        if !seen(x.made, x.gone, c.me) { continue }
-        if x.class is .Policy && db.table_of(x.policy().table, c.me) is .Some(at) && [x.texts[1].clone(), x.texts[2].clone()].any({ s => s != "" && s.contains(mark) && text_uses(db, db.tables[at], s, c.me).contains(hit) }) { out.push(RoutineUser { oid: x.oid, what: policy_title(db, x.policy(), c.me), loss: .Policy(x.oid), needs: needs.clone() }) }
+        if !x.there(c.me) { continue }
+        if x.class is .Policy && db.table_of(x.policy().table, c.me) is .Some(at) && [x.texts[1].clone(), x.texts[2].clone()].any({ s => s != "" && s.contains(mark) && text_uses(db, db.tables[at], s, c.me).contains(hit) }) {
+            out.push(RoutineUser { oid: x.oid, what: policy_title(db, x.policy(), c.me), loss: .Policy(x.oid), needs: needs.clone() })
+        }
         // These are about no table, and only what is written tells.
-        if mark != "" && x.class is .Type && x.numbers[0] == A_DOMAIN { for k in 0..(x.texts.len() - 1) / 2 { if writes_op(x.texts[2 + 2 * k], mark) && !is_plain(mark) { out.push(RoutineUser { oid: x.numbers[5 + 2 * k], what: "constraint ${quote_name(x.texts[1 + 2 * k])} on domain ${type_mark(x.oid)}", loss: .Domain { of: x.oid, name: x.texts[1 + 2 * k].clone() }, needs: needs.clone() }) } } }
+        if mark != "" && x.class is .Type && x.numbers[0] == A_DOMAIN {
+            for k in 0..(x.texts.len() - 1) / 2 {
+                if writes_op(x.texts[2 + 2 * k], mark) && !is_plain(mark) {
+                    out.push(RoutineUser { oid: x.numbers[5 + 2 * k], what: "constraint ${quote_name(x.texts[1 + 2 * k])} on domain ${type_mark(x.oid)}",
+                        loss: .Domain { of: x.oid, name: x.texts[1 + 2 * k].clone() }, needs: needs.clone() })
+                }
+            }
+        }
     }
-    if o.class is .Operator { for (oid, title) in c.classes_with(db, "o:", ":${o.numbers[1]}:${o.numbers[3]}:${o.name}", 0) { out.push(RoutineUser { oid, what: title.clone(), loss: .Class(oid), needs: needs.clone() }) } }
+    if o.class is .Operator {
+        for (oid, title) in c.classes_with(db, "o:", ":${o.numbers[1]}:${o.numbers[3]}:${o.name}", 0) {
+            out.push(RoutineUser { oid, what: title.clone(), loss: .Class(oid), needs: needs.clone() })
+        }
+    }
     out.sort_by({ (a: RoutineUser, b: RoutineUser) -> std.Ordering => a.oid.cmp(b.oid) })
     out
 }
@@ -368,8 +413,12 @@ fn Ctx.worked_by(c: Ctx, db: Db, oid: i64) -> Vec<RoutineUser> {
     let out: Vec<RoutineUser> = [RoutineUser { oid: x.0, what: x.1.clone(), loss: .Class(x.0) } for x in c.classes_with(db, "f:", ":#$oid", 0)]
     if !db.opers && !db.casts { return out }
     for o in db.objects {
-        if !seen(o.made, o.gone, c.me) || !(o.class is .Operator | .Cast) || o.texts[0] != "#$oid" { continue }
-        if o.class is .Operator { out.push(RoutineUser { oid: o.oid, what: db.oper_title(o, c.me), loss: .Operator(o.oid) }) } else { out.push(RoutineUser { oid: o.oid, what: db.cast_title(o, c.me), loss: .Cast(o.oid) }) }
+        if !o.there(c.me) || !(o.class is .Operator | .Cast) || o.texts[0] != "#$oid" { continue }
+        if o.class is .Operator {
+            out.push(RoutineUser { oid: o.oid, what: db.oper_title(o, c.me), loss: .Operator(o.oid) })
+        } else {
+            out.push(RoutineUser { oid: o.oid, what: db.cast_title(o, c.me), loss: .Cast(o.oid) })
+        }
     }
     out
 }
@@ -378,7 +427,7 @@ fn Ctx.typed_by(c: Ctx, db: Db, oid: i64) -> Vec<(str, i64, Class)> {
     let out: Vec<(str, i64, Class)> = [(x.1.clone(), x.0, Class.OpClass) for x in c.classes_with(db, "", "", oid)]
     if !db.opers && !db.casts { return out }
     for o in db.objects {
-        if !seen(o.made, o.gone, c.me) { continue }
+        if !o.there(c.me) { continue }
         if o.class is .Operator && (o.numbers[1] == oid || o.numbers[3] == oid || o.numbers[5] == oid) { out.push((db.oper_title(o, c.me), o.oid, .Operator)) }
         if o.class is .Cast && (o.numbers[0] == oid || o.numbers[2] == oid) { out.push((db.cast_title(o, c.me), o.oid, .Cast)) }
     }
@@ -394,7 +443,14 @@ fn Binder.operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound,
     let all: Vec<Bound> = [x.clone(), y.clone()]
     if db.opers { if b.own_operator(db, op, all, pos, false)? is .Some(found) { return found } }
     // A type that turns into text could be meant as itself, or as that.
-    if op == "||" { for i in 0..2 { if all[1 - i].ty.is(.Unknown) && db.easy_casts(b.me).any({ k => k.0 == all[i].ty.base() && k.1.is_text() }) { fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } } } }
+    if op == "||" {
+        for i in 0..2 {
+            if all[1 - i].ty.is(.Unknown) && db.easy_casts(b.me).any({ k => k.0 == all[i].ty.base() && k.1.is_text() }) {
+                fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at,
+                    hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+            }
+        }
+    }
     // Those of an extension are in a schema too.
     let made = if schema == "" || name is "%" | "<->" { try b.built_operator(db, name, move x, move y, pos) } else { try no_such_oper(op, all, pos) }
     match made {
@@ -414,7 +470,12 @@ priv fn of_domains(e: SqlError, op: str, l: Ty, r: Ty) -> SqlError {
 }
 priv fn no_such_oper(op: str, all: Vec<Bound>, pos: Pos) -> Bound fails { SqlError } {
     let one = all.len() == 1
-    fail SqlError { code: "42883", msg: "operator does not exist: ${if one { "" } else { "${all[0].ty.name()} " }}$op ${all[all.len() - 1].ty.name()}", pos: pos.at, hint: if one { "No operator matches the given name and argument type. You might need to add an explicit type cast." } else { "No operator matches the given name and argument types. You might need to add explicit type casts." } }
+    fail SqlError { code: "42883", msg: "operator does not exist: ${if one { "" } else { "${all[0].ty.name()} " }}$op ${all[all.len() - 1].ty.name()}", pos: pos.at,
+        hint: if one {
+            "No operator matches the given name and argument type. You might need to add an explicit type cast."
+        } else {
+            "No operator matches the given name and argument types. You might need to add explicit type casts."
+        } }
 }
 /// An operator that every database has, for what a value turns into without being asked.
 priv fn Binder.by_cast(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos) -> Option<Bound> fails { SqlError } {
@@ -422,18 +483,21 @@ priv fn Binder.by_cast(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos
     for (a, z) in db.easy_casts(b.me) { for i in 0..2 {
         if all[i].ty.base() != a { continue }
         let other = all[1 - i].clone()
-        let turned = bound(convert(db, all[i].clone(), z, -1, false, b.me)?, z)
+        let turned = bound(b.turn(db, all[i].clone(), z)?, z)
         let made = if i == 0 { try b.built_operator(db, op, move turned, move other, pos) } else { try b.built_operator(db, op, move other, move turned, pos) }
         if made is .Ok(x) { hits.push(x.clone()) }
     } }
-    if hits.len() > 1 { fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } }
+    if hits.len() > 1 {
+        fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at,
+            hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+    }
     if hits.len() == 1 { .Some(hits[0].clone()) } else { .None }
 }
 /// One that stands before its value and that the parser does not know.
 fn Binder.before(mut b: Binder, db: Db, op: str, move x: Bound, pos: Pos) -> Bound fails { SqlError } {
     let all: Vec<Bound> = [move x]
     for easy in [false, true] { if db.opers { if b.own_operator(db, op, all, pos, easy)? is .Some(found) { return found } } }
-    if op == "!!" && (all[0].ty == sought_type() || all[0].ty.is(.Unknown)) { return bound(.Call { f: .QueryNot, args: [convert(db, all[0].clone(), sought_type(), -1, false, b.me)?], types: [sought_type()] }, sought_type()) }
+    if op == "!!" && (all[0].ty == sought_type() || all[0].ty.is(.Unknown)) { return bound(.Call { f: .QueryNot, args: [b.turn(db, all[0].clone(), sought_type())?], types: [sought_type()] }, sought_type()) }
     let known = match op { "@" => "abs", "|/" => "sqrt", _ => "" }
     if known != "" && all[0].ty.is_number() { return b.step(db, known, all)?.0 }
     no_such_oper(op, all, pos)?
@@ -444,9 +508,9 @@ fn Binder.own_operator(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos
     let spaces: Vec<i64> = if space == "" { db.search.clone() } else { [db.schema(space, b.me) ?? fail bad_at("3F000", "schema \"$space\" does not exist", pos.at)] }
     let one = all.len() == 1
     let found: Vec<Oper> = []
-    for s in spaces { for o in db.objects { if o.class is .Operator && o.schema == s && o.name == name && o.texts[0] != "" && (o.numbers[1] == 0) == one && seen(o.made, o.gone, b.me) { found.push(o.oper(db)) } } }
+    for s in spaces { for o in db.objects { if o.class is .Operator && o.schema == s && o.name == name && o.texts[0] != "" && (o.numbers[1] == 0) == one && o.there(b.me) { found.push(o.oper(db)) } } }
     // What a view was made with is still meant when the schemas are looked through in another way.
-    if found.len() == 0 && space == "" && b.stored > 0 { for o in db.objects { if o.class is .Operator && o.name == name && o.texts[0] != "" && (o.numbers[1] == 0) == one && seen(o.made, o.gone, b.me) { found.push(o.oper(db)) } } }
+    if found.len() == 0 && space == "" && b.stored > 0 { for o in db.objects { if o.class is .Operator && o.name == name && o.texts[0] != "" && (o.numbers[1] == 0) == one && o.there(b.me) { found.push(o.oper(db)) } } }
     if found.len() == 0 { return .None }
     let types = [a.ty.base() for a in all]
     let which: Option<Oper> = .None
@@ -468,16 +532,22 @@ fn Binder.own_operator(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos
             best = rank
             which = .Some(o.clone())
         }
-        if twice { fail SqlError { code: "42725", msg: "operator is not unique: ${if one { "" } else { "${types[0].name()} " }}$op ${types[types.len() - 1].name()}", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } }
+        if twice {
+            fail SqlError { code: "42725", msg: "operator is not unique: ${if one { "" } else { "${types[0].name()} " }}$op ${types[types.len() - 1].name()}", pos: pos.at,
+                hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+        }
     }
     let .Some(o) = which else { return .None }
-    if o.how.starts_with("#") { let oid = std.num.parse_i64(o.how[1..o.how.len()]) ?? 0; if !b.who.may(db, "f", oid, A_EXECUTE, b.me) { fail no_right("function ${if db.routine(oid, b.me) is .Some(r) { r.name.clone() } else { "" }}") } }
+    if o.how.starts_with("#") {
+        let oid = std.num.parse_i64(o.how[1..o.how.len()]) ?? 0
+        if !b.who.may(db, "f", oid, A_EXECUTE, b.me) { fail no_right("function ${if db.routine(oid, b.me) is .Some(r) { r.name.clone() } else { "" }}") }
+    }
     b.used(o.oid, 0)
     let given: Vec<Bound> = []
     for i in 0..all.len() {
         let t = if one || i == 1 { o.right } else { o.left }
         if is_any(t) { given.push(all[i].clone()); continue }
-        given.push(bound(convert(db, all[i].clone(), t, -1, false, b.me) catch { e => fail placed(move e, pos) }, t))
+        given.push(bound(b.turn(db, all[i].clone(), t) catch { e => fail placed(move e, pos) }, t))
     }
     .Some(b.step(db, o.how, given)?.0)
 }
@@ -488,7 +558,7 @@ fn Binder.own_operator(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos
 fn Db.cast_for(db: Db, from: Ty, to: Ty, me: u64) -> Option<Object> {
     if !db.casts || from.is(.Unknown) { return .None }
     let (a, b) = (from.base(), to.base())
-    for o in db.objects { if o.class is .Cast && o.numbers[0] == a.code() && (o.numbers[1] != 0) == a.array && o.numbers[2] == b.code() && (o.numbers[3] != 0) == b.array && seen(o.made, o.gone, me) { return .Some(o.clone()) } }
+    for o in db.objects { if o.class is .Cast && o.numbers[0] == a.code() && (o.numbers[1] != 0) == a.array && o.numbers[2] == b.code() && (o.numbers[3] != 0) == b.array && o.there(me) { return .Some(o.clone()) } }
     .None
 }
 fn Db.stores_by_cast(db: Db, from: Ty, to: Ty, me: u64) -> bool { db.casts && db.cast_for(from, to, me) is .Some(o) && o.numbers[4] != 101 }
@@ -499,7 +569,7 @@ fn Db.casts_to(db: Db, from: Ty, to: Ty, me: u64) -> bool { casts_into(from, to)
 fn Db.easy_casts(db: Db, me: u64) -> Vec<(Ty, Ty)> {
     let out: Vec<(Ty, Ty)> = []
     if !db.casts { return out }
-    for o in db.objects { if o.class is .Cast && o.numbers[4] == 105 && seen(o.made, o.gone, me) { out.push((half(db, o.numbers, 0), half(db, o.numbers, 2))) } }
+    for o in db.objects { if o.class is .Cast && o.numbers[4] == 105 && o.there(me) { out.push((half(db, o.numbers, 0), half(db, o.numbers, 2))) } }
     out
 }
 /// The types that a function every database has takes in the place of these, by way of such a cast.
@@ -553,7 +623,11 @@ fn Ctx.create_cast(mut c: Ctx, mut db: Db, s: CastSpec) -> Answer fails { SqlErr
     let (from, to) = (db.arg_meant(s.from, c.me)?, db.arg_meant(s.to, c.me)?)
     for (t, what) in [(from, "source"), (to, "target")] { if t.is(.Void) || t.id is 2281 | 2278 | 2279 | 3838 || is_any(t) { fail bad("42809", "$what data type ${t.name()} is a pseudo-type") } }
     c.owns_cast(db, from, to)?
-    if from.domain != 0 { c.said.push("WARNING:cast will be ignored because the source data type is a domain") } else if to.domain != 0 { c.said.push("WARNING:cast will be ignored because the target data type is a domain") }
+    if from.domain != 0 {
+        c.said.push("WARNING:cast will be ignored because the source data type is a domain")
+    } else if to.domain != 0 {
+        c.said.push("WARNING:cast will be ignored because the target data type is a domain")
+    }
     let how = ""
     let count: u64 = 1
     if s.call is .Some(call) {
@@ -644,16 +718,22 @@ priv fn type_number(t: Ty) -> Value { if t.is(.Unknown) { .Int(0) } else { .Int(
 priv fn or_none(s: str) -> Value { .Text(if s == "" { "-" } else { s.clone() }) }
 fn Ctx.oper_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
     let out: Vec<Vec<Value>> = []
-    for o in OPERS { out.push([.Int(o.0), .Text(o.1.clone()), .Int(11), .Int(10), .Text(if o.2 == 0 { "l" } else { "b" }), .Bool(o.7 % 2 == 1), .Bool(o.7 > 1), .Int(o.2), .Int(o.3), .Int(o.4), .Int(o.5), .Int(o.6), .Int(o.8), or_none(o.10), or_none(o.11)]) }
+    for o in OPERS {
+        out.push([.Int(o.0), .Text(o.1.clone()), .Int(11), .Int(10), .Text(if o.2 == 0 { "l" } else { "b" }), .Bool(o.7 % 2 == 1), .Bool(o.7 > 1), .Int(o.2), .Int(o.3), .Int(o.4),
+            .Int(o.5), .Int(o.6), .Int(o.8), or_none(o.10), or_none(o.11)])
+    }
     for o in db.objects_on(.Operator, 0, c.me) {
         let x = o.oper(db)
         let n = o.numbers
 
-        out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(n[0]), .Text(if n[1] == 0 { "l" } else { "b" }), .Bool(n[8] != 0), .Bool(n[7] != 0), type_number(x.left), type_number(x.right), type_number(x.gives), .Int(n[9]), .Int(n[10]), .Int(function_number(x.how)), or_none(o.texts[1]), or_none(o.texts[2])])
+        out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(n[0]), .Text(if n[1] == 0 { "l" } else { "b" }), .Bool(n[8] != 0), .Bool(n[7] != 0), type_number(x.left),
+            type_number(x.right), type_number(x.gives), .Int(n[9]), .Int(n[10]), .Int(function_number(x.how)), or_none(o.texts[1]), or_none(o.texts[2])])
     }
     out
 }
 fn Ctx.cast_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
-    [[.Int(o.oid), .Int(half(db, o.numbers, 0).oid()), .Int(half(db, o.numbers, 2).oid()), .Int(function_number(o.texts[0])), .Text(if o.numbers[4] == 101 { "e" } else if o.numbers[4] == 97 { "a" } else { "i" }), .Text(if o.numbers[5] == 102 { "f" } else if o.numbers[5] == 98 { "b" } else { "i" })] for o in db.objects_on(.Cast, 0, c.me)]
+    [[.Int(o.oid), .Int(half(db, o.numbers, 0).oid()), .Int(half(db, o.numbers, 2).oid()), .Int(function_number(o.texts[0])),
+        .Text(if o.numbers[4] == 101 { "e" } else if o.numbers[4] == 97 { "a" } else { "i" }),
+        .Text(if o.numbers[5] == 102 { "f" } else if o.numbers[5] == 98 { "b" } else { "i" })] for o in db.objects_on(.Cast, 0, c.me)]
 }
 priv fn function_number(how: str) -> i64 { if how.starts_with("#") { std.num.parse_i64(how[1..how.len()]) ?? 0 } else { 0 } }

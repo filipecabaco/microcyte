@@ -22,7 +22,7 @@ fn parse_bits(s: str, t: Ty) -> str fails { SqlError } {
         let out = ""
         for i in 1..b.len() {
             let c = std.text.ascii_lower(b[i])
-            let n: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { fail bad("22P02", "\"${s[i..i + 1]}\" is not a valid hexadecimal digit") }
+            let n: u8 = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { fail bad("22P02", "\"${s[i..i + 1]}\" is not a valid hexadecimal digit") }
             for k in [8u8, 4u8, 2u8, 1u8] { out.push(if n & k != 0 { "1" } else { "0" }) }
         }
         return out
@@ -43,7 +43,7 @@ fn parse_money(s: str) -> i64 fails { SqlError } {
     if w.starts_with("$$") { w = w[1..w.len()].clone() }
     if w.starts_with("-") { negative = true; w = w[1..w.len()].clone() }
     w = w.replace(",", "")
-    if w.len() == 0 || !std.bytes.of_str(w).all({ c => (c >= '0' && c <= '9') || c == '.' }) { fail move wrong }
+    if w.len() == 0 || !std.bytes.of_str(w).all({ c => is_digit(c) || c == '.' }) { fail move wrong }
     cents(parse_numeric(w) catch { _ => fail move wrong }, negative)?
 }
 fn cents(d: decimal.Decimal, negative: bool) -> i64 fails { SqlError } {
@@ -182,7 +182,7 @@ priv fn six_bytes(s: str) -> Option<Vec<u8>> {
     }
     if out.len() == 16 { .Some(move out) } else { .None }
 }
-fn hex_digit(c: u8) -> Option<u64> { let l = std.text.ascii_lower(c); if l >= '0' && l <= '9' { .Some((l - '0').to_u64()) } else if l >= 'a' && l <= 'f' { .Some((l - 'a').to_u64() + 10) } else { .None } }
+fn hex_digit(c: u8) -> Option<u64> { if hex_of(c) is .Some(n) { .Some(n.to_u64()) } else { .None } }
 /// The bytes of the address itself, and the length of its network.
 fn address_parts(b: Vec<u8>) -> (Vec<u8>, u64) { let size: u64 = if b[0] == 2 { 4 } else { 16 }; (b[size + 2..b.len()].to_vec(), b[size + 1].to_u64()) }
 fn show_address(b: Vec<u8>, t: Ty) -> str {

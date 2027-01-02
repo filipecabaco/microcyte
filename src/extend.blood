@@ -46,7 +46,8 @@ fn Db.extra_operator(db: Db, op: str, l: Ty, r: Ty, me: u64) -> Option<(Fun, Vec
     db.extra_function(plain(if op == "%" { "similarity_op" } else { "similarity_dist" }), [l, r], me)
 }
 fn Ctx.make_extension(c: Ctx, db: Db, s: ThingSpec, mut o: Object) -> Vec<str> fails { SqlError } {
-    let k = EXTENSIONS.find_index({ e => e.0 == s.name.name }) ?? fail SqlError { code: "0A000", msg: "extension \"${s.name.name}\" is not available", hint: "microcyte has these: ${std.text.join([e.0.clone() for e in EXTENSIONS], ", ")}." }
+    let k = EXTENSIONS.find_index({ e => e.0 == s.name.name }) ?? fail SqlError { code: "0A000", msg: "extension \"${s.name.name}\" is not available",
+        hint: "microcyte has these: ${std.text.join([e.0.clone() for e in EXTENSIONS], ", ")}." }
     if c.who.limited { c.may_in_database(A_CREATE)? }
     if !s.texts.any({ x => x.starts_with("schema=") }) { o.schema = db.home(plain(""), c.me)? }
     for x in s.texts {
@@ -62,7 +63,11 @@ fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { 
     let out: Vec<ExtensionUser> = []
     let near = if db.search.contains(o.schema) { "" } else { "${quote_name(db.schema_name(o.schema))}." }
     if o.name == "unaccent" {
-        for x in db.objects { if x.class is .Config && seen(x.made, x.gone, c.me) && x.texts.any({ s => s.ends_with(":$ACCENT_DICTIONARY") || s.ends_with(",$ACCENT_DICTIONARY") || s.contains(":$ACCENT_DICTIONARY,") || s.contains(",$ACCENT_DICTIONARY,") }) { fail unsupported("DROP EXTENSION unaccent while the text search configuration ${x.name} uses it", 0) } }
+        for x in db.objects {
+            if x.class is .Config && x.there(c.me) && x.texts.any({ s => s.ends_with(":$ACCENT_DICTIONARY") || s.ends_with(",$ACCENT_DICTIONARY") || s.contains(":$ACCENT_DICTIONARY,") || s.contains(",$ACCENT_DICTIONARY,") }) {
+                fail unsupported("DROP EXTENSION unaccent while the text search configuration ${x.name} uses it", 0)
+            }
+        }
     }
     let names: Vec<(str, str)> = []
     for i in 0..EXTRAS.len() {
@@ -71,7 +76,7 @@ fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { 
         names.push((name.clone(), "function $near$name(${std.text.join([type_for(l, ty(.Text), ty(.Text)).name() for l in std.bytes.of_str(takes)], ",")})"))
     }
     for t in db.tables {
-        if !seen(t.made, t.gone, c.me) { continue }
+        if !t.there(c.me) { continue }
         let shown = relation_name(db, t.oid, c.me)
         if t.view != "" {
             for (f, title) in names { if mentions(t.view, f) { out.push(ExtensionUser { what: "${t.word()} $shown", needs: title.clone(), loss: .Relation(t.oid) }); break } }
@@ -84,17 +89,32 @@ fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { 
                 if mentions(k.made_of, f) { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: title.clone(), loss: .Column { table: t.oid, name: k.name.clone() } }); break }
             }
         }
-        for k in t.checks { for (f, title) in names { if mentions(k.text, f) { out.push(ExtensionUser { what: "constraint ${k.name} on table $shown", needs: title.clone(), loss: .Constraint { table: t.oid, name: k.name.clone() } }); break } } }
+        for k in t.checks {
+            for (f, title) in names {
+                if mentions(k.text, f) {
+                    out.push(ExtensionUser { what: "constraint ${k.name} on table $shown", needs: title.clone(), loss: .Constraint { table: t.oid, name: k.name.clone() } })
+                    break
+                }
+            }
+        }
         for x in t.indexes {
             let what = if x.constraint { "constraint ${x.name} on table $shown" } else { "index ${quote_name(x.name)}" }
             let needs = ""
             if o.name == "pg_trgm" && x.marks.any({ m => m.contains("trgm_ops") }) { needs = "operator class $near${x.how}_trgm_ops for access method ${x.how}" }
             if (o.name == "btree_gin" && x.how == "gin") || (o.name == "btree_gist" && x.how == "gist") {
                 let plan = index_plan(db, t, x, c.me)?
-                for k in 0..plan.types.len() { let of = plan.types[k]; if needs == "" && !plain_fits(x.how, of) && !(k < x.marks.len() && x.marks[k].contains("trgm_ops")) { needs = "operator class $near${if x.how == "gin" { "" } else { "gist_" }}${short_name(of)}_ops for access method ${x.how}" } }
+                for k in 0..plan.types.len() {
+                    let of = plan.types[k]
+                    if needs == "" && !plain_fits(x.how, of) && !(k < x.marks.len() && x.marks[k].contains("trgm_ops")) {
+                        needs = "operator class $near${if x.how == "gin" { "" } else { "gist_" }}${short_name(of)}_ops for access method ${x.how}"
+                    }
+                }
             }
             for (f, title) in names { if needs == "" && (mentions(x.filter, f) || x.texts.any({ s => mentions(s, f) })) { needs = title.clone() } }
-            if needs != "" { out.push(ExtensionUser { what: move what, needs: move needs, loss: if x.constraint { .Constraint { table: t.oid, name: x.name.clone() } } else { .Index { table: t.oid, name: x.name.clone() } } }) }
+            if needs != "" {
+                out.push(ExtensionUser { what: move what, needs: move needs,
+                    loss: if x.constraint { .Constraint { table: t.oid, name: x.name.clone() } } else { .Index { table: t.oid, name: x.name.clone() } } })
+            }
         }
     }
     out
@@ -172,7 +192,7 @@ fn soundex(s: str) -> str {
 fn Ctx.leave_extension(mut c: Ctx, mut db: Db, o: Object, cascade: bool) -> Vec<str> needs { Machine } fails { SqlError } {
     if o.name == "plpgsql" { fail unsupported("DROP EXTENSION plpgsql", 0) }
     let users = c.extension_users(db, o)?
-    if users.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: "cannot drop extension ${o.name} because other objects depend on it", detail: std.text.join(["${u.what} depends on ${u.needs}" for u in users], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    if users.len() > 0 && !cascade { fail in_use("extension ${o.name}", 1, std.text.join(["${u.what} depends on ${u.needs}" for u in users], "\n")) }
     let also: Vec<str> = []
     for u in users { also.push(db.spelled("drop cascades to ${u.what}", c.me)); c.lose(mut db, u.loss)? }
     c.untie(mut db, o.oid)?
@@ -183,7 +203,8 @@ fn Ctx.leave_extension(mut c: Ctx, mut db: Db, o: Object, cascade: bool) -> Vec<
 
 fn digest(data: Vec<u8>, how: str) -> Vec<u8> fails { SqlError } {
     match lower(how) {
-        "md5" => std.crypto.md5(data).to_vec(), "sha1" => std.crypto.sha1(data).to_vec(), "sha256" => std.crypto.sha256(data).to_vec(), "sha384" => std.crypto.sha384(data).to_vec(), "sha512" => std.crypto.sha512(data).to_vec(),
+        "md5" => std.crypto.md5(data).to_vec(), "sha1" => std.crypto.sha1(data).to_vec(), "sha256" => std.crypto.sha256(data).to_vec(),
+        "sha384" => std.crypto.sha384(data).to_vec(), "sha512" => std.crypto.sha512(data).to_vec(),
         "sha224" => sha224(data),
         _ => fail bad("22023", "Cannot use \"$how\": No such hash algorithm"),
     }
@@ -258,7 +279,10 @@ fn time_uuid(now: i64, drawn: [u8; 32]) -> str {
     b[10] = b[10] | 1
     uuid_text(b)
 }
-fn known_uuid(n: u64) -> str { match n { 0 => "00000000-0000-0000-0000-000000000000", 1 => "6ba7b810-9dad-11d1-80b4-00c04fd430c8", 2 => "6ba7b811-9dad-11d1-80b4-00c04fd430c8", 3 => "6ba7b812-9dad-11d1-80b4-00c04fd430c8", _ => "6ba7b814-9dad-11d1-80b4-00c04fd430c8" } }
+fn known_uuid(n: u64) -> str { match n {
+    0 => "00000000-0000-0000-0000-000000000000", 1 => "6ba7b810-9dad-11d1-80b4-00c04fd430c8", 2 => "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+    3 => "6ba7b812-9dad-11d1-80b4-00c04fd430c8", _ => "6ba7b814-9dad-11d1-80b4-00c04fd430c8",
+} }
 
 // -- pg_trgm -----------------------------------------------------------------
 
@@ -273,7 +297,7 @@ priv fn pieces(s: str) -> Vec<str> {
         let one = all[at..next].clone()
         at = next
         let b = one.byte(0)
-        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { word.push(move one) } else { word_pieces(word, mut out); word = [] }
+        if (b >= 'a' && b <= 'z') || is_digit(b) || b >= 128 { word.push(move one) } else { word_pieces(word, mut out); word = [] }
     }
     word_pieces(word, mut out)
     out

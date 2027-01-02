@@ -48,16 +48,22 @@ priv fn Ctx.table_items(c: Ctx, db: Db, t: Table, mut out: Vec<Listed>) {
     let key = "$IN_CLASS:${t.oid}"
     let over: str = if db.part_of(t.oid, c.me) is .Some(o) { "$IN_CLASS:${o.numbers[0]}" } else { "" }
     out.push(Listed { key: key.clone(), class: IN_CLASS, oid: t.oid, kind: t.word(), schema: space.clone(), name: t.name.clone(), identity: whole.clone(), names: [space.clone(), t.name.clone()], temp, of: move over })
-    out.push(Listed { key: "$IN_TYPE:${t.oid}", class: IN_TYPE, oid: t.oid, kind: "type", schema: space.clone(), name: t.name.clone(), identity: whole.clone(), names: [whole.clone()], temp, of: key.clone(), quiet: true })
+    out.push(Listed { key: "$IN_TYPE:${t.oid}", class: IN_TYPE, oid: t.oid, kind: "type", schema: space.clone(), name: t.name.clone(), identity: whole.clone(),
+        names: [whole.clone()], temp, of: key.clone(), quiet: true })
     out.push(Listed { key: "$IN_TYPE:${t.oid}[]", class: IN_TYPE, oid: t.oid, kind: "type", schema: space.clone(), name: "_${t.name}", identity: "$whole[]", names: ["$whole[]"], temp, of: key.clone(), quiet: true })
-    if t.kind != "" { out.push(Listed { key: "$IN_REWRITE:${t.oid}", class: IN_REWRITE, oid: t.oid, kind: "rule", identity: "\"_RETURN\" on $whole", names: [space.clone(), t.name.clone(), "_RETURN"], temp, of: key.clone(), quiet: true }) }
+    if t.kind != "" {
+        out.push(Listed { key: "$IN_REWRITE:${t.oid}", class: IN_REWRITE, oid: t.oid, kind: "rule", identity: "\"_RETURN\" on $whole",
+            names: [space.clone(), t.name.clone(), "_RETURN"], temp, of: key.clone(), quiet: true })
+    }
     for i in 0..t.columns.len() {
         let k = t.columns[i]
         let names: Vec<str> = [space.clone(), t.name.clone(), k.name.clone()]
-        out.push(Listed { key: "c:${t.oid}:${k.name}", class: IN_CLASS, oid: t.oid, sub: i.to_i64() + 1, kind: "${t.word()} column", schema: space.clone(), identity: "$whole.${quote_name(k.name)}", names: names.clone(), temp, of: key.clone(), quiet: true })
+        out.push(Listed { key: "c:${t.oid}:${k.name}", class: IN_CLASS, oid: t.oid, sub: i.to_i64() + 1, kind: "${t.word()} column", schema: space.clone(),
+            identity: "$whole.${quote_name(k.name)}", names: names.clone(), temp, of: key.clone(), quiet: true })
         if k.identity == "" && (k.default != "" || k.made_of != "") {
             let firm = k.made_of != "" || k.default.contains("nextval(") || db.objects.any({ o => o.class is .Function && k.default.contains("${o.name}(") })
-            out.push(Listed { key: "d:${t.oid}:${k.name}", class: IN_DEFAULT, oid: t.oid * 1000 + i.to_i64(), kind: "default value", schema: space.clone(), identity: "for $whole.${quote_name(k.name)}", names: names.clone(), temp, of: key.clone(), firm, held: true, quiet: true })
+            out.push(Listed { key: "d:${t.oid}:${k.name}", class: IN_DEFAULT, oid: t.oid * 1000 + i.to_i64(), kind: "default value", schema: space.clone(),
+                identity: "for $whole.${quote_name(k.name)}", names: names.clone(), temp, of: key.clone(), firm, held: true, quiet: true })
         }
     }
     let rules: Vec<(i64, str, bool, str, bool)> = []
@@ -66,10 +72,13 @@ priv fn Ctx.table_items(c: Ctx, db: Db, t: Table, mut out: Vec<Listed>) {
     for f in t.foreign { rules.push((f.oid, f.name.clone(), false, "", false)) }
     for x in t.indexes { if x.constraint { rules.push((x.constraint_oid, x.name.clone(), false, "", true)) } }
     for (oid, name, firm, column, held) in rules {
-        out.push(Listed { key: "$IN_CONSTRAINT:$oid", class: IN_CONSTRAINT, oid, kind: "table constraint", schema: space.clone(), identity: "${quote_name(name)} on $whole", names: [space.clone(), t.name.clone(), name.clone()], column: column.clone(), temp, of: key.clone(), firm, held, quiet: true })
+        out.push(Listed { key: "$IN_CONSTRAINT:$oid", class: IN_CONSTRAINT, oid, kind: "table constraint", schema: space.clone(), identity: "${quote_name(name)} on $whole",
+            names: [space.clone(), t.name.clone(), name.clone()], column: column.clone(), temp, of: key.clone(), firm, held, quiet: true })
     }
     for x in t.indexes {
-        out.push(Listed { key: "$IN_CLASS:${x.oid}", class: IN_CLASS, oid: x.oid, kind: "index", schema: space.clone(), name: x.name.clone(), identity: dotted(space, x.name), names: [space.clone(), x.name.clone()], temp, of: if x.constraint { "$IN_CONSTRAINT:${x.constraint_oid}" } else { key.clone() }, held: x.constraint, quiet: db.twin_of(x.oid, c.me).is_some() })
+        out.push(Listed { key: "$IN_CLASS:${x.oid}", class: IN_CLASS, oid: x.oid, kind: "index", schema: space.clone(), name: x.name.clone(), identity: dotted(space, x.name),
+            names: [space.clone(), x.name.clone()], temp, of: if x.constraint { "$IN_CONSTRAINT:${x.constraint_oid}" } else { key.clone() }, held: x.constraint,
+            quiet: db.twin_of(x.oid, c.me).is_some() })
     }
 }
 priv fn Ctx.object_items(c: Ctx, db: Db, o: Object, mut out: Vec<Listed>) {
@@ -79,26 +88,51 @@ priv fn Ctx.object_items(c: Ctx, db: Db, o: Object, mut out: Vec<Listed>) {
         .Type => {
             let key = "$IN_TYPE:${o.oid}"
             out.push(Listed { key: key.clone(), class: IN_TYPE, oid: o.oid, kind: "type", schema: space.clone(), name: o.name.clone(), identity: whole.clone(), names: [whole.clone()] })
-            if o.numbers[0] != A_SHELL { out.push(Listed { key: "$key[]", class: IN_TYPE, oid: o.oid + 1, kind: "type", schema: space.clone(), name: "_${o.name}", identity: "$whole[]", names: ["$whole[]"], of: key.clone(), quiet: true }) }
-            if o.numbers[0] == A_RANGE { out.push(Listed { key: "$IN_TYPE:${o.oid + 2}[]", class: IN_TYPE, oid: o.oid + 2, kind: "type", schema: space.clone(), name: "_${o.texts[0]}", identity: "${dotted(space, o.texts[0])}[]", names: ["${dotted(space, o.texts[0])}[]"], of: "$IN_TYPE:${o.oid + 2}", quiet: true }); let n = dotted(space, o.texts[0]); out.push(Listed { key: "$IN_TYPE:${o.oid + 2}", class: IN_TYPE, oid: o.oid + 2, kind: "type", schema: space.clone(), name: o.texts[0].clone(), identity: n.clone(), names: [n.clone()], of: key.clone(), firm: true, quiet: true }) }
-            if o.numbers[0] == A_RECORD {
-                out.push(Listed { key: "$IN_CLASS:${o.oid + 2}", class: IN_CLASS, oid: o.oid + 2, kind: "composite type", schema: space.clone(), name: o.name.clone(), identity: whole.clone(), names: [space.clone(), o.name.clone()], of: key.clone(), quiet: true })
-                let sub: i64 = 0
-                for (name, _, _) in db.fields(o.oid, c.me) { sub += 1; out.push(Listed { key: "c:${o.oid + 2}:$name", class: IN_CLASS, oid: o.oid + 2, sub, kind: "composite type column", schema: space.clone(), identity: "$whole.${quote_name(name)}", names: [space.clone(), o.name.clone(), name.clone()], of: "$IN_CLASS:${o.oid + 2}", quiet: true }) }
+            if o.numbers[0] != A_SHELL {
+                out.push(Listed { key: "$key[]", class: IN_TYPE, oid: o.oid + 1, kind: "type", schema: space.clone(), name: "_${o.name}", identity: "$whole[]", names: ["$whole[]"],
+                    of: key.clone(), quiet: true })
             }
-            if o.no_null() is .Some(n) { out.push(Listed { key: "$IN_CONSTRAINT:${o.numbers[4]}", class: IN_CONSTRAINT, oid: o.numbers[4], kind: "domain constraint", schema: space.clone(), identity: "${quote_name(n)} on $whole", names: [whole.clone()], args: [n.clone()], of: key.clone(), quiet: true }) }
-            if o.numbers[0] == A_DOMAIN { for k in 0..(o.numbers.len() - 5) / 2 { let n = o.texts[1 + 2 * k].clone(); out.push(Listed { key: "$IN_CONSTRAINT:${o.numbers[5 + 2 * k]}", class: IN_CONSTRAINT, oid: o.numbers[5 + 2 * k], kind: "domain constraint", schema: space.clone(), identity: "${quote_name(n)} on $whole", names: [whole.clone()], args: [n.clone()], of: key.clone(), quiet: true }) } }
+            if o.numbers[0] == A_RANGE {
+                out.push(Listed { key: "$IN_TYPE:${o.oid + 2}[]", class: IN_TYPE, oid: o.oid + 2, kind: "type", schema: space.clone(), name: "_${o.texts[0]}",
+                    identity: "${dotted(space, o.texts[0])}[]", names: ["${dotted(space, o.texts[0])}[]"], of: "$IN_TYPE:${o.oid + 2}", quiet: true })
+                let n = dotted(space, o.texts[0])
+                out.push(Listed { key: "$IN_TYPE:${o.oid + 2}", class: IN_TYPE, oid: o.oid + 2, kind: "type", schema: space.clone(), name: o.texts[0].clone(), identity: n.clone(),
+                    names: [n.clone()], of: key.clone(), firm: true, quiet: true })
+            }
+            if o.numbers[0] == A_RECORD {
+                out.push(Listed { key: "$IN_CLASS:${o.oid + 2}", class: IN_CLASS, oid: o.oid + 2, kind: "composite type", schema: space.clone(), name: o.name.clone(),
+                    identity: whole.clone(), names: [space.clone(), o.name.clone()], of: key.clone(), quiet: true })
+                let sub: i64 = 0
+                for (name, _, _) in db.fields(o.oid, c.me) {
+                    sub += 1
+                    out.push(Listed { key: "c:${o.oid + 2}:$name", class: IN_CLASS, oid: o.oid + 2, sub, kind: "composite type column", schema: space.clone(),
+                        identity: "$whole.${quote_name(name)}", names: [space.clone(), o.name.clone(), name.clone()], of: "$IN_CLASS:${o.oid + 2}", quiet: true })
+                }
+            }
+            if o.no_null() is .Some(n) {
+                out.push(Listed { key: "$IN_CONSTRAINT:${o.numbers[4]}", class: IN_CONSTRAINT, oid: o.numbers[4], kind: "domain constraint", schema: space.clone(),
+                    identity: "${quote_name(n)} on $whole", names: [whole.clone()], args: [n.clone()], of: key.clone(), quiet: true })
+            }
+            if o.numbers[0] == A_DOMAIN {
+                for k in 0..(o.numbers.len() - 5) / 2 {
+                    let n = o.texts[1 + 2 * k].clone()
+                    out.push(Listed { key: "$IN_CONSTRAINT:${o.numbers[5 + 2 * k]}", class: IN_CONSTRAINT, oid: o.numbers[5 + 2 * k], kind: "domain constraint",
+                        schema: space.clone(), identity: "${quote_name(n)} on $whole", names: [whole.clone()], args: [n.clone()], of: key.clone(), quiet: true })
+                }
+            }
         }
         .Function => {
             let r = o.routine(db)
             let args = [db.type_identity(a.ty) for a in r.takes()]
-            out.push(Listed { key: "$IN_PROC:${o.oid}", class: IN_PROC, oid: o.oid, kind: if r.sums() { "aggregate" } else if r.procedure { "procedure" } else { "function" }, schema: space.clone(), identity: "$whole(${std.text.join(args, ",")})", names: [space.clone(), o.name.clone()], args: move args })
+            out.push(Listed { key: "$IN_PROC:${o.oid}", class: IN_PROC, oid: o.oid, kind: if r.sums() { "aggregate" } else if r.procedure { "procedure" } else { "function" },
+                schema: space.clone(), identity: "$whole(${std.text.join(args, ",")})", names: [space.clone(), o.name.clone()], args: move args })
         }
         .Trigger | .Policy | .Rule | .Published => {
             if o.class is .Published && o.name == "s" {
                 let p = db.thing_by(o.numbers[0], c.me) ?? return
                 let n = db.schema_name(o.on)
-                out.push(Listed { key: "6237:${o.oid}", class: 6237, oid: o.oid, kind: "publication namespace", identity: "${quote_name(n)} in publication ${quote_name(p.name)}", names: [n.clone()], args: [p.name.clone()], of: "6104:${p.oid}", quiet: true })
+                out.push(Listed { key: "6237:${o.oid}", class: 6237, oid: o.oid, kind: "publication namespace", identity: "${quote_name(n)} in publication ${quote_name(p.name)}",
+                    names: [n.clone()], args: [p.name.clone()], of: "6104:${p.oid}", quiet: true })
                 return
             }
             let at = db.table_of(o.on, c.me) ?? return
@@ -108,15 +142,18 @@ priv fn Ctx.object_items(c: Ctx, db: Db, o: Object, mut out: Vec<Listed>) {
             let of = "$IN_CLASS:${t.oid}"
             if o.class is .Published {
                 let p = db.thing_by(o.numbers[0], c.me) ?? return
-                out.push(Listed { key: "6106:${o.oid}", class: 6106, oid: o.oid, kind: "publication relation", identity: "$on in publication ${quote_name(p.name)}", names: [near.clone(), t.name.clone()], args: [p.name.clone()], of: "$IN_CLASS:${t.oid}", held: true, quiet: true })
+                out.push(Listed { key: "6106:${o.oid}", class: 6106, oid: o.oid, kind: "publication relation", identity: "$on in publication ${quote_name(p.name)}",
+                    names: [near.clone(), t.name.clone()], args: [p.name.clone()], of: "$IN_CLASS:${t.oid}", held: true, quiet: true })
                 return
             }
             let (class, kind): (i64, str) = if o.class is .Trigger { (IN_TRIGGER, "trigger") } else if o.class is .Policy { (IN_POLICY, "policy") } else { (IN_REWRITE, "rule") }
-            out.push(Listed { key: "$class:${o.oid}", class, oid: o.oid, kind: move kind, schema: if o.class is .Rule { "" } else { near.clone() }, identity: "${quote_name(o.name)} on $on", names: [near.clone(), t.name.clone(), o.name.clone()], temp: t.temp != 0, of: move of })
+            out.push(Listed { key: "$class:${o.oid}", class, oid: o.oid, kind: move kind, schema: if o.class is .Rule { "" } else { near.clone() },
+                identity: "${quote_name(o.name)} on $on", names: [near.clone(), t.name.clone(), o.name.clone()], temp: t.temp != 0, of: move of })
         }
         .Operator => {
             let sides: Vec<str> = [if o.numbers[i] == 0 { "NONE" } else { db.type_identity(db.type_coded(o.numbers[i], o.numbers[i + 1] != 0) ?? ty(.Unknown)) } for i in [1u64, 3]]
-            out.push(Listed { key: "2617:${o.oid}", class: 2617, oid: o.oid, kind: "operator", schema: space.clone(), identity: "${quote_name(space)}.${o.name}(${std.text.join(sides, ",")})", names: [space.clone(), o.name.clone()], args: move sides })
+            out.push(Listed { key: "2617:${o.oid}", class: 2617, oid: o.oid, kind: "operator", schema: space.clone(),
+                identity: "${quote_name(space)}.${o.name}(${std.text.join(sides, ",")})", names: [space.clone(), o.name.clone()], args: move sides })
         }
         .Cast => {
             let sides: Vec<str> = [db.type_identity(db.type_coded(o.numbers[i], o.numbers[i + 1] != 0) ?? ty(.Unknown)) for i in [0u64, 2]]
@@ -125,23 +162,33 @@ priv fn Ctx.object_items(c: Ctx, db: Db, o: Object, mut out: Vec<Listed>) {
         .Family | .OpClass => {
             let method = ""
             for row in db.methods(c.me) { if row.0 == o.on { method = row.1.clone() } }
-            out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid, kind: thing_word(o.class), schema: space.clone(), name: o.name.clone(), identity: "$whole USING $method", names: [move method, space.clone(), o.name.clone()] })
+            out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid, kind: thing_word(o.class), schema: space.clone(),
+                name: o.name.clone(), identity: "$whole USING $method", names: [move method, space.clone(), o.name.clone()] })
         }
-        .Statistics | .Collation | .Config | .Dictionary | .Conversion | .WordParser | .WordTemplate => out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid, kind: thing_word(o.class), schema: space.clone(), name: o.name.clone(), identity: whole.clone(), names: [space.clone(), o.name.clone()], of: if o.class is .Statistics { "$IN_CLASS:${o.on}" } else { "" } }),
-        .Extension | .Publication | .Access | .Wrapper | .Server | .Subscription => out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid, kind: match o.class { .Wrapper => "foreign-data wrapper", .Server => "server", _ => thing_word(o.class) }, name: o.name.clone(), identity: quote_name(o.name), names: [o.name.clone()] }),
+        .Statistics | .Collation | .Config | .Dictionary | .Conversion | .WordParser | .WordTemplate => out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid, kind: thing_word(o.class), schema: space.clone(), name: o.name.clone(),
+            identity: whole.clone(), names: [space.clone(), o.name.clone()], of: if o.class is .Statistics { "$IN_CLASS:${o.on}" } else { "" } }),
+        .Extension | .Publication | .Access | .Wrapper | .Server | .Subscription => out.push(Listed { key: "${thing_place(o.class)}:${o.oid}", class: thing_place(o.class), oid: o.oid,
+            kind: match o.class { .Wrapper => "foreign-data wrapper", .Server => "server", _ => thing_word(o.class) }, name: o.name.clone(), identity: quote_name(o.name),
+            names: [o.name.clone()] }),
         _ => {}
     }
 }
 priv fn Ctx.items(c: Ctx, db: Db) -> Vec<Listed> {
     let out: Vec<Listed> = []
-    for s in db.schemas { if seen(s.made, s.gone, c.me) { out.push(Listed { key: "$IN_NAMESPACE:${s.oid}", class: IN_NAMESPACE, oid: s.oid, kind: "schema", name: s.name.clone(), identity: quote_name(s.name), names: [s.name.clone()] }) } }
-    for t in db.tables { if seen(t.made, t.gone, c.me) && (t.temp == 0 || t.temp == c.pid) { c.table_items(db, t, mut out) } }
+    for s in db.schemas {
+        if s.there(c.me) {
+            out.push(Listed { key: "$IN_NAMESPACE:${s.oid}", class: IN_NAMESPACE, oid: s.oid, kind: "schema", name: s.name.clone(), identity: quote_name(s.name),
+                names: [s.name.clone()] })
+        }
+    }
+    for t in db.tables { if t.there(c.me) && (t.temp == 0 || t.temp == c.pid) { c.table_items(db, t, mut out) } }
     for q in c.sequences {
         if !there(db, q, c.me) || (q.temp != 0 && q.temp != c.pid) { continue }
         let space = if q.temp != 0 { "pg_temp" } else { db.schema_name(sequence_schema(db, q, c.me)) }
-        out.push(Listed { key: "$IN_CLASS:${q.oid}", class: IN_CLASS, oid: q.oid, kind: "sequence", schema: space.clone(), name: q.name.clone(), identity: dotted(space, q.name), names: [space.clone(), q.name.clone()], temp: q.temp != 0, of: if q.table == 0 { "" } else { "$IN_CLASS:${q.table}" }, held: q.table != 0 })
+        out.push(Listed { key: "$IN_CLASS:${q.oid}", class: IN_CLASS, oid: q.oid, kind: "sequence", schema: space.clone(), name: q.name.clone(), identity: dotted(space, q.name),
+            names: [space.clone(), q.name.clone()], temp: q.temp != 0, of: if q.table == 0 { "" } else { "$IN_CLASS:${q.table}" }, held: q.table != 0 })
     }
-    for o in db.objects { if seen(o.made, o.gone, c.me) { c.object_items(db, o, mut out) } }
+    for o in db.objects { if o.there(c.me) { c.object_items(db, o, mut out) } }
     out
 }
 
@@ -164,7 +211,12 @@ priv fn Ctx.aims(c: Ctx, db: Db, st: Statement, items: Vec<Listed>) -> Vec<str> 
         .DropTable { names, .. } | .DropSequence { names, .. } | .DropIndex { names, .. } => for n in names { c.aim_at(db, n, mut out) },
         .Refresh { name, .. } | .CreateView { name, .. } | .AlterSequence { name, .. } | .AlterRelation { name, .. } | .RenameIndex { name, .. } | .AlterTable { name, .. } => c.aim_at(db, name, mut out),
         .DropType { names, word, .. } => for n in names { let found = try c.need_type(db, n, word); if found is .Ok(i) { out.push("$IN_TYPE:${db.objects[i].oid}") } },
-        .AlterType { name, word, deed } => { let found = try c.need_type(db, name, word); if found is .Ok(i) { out.push(if deed is .RenameField { .. } | .Fields { .. } { "$IN_CLASS:${db.objects[i].oid + 2}" } else { "$IN_TYPE:${db.objects[i].oid}" }) } }
+        .AlterType { name, word, deed } => {
+            let found = try c.need_type(db, name, word)
+            if found is .Ok(i) {
+                out.push(if deed is .RenameField { .. } | .Fields { .. } { "$IN_CLASS:${db.objects[i].oid + 2}" } else { "$IN_TYPE:${db.objects[i].oid}" })
+            }
+        }
         .AlterRoutine { what, target, .. } | .CommentRoutine { what, target, .. } => c.aim_call(db, what, target, mut out),
         .DropRoutine { what, names, .. } => for r in names { c.aim_call(db, what, r, mut out) },
         .CreateRoutine(r) => c.aim_call(db, if r.procedure { "procedure" } else { "function" }, RoutineRef { name: r.name.clone(), args: .Some([a.clone() for a in r.args if a.mode is "i" | "b" | "v"]) }, mut out),
@@ -226,7 +278,8 @@ priv fn Listed.dropped(x: Listed, named: bool, normal: bool) -> Vec<Value> {
     [.Int(x.class), .Int(x.oid), .Int(x.sub), .Bool(named), .Bool(normal), .Bool(x.temp), .Text(x.kind.clone()), text_or_none(x.schema), text_or_none(x.name), .Text(x.identity.clone()), texts(x.names), texts(x.args)]
 }
 priv fn Listed.command(x: Listed, tag: str) -> Vec<Value> {
-    [.Int(x.class), .Int(x.oid), .Int(x.sub), .Text(tag.clone()), .Text(x.kind.clone()), if x.kind is "trigger" | "policy" | "rule" { .Null } else { text_or_none(x.schema) }, .Text(x.identity.clone()), .Bool(false), .Null]
+    [.Int(x.class), .Int(x.oid), .Int(x.sub), .Text(tag.clone()), .Text(x.kind.clone()),
+        if x.kind is "trigger" | "policy" | "rule" { .Null } else { text_or_none(x.schema) }, .Text(x.identity.clone()), .Bool(false), .Null]
 }
 priv fn of_rights(tag: str, what: str) -> Vec<Value> { [.Null, .Null, .Null, .Text(tag.clone()), .Text(what.clone()), .Null, .Null, .Bool(false), .Null] }
 
@@ -263,7 +316,14 @@ priv fn Ctx.commands(c: Ctx, db: Db, st: Statement, tag: str, was: Survey, items
     let out: Vec<Vec<Value>> = []
     match st {
         .Dynamic { st: inner, .. } => return c.commands(db, inner, tag, was, items),
-        .Grant(g) => { out.push(of_rights(tag, match g.sort { "r" => "TABLE", "S" => "SEQUENCE", "n" => "SCHEMA", "f" => if g.word is "procedure" | "routine" { upper(g.word) } else { "FUNCTION" }, "T" => "TYPE", "l" => "LANGUAGE", "W" => "FOREIGN DATA WRAPPER", "V" => "FOREIGN SERVER", _ => "DATABASE" })); return out }
+        .Grant(g) => {
+            out.push(of_rights(tag,
+                match g.sort {
+                    "r" => "TABLE", "S" => "SEQUENCE", "n" => "SCHEMA", "f" => if g.word is "procedure" | "routine" { upper(g.word) } else { "FUNCTION" }, "T" => "TYPE",
+                    "l" => "LANGUAGE", "W" => "FOREIGN DATA WRAPPER", "V" => "FOREIGN SERVER", _ => "DATABASE",
+                }))
+            return out
+        }
         .GrantLater(g) => { out.push(of_rights(tag, match g.sort { "r" => "TABLES", "S" => "SEQUENCES", "n" => "SCHEMAS", "f" => "FUNCTIONS", _ => "TYPES" })); return out }
         .Tend { tables, indexes, .. } => {
             let keys: Vec<str> = []
@@ -287,7 +347,16 @@ priv fn Ctx.commands(c: Ctx, db: Db, st: Statement, tag: str, was: Survey, items
     if adds.is_some() || !tag.starts_with("CREATE") && !tag.starts_with("SELECT") && !tag.starts_with("IMPORT") {
         let keys = was.aims.clone()
         if st is .Comment { .. } | .CommentRoutine { .. } { keys = c.aims(db, st, items) }
-        if st is .AlterTable { changes, .. } && keys.len() > 0 { let oid = keys[0].split(":")[1].clone(); for x in changes { if x is .RenameColumn { to, .. } { keys = ["c:$oid:$to"] } else if x is .RenameConstraint { to, .. } { for i in items { if i.kind == "table constraint" && i.of == keys[0] && i.names[2] == to { keys = [i.key.clone()]; break } } } } }
+        if st is .AlterTable { changes, .. } && keys.len() > 0 {
+            let oid = keys[0].split(":")[1].clone()
+            for x in changes {
+                if x is .RenameColumn { to, .. } {
+                    keys = ["c:$oid:$to"]
+                } else if x is .RenameConstraint { to, .. } {
+                    for i in items { if i.kind == "table constraint" && i.of == keys[0] && i.names[2] == to { keys = [i.key.clone()]; break } }
+                }
+            }
+        }
         if st is .AlterType { deed: .RenameField { to, .. }, .. } && keys.len() > 0 { keys = ["c:${keys[0].split(":")[1]}:$to"] }
         for x in made { if x.kind == "sequence" && x.held { out.push(x.command("CREATE SEQUENCE")) } }
         for k in keys { for x in items { if x.key == k { out.push(x.command(tag)) } } }

@@ -23,8 +23,7 @@ priv enum Path {
 priv struct PathReader { words: Vec<Word> = [], i: u64 = 0, inside: u64 = 0, filters: u64 = 0 }
 
 priv fn path_wrong(what: str) -> SqlError { bad("42601", if what == "" { "syntax error at end of jsonpath input" } else { "syntax error at or near \"$what\" of jsonpath input" }) }
-priv fn in_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 || c == '\\' }
-priv fn digit_in(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn in_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c >= 128 || c == '\\' }
 
 /// A number of so many hex digits at most, and where it ends.
 priv fn hex_from(b: [u8], from: u64, most: u64) -> (u32, u64) {
@@ -91,7 +90,7 @@ priv fn path_words(s: str) -> Vec<Word> fails { SqlError } {
             out.push(if c == '$' { .Dollar(move word) } else { .Quoted(move word) })
             continue
         }
-        if digit_in(c) || (c == '.' && at + 1 < b.len() && digit_in(b[at + 1])) { out.push(.Number(path_number(b, mut at)?)); continue }
+        if is_digit(c) || (c == '.' && at + 1 < b.len() && is_digit(b[at + 1])) { out.push(.Number(path_number(b, mut at)?)); continue }
         if c == '$' && !(at + 1 < b.len() && in_word(b[at + 1])) { out.push(.Mark("$$")); at += 1; continue }
         if in_word(c) || c == '$' {
             if c == '$' { at += 1 }
@@ -123,12 +122,16 @@ priv fn path_number(b: [u8], mut at: u64) -> str fails { SqlError } {
     }
     let text = std.bytes.Bytes.new()
     let first = at
-    while at < b.len() && (digit_in(b[at]) || (b[at] == '_' && at > first && at + 1 < b.len() && digit_in(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1; if b[first] == '0' { break } }
-    if at < b.len() && b[at] == '.' { text.push_byte('.'); at += 1; while at < b.len() && (digit_in(b[at]) || (b[at] == '_' && at + 1 < b.len() && digit_in(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1 } }
+    while at < b.len() && (is_digit(b[at]) || (b[at] == '_' && at > first && at + 1 < b.len() && is_digit(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1; if b[first] == '0' { break } }
+    if at < b.len() && b[at] == '.' {
+        text.push_byte('.')
+        at += 1
+        while at < b.len() && (is_digit(b[at]) || (b[at] == '_' && at + 1 < b.len() && is_digit(b[at + 1]))) { if b[at] != '_' { text.push_byte(b[at]) }; at += 1 }
+    }
     if at < b.len() && b[at] is 'e' | 'E' {
         let k = at + 1
         if k < b.len() && b[k] is '+' | '-' { k += 1 }
-        if k < b.len() && digit_in(b[k]) { while at < k { text.push_byte(b[at]); at += 1 }; while at < b.len() && digit_in(b[at]) { text.push_byte(b[at]); at += 1 } }
+        if k < b.len() && is_digit(b[k]) { while at < k { text.push_byte(b[at]); at += 1 }; while at < b.len() && is_digit(b[at]) { text.push_byte(b[at]); at += 1 } }
     }
     if at < b.len() && in_word(b[at]) { fail bad("42601", "trailing junk after numeric literal at or near \"${std.text.from_utf8_lossy(b[from..at + 1])}\" of jsonpath input") }
     let s = std.text.from_utf8_lossy(text.view_of())
@@ -257,7 +260,15 @@ priv fn PathReader.signed(mut r: PathReader) -> Path fails { SqlError } {
         let args: Vec<str> = []
         if !r.sees(")") {
             if low == "datetime" { let .Quoted(t) = r.now() else { fail r.wrong() }; r.i += 1; args.push(json_quote(t)) }
-            else if low == "decimal" { while true { let minus = if r.take("-") { "-" } else { let _ = r.take("+"); "" }; let .Number(n) = r.now() else { fail r.wrong() }; r.i += 1; args.push("$minus$n"); if args.len() == 2 || !r.take(",") { break } } }
+            else if low == "decimal" {
+                while true {
+                    let minus = if r.take("-") { "-" } else { let _ = r.take("+"); "" }
+                    let .Number(n) = r.now() else { fail r.wrong() }
+                    r.i += 1
+                    args.push("$minus$n")
+                    if args.len() == 2 || !r.take(",") { break }
+                }
+            }
             else if low is "time" | "time_tz" | "timestamp" | "timestamp_tz" { let .Number(n) = r.now() else { fail r.wrong() }; r.i += 1; args.push(n.clone()) }
         }
         r.need(")")?
@@ -373,6 +384,14 @@ priv fn Path.shown(p: Path, tight: bool) -> str {
 priv struct PathWalk { strict: bool, root: Json, vars: Json }
 @derive(Copy) priv struct PathSpot { size: i64 = 0, loose: bool = false }
 @derive(Copy, Eq) priv enum Truth { Yes, No, Unknown }
+/// Counts what one more item says of all of them. Whether that decides it: the first that is true, or unknown when `strict`.
+priv fn decided(mut out: Truth, yes: Truth, strict: bool) -> bool {
+    match yes {
+        .Yes => { out = .Yes; !strict }
+        .Unknown => { if strict || out == .No { out = .Unknown }; strict }
+        .No => false,
+    }
+}
 
 priv fn soft(e: SqlError) -> bool { e.code.starts_with("22") }
 priv fn Json.sort_name(j: Json) -> str { match j { .Null => "null", .Bool(_) => "boolean", .Num(_) => "number", .Str(_) => "string", .List(_) => "array", .Object(_) => "object" } }
@@ -584,7 +603,7 @@ priv fn Ctx.path_holds(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpo
             let out: Truth = .No
             for x in xs { for y in ys {
                 c.step(1)?
-                match path_compared(op, x, y)? { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+                if decided(mut out, path_compared(op, x, y)?, w.strict) { return out }
             } }
             out
         }
@@ -595,7 +614,7 @@ priv fn Ctx.path_holds(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpo
             let out: Truth = .No
             for v in xs {
                 let yes: Truth = if v is .Str(s) && begin[0] is .Str(b) { if s.starts_with(b) { .Yes } else { .No } } else { .Unknown }
-                match yes { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+                if decided(mut out, yes, w.strict) { return out }
             }
             out
         }
@@ -608,7 +627,7 @@ priv fn Ctx.path_holds(mut c: Ctx, w: PathWalk, p: Path, here: Json, at: PathSpo
             let out: Truth = .No
             for v in xs {
                 let yes: Truth = if v is .Str(s) { if c.hits(i, s, 0, 1)?.len() > 0 { .Yes } else { .No } } else { .Unknown }
-                match yes { .Yes => { if !w.strict { return .Yes }; out = .Yes }, .Unknown => { if w.strict { return .Unknown }; if out == .No { out = .Unknown } }, .No => {} }
+                if decided(mut out, yes, w.strict) { return out }
             }
             out
         }

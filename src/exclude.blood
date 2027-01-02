@@ -49,7 +49,10 @@ fn Parser.with_operator(mut p: Parser) -> str fails { SqlError } {
 /// The operator family that a btree index of this type uses.
 priv fn family_of(t: Ty) -> str {
     if t.array { return "array_ops" }
-    match t.kind { .Range => "range_ops", .Int2 | .Int4 | .Int8 => "integer_ops", .Text | .Varchar | .Name => "text_ops", .Date | .Timestamp | .Timestamptz => "datetime_ops", .Float4 | .Float8 => "float_ops", _ => "${short_name(t)}_ops" }
+    match t.kind {
+        .Range => "range_ops", .Int2 | .Int4 | .Int8 => "integer_ops", .Text | .Varchar | .Name => "text_ops", .Date | .Timestamp | .Timestamptz => "datetime_ops",
+        .Float4 | .Float8 => "float_ops", _ => "${short_name(t)}_ops",
+    }
 }
 /// What is said about a part of an index, without the operator of a constraint.
 fn bare_mark(m: str) -> str { if m.contains(" WITH ") { m.split(" WITH ")[0].clone() } else { m.clone() } }
@@ -65,7 +68,14 @@ fn Ctx.add_exclude(mut c: Ctx, mut db: Db, mut t: Table, s: ExcludeSpec) needs {
     if s.how is "gin" | "brin" { fail bad("0A000", "access method \"${s.how}\" does not support exclusion constraints") }
     let special = s.where_.is_some() || s.parts.any({ p => p.x.is_some() })
     for p in s.parts {
-        if p.x is .Some(e) { let _ = index_part(db, t, e, c.me)?; index.columns.push(EXPRESSION); index.texts.push(db.fixed_text(p.text, c.me)?) } else { index.columns.push(t.column(p.column) ?? fail bad("42703", "column \"${p.column}\" named in key does not exist")); if special { index.texts.push("") } }
+        if p.x is .Some(e) {
+            let _ = index_part(db, t, e, c.me)?
+            index.columns.push(EXPRESSION)
+            index.texts.push(db.fixed_text(p.text, c.me)?)
+        } else {
+            index.columns.push(t.column(p.column) ?? fail bad("42703", "column \"${p.column}\" named in key does not exist"))
+            if special { index.texts.push("") }
+        }
         index.marks.push(p.mark.clone())
     }
     if special { index.filter = if s.filter == "" { "" } else { db.fixed_text(s.filter, c.me)? } }
@@ -77,8 +87,14 @@ fn Ctx.add_exclude(mut c: Ctx, mut db: Db, mut t: Table, s: ExcludeSpec) needs {
     for k in 0..ops.len() {
         let whole = plan.types[k]
         let of = if whole.array { "anyarray" } else if whole.is(.Range) { "anyrange" } else { whole.name() }
-        if ops[k] is "<" | "<=" | ">" | ">=" | "@>" | "<@" | "<<" | ">>" | "-" | "/" { fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not commutative", detail: "Only commutative operators can be used in exclusion constraints." } }
-        if s.how is "" | "hash" && ops[k] != "=" { fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not a member of operator family \"${family_of(whole)}\"", detail: "The exclusion operator must be related to the index operator class for the constraint." } }
+        if ops[k] is "<" | "<=" | ">" | ">=" | "@>" | "<@" | "<<" | ">>" | "-" | "/" {
+            fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not commutative",
+                detail: "Only commutative operators can be used in exclusion constraints." }
+        }
+        if s.how is "" | "hash" && ops[k] != "=" {
+            fail SqlError { code: "42809", msg: "operator ${ops[k]}($of,$of) is not a member of operator family \"${family_of(whole)}\"",
+                detail: "The exclusion operator must be related to the index operator class for the constraint." }
+        }
         index.marks[k].push(" WITH ${ops[k]}")
     }
     index.name = if s.name != "" { s.name.clone() } else { free_name(db, t, "${t.name}_${std.text.join(part_names(t, index), "_")}${std.text.join(["_$n" for n in s.include], "")}_excl", c.me) }
@@ -93,7 +109,9 @@ fn Ctx.add_exclude(mut c: Ctx, mut db: Db, mut t: Table, s: ExcludeSpec) needs {
         if !t.sees(p, c.me) { continue }
         no_empty(t, t.indexes[n], t.values_at(p))?
         if c.clash(db, t, trial, t.values_at(p), .Some(p), true)? is .Some(q) {
-            fail SqlError { code: "23P01", msg: "could not create exclusion constraint \"${t.indexes[n].name}\"", detail: "Key ${c.excluded_key(db, t, n, t.values_at(q))} conflicts with key ${c.excluded_key(db, t, n, t.values_at(p))}.", table: t.name.clone(), space: t.schema, constraint: t.indexes[n].name.clone() }
+            fail SqlError { code: "23P01", msg: "could not create exclusion constraint \"${t.indexes[n].name}\"",
+                detail: "Key ${c.excluded_key(db, t, n, t.values_at(q))} conflicts with key ${c.excluded_key(db, t, n, t.values_at(p))}.", table: t.name.clone(),
+                space: t.schema, constraint: t.indexes[n].name.clone() }
         }
     }
 }
@@ -144,7 +162,9 @@ priv fn Ctx.clash_key(mut c: Ctx, db: Db, x: ClashTest, row: Vec<Value>) -> Opti
     .Some(move out)
 }
 fn clash_error(t: Table, n: u64, own: str, other: str) -> SqlError {
-    SqlError { code: "23P01", msg: "conflicting key value violates exclusion constraint \"${t.indexes[n].name}\"", detail: if own == "" { "Key conflicts with existing key." } else { "Key $own conflicts with existing key $other." }, table: t.name.clone(), space: t.schema, constraint: t.indexes[n].name.clone() }
+    SqlError { code: "23P01", msg: "conflicting key value violates exclusion constraint \"${t.indexes[n].name}\"",
+        detail: if own == "" { "Key conflicts with existing key." } else { "Key $own conflicts with existing key $other." }, table: t.name.clone(), space: t.schema,
+        constraint: t.indexes[n].name.clone() }
 }
 
 // -- keys over time ----------------------------------------------------------

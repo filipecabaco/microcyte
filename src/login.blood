@@ -19,7 +19,12 @@ fn Verifier.of(word: str, salt: Vec<u8>) -> Verifier fails { SqlError } {
     if Verifier.read(word) is .Some(v) { return v }
     if word.len() == 35 && word.starts_with("md5") { fail unsupported("an MD5 password", 0) }
     // Clients bring other characters into a standard form first, which this server cannot do.
-    for i in 0..word.len() { if word.byte(i) >= 128 { fail SqlError { code: "0A000", msg: "a password with characters outside of ASCII is not supported by microcyte in this form", hint: "`\\password` of psql sends it in one that is." } } }
+    for i in 0..word.len() {
+        if word.byte(i) >= 128 {
+            fail SqlError { code: "0A000", msg: "a password with characters outside of ASCII is not supported by microcyte in this form",
+                hint: "`\\password` of psql sends it in one that is." }
+        }
+    }
 
     Verifier.made(word, salt, VERIFIER_ROUNDS) ?? fail bad("XX000", "the password could not be hashed")
 }
@@ -48,7 +53,10 @@ priv fn malformed_scram(detail: str) -> SqlError { SqlError { code: "08P01", msg
 fn Login.refusal(l: Login) -> SqlError { bad("28P01", "password authentication failed for user \"${l.user}\"") }
 /// The first message of the client. What it returns is the answer to it.
 fn Login.begin(mut l: Login, message: str) -> str needs { Machine } fails { SqlError } {
-    if message.starts_with("p=") { fail SqlError { code: "08P01", msg: "malformed SCRAM message", detail: "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data." } }
+    if message.starts_with("p=") {
+        fail SqlError { code: "08P01", msg: "malformed SCRAM message",
+            detail: "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data." }
+    }
     if !message.starts_with("n,") && !message.starts_with("y,") { fail malformed_scram("Unexpected channel-binding flag.") }
     if message.len() < 3 || message.byte(2) != ',' { fail unsupported("an authorization identity", 0) }
     l.header = message[0..3].clone()
@@ -148,7 +156,9 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     if most != "" && !s.shared.users.is_super(user) {
         if s.users_of(database) >= (std.num.parse_i64(most) ?? 0) { fail bad("53300", "too many connections for database \"$database\"") }
     }
-    if flows && known.is_some() && !s.shared.users.copies(user) { fail SqlError { code: "42501", msg: "permission denied to start WAL sender", detail: "Only roles with the REPLICATION attribute may start a WAL sender process." } }
+    if flows && known.is_some() && !s.shared.users.copies(user) {
+        fail SqlError { code: "42501", msg: "permission denied to start WAL sender", detail: "Only roles with the REPLICATION attribute may start a WAL sender process." }
+    }
     c.slot = s.enter(database)?
     if flows { c.wal = [Flow {}] }
     let _ = Machine.count(user, 1)
@@ -197,7 +207,17 @@ priv fn read_options(s: str) -> Vec<(str, str)> fails { SqlError } {
     while i < words.len() {
         let w = words[i].clone()
         i += 1
-        let rest = if w == "-c" { i += 1; if i > words.len() { fail bad("42601", "option requires an argument -- c") }; words[i - 1].clone() } else if w.starts_with("-c") { w[2..w.len()].clone() } else if w.starts_with("--") { w[2..w.len()].clone() } else { fail unsupported("the option \"$w\" of a connection", 0) }
+        let rest = if w == "-c" {
+            i += 1
+            if i > words.len() { fail bad("42601", "option requires an argument -- c") }
+            words[i - 1].clone()
+        } else if w.starts_with("-c") {
+            w[2..w.len()].clone()
+        } else if w.starts_with("--") {
+            w[2..w.len()].clone()
+        } else {
+            fail unsupported("the option \"$w\" of a connection", 0)
+        }
         let at = std.bytes.find_byte(rest, 0, rest.len(), '=')
         if at >= rest.len() { fail bad("42601", "${if w.starts_with("--") { "--" } else { "-c " }}$rest requires a value") }
         let name = rest[0..at].clone()

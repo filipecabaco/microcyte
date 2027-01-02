@@ -7,7 +7,7 @@ fn free_name(db: Db, t: Table, base: str, me: u64) -> str {
     let n: u64 = 0
     while true {
         let name = if n == 0 { base.clone() } else { "$base$n" }
-        let taken = relation_in(db, t.schema, name, me).is_some() || db.sequences.any({ q => q.table == t.oid && q.name == name && seen(q.made, q.gone, me) }) || t.name == name || t.indexes.any({ i => i.name == name }) || t.checks.any({ k => k.name == name }) || t.foreign.any({ f => f.name == name }) || t.columns.any({ k => k.rule == name })
+        let taken = relation_in(db, t.schema, name, me).is_some() || db.sequences.any({ q => q.table == t.oid && q.name == name && q.there(me) }) || t.name == name || t.indexes.any({ i => i.name == name }) || t.checks.any({ k => k.name == name }) || t.foreign.any({ f => f.name == name }) || t.columns.any({ k => k.rule == name })
         if !taken { return name }
         n += 1
     }
@@ -18,7 +18,16 @@ priv fn need_free(db: Db, schema: i64, name: str, me: u64) fails { SqlError } { 
 priv fn places_of(t: Table, names: Vec<str>, what: str) -> Vec<u64> fails { SqlError } {
     let out: Vec<u64> = []
     for n in names {
-        let .Some(i) = t.column(n) else { fail bad("42703", if what == "" { "column \"$n\" named in key does not exist" } else if what == "foreign" { "column \"$n\" referenced in foreign key constraint does not exist" } else { "column \"$n\" of relation \"$what\" does not exist" }) }
+        let .Some(i) = t.column(n) else {
+            fail bad("42703",
+                if what == "" {
+                    "column \"$n\" named in key does not exist"
+                } else if what == "foreign" {
+                    "column \"$n\" referenced in foreign key constraint does not exist"
+                } else {
+                    "column \"$n\" of relation \"$what\" does not exist"
+                })
+        }
         if out.contains(i) { fail bad("42701", "column \"$n\" appears twice in key") }
         out.push(i)
     }
@@ -73,7 +82,10 @@ priv fn add_column(mut db: Db, mut t: Table, spec: ColumnSpec, me: u64) fails { 
     if t.column(spec.name).is_some() { fail bad("42701", "column \"${spec.name}\" specified more than once") }
     if t.columns.len() >= 1600 { fail bad("54011", "tables can have at most 1600 columns") }
     if is_system_column(spec.name) { fail bad("42701", "column name \"${spec.name}\" conflicts with a system column name") }
-    if spec.twice != "" { fail bad("42601", "${spec.twice} ${match spec.twice { "multiple identity" => "specifications", "multiple generation" => "clauses specified", _ => "specified" }} for column \"${spec.name}\" of table \"${t.name}\"") }
+    if spec.twice != "" {
+        fail bad("42601",
+            "${spec.twice} ${match spec.twice { "multiple identity" => "specifications", "multiple generation" => "clauses specified", _ => "specified" }} for column \"${spec.name}\" of table \"${t.name}\"")
+    }
     if spec.identity != "" && spec.default.is_some() { fail bad("42601", "both default and identity specified for column \"${spec.name}\" of table \"${t.name}\"") }
     if spec.nullable && spec.not_null { fail bad("42601", "conflicting NULL/NOT NULL declarations for column \"${spec.name}\" of table \"${t.name}\"") }
     if spec.rule != "" && t.has_constraint(spec.rule) { fail bad("42710", "constraint \"${spec.rule}\" for relation \"${t.name}\" already exists") }
@@ -122,8 +134,8 @@ fn made_nodes(db: Db, t: Table, me: u64) -> Vec<(u64, Node)> fails { SqlError } 
     let out: Vec<(u64, Node)> = []
     for i in 0..t.columns.len() {
         if t.columns[i].made_of == "" { continue }
-        let b = binder(me)
-        b.scopes.push(table_scope(t, t.name))
+        let b = table_binder(t, me)
+
         b.no_sums = "column generation expressions"
         b.lasting = "generation expression is not immutable"
         let x = b.expr(db, parse_expr(t.columns[i].made_of)?)?
@@ -135,7 +147,12 @@ fn made_nodes(db: Db, t: Table, me: u64) -> Vec<(u64, Node)> fails { SqlError } 
 /// Fails unless the generated columns can always be made again from the others.
 priv fn check_made(db: Db, t: Table, me: u64) fails { SqlError } {
     for (i, n) in made_nodes(db, t, me)? {
-        for k in 0..t.columns.len() { if t.columns[k].made_of != "" && uses(n, k) { fail SqlError { code: "42P17", msg: "cannot use generated column \"${t.columns[k].name}\" in column generation expression", detail: "A generated column cannot reference another generated column." } } }
+        for k in 0..t.columns.len() {
+            if t.columns[k].made_of != "" && uses(n, k) {
+                fail SqlError { code: "42P17", msg: "cannot use generated column \"${t.columns[k].name}\" in column generation expression",
+                    detail: "A generated column cannot reference another generated column." }
+            }
+        }
         lasting(n, "expression") catch { e => fail if e.code == "0A000" { bad("0A000", "cannot use subquery in column generation expression") } else { bad("42P17", "generation expression is not immutable") } }
         let _ = i
     }
@@ -157,7 +174,10 @@ priv fn default_text(db: Db, e: Expr, written: str, t: Ty) -> str { if e is .Tex
         let read: Result<Value, SqlError> = try read_when(s, t, db.now, db.zone.get())
         if read is .Ok(v) { return "'${show_value(v, t)}'::${format_type(t, -1)}" }
     }
-    if t.is(.Interval) || t.is(.Time) || t.is(.Timetz) || t.is(.Money) || t.is(.Inet) || t.is(.Cidr) || t.is(.Macaddr) || t.is(.Point) { let read: Option<Value> = try { .Some(parse_value(s, t)?) } catch { _ => .None }; if read is .Some(v) { return "'${show_value(v, t)}'::${format_type(t, -1)}" } }
+    if t.is(.Interval) || t.is(.Time) || t.is(.Timetz) || t.is(.Money) || t.is(.Inet) || t.is(.Cidr) || t.is(.Macaddr) || t.is(.Point) {
+        let read: Option<Value> = try { .Some(parse_value(s, t)?) } catch { _ => .None }
+        if read is .Some(v) { return "'${show_value(v, t)}'::${format_type(t, -1)}" }
+    }
     "$written::${format_type(t, -1)}"
 } else { written.clone() } }
 
@@ -176,7 +196,14 @@ priv fn add_key(mut db: Db, mut t: Table, k: KeySpec, me: u64) fails { SqlError 
     }
     let all = k.columns.clone()
     for n in k.include { all.push(n.clone()) }
-    let name = if k.name != "" { need_free(db, t.schema, k.name, me)?; k.name.clone() } else if k.primary { free_name(db, t, "${t.name}_pkey", me) } else { free_name(db, t, "${t.name}_${std.text.join(all, "_")}_key", me) }
+    let name = if k.name != "" {
+        need_free(db, t.schema, k.name, me)?
+        k.name.clone()
+    } else if k.primary {
+        free_name(db, t, "${t.name}_pkey", me)
+    } else {
+        free_name(db, t, "${t.name}_${std.text.join(all, "_")}_key", me)
+    }
     let oid = db.new_oid()
     let index = Index.new(name, oid, move columns, true, k.primary, db.new_oid())
     index.include = included(t, k.include)?
@@ -189,7 +216,13 @@ fn can_be_key(t: Table, i: u64, me: u64) fails { SqlError } {
     let k = t.columns[i]
     if !k.not_null || !(k.mode.contains("i") || k.mode.contains("v")) { return }
     let what = if k.mode.contains("i") { "NO INHERIT" } else { "NOT VALID" }
-    fail SqlError { code: "55000", msg: "cannot create primary key on column \"${k.name}\"", detail: "The constraint \"${if k.rule == "" { "${t.name}_${k.name}_not_null" } else { k.rule }}\" on column \"${k.name}\" of table \"${t.name}\", marked $what, is incompatible with a primary key.", hint: if k.mode.contains("i") { "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT." } else { "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT." } }
+    fail SqlError { code: "55000", msg: "cannot create primary key on column \"${k.name}\"",
+        detail: "The constraint \"${if k.rule == "" { "${t.name}_${k.name}_not_null" } else { k.rule }}\" on column \"${k.name}\" of table \"${t.name}\", marked $what, is incompatible with a primary key.",
+        hint: if k.mode.contains("i") {
+            "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."
+        } else {
+            "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."
+        } }
 }
 priv fn Ctx.add_any_key(mut c: Ctx, mut db: Db, mut t: Table, k: KeySpec) needs { Machine } fails { SqlError } { if k.state.contains("w") { c.add_key_over(mut db, mut t, k)? } else { add_key(mut db, mut t, k, c.me)? } }
 priv fn included(t: Table, names: Vec<str>) -> Vec<u64> fails { SqlError } { [t.column(n) ?? fail bad("42703", "column \"$n\" does not exist") for n in names] }
@@ -198,7 +231,11 @@ priv fn Ctx.adopt_index(mut c: Ctx, mut db: Db, mut t: Table, k: KeySpec, mut ou
     let .Some(i) = t.indexes.find_index({ x => x.name == k.from_index }) else { fail bad("42704", "index \"${k.from_index}\" does not exist") }
     if t.indexes[i].constraint { fail bad("55000", "index \"${k.from_index}\" is already associated with a constraint") }
     if !t.indexes[i].unique { fail SqlError { code: "42809", msg: "\"${k.from_index}\" is not a unique index", detail: "Cannot create a primary key or unique constraint using such an index." } }
-    if !t.indexes[i].whole() { fail SqlError { code: "42809", msg: if t.indexes[i].filter != "" { "\"${k.from_index}\" is a partial index" } else { "index \"${k.from_index}\" contains expressions" }, detail: "Cannot create a primary key or unique constraint using such an index." } }
+    if !t.indexes[i].whole() {
+        fail SqlError { code: "42809",
+            msg: if t.indexes[i].filter != "" { "\"${k.from_index}\" is a partial index" } else { "index \"${k.from_index}\" contains expressions" },
+            detail: "Cannot create a primary key or unique constraint using such an index." }
+    }
     if k.primary {
         if t.primary().is_some() { fail bad("42P16", "multiple primary keys for table \"${t.name}\" are not allowed") }
         if t.indexes[i].state.contains("n") { fail bad("42P16", "primary keys cannot use NULLS NOT DISTINCT indexes") }
@@ -219,7 +256,8 @@ fn add_index(db: Db, mut t: Table, move index: Index, me: u64) fails { SqlError 
     for i in index.columns { if !t.columns[i].ty.sorts() && !index.idle() { fail bad("42704", "data type ${t.columns[i].ty.name()} has no default operator class for access method \"btree\"") } }
     for p in 0..t.rows.len() {
         if index.unique && index.key(t.values_at(p)) is .Some(key) && t.find(index, key).len() > 0 {
-            fail SqlError { code: "23505", msg: "could not create unique index \"$name\"", detail: "Key ${show_key(db, t, index.columns, t.values_at(p), me)} is duplicated.", table: t.name.clone(), space: t.schema, constraint: name.clone() }
+            fail SqlError { code: "23505", msg: "could not create unique index \"$name\"",
+                detail: "Key ${show_key(db, t, index.columns, t.values_at(p), me)} is duplicated.", table: t.name.clone(), space: t.schema, constraint: name.clone() }
         }
         index.add(t, p)
     }
@@ -227,7 +265,7 @@ fn add_index(db: Db, mut t: Table, move index: Index, me: u64) fails { SqlError 
 }
 /// `NOT NULL c` for a table that is there, or is about to be.
 priv fn add_rule(mut t: Table, r: RuleSpec, here: bool) fails { SqlError } {
-    let i = t.column(r.column) ?? fail bad("42703", "column \"${r.column}\" of relation \"${t.name}\" does not exist")
+    let i = t.column(r.column) ?? fail no_column(r.column, t.name)
     let k = t.columns[i].clone()
     if k.not_null {
         if here && k.mode.contains("~") {
@@ -237,11 +275,29 @@ priv fn add_rule(mut t: Table, r: RuleSpec, here: bool) fails { SqlError } {
             return
         }
         if here && k.mode.contains("i") != r.state.contains("i") { fail bad("42601", "conflicting NO INHERIT declaration for not-null constraint on column \"${k.name}\"") }
-        if here && k.rule == "" { if r.name != "" && t.has_constraint(r.name) { fail bad("42710", "constraint \"${r.name}\" for relation \"${t.name}\" already exists") }; t.columns[i].rule = r.name.clone(); t.columns[i].mode = "${r.state}l"; return }
+        if here && k.rule == "" {
+            if r.name != "" && t.has_constraint(r.name) { fail bad("42710", "constraint \"${r.name}\" for relation \"${t.name}\" already exists") }
+            t.columns[i].rule = r.name.clone()
+            t.columns[i].mode = "${r.state}l"
+            return
+        }
         if here && r.name != "" && r.name != k.rule { fail bad("42601", "conflicting not-null constraint names \"${k.rule}\" and \"${r.name}\"") }
-        if k.mode.contains("i") != r.state.contains("i") { fail if here { bad("42601", "conflicting NO INHERIT declarations for not-null constraints on column \"${k.name}\"") } else { SqlError { code: "55000", msg: "cannot change NO INHERIT status of NOT NULL constraint \"${k.rule}\" on relation \"${t.name}\"", hint: "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT." } } }
-        if k.mode.contains("v") && !r.state.contains("v") { fail SqlError { code: "55000", msg: "incompatible NOT VALID constraint \"${k.rule}\" on relation \"${t.name}\"", hint: "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT." } }
-        if r.name != "" && r.name != k.rule { fail SqlError { code: "55000", msg: "cannot create not-null constraint \"${r.name}\" on column \"${k.name}\" of table \"${t.name}\"", detail: "A not-null constraint named \"${k.rule}\" already exists for this column." } }
+        if k.mode.contains("i") != r.state.contains("i") {
+            fail if here {
+                bad("42601", "conflicting NO INHERIT declarations for not-null constraints on column \"${k.name}\"")
+            } else {
+                SqlError { code: "55000", msg: "cannot change NO INHERIT status of NOT NULL constraint \"${k.rule}\" on relation \"${t.name}\"",
+                    hint: "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT." }
+            }
+        }
+        if k.mode.contains("v") && !r.state.contains("v") {
+            fail SqlError { code: "55000", msg: "incompatible NOT VALID constraint \"${k.rule}\" on relation \"${t.name}\"",
+                hint: "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT." }
+        }
+        if r.name != "" && r.name != k.rule {
+            fail SqlError { code: "55000", msg: "cannot create not-null constraint \"${r.name}\" on column \"${k.name}\" of table \"${t.name}\"",
+                detail: "A not-null constraint named \"${k.rule}\" already exists for this column." }
+        }
         if !k.mode.contains("l") { t.columns[i].mode.push("l") }
         return
     }
@@ -275,15 +331,18 @@ priv fn Ctx.type_for_tables(c: Ctx, db: Db, name: Name) -> i64 fails { SqlError 
             if db.objects[i].relation() == 0 { fail bad("42809", "type ${type_mark(db.objects[i].oid)} is not a composite type") }
             return db.objects[i].oid
         }
-        if relation_in(db, s, name.name, c.me).is_some() { fail SqlError { code: "42809", msg: "type ${name.shown()} is the row type of another table", detail: "A typed table must use a stand-alone composite type created with CREATE TYPE." } }
+        if relation_in(db, s, name.name, c.me).is_some() {
+            fail SqlError { code: "42809", msg: "type ${name.shown()} is the row type of another table",
+                detail: "A typed table must use a stand-alone composite type created with CREATE TYPE." }
+        }
     }
     if type_named(name.name) is .Some(t) && name.schema is "" | "pg_catalog" && name.name == t.name() { fail bad("42809", "type ${name.name} is not a composite type") }
     fail bad("42704", "type \"${name.shown()}\" does not exist")
 }
 /// Whether it was one that the table gets from another too.
 priv fn add_check(mut db: Db, mut t: Table, k: CheckSpec, me: u64) -> bool fails { SqlError } {
-    let b = binder(me)
-    b.scopes.push(table_scope(t, t.name))
+    let b = table_binder(t, me)
+
     b.no_sums = "check constraints"
     let _ = b.condition(db, k.x, "CHECK")?
     // Named after the column, when there is only one.
@@ -326,20 +385,34 @@ priv fn add_foreign(mut db: Db, mut t: Table, f: ForeignSpec, me: u64) fails { S
     }
     if target.len() != columns.len() { fail bad("42830", "number of referencing and referenced columns for foreign key disagree") }
     let over = f.state.contains("P")
-    if f.target.len() > 0 && over != f.state.contains("Q") { fail bad("42830", if over { "foreign key uses PERIOD on the referencing table but not the referenced table" } else { "foreign key uses PERIOD on the referenced table but not the referencing table" }) }
+    if f.target.len() > 0 && over != f.state.contains("Q") {
+        fail bad("42830",
+            if over {
+                "foreign key uses PERIOD on the referencing table but not the referenced table"
+            } else {
+                "foreign key uses PERIOD on the referenced table but not the referencing table"
+            })
+    }
     let timed = there.indexes.any({ k => k.over() && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) })
     if timed && !over { fail bad("42830", "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS") }
-    if over && !there.indexes.any({ k => k.over() && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) && k.columns[k.columns.len() - 1] == target[target.len() - 1] }) { fail bad("42830", "there is no unique constraint matching given keys for referenced table \"${f.table.name}\"") }
+    if over && !there.indexes.any({ k => k.over() && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) && k.columns[k.columns.len() - 1] == target[target.len() - 1] }) {
+        fail bad("42830", "there is no unique constraint matching given keys for referenced table \"${f.table.name}\"")
+    }
     if over && !(f.on_update is .NoAction) { fail bad("0A000", "unsupported ON UPDATE action for foreign key constraint using PERIOD") }
     if over && !(f.on_delete is .NoAction) { fail bad("0A000", "unsupported ON DELETE action for foreign key constraint using PERIOD") }
-    if !over && !there.indexes.any({ k => k.unique && k.whole() && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) }) { fail bad("42830", "there is no unique constraint matching given keys for referenced table \"${f.table.name}\"") }
-    if there.indexes.any({ k => (k.unique || k.over()) && k.state.contains("d") && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) }) { fail bad("55000", "cannot use a deferrable unique constraint for referenced table \"${f.table.name}\"") }
+    if !over && !there.indexes.any({ k => k.unique && k.whole() && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) }) {
+        fail bad("42830", "there is no unique constraint matching given keys for referenced table \"${f.table.name}\"")
+    }
+    if there.indexes.any({ k => (k.unique || k.over()) && k.state.contains("d") && k.columns.len() == target.len() && k.columns.all({ c => target.contains(c) }) }) {
+        fail bad("55000", "cannot use a deferrable unique constraint for referenced table \"${f.table.name}\"")
+    }
     if f.name != "" && t.has_constraint(f.name) { fail bad("42710", "constraint \"${f.name}\" for relation \"${t.name}\" already exists") }
     let name = if f.name != "" { f.name.clone() } else { free_name(db, t, "${t.name}_${std.text.join(f.columns, "_")}_fkey", me) }
     for i in 0..columns.len() {
         let (a, b) = (t.columns[columns[i]].ty, there.columns[target[i]].ty)
         if !(if over { a.base() == b.base() } else { matches(a, b) }) {
-            fail SqlError { code: "42804", msg: "foreign key constraint \"$name\" cannot be implemented", detail: "Key columns \"${t.columns[columns[i]].name}\" of the referencing table and \"${there.columns[target[i]].name}\" of the referenced table are of incompatible types: ${a.name()} and ${b.name()}." }
+            fail SqlError { code: "42804", msg: "foreign key constraint \"$name\" cannot be implemented",
+                detail: "Key columns \"${t.columns[columns[i]].name}\" of the referencing table and \"${there.columns[target[i]].name}\" of the referenced table are of incompatible types: ${a.name()} and ${b.name()}." }
         }
     }
     let only: Vec<u64> = []
@@ -348,7 +421,8 @@ priv fn add_foreign(mut db: Db, mut t: Table, f: ForeignSpec, me: u64) fails { S
         if !columns.contains(i) { fail bad("42P10", "column \"$n\" referenced in ON DELETE SET action must be part of foreign key") }
         only.push(i)
     }
-    t.foreign.push(Foreign { name: move name, oid: db.new_oid(), columns: move columns, target: there.oid, target_columns: move target, on_delete: f.on_delete, on_update: f.on_update, only: move only, state: f.state.replace("Q", "") })
+    t.foreign.push(Foreign { name: move name, oid: db.new_oid(), columns: move columns, target: there.oid, target_columns: move target, on_delete: f.on_delete, on_update: f.on_update,
+        only: move only, state: f.state.replace("Q", "") })
 }
 
 /// The columns of another table, as `LIKE` copies them.
@@ -357,16 +431,26 @@ priv fn Ctx.like_columns(mut c: Ctx, mut db: Db, mut t: Table, l: LikeSpec) fail
     let (defaults, generated, comments, identity) = (l.with_.contains("defaults"), l.with_.contains("generated"), l.with_.contains("comments"), l.with_.contains("identity"))
     for k in from.columns {
         if t.column(k.name).is_some() { fail bad("42701", "column \"${k.name}\" specified more than once") }
-        let col = Column { name: k.name.clone(), ty: k.ty, modifier: k.modifier, not_null: k.not_null, default: if defaults { k.default.clone() } else { "" }, identity: "", rule: if t.has_constraint(k.rule) { "" } else { k.rule.clone() }, mode: "${k.mode.replace("v", "").replace("l", "")}l" }
+        let col = Column { name: k.name.clone(), ty: k.ty, modifier: k.modifier, not_null: k.not_null, default: if defaults { k.default.clone() } else { "" },
+            identity: "", rule: if t.has_constraint(k.rule) { "" } else { k.rule.clone() }, mode: "${k.mode.replace("v", "").replace("l", "")}l" }
         if generated { col.made_of = k.made_of.clone(); col.virtual = k.virtual }
-        for s in k.looks { if s.starts_with("collation=") || (s.starts_with("storage=") && l.with_.contains("storage")) || (s.starts_with("compression=") && l.with_.contains("compression")) { col.looks.push(s.clone()) } }
+        for s in k.looks {
+            if s.starts_with("collation=") || (s.starts_with("storage=") && l.with_.contains("storage")) || (s.starts_with("compression=") && l.with_.contains("compression")) {
+                col.looks.push(s.clone())
+            }
+        }
         if comments { col.note = k.note.clone() }
         if k.identity != "" && identity {
             col.identity = k.identity.clone()
             let name = free_name(db, t, "${t.name}_${k.name}_seq", c.me)
             let oid = db.new_oid()
             let q = Sequence { oid, name: name.clone(), table: t.oid, column: k.name.clone(), kind: k.ty.kind, most: highest(k.ty.kind) }
-            for o in c.sequences { if o.table == from.oid && o.column == k.name { q = Sequence { oid, name: name.clone(), table: t.oid, column: k.name.clone(), kind: .Int8, start: o.start, by: o.by, least: o.least, most: o.most, cache: o.cache, cycle: o.cycle, last: o.start } } }
+            for o in c.sequences {
+                if o.table == from.oid && o.column == k.name {
+                    q = Sequence { oid, name: name.clone(), table: t.oid, column: k.name.clone(), kind: .Int8, start: o.start, by: o.by, least: o.least, most: o.most,
+                        cache: o.cache, cycle: o.cycle, last: o.start }
+                }
+            }
             q.changed = true
             q.made = c.me
             q.temp = t.temp
@@ -378,7 +462,12 @@ priv fn Ctx.like_columns(mut c: Ctx, mut db: Db, mut t: Table, l: LikeSpec) fail
 /// What `LIKE` copies once all columns are there.
 priv fn Ctx.like_rest(mut c: Ctx, mut db: Db, mut t: Table, l: LikeSpec) fails { SqlError } {
     let from = db.tables[db.need_target(l.table, l.pos, c.me)?].clone()
-    if l.with_.contains("constraints") { for k in from.checks { t.checks.push(Check { name: if t.has_constraint(k.name) { free_name(db, t, k.name, c.me) } else { k.name.clone() }, oid: db.new_oid(), text: k.text.clone(), state: k.state.clone() }) } }
+    if l.with_.contains("constraints") {
+        for k in from.checks {
+            t.checks.push(Check { name: if t.has_constraint(k.name) { free_name(db, t, k.name, c.me) } else { k.name.clone() }, oid: db.new_oid(), text: k.text.clone(),
+                state: k.state.clone() })
+        }
+    }
     if l.with_.contains("statistics") { c.like_statistics(mut db, t, from.oid, l.with_.contains("comments")) }
     if !l.with_.contains("indexes") { return }
     for x in from.indexes {
@@ -403,7 +492,9 @@ fn Ctx.create_table(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Mach
     let .CreateTable { name, columns: said, keys, checks, foreign, if_missing, likes, life } = s else { return done("") }
     let (schema, pid) = c.home_of(db, name, life.temp)?
     if life.state.contains("u") && pid != 0 { fail bad("42P16", "only temporary relations may be created in temporary schemas") }
-    if relation_in(db, schema, name.name, c.me).is_some() && if_missing { return Answer { tag: if life.server != "" { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" }, notices: ["relation \"${name.name}\" already exists, skipping"] } }
+    if relation_in(db, schema, name.name, c.me).is_some() && if_missing {
+        return Answer { tag: if life.server != "" { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" }, notices: ["relation \"${name.name}\" already exists, skipping"] }
+    }
     need_free(db, schema, name.name, c.me)?
     db.free_of_types(schema, name.name, c.me)?
     let out = done(if life.server != "" { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" })
@@ -417,7 +508,10 @@ fn Ctx.create_table(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Mach
     if life.split.is_some() && (columns.any({ x => x.mode.contains("i") }) || life.rules.any({ r => r.state.contains("i") })) { fail bad("42P16", "not-null constraints on partitioned tables cannot be NO INHERIT") }
     if life.split.is_some() && life.parents.len() > 0 { fail bad("42P16", "cannot create partitioned table as inheritance child") }
     if life.split.is_some() && life.state.contains("u") { fail bad("0A000", "partitioned tables cannot be unlogged") }
-    if life.split.is_some() && life.options.len() > 0 { fail SqlError { code: "42809", msg: "cannot specify storage parameters for a partitioned table", hint: "Specify storage parameters for its leaf partitions instead." } }
+    if life.split.is_some() && life.options.len() > 0 {
+        fail SqlError { code: "42809", msg: "cannot specify storage parameters for a partitioned table",
+            hint: "Specify storage parameters for its leaf partitions instead." }
+    }
     let parents: Vec<i64> = []
     let own: Vec<str> = []
     if life.whole is .Some((whole, _)) {
@@ -447,7 +541,12 @@ fn Ctx.create_table(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Mach
     if life.split is .Some(split) { c.keep_split(mut db, t, split)? }
     for spec in columns { if spec.primary { add_key(mut db, mut t, KeySpec { name: spec.key_name.clone(), columns: [spec.name.clone()], primary: true, state: spec.key_state.clone() }, c.me)? } }
     for k in keys { if k.primary { c.add_any_key(mut db, mut t, k)? } }
-    for spec in columns { if spec.unique { add_key(mut db, mut t, KeySpec { name: if spec.primary { "" } else { spec.key_name.clone() }, columns: [spec.name.clone()], primary: false, state: spec.key_state.clone() }, c.me)? } }
+    for spec in columns {
+        if spec.unique {
+            add_key(mut db, mut t,
+                KeySpec { name: if spec.primary { "" } else { spec.key_name.clone() }, columns: [spec.name.clone()], primary: false, state: spec.key_state.clone() }, c.me)?
+        }
+    }
     for k in keys { if !k.primary { c.add_any_key(mut db, mut t, k)? } }
     for l in likes { c.like_rest(mut db, mut t, l)? }
     for spec in columns { for k in spec.checks { if add_check(mut db, mut t, k, c.me)? { c.said.push("merging constraint \"${k.name}\" with inherited definition") } } }
@@ -531,7 +630,7 @@ fn Ctx.drop_tables(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, ca
         let left = [h.0.clone() for h in heirs]
         for l in c.rows_needed(db, oids) { left.push(l.clone()) }
         for d in c.dependents(db, oids, 0, true) { if !left.contains(d.why) { left.push(d.why.clone()) } }
-        if left.len() > 0 { fail SqlError { code: "2BP01", msg: if names.len() == 1 { "cannot drop $word ${relation_name(db, oids[0], c.me)} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join(left, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+        if left.len() > 0 { fail in_use("$word ${relation_name(db, oids[0], c.me)}", names.len(), std.text.join(left, "\n")) }
     }
     for x in c.drop_oids(mut db, oids) { also.push(x.clone()) }
     say_also(mut out, also)
@@ -556,7 +655,7 @@ fn Ctx.drop_oids(mut c: Ctx, mut db: Db, asked: Vec<i64>) -> Vec<str> needs { Ma
         let .Some(i) = db.table_of(oid, c.me) else { continue }
         for j in 0..db.tables.len() {
             let o = db.tables[j].clone()
-            if !seen(o.made, o.gone, c.me) || oids.contains(o.oid) || !o.foreign.any({ f => f.target == oid }) { continue }
+            if !o.there(c.me) || oids.contains(o.oid) || !o.foreign.any({ f => f.target == oid }) { continue }
             let next = db.tables[j].version(c.me)
             next.foreign.retain({ f => f.target != oid })
             db.replace_table(j, move next, false, c.me)
@@ -570,20 +669,29 @@ fn Ctx.truncate(mut c: Ctx, mut db: Db, names: Vec<Name>, restart: bool, cascade
     let oids: Vec<i64> = []
     for n in names { let t = db.tables[db.need_target(n, 0, c.me)?]; if t.kind != "" { fail not_a(t, "table", false) }
         if t.is_far() { fail db.no_handler(t.oid, c.me) }
-        if n.only && db.split_of(t.oid, c.me).is_some() { fail SqlError { code: "42809", msg: "cannot truncate only a partitioned table", hint: "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly." } }
+        if n.only && db.split_of(t.oid, c.me).is_some() {
+            fail SqlError { code: "42809", msg: "cannot truncate only a partitioned table",
+                hint: "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly." }
+        }
         let all: Vec<i64> = if n.only { [t.oid] } else { db.with_kin([t.oid], c.me) }
         for oid in all { if !oids.contains(oid) { oids.push(oid) } }
     }
     let i: u64 = 0
     while cascade && i < oids.len() {
         let wholes = db.wholes(oids[i], c.me)
-        for o in db.tables { if seen(o.made, o.gone, c.me) && !oids.contains(o.oid) && o.foreign.any({ f => wholes.contains(f.target) }) { oids.push(o.oid); out.notices.push("truncate cascades to table \"${o.name}\"") } }
+        for o in db.tables { if o.there(c.me) && !oids.contains(o.oid) && o.foreign.any({ f => wholes.contains(f.target) }) { oids.push(o.oid); out.notices.push("truncate cascades to table \"${o.name}\"") } }
         i += 1
     }
     for oid in oids { if db.table_of(oid, c.me) is .Some(i) { let w = c.watch(db, i, ON_TRUNCATE, []); c.for_statement(mut db, w, i, 0, [], [])? } }
     for oid in oids {
         let wholes = db.wholes(oid, c.me)
-        for o in db.tables { if seen(o.made, o.gone, c.me) && !oids.contains(o.oid) && o.foreign.any({ f => wholes.contains(f.target) }) { fail SqlError { code: "0A000", msg: "cannot truncate a table referenced in a foreign key constraint", detail: "Table \"${o.name}\" references \"${if db.table_of(oid, c.me) is .Some(i) { db.tables[i].name } else { "" }}\".", hint: "Truncate table \"${o.name}\" at the same time, or use TRUNCATE ... CASCADE." } } }
+        for o in db.tables {
+            if o.there(c.me) && !oids.contains(o.oid) && o.foreign.any({ f => wholes.contains(f.target) }) {
+                fail SqlError { code: "0A000", msg: "cannot truncate a table referenced in a foreign key constraint",
+                    detail: "Table \"${o.name}\" references \"${if db.table_of(oid, c.me) is .Some(i) { db.tables[i].name } else { "" }}\".",
+                    hint: "Truncate table \"${o.name}\" at the same time, or use TRUNCATE ... CASCADE." }
+            }
+        }
         let .Some(i) = db.table_of(oid, c.me) else { continue }
         let next = db.tables[i].version(c.me)
         next.no_rows()
@@ -609,7 +717,14 @@ fn Ctx.create_index(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Mach
     let texts: Vec<str> = []
     // Read with the whole statement at hand, an error can say where it is.
     for p in parts {
-        if p.x is .Some(e) { let _ = index_part(db, next, e, c.me)?; places.push(EXPRESSION); texts.push(db.fixed_text(p.text, c.me)?) } else { places.push(next.column(p.column) ?? fail bad("42703", "column \"${p.column}\" does not exist")); if special { texts.push("") } }
+        if p.x is .Some(e) {
+            let _ = index_part(db, next, e, c.me)?
+            places.push(EXPRESSION)
+            texts.push(db.fixed_text(p.text, c.me)?)
+        } else {
+            places.push(next.column(p.column) ?? fail bad("42703", "column \"${p.column}\" does not exist"))
+            if special { texts.push("") }
+        }
     }
     if where_ is .Some(e) { let _ = index_filter(db, next, e, c.me)? }
     let index = Index.new("", 0, places.clone(), unique, false, 0)
@@ -681,7 +796,8 @@ fn suits(db: Db, t: Table, mut i: Index, me: u64) fails { SqlError } {
                 "gin_trgm_ops" | "gist_trgm_ops" => class.starts_with("${how}_") && of.is_text() && db.extension("pg_trgm", me).is_some(),
                 "array_ops" => of.array,
                 "text_ops" => of.is_text() || of.is(.Citext), "varchar_ops" => of.is_text(), "bpchar_ops" => of.is(.Bpchar),
-                "enum_ops" => of.is(.Enum), "record_ops" => of.is(.Record), "range_ops" => of.is(.Range), "tsvector_ops" => of.name() == "tsvector", "timestamptz_ops" => of.is(.Timestamptz), "numeric_ops" => of.is(.Numeric), "citext_ops" => of.is(.Citext),
+                "enum_ops" => of.is(.Enum), "record_ops" => of.is(.Record), "range_ops" => of.is(.Range), "tsvector_ops" => of.name() == "tsvector",
+                "timestamptz_ops" => of.is(.Timestamptz), "numeric_ops" => of.is(.Numeric), "citext_ops" => of.is(.Citext),
                 _ => !of.array && class == "${short_name(of)}_ops",
             }
             if !fine { fail bad("42704", "operator class \"$class\" does not exist for access method \"$how\"") }
@@ -690,13 +806,22 @@ fn suits(db: Db, t: Table, mut i: Index, me: u64) fails { SqlError } {
         }
         if of.is_words() && how is "btree" | "hash" | "brin" { fail unsupported("an index of sort $how on ${of.name()}", 0) }
         let fits = plain_fits(how, of) || (how is "gin" | "gist" && scalar(of) && !(how == "gist" && of.is(.Name)) && db.extension("btree_$how", me).is_some())
-        if !fits { fail SqlError { code: "42704", msg: "data type ${of.name()} has no default operator class for access method \"$how\"", hint: "You must specify an operator class for the index or define a default operator class for the data type." } }
+        if !fits {
+            fail SqlError { code: "42704", msg: "data type ${of.name()} has no default operator class for access method \"$how\"",
+                hint: "You must specify an operator class for the index or define a default operator class for the data type." }
+        }
     }
 }
 priv fn scalar(of: Ty) -> bool { of.sorts() && !of.array && !of.is_json() && !of.is(.Record) && !of.is(.Range) && !of.is(.Citext) }
 /// Whether a type can be in an index of a sort without an extension.
 fn plain_fits(how: str, of: Ty) -> bool {
-        match how { "gin" => of.array || of.is(.Jsonb) || (of.is(.Opaque) && of.name() == "tsvector"), "gist" => of.is(.Range) || of.is(.Point) || (of.is(.Opaque) && of.name() is "box" | "polygon" | "circle" | "tsvector" | "tsquery"), "spgist" => of.is_text() || of.is(.Range) || of.is(.Point) || of.is(.Inet) || of.is(.Cidr), "brin" => !of.array && !of.is_json() && !of.is(.Bool) && !of.is(.Enum) && !of.is(.Record) && of.sorts(), "hash" => of.sorts() && !of.is(.Money) && !of.is(.Bit) && !of.is(.Varbit), _ => of.sorts() }
+        match how {
+            "gin" => of.array || of.is(.Jsonb) || (of.is(.Opaque) && of.name() == "tsvector"),
+            "gist" => of.is(.Range) || of.is(.Point) || (of.is(.Opaque) && of.name() is "box" | "polygon" | "circle" | "tsvector" | "tsquery"),
+            "spgist" => of.is_text() || of.is(.Range) || of.is(.Point) || of.is(.Inet) || of.is(.Cidr),
+            "brin" => !of.array && !of.is_json() && !of.is(.Bool) && !of.is(.Enum) && !of.is(.Record) && of.sorts(),
+            "hash" => of.sorts() && !of.is(.Money) && !of.is(.Bit) && !of.is(.Varbit), _ => of.sorts(),
+        }
 }
 fn Ctx.drop_indexes(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, cascade: bool) -> Answer needs { Machine } fails { SqlError } {
     let out = done("DROP INDEX")
@@ -708,10 +833,18 @@ fn Ctx.drop_indexes(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, c
             if if_exists { out.notices.push("$what does not exist, skipping"); continue }
             fail bad(if lost { "3F000" } else { "42704" }, "$what does not exist")
         }
-        if db.tables[i].indexes.any({ k => k.name == n && k.constraint }) { fail SqlError { code: "2BP01", msg: "cannot drop index $n because constraint $n on table ${db.tables[i].name} requires it", hint: "You can drop constraint $n on table ${db.tables[i].name} instead." } }
+        if db.tables[i].indexes.any({ k => k.name == n && k.constraint }) {
+            fail SqlError { code: "2BP01", msg: "cannot drop index $n because constraint $n on table ${db.tables[i].name} requires it",
+                hint: "You can drop constraint $n on table ${db.tables[i].name} instead." }
+        }
         let oid = db.tables[i].oid
         let before = db.tables[i].clone()
-        for x in before.indexes { if x.name == n && db.twin_of(x.oid, c.me) is .Some(whole) { let above = index_name(db, whole, c.me); fail SqlError { code: "2BP01", msg: "cannot drop index $n because index $above requires it", hint: "You can drop index $above instead." } } }
+        for x in before.indexes {
+            if x.name == n && db.twin_of(x.oid, c.me) is .Some(whole) {
+                let above = index_name(db, whole, c.me)
+                fail SqlError { code: "2BP01", msg: "cannot drop index $n because index $above requires it", hint: "You can drop index $above instead." }
+            }
+        }
         for x in db.tables[i].indexes.clone() { if x.name == n && x.unique { for l in c.let_go(mut db, oid, 0, x.columns, "index ${quote_name(n)}", "index ${quote_name(n)}", cascade)? { out.notices.push(l.clone()) } } }
         let .Some(i) = db.table_of(oid, c.me) else { continue }
         let next = db.tables[i].version(c.me)
@@ -739,7 +872,7 @@ fn Ctx.let_go(mut c: Ctx, mut db: Db, oid: i64, but: i64, columns: Vec<u64>, wha
     let held: Vec<str> = []
     let seen_now = db.tables.len()
     for j in 0..seen_now {
-        if !seen(db.tables[j].made, db.tables[j].gone, c.me) || db.tables[j].oid == but { continue }
+        if !db.tables[j].there(c.me) || db.tables[j].oid == but { continue }
         let hit = [f.name.clone() for f in db.tables[j].foreign if f.target == oid && f.target_columns.len() == columns.len() && f.target_columns.all({ x => columns.contains(x) })]
         if hit.len() == 0 { continue }
         let shown = relation_name(db, db.tables[j].oid, c.me)
@@ -749,7 +882,7 @@ fn Ctx.let_go(mut c: Ctx, mut db: Db, oid: i64, but: i64, columns: Vec<u64>, wha
         next.foreign.retain({ f => !hit.contains(f.name) })
         db.replace_table(j, move next, false, c.me)
     }
-    if held.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: "cannot drop $what because other objects depend on it", detail: std.text.join(held, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    if held.len() > 0 && !cascade { fail in_use(what, 1, std.text.join(held, "\n")) }
     out
 }
 fn Ctx.tend(c: Ctx, mut db: Db, what: str, tables: Vec<Name>, indexes: Vec<Name>, columns: Vec<Vec<str>>) -> Answer fails { SqlError } {
@@ -766,7 +899,15 @@ fn Ctx.tend(c: Ctx, mut db: Db, what: str, tables: Vec<Name>, indexes: Vec<Name>
         clustered_on(db, mut next, indexes[0].name, c.me)?
         db.replace_table(at, move next, false, c.me)
     }
-    for n in indexes { if db.index(n, c.me).is_none() { fail if what == "CLUSTER" { bad("42704", "index \"${n.name}\" for table \"${if tables.len() > 0 { tables[0].name } else { "" }}\" does not exist") } else { bad("42P01", "relation \"${n.shown()}\" does not exist") } } }
+    for n in indexes {
+        if db.index(n, c.me).is_none() {
+            fail if what == "CLUSTER" {
+                bad("42704", "index \"${n.name}\" for table \"${if tables.len() > 0 { tables[0].name } else { "" }}\" does not exist")
+            } else {
+                bad("42P01", "relation \"${n.shown()}\" does not exist")
+            }
+        }
+    }
     done(what)
 }
 /// What errors call such a change.
@@ -780,7 +921,10 @@ fn Ctx.turn_relation(mut c: Ctx, mut db: Db, what: str, name: Name, turn: Turn, 
         "sequence" => c.turn_sequence(mut db, name, turn, if_exists)?,
         "schema" => { let oid = db.need_schema(name.name, c.me)?; if turn is .Owner(who) { c.hand_over(mut db, "n", oid, who, false)? }; done("ALTER SCHEMA") }
         "index" => {
-            if db.index(name, c.me).is_none() { if if_exists { return Answer { tag: "ALTER INDEX", notices: ["relation \"${name.name}\" does not exist, skipping"] } }; fail bad("42P01", "relation \"${name.shown()}\" does not exist") }
+            if db.index(name, c.me).is_none() {
+                if if_exists { return Answer { tag: "ALTER INDEX", notices: ["relation \"${name.name}\" does not exist, skipping"] } }
+                fail bad("42P01", "relation \"${name.shown()}\" does not exist")
+            }
             if turn is .Attach(part) { c.attach_index(mut db, name, part)? }
             if turn is .Options(said) && db.index(name, c.me) is .Some((i, k)) {
                 let next = db.tables[i].version(c.me)
@@ -792,10 +936,13 @@ fn Ctx.turn_relation(mut c: Ctx, mut db: Db, what: str, name: Name, turn: Turn, 
                 let x = next.indexes[k].clone()
                 let names = part_names(next, x)
                 for j in x.include { names.push(next.columns[j].name.clone()) }
-                let at: u64 = if place > 0 { place.to_u64() - 1 } else { names.find_index({ s => s == column }) ?? fail bad("42703", "column \"$column\" of relation \"${x.name}\" does not exist") }
+                let at: u64 = if place > 0 { place.to_u64() - 1 } else { names.find_index({ s => s == column }) ?? fail no_column(column, x.name) }
                 if at >= names.len() { fail bad("42703", "column number $place of relation \"${x.name}\" does not exist") }
                 if at >= x.columns.len() { fail bad("0A000", "cannot alter statistics on included column \"${names[at]}\" of index \"${x.name}\"") }
-                if x.columns[at] != EXPRESSION { fail SqlError { code: "0A000", msg: "cannot alter statistics on non-expression column \"${names[at]}\" of index \"${x.name}\"", hint: "Alter statistics on table column instead." } }
+                if x.columns[at] != EXPRESSION {
+                    fail SqlError { code: "0A000", msg: "cannot alter statistics on non-expression column \"${names[at]}\" of index \"${x.name}\"",
+                        hint: "Alter statistics on table column instead." }
+                }
                 let said: Vec<str> = []
                 let most = goal_within(goal, mut said)
                 next.indexes[k].aims = options_after(x.aims, [if most < 0 { "${at + 1}" } else { "${at + 1}=$most" }])
@@ -823,7 +970,7 @@ fn Ctx.comment(mut c: Ctx, mut db: Db, what: str, name: Name, column: str, note:
     if !index && what != "column" && db.tables[i].word() != what { fail not_a(db.tables[i], what, false) }
     let next = db.tables[i].version(c.me)
     if index { next.indexes[which].note = note.clone() } else if column == "" { next.note = note.clone() } else {
-        let .Some(k) = next.column(column) else { fail bad("42703", "column \"$column\" of relation \"${name.name}\" does not exist") }
+        let .Some(k) = next.column(column) else { fail no_column(column, name.name) }
         next.columns[k].note = note.clone()
     }
     db.replace_table(i, move next, false, c.me)
@@ -835,20 +982,40 @@ priv fn number_rank(t: Ty) -> u64 { if t.is_int() { 0 } else if t.is(.Numeric) {
 
 /// Gives a column another type, and its values with it.
 priv fn Ctx.set_type(mut c: Ctx, mut db: Db, mut t: Table, name: str, to: Ty, modifier: i64, using: Option<Expr>) needs { Machine } fails { SqlError } {
-    let .Some(k) = t.column(name) else { fail bad("42703", "column \"$name\" of relation \"${t.name}\" does not exist") }
+    let .Some(k) = t.column(name) else { fail no_column(name, t.name) }
     let was = t.columns[k].clone()
     if was.made_of != "" && using.is_some() { fail SqlError { code: "42611", msg: "cannot specify USING when altering type of generated column", detail: "Column \"$name\" is a generated column." } }
     if was.identity != "" && !to.is_int() { fail bad("22023", "identity column type must be smallint, integer, or bigint") }
-    let b = binder(c.me)
-    b.scopes.push(table_scope(t, t.name))
+    let b = table_binder(t, c.me)
+
     b.no_sums = "transform expressions"
     let x = if using is .Some(e) { b.expr(db, e)? } else { Bound { node: .Col(k), ty: was.ty.base(), modifier: was.modifier, domain: was.ty.domain } }
     if !db.stores(x.ty, to, c.me) {
-        fail SqlError { code: "42804", msg: if using.is_some() { "result of USING clause for column \"$name\" cannot be cast automatically to type ${to.name()}" } else { "column \"$name\" cannot be cast automatically to type ${to.name()}" }, hint: if using.is_some() { "You might need to add an explicit cast." } else { "You might need to specify \"USING ${quote_name(name)}::${format_type(to, modifier)}\"." } }
+        fail SqlError { code: "42804",
+            msg: if using.is_some() {
+                "result of USING clause for column \"$name\" cannot be cast automatically to type ${to.name()}"
+            } else {
+                "column \"$name\" cannot be cast automatically to type ${to.name()}"
+            },
+            hint: if using.is_some() {
+                "You might need to add an explicit cast."
+            } else {
+                "You might need to specify \"USING ${quote_name(name)}::${format_type(to, modifier)}\"."
+            } }
     }
     let node = convert(db, move x, to, modifier, false, c.me)?
     c.base = 0
-    for r in 0..t.rows.len() { c.step(1)?; let row = t.values_at(r); let v = c.eval(db, node, row)?; if v.is_null() && was.not_null { fail SqlError { code: "23502", msg: "column \"$name\" of relation \"${t.name}\" contains null values", table: t.name.clone(), space: t.schema, column: name.clone() } }; row[k] = move v; t.rewrite(r, row) }
+    for r in 0..t.rows.len() {
+        c.step(1)?
+        let row = t.values_at(r)
+        let v = c.eval(db, node, row)?
+        if v.is_null() && was.not_null {
+            fail SqlError { code: "23502", msg: "column \"$name\" of relation \"${t.name}\" contains null values", table: t.name.clone(), space: t.schema,
+                column: name.clone() }
+        }
+        row[k] = move v
+        t.rewrite(r, row)
+    }
     t.tidy()
     t.columns[k].looks = options_after(t.columns[k].looks, ["storage", "compression", "collation"])
     t.columns[k].ty = to
@@ -868,30 +1035,46 @@ priv fn Ctx.set_type(mut c: Ctx, mut db: Db, mut t: Table, name: str, to: Ty, mo
         let keys = std.Set.new<Vec<u8>>()
         for r_ in 0..t.rows.len() { let r = t.row(r_);
             let .Some(key) = i.key(r.values) else { continue }
-            if keys.contains(key) { fail SqlError { code: "23505", msg: "could not create unique index \"${i.name}\"", detail: "Key ${show_key(db, t, i.columns, r.values, c.me)} is duplicated.", table: t.name.clone(), space: t.schema, constraint: i.name.clone() } }
+            if keys.contains(key) {
+                fail SqlError { code: "23505", msg: "could not create unique index \"${i.name}\"",
+                    detail: "Key ${show_key(db, t, i.columns, r.values, c.me)} is duplicated.", table: t.name.clone(), space: t.schema, constraint: i.name.clone() }
+            }
             keys.insert(move key)
         }
     }
     // A check is read with the new type, and has to be true still.
     if t.checks.len() > 0 {
         let nodes = check_nodes(db, t, c.me)?
-        for r_ in 0..t.rows.len() { let r = t.row(r_); for i in 0..nodes.len() { if t.checks[i].state.contains("v") { continue }; c.step(1)?; if c.eval(db, nodes[i], r.values)? is .Bool(false) { fail SqlError { code: "23514", msg: "check constraint \"${t.checks[i].name}\" of relation \"${t.name}\" is violated by some row", table: t.name.clone(), space: t.schema, constraint: t.checks[i].name.clone() } } } }
+        for r_ in 0..t.rows.len() {
+            let r = t.row(r_)
+            for i in 0..nodes.len() {
+                if t.checks[i].state.contains("v") { continue }
+                c.step(1)?
+                if c.eval(db, nodes[i], r.values)? is .Bool(false) {
+                    fail SqlError { code: "23514", msg: "check constraint \"${t.checks[i].name}\" of relation \"${t.name}\" is violated by some row",
+                        table: t.name.clone(), space: t.schema, constraint: t.checks[i].name.clone() }
+                }
+            }
+        }
     }
 }
 /// Fails when a foreign key has columns that do not go together, after a column got another type.
 priv fn keys_match(db: Db, t: Table, me: u64) fails { SqlError } {
     for o in db.tables {
         let from = if o.oid == t.oid { t } else { o }
-        if !seen(o.made, o.gone, me) { continue }
+        if !o.there(me) { continue }
         for f in from.foreign {
             if o.oid != t.oid && f.target != t.oid { continue }
             for there in db.tables {
-                if there.oid != f.target || !seen(there.made, there.gone, me) { continue }
+                if there.oid != f.target || !there.there(me) { continue }
                 let target = if there.oid == t.oid { t } else { there }
                 for i in 0..f.columns.len() {
                     let a = from.columns[f.columns[i]]
                     let b = target.columns[f.target_columns[i]]
-                    if !matches(a.ty, b.ty) { fail SqlError { code: "42804", msg: "foreign key constraint \"${f.name}\" cannot be implemented", detail: "Key columns \"${a.name}\" of the referencing table and \"${b.name}\" of the referenced table are of incompatible types: ${a.ty.name()} and ${b.ty.name()}." } }
+                    if !matches(a.ty, b.ty) {
+                        fail SqlError { code: "42804", msg: "foreign key constraint \"${f.name}\" cannot be implemented",
+                            detail: "Key columns \"${a.name}\" of the referencing table and \"${b.name}\" of the referenced table are of incompatible types: ${a.ty.name()} and ${b.ty.name()}." }
+                    }
                 }
             }
         }
@@ -907,7 +1090,6 @@ priv fn known_method(db: Db, name: str, me: u64) fails { SqlError } {
 }
 fn mentions(text: str, name: str) -> bool { for w in lex(text) ?? [] { if w.token is .Word(n) | .Name(n) && n == name { return true } }; false }
 
-priv fn no_column(column: str, table: str) -> SqlError { bad("42703", "column \"$column\" of relation \"$table\" does not exist") }
 /// Takes a column out of a table that is about to change, with what is made of it.
 priv fn take_column(db: Db, mut t: Table, k: u64, me: u64) {
     let _ = t.columns.remove(k) ?? return
@@ -920,30 +1102,39 @@ priv fn take_column(db: Db, mut t: Table, k: u64, me: u64) {
     let left: Vec<Index> = []
     for x in t.indexes { if x.whole() || (try { let _ = index_plan(db, t, x, me)?; true } catch { _ => false }) { left.push(x.clone()) } }
     t.indexes = move left
-    for i in 0..t.foreign.len() { t.foreign[i].columns = shifted(t.foreign[i].columns, k); t.foreign[i].only = shifted(t.foreign[i].only, k); if t.foreign[i].target == t.oid { t.foreign[i].target_columns = shifted(t.foreign[i].target_columns, k) } }
+    for i in 0..t.foreign.len() {
+        t.foreign[i].columns = shifted(t.foreign[i].columns, k)
+        t.foreign[i].only = shifted(t.foreign[i].only, k)
+        if t.foreign[i].target == t.oid { t.foreign[i].target_columns = shifted(t.foreign[i].target_columns, k) }
+    }
 }
 /// Changes one table, and nothing that comes from it.
+/// What changes to a table ask for once all are made.
+priv struct Altered {
+    out: Answer,
+    /// Whether all rows have to be written again, and why, as event triggers hear of it.
+    rewritten: bool = false, why: i64 = 0,
+    /// Columns that went away, by their place at the time.
+    dropped: Vec<u64> = [], retyped: Vec<str> = [],
+    /// Foreign keys whose rows have to be looked at.
+    unproven: Vec<i64> = [],
+}
 fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
     let .AlterTable { name: full, changes, if_exists, pos, word } = s else { return done("") }
     let name = full.name.clone()
-    let out = done("ALTER ${upper(word)}")
+    let w = Altered { out: done("ALTER ${upper(word)}") }
     if db.table(full, c.me).is_none() && if_exists { return Answer { tag: "ALTER ${upper(word)}", notices: ["relation \"$name\" does not exist, skipping"] } }
     let at = db.need_target(full, pos, c.me)?
     let t = db.tables[at].version(c.me)
     if word != "table" && t.word() != word { fail not_a(t, word, false) }
     let oid = t.oid
-    let rewritten = false
-    // Why all rows have to be written again, as event triggers hear of it.
-    let why: i64 = 0
-    // Columns that went away, by their place at the time.
-    let dropped: Vec<u64> = []
-    let retyped: Vec<str> = []
     if t.of != 0 && !c.bending { for ch in changes {
-        let what = match ch { .AddColumn { .. } => "cannot add column to", .DropColumn { .. } => "cannot drop column from", .SetType { .. } => "cannot alter column type of", .RenameColumn { .. } => "cannot rename column of", _ => "" }
+        let what = match ch {
+            .AddColumn { .. } => "cannot add column to", .DropColumn { .. } => "cannot drop column from", .SetType { .. } => "cannot alter column type of",
+            .RenameColumn { .. } => "cannot rename column of", _ => "",
+        }
         if what != "" { fail bad("42809", "$what typed table") }
     } }
-    // Foreign keys whose rows have to be looked at.
-    let unproven: Vec<i64> = []
     for ch in changes {
         if t.kind != "" {
             let what = match ch { .AddColumn { .. } => "ADD COLUMN", .DropColumn { .. } => "DROP COLUMN", .SetNotNull { on, .. } => if on { "ALTER COLUMN ... SET NOT NULL" } else { "ALTER COLUMN ... DROP NOT NULL" }, .SetType { .. } => "ALTER COLUMN ... SET DATA TYPE", .AddKey(_) | .AddCheck(_) | .AddForeign(_) | .AddExclude(_) => "ADD CONSTRAINT", .DropConstraint { .. } => "DROP CONSTRAINT",
@@ -951,137 +1142,37 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
             if what != "" { fail SqlError { code: "42809", msg: "ALTER action $what cannot be performed on relation \"$name\"", detail: "This operation is not supported for ${t.word()}s." } }
         }
         match ch {
-            .AddColumn { spec, if_missing } => {
-                if t.column(spec.name).is_some() {
-                    if if_missing { out.notices.push("column \"${spec.name}\" of relation \"$name\" already exists, skipping"); continue }
-                    fail bad("42701", "column \"${spec.name}\" of relation \"$name\" already exists")
-                }
-                add_column(mut db, mut t, spec, c.me)?
-                if spec.far.len() > 0 { c.keep_far(mut db, t, spec.name, spec.far, 0)? }
-                check_made(db, t, c.me)?
-                let k = t.columns.len() - 1
-                c.catch_up(db)
-                let fill = default_node(db, oid, t.columns[k], c.me)?
-                for r in 0..t.rows.len() { c.step(1)?; let v = c.eval(db, fill, [])?; let row = t.values_at(r); row.push(move v); t.rewrite(r, row) }
-                t.tidy()
-                if spec.made_of.is_some() { c.remake(db, mut t)? }
-                if t.columns[k].identity != "" || (t.columns[k].made_of != "" && !t.columns[k].virtual) || db.restless(t.columns[k].default) { why = why | 2 }
-                rewritten = true
-                if t.columns[k].not_null && !t.columns[k].mode.contains("v") { no_nulls(t, k)? }
-                if spec.primary || spec.unique { add_key(mut db, mut t, KeySpec { name: spec.key_name.clone(), columns: [spec.name.clone()], primary: spec.primary, state: spec.key_state.clone() }, c.me)? }
-                for x in spec.checks { let _ = add_check(mut db, mut t, x, c.me)?; c.recheck(db, t, t.checks.len() - 1)? }
-                if spec.references is .Some(f) { add_foreign(mut db, mut t, f, c.me)?; unproven.push(t.foreign[t.foreign.len() - 1].oid) }
-            }
-            .DropColumn { name: column, if_exists, cascade } => {
-                let .Some(k) = t.column(column) else {
-                    if is_system_column(column) { fail bad("0A000", "cannot drop system column \"$column\"") }
-                    if if_exists { out.notices.push("column \"$column\" of relation \"$name\" does not exist, skipping"); continue }
-                    fail bad("42703", "column \"$column\" of relation \"$name\" does not exist")
-                }
-                // A check of this column alone goes with it, and one of several columns too.
-                let used = check_nodes(db, t, c.me)?
-                let checks: Vec<Check> = []
-                for i in 0..used.len() { if !(names_column(used[i], k) || (t.checks[i].state.contains("e") && mentions(t.checks[i].text, column))) { checks.push(t.checks[i].clone()) } }
-                t.checks = move checks
-                // Generated columns that are made of it, and keys of other tables that point at it.
-                let made = [t.columns[i].name.clone() for (i, n) in made_nodes(db, t, c.me)? if names_column(n, k)]
-                let shown = relation_name(db, oid, c.me)
-                // Views read the table as it is at the moment, and others changes of this statement are not in it yet.
-                let place = db.tables[at].column(column) ?? k
-                let views = if place < db.tables[at].columns.len() { c.dependents(db, [oid], place.to_i64() + 1, false) } else { [] }
-                let left = ["column $m of table $shown depends on column $column of table $shown" for m in made]
-                for d in views { left.push(d.why.clone()) }
-                let fires = c.triggers_naming(db, oid, column)?
-                for f in fires { left.push("trigger ${f.name} on table $shown depends on column $column of table $shown") }
-                if left.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: "cannot drop column $column of table $shown because other objects depend on it", detail: std.text.join(left, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
-                let also = ["drop cascades to column $m of table $shown" for m in made]
-                for d in views { also.push("drop cascades to ${d.shown}") }
-                for f in fires { also.push("drop cascades to trigger ${f.name} on table $shown"); c.lose_trigger(mut db, f.oid) }
-                for d in views { if d.on == -2 { c.lose_policy(mut db, d.oid) } else if d.on == -3 { c.lose_rule(mut db, d.oid) } }
-                if views.len() > 0 { let _ = c.drop_oids(mut db, [d.oid for d in views if d.on == 0]) }
-                let keys: Vec<Vec<u64>> = []
-                for o in db.tables { if seen(o.made, o.gone, c.me) { for f in o.foreign { if f.target == oid && o.oid != oid && f.target_columns.contains(k) && !keys.contains(f.target_columns) { keys.push(f.target_columns.clone()) } } } }
-                for x in keys { for l in c.let_go(mut db, oid, oid, x, "column $column of table $shown", "column $column of table $shown", cascade)? { also.push(l.clone()) } }
-                t.foreign.retain({ f => !(f.target == oid && f.target_columns.contains(k)) })
-                say_also(mut out, also)
-                let gone = made.clone()
-                gone.push(column.clone())
-                for n in gone {
-                    let .Some(at) = t.column(n) else { continue }
-                    for q in c.sequences.clone() { if q.table == oid && q.column == n { let last = q.clone(); last.gone = c.me; c.keep_sequence(mut db, move last) } }
-                    take_column(db, mut t, at, c.me)
-                    db.rename_rights(oid, n, "", c.me)
-                    c.things_follow(mut db, oid, n, "")
-                    dropped.push(at)
-                }
-                rewritten = true
-            }
-            .RenameColumn { name: column, to } => {
-                let .Some(k) = t.column(column) else { if is_system_column(column) { fail bad("0A000", "cannot rename system column \"$column\"") }; fail bad("42703", "column \"$column\" does not exist") }
-                if is_system_column(to) { fail bad("42701", "column name \"$to\" conflicts with a system column name") }
-                if t.column(to).is_some() { fail bad("42701", "column \"$to\" of relation \"$name\" already exists") }
-                let next = t.clone()
-                next.columns[k].name = to.clone()
-                for i in 0..t.checks.len() { if mentions(t.checks[i].text, column) { next.checks[i].text = renamed(t.checks[i].text, column, to) } }
-                for i in 0..t.indexes.len() {
-                    next.indexes[i].filter = renamed(t.indexes[i].filter, column, to)
-                    for j in 0..t.indexes[i].texts.len() { next.indexes[i].texts[j] = renamed(t.indexes[i].texts[j], column, to) }
-                }
-                for i in 0..t.columns.len() { next.columns[i].made_of = renamed(t.columns[i].made_of, column, to) }
-                if !same_texts(db, t, next, c.me)? { fail unsupported("renaming a column that a check constraint or an index uses in this way", 0) }
-                t = move next
-                db.rename_rights(oid, column, to, c.me)
-                c.triggers_follow(mut db, oid, column, to)?
-                c.things_follow(mut db, oid, column, to)
-                for q in c.sequences.clone() { if q.table == oid && q.column == column { let next = q.clone(); next.column = to.clone(); c.keep_sequence(mut db, move next) } }
-            }
-            .RenameTable { to } => {
-                need_free(db, t.schema, to, c.me)?
-                db.free_of_types(t.schema, to, c.me)?
-                let next = t.clone()
-                next.name = to.clone()
-                if !same_texts(db, t, next, c.me)? {
-                    // A column of that name would be renamed with it.
-                    if t.column(t.name).is_none() {
-                        for i in 0..next.checks.len() { next.checks[i].text = renamed(next.checks[i].text, t.name, to) }
-                        for i in 0..next.columns.len() { next.columns[i].made_of = renamed(next.columns[i].made_of, t.name, to) }
-                        for i in 0..next.indexes.len() { next.indexes[i].filter = renamed(next.indexes[i].filter, t.name, to); next.indexes[i].texts = [renamed(s, t.name, to) for s in next.indexes[i].texts] }
-                    }
-                    if !same_texts(db, t, next, c.me)? { fail unsupported("renaming a table whose name a check constraint or an index uses", 0) }
-                }
-                t = move next
-            }
+            .AddColumn { .. } => c.add_column(mut db, mut t, name, oid, mut w, ch)?,
+            .DropColumn { .. } => c.drop_column(mut db, mut t, at, name, oid, mut w, ch)?,
+            .RenameColumn { .. } => c.rename_column(mut db, mut t, name, oid, ch)?,
+            .RenameTable { .. } => c.rename_table(mut db, mut t, name, ch)?,
             .SetDefault { name: column, value, text } => {
-                let .Some(k) = t.column(column) else { fail bad("42703", "column \"$column\" of relation \"$name\" does not exist") }
-                if t.columns[k].made_of != "" { fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is a generated column", hint: if value.is_none() { "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead." } else { "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead." } } }
-                if t.columns[k].identity != "" { fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is an identity column", hint: if value.is_none() { "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead." } else { "" } } }
+                let .Some(k) = t.column(column) else { fail no_column(column, name) }
+                if t.columns[k].made_of != "" {
+                    fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is a generated column",
+                        hint: if value.is_none() {
+                            "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."
+                        } else {
+                            "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."
+                        } }
+                }
+                if t.columns[k].identity != "" {
+                    fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is an identity column",
+                        hint: if value.is_none() { "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead." } else { "" } }
+                }
                 t.columns[k].default = if value is .Some(e) { numbered(db, e, c.me)? ?? db.fixed_text(default_text(db, e, text, t.columns[k].ty), c.me)? } else { "" }
                 let _ = default_node(db, oid, t.columns[k], c.me)?
             }
             .SetNotNull { name: column, on } => {
-                let .Some(k) = t.column(column) else { fail bad("42703", "column \"$column\" of relation \"$name\" does not exist") }
+                let .Some(k) = t.column(column) else { fail no_column(column, name) }
                 if !on && t.columns[k].identity != "" { fail bad("42601", "column \"$column\" of relation \"$name\" is an identity column") }
                 if on && t.columns[k].mode.contains("i") { fail bad("0A000", "cannot change NO INHERIT status of NOT NULL constraint \"${t.columns[k].rule}\" on relation \"$name\"") }
                 if !on && t.indexes.any({ x => x.state.contains("I") && x.columns.contains(k) }) { fail bad("42P16", "column \"$column\" is in index used as replica identity") }
                 if on { no_nulls(t, k)?; t.columns[k].mode = "l" } else if t.primary() is .Some(p) && t.indexes[p].columns.contains(k) { fail bad("42P16", "column \"$column\" is in a primary key") }
                 t.columns[k].not_null = on
             }
-            .SetType { name: column, ty: written, named, modifier, using, text, coll } => {
-                let to = db.column_type(written, named, 0, column, c.me)?
-                if db.holds(to, oid, c.me) { fail bad("42P16", "composite type ${relation_name(db, oid, c.me)} cannot be made a member of itself") }
-                for other in retyped { if mentions(text, other) { fail unsupported("USING with the column \"$other\", which the same statement changes,", 0) } }
-                if t.column(column) is .Some(k) { for (i, n) in made_nodes(db, t, c.me)? { if names_column(n, k) { fail SqlError { code: "0A000", msg: "cannot alter type of a column used by a generated column", detail: "Column \"$column\" is used by generated column \"${t.columns[i].name}\"." } } } }
-                if db.tables[at].column(column) is .Some(k) { let views = c.dependents(db, [oid], k.to_i64() + 1, false); if views.len() > 0 { fail SqlError { code: "0A000", msg: if views[0].on == -2 { "cannot alter type of a column used in a policy definition" } else { "cannot alter type of a column used by a view or rule" }, detail: "${if views[0].on is -2 | -3 { views[0].shown } else { "rule _RETURN on ${views[0].shown}" }} depends on column \"$column\"" } } }
-                let fires = c.triggers_naming(db, oid, column)?
-                if fires.len() > 0 { fail SqlError { code: "0A000", msg: "cannot alter type of a column used in a trigger definition", detail: "trigger ${fires[0].name} on table ${relation_name(db, oid, c.me)} depends on column \"$column\"" } }
-                if t.column(column) is .Some(k) { if (using is .Some(e) && !(e is .Column { .. })) || db.type_rewrites(t.columns[k].ty, t.columns[k].modifier, to, modifier) { why = why | 4 } }
-                c.set_type(mut db, mut t, column, to, modifier, using)?
-                if coll != "" && t.column(column) is .Some(k) { take_looks(db, mut t.columns[k], ["collation=$coll"], c.me)? }
-                for q in c.sequences.clone() { if q.table == oid && q.column == column && t.columns.any({ k => k.name == column && k.identity != "" }) { let next = q.clone(); next.shape([.As(to.kind)], false)?; c.keep_sequence(mut db, move next) } }
-                retyped.push(column.clone())
-                rewritten = true
-            }
-            .AddKey(k) => if k.from_index != "" { c.adopt_index(mut db, mut t, k, mut out)? } else { c.add_any_key(mut db, mut t, k)? },
+            .SetType { .. } => c.set_column_type(mut db, mut t, at, oid, mut w, ch)?,
+            .AddKey(k) => if k.from_index != "" { c.adopt_index(mut db, mut t, k, mut w.out)? } else { c.add_any_key(mut db, mut t, k)? },
             .AddExclude(x) => c.add_exclude(mut db, mut t, x)?,
             .AddRule(r) => {
                 if r.state.contains("i") && db.split_of(oid, c.me).is_some() { fail bad("42P16", "not-null constraints on partitioned tables cannot be NO INHERIT") }
@@ -1100,11 +1191,11 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
             } else { if t.of == 0 { fail bad("42809", "\"$name\" is not a typed table") }; t.of = 0 },
             .AddCheck(k) => {
                 let merged = add_check(mut db, mut t, k, c.me)?
-                if merged { out.notices.push("merging constraint \"${k.name}\" with inherited definition") }
+                if merged { w.out.notices.push("merging constraint \"${k.name}\" with inherited definition") }
                 let i = if merged { t.checks.find_index({ x => x.name == k.name }) ?? 0 } else { t.checks.len() - 1 }
                 if !k.state.contains("v") { c.recheck(db, t, i)? }
             }
-            .AddForeign(f) => { add_foreign(mut db, mut t, f, c.me)?; if !f.state.contains("v") { unproven.push(t.foreign[t.foreign.len() - 1].oid) } }
+            .AddForeign(f) => { add_foreign(mut db, mut t, f, c.me)?; if !f.state.contains("v") { w.unproven.push(t.foreign[t.foreign.len() - 1].oid) } }
             .RenameConstraint { name: which, to } => {
                 if !t.has_constraint(which) { fail bad("42704", "constraint \"$which\" for table \"$name\" does not exist") }
                 if t.has_constraint(to) { fail bad("42710", "constraint \"$to\" for relation \"$name\" already exists") }
@@ -1113,50 +1204,9 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
                 for i in 0..t.foreign.len() { if t.foreign[i].name == which { t.foreign[i].name = to.clone() } }
                 for i in 0..t.columns.len() { if t.columns[i].rule == which { t.columns[i].rule = to.clone() } }
             }
-            .ValidateConstraint(which) => {
-                if t.columns.find_index({ k => k.rule == which }) is .Some(i) {
-                    no_nulls(t, i)?
-                    t.columns[i].mode = t.columns[i].mode.replace("v", "")
-                    continue
-                }
-                if t.checks.find_index({ k => k.name == which }) is .Some(i) {
-                    if t.checks[i].state.contains("e") { fail bad("55000", "cannot validate NOT ENFORCED constraint") }
-                    c.recheck(db, t, i)?
-                    t.checks[i].state = t.checks[i].state.replace("v", "")
-                } else if t.foreign.find_index({ k => k.name == which }) is .Some(i) {
-                    if t.foreign[i].state.contains("e") { fail bad("55000", "cannot validate NOT ENFORCED constraint") }
-                    t.foreign[i].state = t.foreign[i].state.replace("v", "")
-                    unproven.push(t.foreign[i].oid)
-                } else if t.has_constraint(which) { fail SqlError { code: "42809", msg: "cannot validate constraint \"$which\" of relation \"$name\"", detail: "This operation is not supported for this type of constraint." } } else { fail bad("42704", "constraint \"$which\" of relation \"$name\" does not exist") }
-            }
-            .AlterConstraint { name: which, state } => {
-                if state is "i" | "I" {
-                    let k = t.columns.find_index({ k => k.rule == which && which != "" }) ?? fail if t.has_constraint(which) { bad("42809", "constraint \"$which\" of relation \"$name\" is not a not-null constraint") } else { bad("42704", "constraint \"$which\" of relation \"$name\" does not exist") }
-                    if state == "i" && db.split_of(oid, c.me).is_some() { fail bad("42P16", "not-null constraint \"$which\" on partitioned table \"$name\" cannot be NO INHERIT") }
-                    t.columns[k].mode = t.columns[k].mode.replace("i", "")
-                    if state == "i" { t.columns[k].mode.push("i") }
-                    continue
-                }
-                let .Some(i) = t.foreign.find_index({ k => k.name == which }) else { fail if t.has_constraint(which) { if state.contains("e") || state.contains("E") { bad("42809", "cannot alter enforceability of constraint \"$which\" of relation \"$name\"") } else { bad("42809", "constraint \"$which\" of relation \"$name\" is not a foreign key constraint") } } else { bad("42704", "constraint \"$which\" of relation \"$name\" does not exist") } }
-                let was = t.foreign[i].state.clone()
-                let next = if state.contains("X") { "${was.replace("d", "").replace("D", "")}${if state.contains("d") { "d" } else { "" }}${if state.contains("D") { "D" } else { "" }}" } else { was.clone() }
-                if state.contains("e") { next = "${next.replace("e", "").replace("v", "")}ev" }
-                if state.contains("E") && was.contains("e") { next = next.replace("e", "").replace("v", ""); unproven.push(t.foreign[i].oid) }
-                t.foreign[i].state = move next
-            }
-            .AddIdentity { name: column, always, options } => {
-                let k = t.column(column) ?? fail no_column(column, name)
-                if t.columns[k].made_of != "" { fail bad("42601", "column \"$column\" of relation \"$name\" is a generated column") }
-                if !t.columns[k].ty.is_int() { fail bad("22023", "identity column type must be smallint, integer, or bigint") }
-                if !t.columns[k].not_null { fail bad("55000", "column \"$column\" of relation \"$name\" must be declared NOT NULL before identity can be added") }
-                if t.columns[k].mode.contains("v") { fail SqlError { code: "55000", msg: "incompatible NOT VALID constraint \"${t.columns[k].rule}\" on relation \"$name\"", hint: "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT." } }
-                if t.columns[k].identity != "" { fail bad("55000", "column \"$column\" of relation \"$name\" is already an identity column") }
-                if t.columns[k].default != "" { fail bad("55000", "column \"$column\" of relation \"$name\" already has a default value") }
-                t.columns[k].identity = if always { "a" } else { "d" }
-                let sequence = own_name(db, t, options, "${t.name}_${column}_seq", c.me)?
-                add_own_sequence(mut db, t, db.new_oid(), sequence, column, t.columns[k].ty.kind, options, c.me)?
-                c.catch_up(db)
-            }
+            .ValidateConstraint(_) => c.validate_constraint(mut db, mut t, name, mut w, ch)?,
+            .AlterConstraint { .. } => c.alter_constraint(mut db, mut t, name, oid, mut w, ch)?,
+            .AddIdentity { .. } => c.add_identity(mut db, mut t, name, ch)?,
             .SetIdentity { name: column, how, options } => {
                 let k = t.column(column) ?? fail no_column(column, name)
                 if t.columns[k].identity == "" { fail bad("55000", "column \"$column\" of relation \"$name\" is not an identity column") }
@@ -1166,7 +1216,7 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
             .DropIdentity { name: column, if_exists } => {
                 let k = t.column(column) ?? fail no_column(column, name)
                 if t.columns[k].identity == "" {
-                    if if_exists { out.notices.push("column \"$column\" of relation \"$name\" is not an identity column, skipping"); continue }
+                    if if_exists { w.out.notices.push("column \"$column\" of relation \"$name\" is not an identity column, skipping"); continue }
                     fail bad("55000", "column \"$column\" of relation \"$name\" is not an identity column")
                 }
                 t.columns[k].identity = ""
@@ -1175,23 +1225,16 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
             .DropExpression { name: column, if_exists } => {
                 let k = t.column(column) ?? fail no_column(column, name)
                 if t.columns[k].made_of == "" {
-                    if if_exists { out.notices.push("column \"$column\" of relation \"$name\" is not a generated column, skipping"); continue }
+                    if if_exists { w.out.notices.push("column \"$column\" of relation \"$name\" is not a generated column, skipping"); continue }
                     fail bad("55000", "column \"$column\" of relation \"$name\" is not a generated column")
                 }
-                if t.columns[k].virtual { fail SqlError { code: "0A000", msg: "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", detail: "Column \"$column\" of relation \"$name\" is a virtual generated column." } }
+                if t.columns[k].virtual {
+                    fail SqlError { code: "0A000", msg: "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                        detail: "Column \"$column\" of relation \"$name\" is a virtual generated column." }
+                }
                 t.columns[k].made_of = ""
             }
-            .SetExpression { name: column, text, .. } => {
-                let k = t.column(column) ?? fail no_column(column, name)
-                if t.columns[k].made_of == "" { fail bad("55000", "column \"$column\" of relation \"$name\" is not a generated column") }
-                t.columns[k].made_of = db.fixed_text(text, c.me)?
-                if !t.columns[k].virtual { why = why | 2 }
-                check_made(db, t, c.me)?
-                c.remake(db, mut t)?
-                if t.columns[k].not_null { no_nulls(t, k)? }
-                for i in 0..t.checks.len() { if !t.checks[i].state.contains("v") { c.recheck(db, t, i)? } }
-                rewritten = true
-            }
+            .SetExpression { .. } => c.set_expression(mut db, mut t, name, mut w, ch)?,
             .Turn(turn) => match turn {
                 .Schema(to) => {
                     let there = db.need_schema(to, c.me)?
@@ -1209,11 +1252,11 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
                 .Logged(on) => {
                     if t.temp != 0 { fail bad("42P16", "cannot change logged status of table \"$name\" because it is temporary") }
                     for o in db.tables {
-                        if !seen(o.made, o.gone, c.me) || o.oid == oid || o.state.contains("u") == !on { continue }
+                        if !o.there(c.me) || o.oid == oid || o.state.contains("u") == !on { continue }
                         if on && t.foreign.any({ f => f.target == o.oid }) { fail bad("42P16", "could not change table \"$name\" to logged because it references unlogged table \"${o.name}\"") }
                         if !on && o.foreign.any({ f => f.target == oid }) { fail bad("42P16", "could not change table \"$name\" to unlogged because it references logged table \"${o.name}\"") }
                     }
-                    if t.state.contains("u") == on { why = why | 1 }
+                    if t.state.contains("u") == on { w.why = w.why | 1 }
                     t.state = t.state.replace("u", "")
                     if !on { t.state.push("u") }
                 }
@@ -1231,7 +1274,7 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
                 let given = said.clone()
                 if said[0].starts_with("statistics=") {
                     let goal: i64 = std.num.parse_i64(said[0][11..said[0].len()]) ?? 0
-                    given = ["statistics=${goal_within(goal, mut out.notices)}"]
+                    given = ["statistics=${goal_within(goal, mut w.out.notices)}"]
                 }
                 take_looks(db, mut t.columns[k], given, c.me)?
             }
@@ -1244,64 +1287,294 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
                 db.put_object(move found, c.me)
             }
             .Attach { .. } | .Detach { .. } | .Inherit { .. } => {}
-            .DropConstraint { name: which, if_exists, cascade } => {
-                if t.columns.find_index({ k => k.not_null && k.rule == which }) is .Some(k) {
-                    let column = t.columns[k].name.clone()
-                    if t.columns[k].identity != "" { fail bad("55000", "column \"$column\" of relation \"$name\" is an identity column") }
-                    if t.primary() is .Some(p) && t.indexes[p].columns.contains(k) { fail bad("42P16", "column \"$column\" is in a primary key") }
-                    t.columns[k].not_null = false
-                    t.columns[k].rule = ""
-                    continue
-                }
-                let before = t.indexes.len() + t.checks.len() + t.foreign.len()
-                for i in t.indexes.clone() { if i.name == which && i.constraint {
-                    let needed = !t.indexes.any({ x => x.name != which && x.unique && x.whole() && x.columns.len() == i.columns.len() && x.columns.all({ y => i.columns.contains(y) }) })
-                    if !needed { continue }
-                    for l in c.let_go(mut db, oid, oid, i.columns, "constraint ${which} on table ${relation_name(db, oid, c.me)}", "index ${quote_name(which)}", cascade)? { out.notices.push(l.clone()) }
-                    let own: Vec<i64> = [f.oid for f in t.foreign if f.target == oid && f.target_columns.len() == i.columns.len() && f.target_columns.all({ x => i.columns.contains(x) })]
-                    let shown = relation_name(db, oid, c.me)
-                    if !cascade && own.len() > 0 { fail SqlError { code: "2BP01", msg: "cannot drop constraint ${which} on table $shown because other objects depend on it", detail: std.text.join(["constraint ${f.name} on table $shown depends on index ${quote_name(which)}" for f in t.foreign if own.contains(f.oid)], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
-                    t.foreign.retain({ f => !own.contains(f.oid) })
-                } }
-                t.indexes.retain({ x => !(x.name == which && x.constraint) })
-                t.checks.retain({ x => x.name != which })
-                t.foreign.retain({ x => x.name != which })
-                if t.indexes.len() + t.checks.len() + t.foreign.len() == before {
-                    if if_exists { out.notices.push("constraint \"$which\" of relation \"$name\" does not exist, skipping"); continue }
-                    fail bad("42704", "constraint \"$which\" of relation \"$name\" does not exist")
-                }
-            }
+            .DropConstraint { .. } => c.drop_constraint(mut db, mut t, name, oid, mut w, ch)?,
         }
     }
-    if retyped.len() > 0 { keys_match(db, t, c.me)? }
+    if w.retyped.len() > 0 { keys_match(db, t, c.me)? }
     t.reindex()
     c.fill_new(db, mut t)?
     // Rows of this table that are in columns of others change with it.
-    let user = if t.columns.len() != db.tables[at].columns.len() || why != 0 || dropped.len() > 0 { c.column_with(db, oid) } else { "" }
+    let user = if t.columns.len() != db.tables[at].columns.len() || w.why != 0 || w.dropped.len() > 0 { c.column_with(db, oid) } else { "" }
     if user != "" {
-        if why != 0 { fail bad("0A000", "cannot alter table \"$name\" because column \"$user\" uses its row type") }
+        if w.why != 0 { fail bad("0A000", "cannot alter table \"$name\" because column \"$user\" uses its row type") }
         let places: Vec<Option<u64>> = [db.tables[at].column(k.name) for k in t.columns]
         c.reshape(mut db, oid, places)?
     }
-    db.replace_table(at, move t, rewritten, c.me)
+    db.replace_table(at, move t, w.rewritten, c.me)
     if user != "" { c.still_read(db, "changing a table")? }
-    if why != 0 && !c.planning && db.split_of(oid, c.me).is_none() { c.rewrites.push((oid, why)) }
+    if w.why != 0 && !c.planning && db.split_of(oid, c.me).is_none() { c.rewrites.push((oid, w.why)) }
     let now = db.tables.len() - 1
-    for k in dropped { c.forget_column(mut db, oid, k)? }
+    for k in w.dropped { c.forget_column(mut db, oid, k)? }
     c.check_views(db, oid)?
-    for f in unproven { c.prove(db, Later { table: oid, constraint: f })? }
+    for f in w.unproven { c.prove(db, Later { table: oid, constraint: f })? }
     // Other tables name the columns of this one by their place.
-    for k in dropped {
+    for k in w.dropped {
         for j in 0..db.tables.len() {
-            if j == now || !seen(db.tables[j].made, db.tables[j].gone, c.me) || !db.tables[j].foreign.any({ f => f.target == oid }) { continue }
+            if j == now || !db.tables[j].there(c.me) || !db.tables[j].foreign.any({ f => f.target == oid }) { continue }
             let next = db.tables[j].version(c.me)
             for i in 0..next.foreign.len() { if next.foreign[i].target == oid { next.foreign[i].target_columns = shifted(next.foreign[i].target_columns, k) } }
             db.replace_table(j, move next, false, c.me)
         }
     }
-    out
+    move w.out
 }
-fn no_nulls(t: Table, k: u64) fails { SqlError } { for r_ in 0..t.rows.len() { let r = t.row(r_); if r.values[k].is_null() { fail SqlError { code: "23502", msg: "column \"${t.columns[k].name}\" of relation \"${t.name}\" contains null values", table: t.name.clone(), space: t.schema, column: t.columns[k].name.clone() } } } }
+priv fn Ctx.add_column(mut c: Ctx, mut db: Db, mut t: Table, name: str, oid: i64, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .AddColumn { spec, if_missing } = ch else { return }
+    if t.column(spec.name).is_some() {
+        if if_missing { w.out.notices.push("column \"${spec.name}\" of relation \"$name\" already exists, skipping"); return }
+        fail bad("42701", "column \"${spec.name}\" of relation \"$name\" already exists")
+    }
+    add_column(mut db, mut t, spec, c.me)?
+    if spec.far.len() > 0 { c.keep_far(mut db, t, spec.name, spec.far, 0)? }
+    check_made(db, t, c.me)?
+    let k = t.columns.len() - 1
+    c.catch_up(db)
+    let fill = default_node(db, oid, t.columns[k], c.me)?
+    for r in 0..t.rows.len() { c.step(1)?; let v = c.eval(db, fill, [])?; let row = t.values_at(r); row.push(move v); t.rewrite(r, row) }
+    t.tidy()
+    if spec.made_of.is_some() { c.remake(db, mut t)? }
+    if t.columns[k].identity != "" || (t.columns[k].made_of != "" && !t.columns[k].virtual) || db.restless(t.columns[k].default) { w.why = w.why | 2 }
+    w.rewritten = true
+    if t.columns[k].not_null && !t.columns[k].mode.contains("v") { no_nulls(t, k)? }
+    if spec.primary || spec.unique { add_key(mut db, mut t, KeySpec { name: spec.key_name.clone(), columns: [spec.name.clone()], primary: spec.primary, state: spec.key_state.clone() }, c.me)? }
+    for x in spec.checks { let _ = add_check(mut db, mut t, x, c.me)?; c.recheck(db, t, t.checks.len() - 1)? }
+    if spec.references is .Some(f) { add_foreign(mut db, mut t, f, c.me)?; w.unproven.push(t.foreign[t.foreign.len() - 1].oid) }
+}
+priv fn Ctx.drop_column(mut c: Ctx, mut db: Db, mut t: Table, at: u64, name: str, oid: i64, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .DropColumn { name: column, if_exists, cascade } = ch else { return }
+    let .Some(k) = t.column(column) else {
+        if is_system_column(column) { fail bad("0A000", "cannot drop system column \"$column\"") }
+        if if_exists { w.out.notices.push("column \"$column\" of relation \"$name\" does not exist, skipping"); return }
+        fail no_column(column, name)
+    }
+    // A check of this column alone goes with it, and one of several columns too.
+    let used = check_nodes(db, t, c.me)?
+    let checks: Vec<Check> = []
+    for i in 0..used.len() { if !(names_column(used[i], k) || (t.checks[i].state.contains("e") && mentions(t.checks[i].text, column))) { checks.push(t.checks[i].clone()) } }
+    t.checks = move checks
+    // Generated columns that are made of it, and keys of other tables that point at it.
+    let made = [t.columns[i].name.clone() for (i, n) in made_nodes(db, t, c.me)? if names_column(n, k)]
+    let shown = relation_name(db, oid, c.me)
+    // Views read the table as it is at the moment, and others changes of this statement are not in it yet.
+    let place = db.tables[at].column(column) ?? k
+    let views = if place < db.tables[at].columns.len() { c.dependents(db, [oid], place.to_i64() + 1, false) } else { [] }
+    let left = ["column $m of table $shown depends on column $column of table $shown" for m in made]
+    for d in views { left.push(d.why.clone()) }
+    let fires = c.triggers_naming(db, oid, column)?
+    for f in fires { left.push("trigger ${f.name} on table $shown depends on column $column of table $shown") }
+    if left.len() > 0 && !cascade { fail in_use("column $column of table $shown", 1, std.text.join(left, "\n")) }
+    let also = ["drop cascades to column $m of table $shown" for m in made]
+    for d in views { also.push("drop cascades to ${d.shown}") }
+    for f in fires { also.push("drop cascades to trigger ${f.name} on table $shown"); c.lose_trigger(mut db, f.oid) }
+    for d in views { if d.on == -2 { c.lose_policy(mut db, d.oid) } else if d.on == -3 { c.lose_rule(mut db, d.oid) } }
+    if views.len() > 0 { let _ = c.drop_oids(mut db, [d.oid for d in views if d.on == 0]) }
+    let keys: Vec<Vec<u64>> = []
+    for o in db.tables { if o.there(c.me) { for f in o.foreign { if f.target == oid && o.oid != oid && f.target_columns.contains(k) && !keys.contains(f.target_columns) { keys.push(f.target_columns.clone()) } } } }
+    for x in keys { for l in c.let_go(mut db, oid, oid, x, "column $column of table $shown", "column $column of table $shown", cascade)? { also.push(l.clone()) } }
+    t.foreign.retain({ f => !(f.target == oid && f.target_columns.contains(k)) })
+    say_also(mut w.out, also)
+    let gone = made.clone()
+    gone.push(column.clone())
+    for n in gone {
+        let .Some(at) = t.column(n) else { continue }
+        for q in c.sequences.clone() { if q.table == oid && q.column == n { let last = q.clone(); last.gone = c.me; c.keep_sequence(mut db, move last) } }
+        take_column(db, mut t, at, c.me)
+        db.rename_rights(oid, n, "", c.me)
+        c.things_follow(mut db, oid, n, "")
+        w.dropped.push(at)
+    }
+    w.rewritten = true
+}
+priv fn Ctx.rename_column(mut c: Ctx, mut db: Db, mut t: Table, name: str, oid: i64, ch: Change) needs { Machine } fails { SqlError } {
+    let .RenameColumn { name: column, to } = ch else { return }
+    let .Some(k) = t.column(column) else { if is_system_column(column) { fail bad("0A000", "cannot rename system column \"$column\"") }; fail bad("42703", "column \"$column\" does not exist") }
+    if is_system_column(to) { fail bad("42701", "column name \"$to\" conflicts with a system column name") }
+    if t.column(to).is_some() { fail bad("42701", "column \"$to\" of relation \"$name\" already exists") }
+    let next = t.clone()
+    next.columns[k].name = to.clone()
+    for i in 0..t.checks.len() { if mentions(t.checks[i].text, column) { next.checks[i].text = renamed(t.checks[i].text, column, to) } }
+    for i in 0..t.indexes.len() {
+        next.indexes[i].filter = renamed(t.indexes[i].filter, column, to)
+        for j in 0..t.indexes[i].texts.len() { next.indexes[i].texts[j] = renamed(t.indexes[i].texts[j], column, to) }
+    }
+    for i in 0..t.columns.len() { next.columns[i].made_of = renamed(t.columns[i].made_of, column, to) }
+    if !same_texts(db, t, next, c.me)? { fail unsupported("renaming a column that a check constraint or an index uses in this way", 0) }
+    t = move next
+    db.rename_rights(oid, column, to, c.me)
+    c.triggers_follow(mut db, oid, column, to)?
+    c.things_follow(mut db, oid, column, to)
+    for q in c.sequences.clone() { if q.table == oid && q.column == column { let next = q.clone(); next.column = to.clone(); c.keep_sequence(mut db, move next) } }
+}
+priv fn Ctx.rename_table(mut c: Ctx, mut db: Db, mut t: Table, name: str, ch: Change) needs { Machine } fails { SqlError } {
+    let .RenameTable { to } = ch else { return }
+    need_free(db, t.schema, to, c.me)?
+    db.free_of_types(t.schema, to, c.me)?
+    let next = t.clone()
+    next.name = to.clone()
+    if !same_texts(db, t, next, c.me)? {
+        // A column of that name would be renamed with it.
+        if t.column(t.name).is_none() {
+            for i in 0..next.checks.len() { next.checks[i].text = renamed(next.checks[i].text, t.name, to) }
+            for i in 0..next.columns.len() { next.columns[i].made_of = renamed(next.columns[i].made_of, t.name, to) }
+            for i in 0..next.indexes.len() { next.indexes[i].filter = renamed(next.indexes[i].filter, t.name, to); next.indexes[i].texts = [renamed(s, t.name, to) for s in next.indexes[i].texts] }
+        }
+        if !same_texts(db, t, next, c.me)? { fail unsupported("renaming a table whose name a check constraint or an index uses", 0) }
+    }
+    t = move next
+}
+priv fn Ctx.set_column_type(mut c: Ctx, mut db: Db, mut t: Table, at: u64, oid: i64, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .SetType { name: column, ty: written, named, modifier, using, text, coll } = ch else { return }
+    let to = db.column_type(written, named, 0, column, c.me)?
+    if db.holds(to, oid, c.me) { fail bad("42P16", "composite type ${relation_name(db, oid, c.me)} cannot be made a member of itself") }
+    for other in w.retyped { if mentions(text, other) { fail unsupported("USING with the column \"$other\", which the same statement changes,", 0) } }
+    if t.column(column) is .Some(k) {
+        for (i, n) in made_nodes(db, t, c.me)? {
+            if names_column(n, k) {
+                fail SqlError { code: "0A000", msg: "cannot alter type of a column used by a generated column",
+                    detail: "Column \"$column\" is used by generated column \"${t.columns[i].name}\"." }
+            }
+        }
+    }
+    if db.tables[at].column(column) is .Some(k) {
+        let views = c.dependents(db, [oid], k.to_i64() + 1, false)
+        if views.len() > 0 {
+            fail SqlError { code: "0A000",
+                msg: if views[0].on == -2 { "cannot alter type of a column used in a policy definition" } else { "cannot alter type of a column used by a view or rule" },
+                detail: "${if views[0].on is -2 | -3 { views[0].shown } else { "rule _RETURN on ${views[0].shown}" }} depends on column \"$column\"" }
+        }
+    }
+    let fires = c.triggers_naming(db, oid, column)?
+    if fires.len() > 0 {
+        fail SqlError { code: "0A000", msg: "cannot alter type of a column used in a trigger definition",
+            detail: "trigger ${fires[0].name} on table ${relation_name(db, oid, c.me)} depends on column \"$column\"" }
+    }
+    if t.column(column) is .Some(k) { if (using is .Some(e) && !(e is .Column { .. })) || db.type_rewrites(t.columns[k].ty, t.columns[k].modifier, to, modifier) { w.why = w.why | 4 } }
+    c.set_type(mut db, mut t, column, to, modifier, using)?
+    if coll != "" && t.column(column) is .Some(k) { take_looks(db, mut t.columns[k], ["collation=$coll"], c.me)? }
+    for q in c.sequences.clone() {
+        if q.table == oid && q.column == column && t.columns.any({ k => k.name == column && k.identity != "" }) {
+            let next = q.clone()
+            next.shape([.As(to.kind)], false)?
+            c.keep_sequence(mut db, move next)
+        }
+    }
+    w.retyped.push(column.clone())
+    w.rewritten = true
+}
+priv fn Ctx.validate_constraint(mut c: Ctx, mut db: Db, mut t: Table, name: str, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .ValidateConstraint(which) = ch else { return }
+    if t.columns.find_index({ k => k.rule == which }) is .Some(i) {
+        no_nulls(t, i)?
+        t.columns[i].mode = t.columns[i].mode.replace("v", "")
+        return
+    }
+    if t.checks.find_index({ k => k.name == which }) is .Some(i) {
+        if t.checks[i].state.contains("e") { fail bad("55000", "cannot validate NOT ENFORCED constraint") }
+        c.recheck(db, t, i)?
+        t.checks[i].state = t.checks[i].state.replace("v", "")
+    } else if t.foreign.find_index({ k => k.name == which }) is .Some(i) {
+        if t.foreign[i].state.contains("e") { fail bad("55000", "cannot validate NOT ENFORCED constraint") }
+        t.foreign[i].state = t.foreign[i].state.replace("v", "")
+        w.unproven.push(t.foreign[i].oid)
+    } else if t.has_constraint(which) { fail SqlError { code: "42809", msg: "cannot validate constraint \"$which\" of relation \"$name\"", detail: "This operation is not supported for this type of constraint." } } else { fail bad("42704", "constraint \"$which\" of relation \"$name\" does not exist") }
+}
+priv fn Ctx.alter_constraint(mut c: Ctx, mut db: Db, mut t: Table, name: str, oid: i64, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .AlterConstraint { name: which, state } = ch else { return }
+    if state is "i" | "I" {
+        let k = t.columns.find_index({ k => k.rule == which && which != "" }) ?? fail if t.has_constraint(which) {
+            bad("42809", "constraint \"$which\" of relation \"$name\" is not a not-null constraint")
+        } else {
+            bad("42704", "constraint \"$which\" of relation \"$name\" does not exist")
+        }
+        if state == "i" && db.split_of(oid, c.me).is_some() { fail bad("42P16", "not-null constraint \"$which\" on partitioned table \"$name\" cannot be NO INHERIT") }
+        t.columns[k].mode = t.columns[k].mode.replace("i", "")
+        if state == "i" { t.columns[k].mode.push("i") }
+        return
+    }
+    let .Some(i) = t.foreign.find_index({ k => k.name == which }) else {
+        fail if t.has_constraint(which) {
+            if state.contains("e") || state.contains("E") {
+                bad("42809", "cannot alter enforceability of constraint \"$which\" of relation \"$name\"")
+            } else {
+                bad("42809", "constraint \"$which\" of relation \"$name\" is not a foreign key constraint")
+            }
+        } else {
+            bad("42704", "constraint \"$which\" of relation \"$name\" does not exist")
+        }
+    }
+    let was = t.foreign[i].state.clone()
+    let next = if state.contains("X") { "${was.replace("d", "").replace("D", "")}${if state.contains("d") { "d" } else { "" }}${if state.contains("D") { "D" } else { "" }}" } else { was.clone() }
+    if state.contains("e") { next = "${next.replace("e", "").replace("v", "")}ev" }
+    if state.contains("E") && was.contains("e") { next = next.replace("e", "").replace("v", ""); w.unproven.push(t.foreign[i].oid) }
+    t.foreign[i].state = move next
+}
+priv fn Ctx.add_identity(mut c: Ctx, mut db: Db, mut t: Table, name: str, ch: Change) needs { Machine } fails { SqlError } {
+    let .AddIdentity { name: column, always, options } = ch else { return }
+    let k = t.column(column) ?? fail no_column(column, name)
+    if t.columns[k].made_of != "" { fail bad("42601", "column \"$column\" of relation \"$name\" is a generated column") }
+    if !t.columns[k].ty.is_int() { fail bad("22023", "identity column type must be smallint, integer, or bigint") }
+    if !t.columns[k].not_null { fail bad("55000", "column \"$column\" of relation \"$name\" must be declared NOT NULL before identity can be added") }
+    if t.columns[k].mode.contains("v") {
+        fail SqlError { code: "55000", msg: "incompatible NOT VALID constraint \"${t.columns[k].rule}\" on relation \"$name\"",
+            hint: "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT." }
+    }
+    if t.columns[k].identity != "" { fail bad("55000", "column \"$column\" of relation \"$name\" is already an identity column") }
+    if t.columns[k].default != "" { fail bad("55000", "column \"$column\" of relation \"$name\" already has a default value") }
+    t.columns[k].identity = if always { "a" } else { "d" }
+    let sequence = own_name(db, t, options, "${t.name}_${column}_seq", c.me)?
+    add_own_sequence(mut db, t, db.new_oid(), sequence, column, t.columns[k].ty.kind, options, c.me)?
+    c.catch_up(db)
+}
+priv fn Ctx.set_expression(mut c: Ctx, mut db: Db, mut t: Table, name: str, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .SetExpression { name: column, text, .. } = ch else { return }
+    let k = t.column(column) ?? fail no_column(column, name)
+    if t.columns[k].made_of == "" { fail bad("55000", "column \"$column\" of relation \"$name\" is not a generated column") }
+    t.columns[k].made_of = db.fixed_text(text, c.me)?
+    if !t.columns[k].virtual { w.why = w.why | 2 }
+    check_made(db, t, c.me)?
+    c.remake(db, mut t)?
+    if t.columns[k].not_null { no_nulls(t, k)? }
+    for i in 0..t.checks.len() { if !t.checks[i].state.contains("v") { c.recheck(db, t, i)? } }
+    w.rewritten = true
+}
+priv fn Ctx.drop_constraint(mut c: Ctx, mut db: Db, mut t: Table, name: str, oid: i64, mut w: Altered, ch: Change) needs { Machine } fails { SqlError } {
+    let .DropConstraint { name: which, if_exists, cascade } = ch else { return }
+    if t.columns.find_index({ k => k.not_null && k.rule == which }) is .Some(k) {
+        let column = t.columns[k].name.clone()
+        if t.columns[k].identity != "" { fail bad("55000", "column \"$column\" of relation \"$name\" is an identity column") }
+        if t.primary() is .Some(p) && t.indexes[p].columns.contains(k) { fail bad("42P16", "column \"$column\" is in a primary key") }
+        t.columns[k].not_null = false
+        t.columns[k].rule = ""
+        return
+    }
+    let before = t.indexes.len() + t.checks.len() + t.foreign.len()
+    for i in t.indexes.clone() { if i.name == which && i.constraint {
+        let needed = !t.indexes.any({ x => x.name != which && x.unique && x.whole() && x.columns.len() == i.columns.len() && x.columns.all({ y => i.columns.contains(y) }) })
+        if !needed { continue }
+        for l in c.let_go(mut db, oid, oid, i.columns, "constraint ${which} on table ${relation_name(db, oid, c.me)}", "index ${quote_name(which)}", cascade)? { w.out.notices.push(l.clone()) }
+        let own: Vec<i64> = [f.oid for f in t.foreign if f.target == oid && f.target_columns.len() == i.columns.len() && f.target_columns.all({ x => i.columns.contains(x) })]
+        let shown = relation_name(db, oid, c.me)
+        if !cascade && own.len() > 0 {
+            fail in_use("constraint ${which} on table $shown", 1,
+                std.text.join(["constraint ${f.name} on table $shown depends on index ${quote_name(which)}" for f in t.foreign if own.contains(f.oid)], "\n"))
+        }
+        t.foreign.retain({ f => !own.contains(f.oid) })
+    } }
+    t.indexes.retain({ x => !(x.name == which && x.constraint) })
+    t.checks.retain({ x => x.name != which })
+    t.foreign.retain({ x => x.name != which })
+    if t.indexes.len() + t.checks.len() + t.foreign.len() == before {
+        if if_exists { w.out.notices.push("constraint \"$which\" of relation \"$name\" does not exist, skipping"); return }
+        fail bad("42704", "constraint \"$which\" of relation \"$name\" does not exist")
+    }
+}
+fn no_nulls(t: Table, k: u64) fails { SqlError } { for r_ in 0..t.rows.len() {
+    let r = t.row(r_)
+    if r.values[k].is_null() {
+        fail SqlError { code: "23502", msg: "column \"${t.columns[k].name}\" of relation \"${t.name}\" contains null values", table: t.name.clone(), space: t.schema,
+            column: t.columns[k].name.clone() }
+    }
+} }
 priv fn shifted(ns: Vec<u64>, gone: u64) -> Vec<u64> { [if n > gone && n != EXPRESSION { n - 1 } else { n } for n in ns] }
 /// Whether the checks and indexes of a table mean the same after something got another name.
 priv fn same_texts(db: Db, a: Table, b: Table, me: u64) -> bool fails { SqlError } {
@@ -1328,5 +1601,12 @@ priv fn Ctx.remake(mut c: Ctx, db: Db, mut t: Table) needs { Machine } fails { S
 fn Ctx.recheck(mut c: Ctx, db: Db, t: Table, last: u64) needs { Machine } fails { SqlError } {
     let nodes = check_nodes(db, t, c.me)?
     c.base = 0
-    for r_ in 0..t.rows.len() { let r = t.row(r_); c.step(1)?; if c.eval(db, nodes[last], r.values)? is .Bool(false) { fail SqlError { code: "23514", msg: "check constraint \"${t.checks[last].name}\" of relation \"${t.name}\" is violated by some row", table: t.name.clone(), space: t.schema, constraint: t.checks[last].name.clone() } } }
+    for r_ in 0..t.rows.len() {
+        let r = t.row(r_)
+        c.step(1)?
+        if c.eval(db, nodes[last], r.values)? is .Bool(false) {
+            fail SqlError { code: "23514", msg: "check constraint \"${t.checks[last].name}\" of relation \"${t.name}\" is violated by some row", table: t.name.clone(),
+                space: t.schema, constraint: t.checks[last].name.clone() }
+        }
+    }
 }

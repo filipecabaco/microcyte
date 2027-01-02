@@ -21,11 +21,19 @@ pub enum ThingTurn { Rename(str), Owner(str), Schema(str), Options(Vec<(str, str
     Sub { how: str, names: Vec<str>, said: Vec<(str, str, str)> }, Items { adds: bool, items: Vec<OpItem> } }
 
 fn thing_word(c: Class) -> str {
-    match c { .Extension => "extension", .Statistics => "statistics object", .Publication => "publication", .Collation => "collation", .Config => "text search configuration", .Rule => "rule", .Event => "event trigger", .Operator => "operator", .Dictionary => "text search dictionary", .WordParser => "text search parser", .WordTemplate => "text search template", .Conversion => "conversion", .Access => "access method", .Wrapper => "foreign-data wrapper", .Server => "server", .Mapping => "user mapping", .Subscription => "subscription", .Family => "operator family", .OpClass => "operator class", _ => "" }
+    match c {
+        .Extension => "extension", .Statistics => "statistics object", .Publication => "publication", .Collation => "collation", .Config => "text search configuration",
+        .Rule => "rule", .Event => "event trigger", .Operator => "operator", .Dictionary => "text search dictionary", .WordParser => "text search parser",
+        .WordTemplate => "text search template", .Conversion => "conversion", .Access => "access method", .Wrapper => "foreign-data wrapper", .Server => "server",
+        .Mapping => "user mapping", .Subscription => "subscription", .Family => "operator family", .OpClass => "operator class", _ => "",
+    }
 }
 fn thing_tag(c: Class) -> str { if c is .Statistics { "STATISTICS" } else if c is .Wrapper { "FOREIGN DATA WRAPPER" } else { upper(thing_word(c)) } }
 /// The system table that remarks about it are in.
-fn thing_place(c: Class) -> i64 { match c { .Extension => IN_EXTENSION, .Statistics => 3381, .Publication => 6104, .Collation => 3456, .Config => 3602, .Rule => 2618, .Dictionary => 3600, .WordParser => 3601, .WordTemplate => 3764, .Conversion => 2607, .Access => 2601, .Wrapper => 2328, .Server => 1417, .Subscription => 6100, .Family => 2753, .OpClass => 2616, _ => 3466 } }
+fn thing_place(c: Class) -> i64 { match c {
+    .Extension => IN_EXTENSION, .Statistics => 3381, .Publication => 6104, .Collation => 3456, .Config => 3602, .Rule => 2618, .Dictionary => 3600, .WordParser => 3601,
+    .WordTemplate => 3764, .Conversion => 2607, .Access => 2601, .Wrapper => 2328, .Server => 1417, .Subscription => 6100, .Family => 2753, .OpClass => 2616, _ => 3466,
+} }
 priv fn in_schema(c: Class) -> bool { c is .Statistics | .Collation | .Config | .Operator | .Dictionary | .Conversion | .Family | .OpClass | .WordParser | .WordTemplate }
 fn is_thing(c: Class) -> bool { thing_word(c) != "" }
 
@@ -212,13 +220,39 @@ fn Parser.drop_thing(mut p: Parser, class: Class) -> Statement fails { SqlError 
 fn Parser.alter_thing(mut p: Parser, class: Class) -> Statement fails { SqlError } {
     let at = p.pos().at
     let if_exists = class == .Statistics && p.if_exists()
-    if class is .Mapping { p.need("for")?; let role = if p.take("user") { "" } else { p.user_name()? }; p.need("server")?; let server = p.name()?; return .AlterThing { class, name: plain(role), on: plain(server), turn: p.alter_far(class)?, if_exists } }
+    if class is .Mapping {
+        p.need("for")?
+        let role = if p.take("user") { "" } else { p.user_name()? }
+        p.need("server")?
+        let server = p.name()?
+        return .AlterThing { class, name: plain(role), on: plain(server), turn: p.alter_far(class)?, if_exists }
+    }
     let name = if in_schema(class) { p.table_name()? } else { plain(p.name()?) }
     let on = if class == .Rule { p.need("on")?; p.table_name()? } else if is_ops(class) { p.need("using")?; plain(p.name()?) } else { plain("") }
     let turn: ThingTurn = if p.take_all(["rename", "to"]) { .Rename(p.name()?) } else if !(class is .Rule | .WordParser | .WordTemplate) && p.take_all(["owner", "to"]) { .Owner(p.user_name()?) } else if p.take_all(["set", "schema"]) { .Schema(p.name()?) } else {
         match class {
-            .Extension => { if p.take("add") || p.take("drop") { while !(p.words[p.i].token is .End) && !p.sees(";") { p.i += 1 }; return .AlterThing { class, name: move name, on: move on, turn: .Note("members"), if_exists } }; if !p.take("update") { fail unsupported("this ALTER EXTENSION", at) }; .Update(if p.take("to") { p.loose()? } else { "" }) }
-            .Statistics => { p.need("set")?; p.need("statistics")?; let n: i64 = if p.take("default") { -1 } else { let minus = p.take("-"); let .Number(d) = p.words[p.i].token else { fail p.wrong() }; let v = std.num.parse_i64(d) ?? -1; p.i += 1; if minus { -v } else { v } }; .Target(n) }
+            .Extension => {
+                if p.take("add") || p.take("drop") {
+                    while !(p.words[p.i].token is .End) && !p.sees(";") { p.i += 1 }
+                    return .AlterThing { class, name: move name, on: move on, turn: .Note("members"), if_exists }
+                }
+                if !p.take("update") { fail unsupported("this ALTER EXTENSION", at) }
+                .Update(if p.take("to") { p.loose()? } else { "" })
+            }
+            .Statistics => {
+                p.need("set")?
+                p.need("statistics")?
+                let n: i64 = if p.take("default") {
+                    -1
+                } else {
+                    let minus = p.take("-")
+                    let .Number(d) = p.words[p.i].token else { fail p.wrong() }
+                    let v = std.num.parse_i64(d) ?? -1
+                    p.i += 1
+                    if minus { -v } else { v }
+                }
+                .Target(n)
+            }
             .Publication => if p.take("add") { .Add(p.shared()?) } else if p.take("drop") { .Take(p.shared()?) } else { p.need("set")?; if p.sees("(") { .Options(p.pairs()?) } else { .Set(p.shared()?) } },
             .Wrapper | .Server => p.alter_far(class)?,
             .Dictionary | .Config | .Subscription => p.alter_plumbing(class)?,
@@ -236,8 +270,8 @@ fn Parser.alter_thing(mut p: Parser, class: Class) -> Statement fails { SqlError
 
 /// The one with a name. `on` is the table of a rule.
 fn Db.thing(db: Db, class: Class, name: Name, on: i64, me: u64) -> Option<Object> {
-    if !in_schema(class) { for o in db.objects { if o.class == class && o.name == name.name && (on == 0 || o.on == on) && seen(o.made, o.gone, me) { return .Some(o.clone()) } }; return .None }
-    for s in db.spaces(name, me) { for o in db.objects { if o.class == class && o.schema == s && o.name == name.name && (on == 0 || o.on == on) && seen(o.made, o.gone, me) { return .Some(o.clone()) } } }
+    if !in_schema(class) { for o in db.objects { if o.class == class && o.name == name.name && (on == 0 || o.on == on) && o.there(me) { return .Some(o.clone()) } }; return .None }
+    for s in db.spaces(name, me) { for o in db.objects { if o.class == class && o.schema == s && o.name == name.name && (on == 0 || o.on == on) && o.there(me) { return .Some(o.clone()) } } }
     .None
 }
 /// How it is called in a list of what depends on something.
@@ -249,7 +283,7 @@ fn Db.thing_title(db: Db, o: Object, me: u64) -> str {
     "${thing_word(o.class)} ${if near { "" } else { "${quote_name(db.schema_name(o.schema))}." }}${quote_name(o.name)}$method"
 }
 fn Db.thing_by(db: Db, oid: i64, me: u64) -> Option<Object> {
-    for o in db.objects { if o.oid == oid && is_thing(o.class) && seen(o.made, o.gone, me) { return .Some(o.clone()) } }
+    for o in db.objects { if o.oid == oid && is_thing(o.class) && o.there(me) { return .Some(o.clone()) } }
     .None
 }
 /// Whether a bare name finds the one with this number.
@@ -259,7 +293,11 @@ fn Db.thing_visible(db: Db, oid: i64, me: u64) -> Value {
 }
 /// Looks for the collations that a statement names, which is the one with the number `at`.
 fn Db.has_collations(db: Db, names: Vec<(u64, str, u64)>, at: u64, me: u64) fails { SqlError } {
-    for (which, name, pos) in names { if which == at && !db.objects.any({ o => o.class is .Collation && o.name == name && seen(o.made, o.gone, me) }) { fail bad_at("42704", "collation \"$name\" for encoding \"UTF8\" does not exist", pos) } }
+    for (which, name, pos) in names {
+        if which == at && !db.objects.any({ o => o.class is .Collation && o.name == name && o.there(me) }) {
+            fail bad_at("42704", "collation \"$name\" for encoding \"UTF8\" does not exist", pos)
+        }
+    }
 }
 fn no_thing(class: Class, name: Name) -> SqlError { bad("42704", "${thing_word(class)} \"${name.shown()}\"${if class is .Collation { " for encoding \"UTF8\"" } else { "" }} does not exist") }
 fn Db.need_thing(db: Db, class: Class, name: Name, on: Name, me: u64) -> Object fails { SqlError } {
@@ -308,15 +346,23 @@ fn Ctx.make_thing(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer needs { Machin
     if is_ops(s.class) { return c.make_ops(mut db, s, schema)? }
     let there: Option<Object> = .None
     if s.name.name != "" && s.class != .Rule {
-        for o in db.objects { if o.class == s.class && o.name == s.name.name && o.schema == (if in_schema(s.class) { schema } else { o.schema }) && seen(o.made, o.gone, c.me) { there = .Some(o.clone()) } }
+        for o in db.objects { if o.class == s.class && o.name == s.name.name && o.schema == (if in_schema(s.class) { schema } else { o.schema }) && o.there(c.me) { there = .Some(o.clone()) } }
         if there.is_some() || (s.class == .Extension && s.name.name == "plpgsql") || (s.class is .Access && built_in(.Access, s.name.name)) {
-            if s.class == .Dictionary { fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_dict_dictname_index\"", detail: "Key (dictname, dictnamespace)=(${s.name.name}, $schema) already exists." } }
-            if s.class == .Config { fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_config_cfgname_index\"", detail: "Key (cfgname, cfgnamespace)=(${s.name.name}, $schema) already exists." } }
+            if s.class == .Dictionary {
+                fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_dict_dictname_index\"",
+                    detail: "Key (dictname, dictnamespace)=(${s.name.name}, $schema) already exists." }
+            }
+            if s.class == .Config {
+                fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_config_cfgname_index\"",
+                    detail: "Key (cfgname, cfgnamespace)=(${s.name.name}, $schema) already exists." }
+            }
             let msg = "${thing_word(s.class)} \"${s.name.name}\" already exists"
             if s.if_missing { out.notices.push("$msg, skipping"); return out }
             if s.class is .WordParser | .WordTemplate {
                 let short = if s.class is .WordParser { "prs" } else { "tmpl" }
-                fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_ts_${if short == "prs" { "parser" } else { "template" }}_${short}name_index\"", detail: "Key (${short}name, ${short}namespace)=(${s.name.name}, $schema) already exists." }
+                fail SqlError { code: "23505",
+                    msg: "duplicate key value violates unique constraint \"pg_ts_${if short == "prs" { "parser" } else { "template" }}_${short}name_index\"",
+                    detail: "Key (${short}name, ${short}namespace)=(${s.name.name}, $schema) already exists." }
             }
             fail bad("42710", msg)
         }
@@ -337,7 +383,16 @@ fn Ctx.make_thing(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer needs { Machin
             let locale = ""
             let whole = true
             if s.texts.len() > 0 {
-                if !(s.texts[0] is "C" | "POSIX" | "default" | "ucs_basic" | "pg_c_utf8") { if db.thing(.Collation, plain(s.texts[0]), 0, c.me) is .Some(x) { how = x.texts[0].clone(); locale = x.texts[1].clone() } else { fail no_thing(.Collation, plain(s.texts[0])) } } else { locale = "C" }
+                if !(s.texts[0] is "C" | "POSIX" | "default" | "ucs_basic" | "pg_c_utf8") {
+                    if db.thing(.Collation, plain(s.texts[0]), 0, c.me) is .Some(x) {
+                        how = x.texts[0].clone()
+                        locale = x.texts[1].clone()
+                    } else {
+                        fail no_thing(.Collation, plain(s.texts[0]))
+                    }
+                } else {
+                    locale = "C"
+                }
             }
             for (k, v) in s.options {
                 match k {
@@ -356,7 +411,15 @@ fn Ctx.make_thing(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer needs { Machin
         .Config => {
             let from = ""
             for (k, v) in s.options {
-                match k { "copy" => { from = v.clone(); if !is_config(v) && db.thing(.Config, plain(v), 0, c.me).is_none() { fail no_thing(.Config, plain(v)) } }, "parser" => { from = "default"; if db.thing(.WordParser, plain(v), 0, c.me).is_some() { fail unsupported("a text search configuration with a parser of its own", 0) }; if v != "default" { fail bad("42704", "text search parser \"$v\" does not exist") } }, _ => fail bad("42601", "text search configuration parameter \"$k\" not recognized") }
+                match k {
+                    "copy" => { from = v.clone(); if !is_config(v) && db.thing(.Config, plain(v), 0, c.me).is_none() { fail no_thing(.Config, plain(v)) } },
+                    "parser" => {
+                        from = "default"
+                        if db.thing(.WordParser, plain(v), 0, c.me).is_some() { fail unsupported("a text search configuration with a parser of its own", 0) }
+                        if v != "default" { fail bad("42704", "text search parser \"$v\" does not exist") }
+                    },
+                    _ => fail bad("42601", "text search configuration parameter \"$k\" not recognized"),
+                }
             }
             if from == "" { fail bad("42P17", "text search parser is required") }
             if is_config(from) { o.texts = mapping_built(from) } else if db.thing(.Config, plain(from), 0, c.me) is .Some(x) { o.texts = x.texts.clone() }
@@ -383,12 +446,16 @@ priv fn Ctx.make_statistics(mut c: Ctx, mut db: Db, s: ThingSpec, mut o: Object)
     let texts: Vec<str> = []
     for p in s.parts {
         if p.x is .Some(e) {
-            let b = binder(c.me)
-            b.scopes.push(table_scope(t, t.name))
+            let b = table_binder(t, c.me)
+
             b.no_sums = "statistics expressions"
             let x = b.expr(db, e)?
             if s.parts.len() > 1 && !x.is_row() && !x.ty.sorts() { fail bad("0A000", "expression cannot be used in multivariate statistics because its type ${x.ty.name()} has no default btree operator class") }
-            for (_, k) in text_uses(db, t, p.text, c.me) { if k > 0 && t.columns[k.to_u64() - 1].virtual && t.columns[k.to_u64() - 1].made_of != "" { fail bad("0A000", "statistics creation on virtual generated columns is not supported") } }
+            for (_, k) in text_uses(db, t, p.text, c.me) {
+                if k > 0 && t.columns[k.to_u64() - 1].virtual && t.columns[k.to_u64() - 1].made_of != "" {
+                    fail bad("0A000", "statistics creation on virtual generated columns is not supported")
+                }
+            }
             for w in lex(p.text)? { if w.token is .Word(n) | .Name(n) && is_system_column(n) && t.column(n).is_none() { fail bad("0A000", "statistics creation on system columns is not supported") } }
             let text = "x:${db.fixed_text(p.text, c.me)?}"
             if texts.contains(text) { fail bad("42701", "duplicate expression in statistics definition") }
@@ -434,7 +501,11 @@ priv fn publication_options(mut o: Object, options: Vec<(str, str)>) fails { Sql
             }
             "publish_via_partition_root" => o.numbers[3] = match lower(v) { "true" | "on" | "1" => 1, "false" | "off" | "0" => 0, _ => fail bad("42601", "publish_via_partition_root requires a Boolean value") },
             "publish_generated_columns" => {
-                let on: i64 = match lower(v) { "none" => 0, "stored" | "true" => 1, _ => fail SqlError { code: "42601", msg: "invalid value for publication parameter \"publish_generated_columns\": \"$v\"", detail: "Valid values are \"none\" and \"stored\"." } }
+                let on: i64 = match lower(v) {
+                    "none" => 0, "stored" | "true" => 1,
+                    _ => fail SqlError { code: "42601", msg: "invalid value for publication parameter \"publish_generated_columns\": \"$v\"",
+                        detail: "Valid values are \"none\" and \"stored\"." },
+                }
                 while o.numbers.len() < 5 { o.numbers.push(0) }
                 o.numbers[4] = on
             }
@@ -467,16 +538,16 @@ priv fn Ctx.share(mut c: Ctx, mut db: Db, p: Object, x: Sharing, quiet: bool) fa
         if t.temp != 0 { fail SqlError { code: "22023", msg: "cannot add relation \"${t.name}\" to publication", detail: "This operation is not supported for temporary tables." } }
         if t.state.contains("u") { fail SqlError { code: "22023", msg: "cannot add relation \"${t.name}\" to publication", detail: "This operation is not supported for unlogged tables." } }
         if c.who.limited && !c.who.owns(db, t.oid, c.me) { fail not_owner(t.titled()) }
-        for n in x.columns { if t.column(n).is_none() { fail bad("42703", "column \"$n\" of relation \"${t.name}\" does not exist") }; if texts.contains("c:$n") { fail bad("42710", "duplicate column \"$n\" in publication column list") }; texts.push("c:$n") }
+        for n in x.columns { if t.column(n).is_none() { fail no_column(n, t.name) }; if texts.contains("c:$n") { fail bad("42710", "duplicate column \"$n\" in publication column list") }; texts.push("c:$n") }
         if x.where_ is .Some(e) {
-            let b = binder(c.me)
-            b.scopes.push(table_scope(t, t.name))
+            let b = table_binder(t, c.me)
+
             b.no_sums = "WHERE"
             let _ = b.condition(db, e, "PUBLICATION WHERE")?
             texts[0] = db.fixed_text(x.text, c.me)?
         }
     } else if c.who.limited { fail bad("42501", "must be superuser to add or set schemas") }
-    if db.objects.any({ o => o.class is .Published && o.on == on && o.numbers[0] == p.oid && seen(o.made, o.gone, c.me) }) {
+    if db.objects.any({ o => o.class is .Published && o.on == on && o.numbers[0] == p.oid && o.there(c.me) }) {
         if quiet { return }
         fail bad("42710", if sort == "s" { "schema \"${db.schema_name(on)}\" is already member of publication \"${p.name}\"" } else { "relation \"${x.table.name}\" is already member of publication \"${p.name}\"" })
     }
@@ -488,11 +559,16 @@ priv fn Ctx.make_rule(mut c: Ctx, mut db: Db, s: ThingSpec, mut o: Object) -> bo
     let at = db.need_target(s.table, 0, c.me)?
     let t = db.tables[at].clone()
     if c.who.limited && !c.who.owns(db, t.oid, c.me) { fail not_owner(t.titled()) }
-    if s.texts[0] == "select" { fail if t.kind == "" { SqlError { code: "42809", msg: "relation \"${t.name}\" cannot have ON SELECT rules", detail: "This operation is not supported for tables." } } else { unsupported("a rule ON SELECT", s.pos) } }
+    if s.texts[0] == "select" {
+        fail if t.kind == "" {
+            SqlError { code: "42809", msg: "relation \"${t.name}\" cannot have ON SELECT rules", detail: "This operation is not supported for tables." }
+        } else {
+            unsupported("a rule ON SELECT", s.pos)
+        }
+    }
     if t.kind == "m" { fail bad("0A000", "rules on materialized views are not supported") }
     let text = ""
     if s.parts.len() > 0 && s.parts[0].x is .Some(e) {
-
         let b = binder(c.me)
         let old = table_scope(t, "old")
         let new = table_scope(t, "new")
@@ -536,7 +612,9 @@ priv fn Ctx.make_event(c: Ctx, db: Db, s: ThingSpec, mut o: Object) fails { SqlE
     if !(s.texts[0] is "ddl_command_start" | "ddl_command_end" | "sql_drop" | "table_rewrite") { fail bad("42601", "unrecognized event name \"${s.texts[0]}\"") }
     for i in 1..s.texts.len() {
         let words = s.texts[i].split(" ")
-        if !(words[0] is "CREATE" | "ALTER" | "DROP" | "COMMENT" | "GRANT" | "REVOKE" | "REINDEX" | "REFRESH" | "SELECT" | "IMPORT" | "SECURITY" | "REASSIGN") { fail bad("42601", "filter value \"${s.texts[i]}\" not recognized for filter variable \"tag\"") }
+        if !(words[0] is "CREATE" | "ALTER" | "DROP" | "COMMENT" | "GRANT" | "REVOKE" | "REINDEX" | "REFRESH" | "SELECT" | "IMPORT" | "SECURITY" | "REASSIGN") {
+            fail bad("42601", "filter value \"${s.texts[i]}\" not recognized for filter variable \"tag\"")
+        }
         if s.texts[0] == "table_rewrite" && !(s.texts[i] is "ALTER TABLE" | "ALTER TYPE" | "ALTER MATERIALIZED VIEW") { fail bad("0A000", "event triggers are not supported for ${s.texts[i]}") }
         if words.len() > 1 && words[1] is "DATABASE" | "ROLE" | "TABLESPACE" | "EVENT" { fail bad("0A000", "event triggers are not supported for ${s.texts[i]}") }
     }
@@ -561,11 +639,11 @@ fn event_tag(st: Statement) -> str {
         _ => "",
     }
 }
-fn Db.has_events(db: Db, me: u64) -> bool { db.objects.any({ o => o.class is .Event && seen(o.made, o.gone, me) }) }
+fn Db.has_events(db: Db, me: u64) -> bool { db.objects.any({ o => o.class is .Event && o.there(me) }) }
 /// Runs the event triggers of one moment, by name.
 fn Ctx.event(mut c: Ctx, mut db: Db, moment: str, tag: str) needs { Machine } fails { SqlError } {
     let silent = c.silent()
-    let all = [o.clone() for o in db.objects if o.class is .Event && o.texts[0] == moment && !(o.numbers[2] == 68 || o.numbers[2] == silent) && (o.texts.len() == 1 || o.texts.contains(tag)) && seen(o.made, o.gone, c.me)]
+    let all = [o.clone() for o in db.objects if o.class is .Event && o.texts[0] == moment && !(o.numbers[2] == 68 || o.numbers[2] == silent) && (o.texts.len() == 1 || o.texts.contains(tag)) && o.there(c.me)]
     all.sort_by({ (a: Object, b: Object) -> std.Ordering => a.name.cmp(b.name) })
     for o in all {
         let r = db.routine(o.numbers[1], c.me) ?? continue
@@ -587,14 +665,31 @@ fn Ctx.alter_thing(mut c: Ctx, mut db: Db, class: Class, name: Name, on: Name, t
     c.owns_thing(db, o)?
     match turn {
         .Rename(to) => {
-            if db.objects.any({ x => x.class == class && x.name == to && x.schema == o.schema && (class != .Rule || x.on == o.on) && seen(x.made, x.gone, c.me) }) {
-                fail bad("42710", if class == .Rule { "rule \"$to\" for relation \"${on.name}\" already exists" } else if in_schema(class) { "${thing_word(class)} \"$to\"${if class is .Collation { " for encoding \"UTF8\"" } else { "" }} already exists in schema \"${db.schema_name(o.schema)}\"" } else { "${thing_word(class)} \"$to\" already exists" })
+            if db.objects.any({ x => x.class == class && x.name == to && x.schema == o.schema && (class != .Rule || x.on == o.on) && x.there(c.me) }) {
+                fail bad("42710",
+                    if class == .Rule {
+                        "rule \"$to\" for relation \"${on.name}\" already exists"
+                    } else if in_schema(class) {
+                        "${thing_word(class)} \"$to\"${if class is .Collation { " for encoding \"UTF8\"" } else { "" }} already exists in schema \"${db.schema_name(o.schema)}\""
+                    } else {
+                        "${thing_word(class)} \"$to\" already exists"
+                    })
             }
             if class == .Extension { fail bad("42601", "syntax error at or near \"rename\"") }
             o.name = to.clone()
         }
         .Owner(to) => { let who = c.role_number(to)?; if class == .Extension { fail bad("42601", "syntax error at or near \"owner\"") }; o.numbers[0] = who }
-        .Schema(to) => { if class == .Extension { let users = c.extension_users(db, o)?; if users.len() > 0 { fail SqlError { code: "0A000", msg: "another schema for an extension that something needs is not supported by microcyte", detail: "${users[0].what} depends on ${users[0].needs}" } } }; if !in_schema(class) && class != .Extension { fail bad("42601", "syntax error at or near \"schema\"") }; o.schema = db.need_schema(to, c.me)? }
+        .Schema(to) => {
+            if class == .Extension {
+                let users = c.extension_users(db, o)?
+                if users.len() > 0 {
+                    fail SqlError { code: "0A000", msg: "another schema for an extension that something needs is not supported by microcyte",
+                        detail: "${users[0].what} depends on ${users[0].needs}" }
+                }
+            }
+            if !in_schema(class) && class != .Extension { fail bad("42601", "syntax error at or near \"schema\"") }
+            o.schema = db.need_schema(to, c.me)?
+        }
         .Options(xs) => publication_options(mut o, xs)?,
         .Far { version, said } => if class is .Dictionary { set_dictionary(mut o, said)? } else { alter_far(mut o, version, said)? },
         .Map { how, tokens, dictionaries, quiet } => c.map_words(db, mut o, how, tokens, dictionaries, quiet, mut out)?,
@@ -611,12 +706,20 @@ fn Ctx.alter_thing(mut c: Ctx, mut db: Db, class: Class, name: Name, on: Name, t
         }
         .Add(xs) | .Set(xs) | .Take(xs) => {
             let tables = xs.any({ x => x.table.name != "" })
-            if o.numbers[1] == 1 { fail SqlError { code: "55000", msg: "publication \"${o.name}\" is defined as FOR ALL TABLES", detail: "${if tables { "Tables" } else { "Schemas" }} cannot be added to or dropped from FOR ALL TABLES publications." } }
-            if turn is .Set(_) { for x in db.objects.clone() { if x.class is .Published && x.numbers[0] == o.oid && seen(x.made, x.gone, c.me) { db.drop_object(.Published, x.oid, c.me) } } }
+            if o.numbers[1] == 1 {
+                fail SqlError { code: "55000", msg: "publication \"${o.name}\" is defined as FOR ALL TABLES",
+                    detail: "${if tables { "Tables" } else { "Schemas" }} cannot be added to or dropped from FOR ALL TABLES publications." }
+            }
+            if turn is .Set(_) { for x in db.objects.clone() { if x.class is .Published && x.numbers[0] == o.oid && x.there(c.me) { db.drop_object(.Published, x.oid, c.me) } } }
             if !(turn is .Take(_)) { c.share_all(mut db, o, xs, turn is .Set(_))?; return out }
             for x in xs {
                 let on = if x.table.name == "" { db.need_schema(x.schema, c.me)? } else { db.tables[db.need_table(x.table, 0, c.me)?].oid }
-                let which = db.objects.find_index({ m => m.class is .Published && m.numbers[0] == o.oid && m.on == on && seen(m.made, m.gone, c.me) }) ?? fail bad("42704", if x.table.name == "" { "tables from schema \"${x.schema}\" are not part of the publication" } else { "relation \"${x.table.name}\" is not part of the publication" })
+                let which = db.objects.find_index({ m => m.class is .Published && m.numbers[0] == o.oid && m.on == on && m.there(c.me) }) ?? fail bad("42704",
+                    if x.table.name == "" {
+                        "tables from schema \"${x.schema}\" are not part of the publication"
+                    } else {
+                        "relation \"${x.table.name}\" is not part of the publication"
+                    })
                 let gone = db.objects[which].oid
                 db.drop_object(.Published, gone, c.me)
             }
@@ -631,7 +734,9 @@ fn Ctx.drop_things(mut c: Ctx, mut db: Db, class: Class, names: Vec<Name>, on: N
     let out = done("DROP ${thing_tag(class)}")
     let all: Vec<Object> = []
     for n in names {
-        if built_in(class, n.name) && n.schema is "" | "pg_catalog" && db.thing(class, n, 0, c.me).is_none() { fail bad("2BP01", "cannot drop ${thing_word(class)} ${n.name} because it is required by the database system") }
+        if built_in(class, n.name) && n.schema is "" | "pg_catalog" && db.thing(class, n, 0, c.me).is_none() {
+            fail bad("2BP01", "cannot drop ${thing_word(class)} ${n.name} because it is required by the database system")
+        }
         if if_exists && class == .Rule && db.table(on, c.me).is_none() { out.notices.push("relation \"${on.shown()}\" does not exist, skipping"); continue }
         let o = db.need_thing(class, n, on, c.me) catch { e => {
             if !if_exists || !(e.code is "42704" | "3F000") { fail move e }
@@ -647,7 +752,7 @@ fn Ctx.drop_things(mut c: Ctx, mut db: Db, class: Class, names: Vec<Name>, on: N
     if class is .Collation {
         let needs: Vec<str> = []
         for o in all { for (what, _) in c.wearers(db, o.oid) { needs.push(db.spelled("$what depends on ${c.far_title(db, o)}", c.me)) } }
-        if needs.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: if all.len() == 1 { "cannot drop ${c.far_title(db, all[0])} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join(needs, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+        if needs.len() > 0 && !cascade { fail in_use(c.far_title(db, all[0]), all.len(), std.text.join(needs, "\n")) }
         for o in all { while true {
             let left = c.wearers(db, o.oid)
             if left.len() == 0 { break }
@@ -657,20 +762,24 @@ fn Ctx.drop_things(mut c: Ctx, mut db: Db, class: Class, names: Vec<Name>, on: N
         } }
     }
     if class is .OpClass {
-        for o in all { for t in db.tables { if seen(t.made, t.gone, c.me) { for i in t.indexes { if i.marks.any({ m => class_said(m) == o.name }) && (method_number(db, if i.how == "" { "btree" } else { i.how }, c.me) ?? continue).0 == o.on {
+        for o in all { for t in db.tables { if t.there(c.me) { for i in t.indexes { if i.marks.any({ m => class_said(m) == o.name }) && (method_number(db, if i.how == "" { "btree" } else { i.how }, c.me) ?? continue).0 == o.on {
             if cascade { fail unsupported("DROP OPERATOR CLASS ... CASCADE with an index that uses it", 0) }
             let what = c.far_title(db, o)
-            fail SqlError { code: "2BP01", msg: "cannot drop $what because other objects depend on it", detail: "index ${quote_name(i.name)} depends on $what", hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+            fail in_use(what, 1, "index ${quote_name(i.name)} depends on $what")
         } } } } }
     }
-    for o in all { if class is .Wrapper | .Server | .Dictionary | .WordTemplate { for h in c.hangers(db, o) { if !all.any({ x => x.oid == h.oid }) && !hang.any({ x => x.oid == h.oid && x.what == h.what }) { hang.push(h.clone()) } } } }
-    if hang.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: if all.len() == 1 { "cannot drop ${c.far_title(db, all[0])} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join([if h.text != "" { h.text.clone() } else { "${h.what} depends on ${h.needs}" } for h in hang], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    for o in all {
+        if class is .Wrapper | .Server | .Dictionary | .WordTemplate {
+            for h in c.hangers(db, o) { if !all.any({ x => x.oid == h.oid }) && !hang.any({ x => x.oid == h.oid && x.what == h.what }) { hang.push(h.clone()) } }
+        }
+    }
+    if hang.len() > 0 && !cascade { fail in_use(c.far_title(db, all[0]), all.len(), std.text.join([if h.text != "" { h.text.clone() } else { "${h.what} depends on ${h.needs}" } for h in hang], "\n")) }
     for l in c.drop_hangers(mut db, hang) { also.push(l.clone()) }
     for o in all {
         // The classes of a family go with it, and nobody is told.
         if class is .Family { for h in c.hangers(db, o) { db.drop_objects_on(h.oid, c.me); db.drop_object(.OpClass, h.oid, c.me) } }
         if class == .Extension { for l in c.leave_extension(mut db, o, cascade)? { also.push(l.clone()) } }
-        if class == .Publication { for x in db.objects.clone() { if x.class is .Published && x.numbers[0] == o.oid && seen(x.made, x.gone, c.me) { db.drop_object(.Published, x.oid, c.me) } } }
+        if class == .Publication { for x in db.objects.clone() { if x.class is .Published && x.numbers[0] == o.oid && x.there(c.me) { db.drop_object(.Published, x.oid, c.me) } } }
         db.drop_objects_on(o.oid, c.me)
         db.drop_object(class, o.oid, c.me)
     }
@@ -681,8 +790,11 @@ fn Ctx.drop_things(mut c: Ctx, mut db: Db, class: Class, names: Vec<Name>, on: N
 fn Ctx.things_follow(mut c: Ctx, mut db: Db, table: i64, was: str, to: str) {
     if db.ruled && to != "" { c.rules_follow(mut db, table, was, to) }
     for o in db.objects.clone() {
-        if o.on == table && o.class is .Foreign && o.name == was && was != "" && seen(o.made, o.gone, c.me) { if to == "" { db.drop_object(.Foreign, o.oid, c.me) } else { let next = o.clone(); next.name = to.clone(); db.put_object(move next, c.me) }; continue }
-        if o.on != table || !(o.class is .Statistics | .Published | .Rule) || !seen(o.made, o.gone, c.me) { continue }
+        if o.on == table && o.class is .Foreign && o.name == was && was != "" && o.there(c.me) {
+            if to == "" { db.drop_object(.Foreign, o.oid, c.me) } else { let next = o.clone(); next.name = to.clone(); db.put_object(move next, c.me) }
+            continue
+        }
+        if o.on != table || !(o.class is .Statistics | .Published | .Rule) || !o.there(c.me) { continue }
         if to == "" {
             if o.texts.any({ s => s == "c:$was" || (s.starts_with("x:") && mentions(s[2..s.len()].clone(), was)) }) { db.drop_objects_on(o.oid, c.me); db.drop_object(o.class, o.oid, c.me) }
             continue
@@ -726,10 +838,10 @@ fn rule_text(c: Ctx, db: Db, oid: i64, pretty: bool) -> Option<str> {
 /// The tables of a publication, with what is said about each. Partitions stand for the table that they are parts of, or the other way around.
 fn published(db: Db, p: Object, me: u64) -> Vec<(u64, Vec<str>)> {
     let out: Vec<(u64, Vec<str>)> = []
-    let members = [o.clone() for o in db.objects if o.class is .Published && o.numbers[0] == p.oid && seen(o.made, o.gone, me)]
+    let members = [o.clone() for o in db.objects if o.class is .Published && o.numbers[0] == p.oid && o.there(me)]
     for i in 0..db.tables.len() {
         let t = db.tables[i]
-        if !seen(t.made, t.gone, me) || t.kind != "" || t.temp != 0 || t.state.contains("u") || t.is_far() { continue }
+        if !t.there(me) || t.kind != "" || t.temp != 0 || t.state.contains("u") || t.is_far() { continue }
         let all = db.wholes(t.oid, me)
         let hit = [o for o in all if db.shares(p, members, o, me)]
         if hit.len() == 0 { continue }
@@ -756,8 +868,8 @@ fn Db.can_follow(db: Db, at: u64, bit: i64, me: u64) fails { SqlError } {
     let sends = false
     let (row, list) = (false, false)
     for p in db.objects {
-        if !(p.class is .Publication) || !seen(p.made, p.gone, me) || p.numbers[2] & bit == 0 { continue }
-        let members = [o.clone() for o in db.objects if o.class is .Published && o.numbers[0] == p.oid && seen(o.made, o.gone, me)]
+        if !(p.class is .Publication) || !p.there(me) || p.numbers[2] & bit == 0 { continue }
+        let members = [o.clone() for o in db.objects if o.class is .Published && o.numbers[0] == p.oid && o.there(me)]
         let hit = [o for o in all if db.shares(p, members, o, me)]
         if hit.len() == 0 { continue }
         sends = true
@@ -771,12 +883,15 @@ fn Db.can_follow(db: Db, at: u64, bit: i64, me: u64) fails { SqlError } {
     let (verb, noun, doing) = if bit == 2 { ("update", "updates", "updating") } else { ("delete from", "deletes", "deleting from") }
     if row { fail SqlError { code: "42P10", msg: "cannot $verb table \"${t.name}\"", detail: "Column used in the publication WHERE expression is not part of the replica identity." } }
     if list { fail SqlError { code: "42P10", msg: "cannot $verb table \"${t.name}\"", detail: "Column list used by the publication does not cover the replica identity." } }
-    if sends && !full && key.is_none() { fail SqlError { code: "55000", msg: "cannot $verb table \"${t.name}\" because it does not have a replica identity and publishes $noun", hint: "To enable $doing the table, set REPLICA IDENTITY using ALTER TABLE." } }
+    if sends && !full && key.is_none() {
+        fail SqlError { code: "55000", msg: "cannot $verb table \"${t.name}\" because it does not have a replica identity and publishes $noun",
+            hint: "To enable $doing the table, set REPLICA IDENTITY using ALTER TABLE." }
+    }
 }
 /// The statistics of a table, for one that is made like it.
 fn Ctx.like_statistics(mut c: Ctx, mut db: Db, t: Table, from: i64, notes: bool) {
     for o in db.objects.clone() {
-        if !(o.class is .Statistics) || o.on != from || !seen(o.made, o.gone, c.me) { continue }
+        if !(o.class is .Statistics) || o.on != from || !o.there(c.me) { continue }
         let next = Object { class: .Statistics, oid: db.new_oid(), schema: t.schema, on: t.oid, temp: t.temp != 0, numbers: [c.who.number, -1], texts: o.texts.clone() }
         next.name = db.free_statistics(t, [if s.starts_with("c:") { s[2..s.len()].clone() } else { "expr" } for s in o.texts.slice(1, o.texts.len())], c.me)
         let (oid, note) = (next.oid, other_note(db, o.oid, c.me))
@@ -788,14 +903,18 @@ priv fn Db.free_statistics(db: Db, t: Table, parts: Vec<str>, me: u64) -> str {
     let base = "${t.name}_${std.text.join(parts, "_")}_stat"
     let name = base.clone()
     let i: u64 = 0
-    while db.objects.any({ x => x.class is .Statistics && x.schema == t.schema && x.name == name && seen(x.made, x.gone, me) }) { i += 1; name = "$base$i" }
+    while db.objects.any({ x => x.class is .Statistics && x.schema == t.schema && x.name == name && x.there(me) }) { i += 1; name = "$base$i" }
     name
 }
 /// The rows of the system tables about these things.
 fn Ctx.thing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
     let out: Vec<Vec<Value>> = []
-    let sort: Class = match name { "pg_extension" | "pg_available_extensions" => .Extension, "pg_statistic_ext" => .Statistics, "pg_publication" | "pg_publication_tables" => .Publication, "pg_publication_rel" | "pg_publication_namespace" => .Published, "pg_collation" => .Collation, "pg_ts_config" => .Config, "pg_rewrite" | "pg_rules" => .Rule, _ => .Event }
-    let all = [o.clone() for o in db.objects if o.class == sort && seen(o.made, o.gone, c.me)]
+    let sort: Class = match name {
+        "pg_extension" | "pg_available_extensions" => .Extension, "pg_statistic_ext" => .Statistics, "pg_publication" | "pg_publication_tables" => .Publication,
+        "pg_publication_rel" | "pg_publication_namespace" => .Published, "pg_collation" => .Collation, "pg_ts_config" => .Config, "pg_rewrite" | "pg_rules" => .Rule,
+        _ => .Event,
+    }
+    let all = [o.clone() for o in db.objects if o.class == sort && o.there(c.me)]
     let no: Value = .Null
     match name {
         "pg_extension" => {
@@ -803,14 +922,21 @@ fn Ctx.thing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             for o in all { every.push(o.clone()) }
             for o in every { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(o.schema), .Bool(o.schema != CATALOG), .Text(o.texts[0].clone()), no.clone(), no.clone()]) }
         }
-        "pg_available_extensions" => for (n, v, what) in EXTENSIONS { out.push([.Text(n.clone()), .Text(v.clone()), if n == "plpgsql" || all.any({ o => o.name == n }) { .Text(v.clone()) } else { .Null }, .Text(what.clone())]) },
+        "pg_available_extensions" => for (n, v, what) in EXTENSIONS {
+            out.push([.Text(n.clone()), .Text(v.clone()), if n == "plpgsql" || all.any({ o => o.name == n }) { .Text(v.clone()) } else { .Null }, .Text(what.clone())])
+        },
         "pg_statistic_ext" => for o in all {
             let at = db.table_of(o.on, c.me) ?? continue
             let keys: Vec<Value> = []
             for k in 1..o.texts.len() { if o.texts[k].starts_with("c:") { keys.push(.Int((db.tables[at].column(o.texts[k][2..o.texts[k].len()].clone()) ?? 0).to_i64() + 1)) } }
-            out.push([.Int(o.oid), .Int(o.on), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), if o.numbers[1] < 0 { .Null } else { .Int(o.numbers[1]) }, .Array(move keys), .Array([Value.Text(k.clone()) for k in o.texts[0].split(",") if k != ""])])
+            out.push([.Int(o.oid), .Int(o.on), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), if o.numbers[1] < 0 { .Null } else { .Int(o.numbers[1]) },
+                .Array(move keys), .Array([Value.Text(k.clone()) for k in o.texts[0].split(",") if k != ""])])
         },
-        "pg_publication" => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Bool(o.numbers[1] == 1), .Bool(o.numbers[2] & 1 != 0), .Bool(o.numbers[2] & 2 != 0), .Bool(o.numbers[2] & 4 != 0), .Bool(o.numbers[2] & 8 != 0), .Bool(o.numbers[3] == 1), .Text(if o.numbers.len() > 4 && o.numbers[4] == 1 { "s" } else { "n" })]) },
+        "pg_publication" => for o in all {
+            out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Bool(o.numbers[1] == 1), .Bool(o.numbers[2] & 1 != 0), .Bool(o.numbers[2] & 2 != 0),
+                .Bool(o.numbers[2] & 4 != 0), .Bool(o.numbers[2] & 8 != 0), .Bool(o.numbers[3] == 1),
+                .Text(if o.numbers.len() > 4 && o.numbers[4] == 1 { "s" } else { "n" })])
+        },
         "pg_publication_rel" => for o in all {
             if o.name != "t" { continue }
             let at = db.table_of(o.on, c.me) ?? continue
@@ -822,7 +948,11 @@ fn Ctx.thing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "pg_publication_tables" => for o in all {
             for (i, texts) in published(db, o, c.me) {
                 let t = db.tables[i]
-                let names: Vec<Value> = if texts.len() > 1 { [Value.Text(k.name.clone()) for k in t.columns if texts.contains("c:${k.name}")] } else { [Value.Text(k.name.clone()) for k in t.columns if k.made_of == "" || (!k.virtual && o.numbers.len() > 4 && o.numbers[4] == 1)] }
+                let names: Vec<Value> = if texts.len() > 1 {
+                    [Value.Text(k.name.clone()) for k in t.columns if texts.contains("c:${k.name}")]
+                } else {
+                    [Value.Text(k.name.clone()) for k in t.columns if k.made_of == "" || (!k.virtual && o.numbers.len() > 4 && o.numbers[4] == 1)]
+                }
                 out.push([.Text(o.name.clone()), .Text(db.schema_name(t.schema)), .Text(t.name.clone()), .Array(move names), if texts[0] == "" { .Null } else { .Text(bracketed(texts[0])) }])
             }
         },
@@ -835,14 +965,25 @@ fn Ctx.thing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), .Int(3722)]) }
         }
         "pg_rewrite" => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.on), .Text(o.texts[0].clone()), .Text(rule_letter(o)), .Bool(o.texts[1] != ""), .Null]) },
-        "pg_rules" => for o in all { let at = db.table_of(o.on, c.me) ?? continue; out.push([.Text(db.schema_name(db.tables[at].schema)), .Text(db.tables[at].name.clone()), .Text(o.name.clone()), .Text(rule_text(c, db, o.oid, false) ?? "")]) },
-        _ => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Text(o.texts[0].clone()), .Int(o.numbers[0]), .Int(o.numbers[1]), .Text(std.text.from_utf8_lossy([o.numbers[2].to_u8()])), if o.texts.len() == 1 { .Null } else { .Array([Value.Text(s.clone()) for s in o.texts.slice(1, o.texts.len())]) }]) },
+        "pg_rules" => for o in all {
+            let at = db.table_of(o.on, c.me) ?? continue
+            out.push([.Text(db.schema_name(db.tables[at].schema)), .Text(db.tables[at].name.clone()), .Text(o.name.clone()), .Text(rule_text(c, db, o.oid, false) ?? "")])
+        },
+        _ => for o in all {
+            out.push([.Int(o.oid), .Text(o.name.clone()), .Text(o.texts[0].clone()), .Int(o.numbers[0]), .Int(o.numbers[1]),
+                .Text(std.text.from_utf8_lossy([o.numbers[2].to_u8()])),
+                if o.texts.len() == 1 { .Null } else { .Array([Value.Text(s.clone()) for s in o.texts.slice(1, o.texts.len())]) }])
+        },
     }
     out
 }
 priv fn collation_row(oid: i64, name: str, schema: i64, owner: i64, how: str, locale: str) -> Vec<Value> {
-    [.Int(oid), .Text(name.clone()), .Int(schema), .Int(owner), .Text(how.clone()), .Bool(true), .Int(if how == "b" { 6 } else { -1 }), if how == "c" { .Text(locale.clone()) } else { .Null }, if how == "c" { .Text(locale.clone()) } else { .Null }, if how == "b" { .Text(locale.clone()) } else { .Null }]
+    [.Int(oid), .Text(name.clone()), .Int(schema), .Int(owner), .Text(how.clone()), .Bool(true), .Int(if how == "b" { 6 } else { -1 }),
+        if how == "c" { .Text(locale.clone()) } else { .Null }, if how == "c" { .Text(locale.clone()) } else { .Null },
+        if how == "b" { .Text(locale.clone()) } else { .Null }]
 }
 fn is_config(s: str) -> bool { for i in 0..TEXT_CONFIGS.len() { if TEXT_CONFIGS[i] == s { return true } }; false }
 fn config_names() -> Vec<(i64, str)> { [(if i == 0 { 3748 } else { 13200 + i.to_i64() }, TEXT_CONFIGS[i].clone()) for i in 0..TEXT_CONFIGS.len()] }
-const TEXT_CONFIGS: [str; 30] = ["simple", "arabic", "armenian", "basque", "catalan", "danish", "dutch", "english", "estonian", "finnish", "french", "german", "greek", "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "portuguese", "romanian", "russian", "serbian", "spanish", "swedish", "tamil", "turkish", "yiddish"]
+const TEXT_CONFIGS: [str; 30] = ["simple", "arabic", "armenian", "basque", "catalan", "danish", "dutch", "english", "estonian", "finnish", "french", "german", "greek",
+    "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "portuguese", "romanian", "russian", "serbian", "spanish", "swedish",
+    "tamil", "turkish", "yiddish"]

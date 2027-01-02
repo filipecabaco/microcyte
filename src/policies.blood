@@ -11,7 +11,8 @@ pub struct PolicySpec { name: str, table: Name, pos: u64 = 0, cmd: str = "*", pe
 /// What a row has to meet. One with a name is of the restrictive policy of that name, and the others are all of the rest.
 pub struct Bar { name: str = "", using: bool = false, node: Node }
 
-fn Object.policy(o: Object) -> Policy { Policy { oid: o.oid, table: o.on, name: o.name.clone(), cmd: o.texts[0].clone(), using: o.texts[1].clone(), check: o.texts[2].clone(), permissive: o.numbers[0] != 0, roles: o.numbers.slice(1, o.numbers.len()) } }
+fn Object.policy(o: Object) -> Policy { Policy { oid: o.oid, table: o.on, name: o.name.clone(), cmd: o.texts[0].clone(), using: o.texts[1].clone(), check: o.texts[2].clone(), permissive: o.numbers[0] != 0,
+    roles: o.numbers.slice(1, o.numbers.len()) } }
 fn Policy.object(p: Policy, temp: bool) -> Object {
     let numbers: Vec<i64> = [if p.permissive { 1 } else { 0 }]
     for r in p.roles { numbers.push(r) }
@@ -82,7 +83,10 @@ priv fn policy_parts(t: Table, text: str) -> (Expr, Scope, u64) fails { SqlError
     let .Table { alias, columns, .. } = core.from_[0] else { fail move broken }
     let own = alias ?? ""
     let scope = Scope {}
-    for k in 0..std.num.min(columns.len(), t.columns.len()) { scope.columns.push(ScopeColumn { table: own.clone(), name: columns[k].clone(), ty: t.columns[k].ty, modifier: t.columns[k].modifier, from_table: t.oid, number: k.to_i64() + 1 }); scope.star.push(k) }
+    for k in 0..std.num.min(columns.len(), t.columns.len()) {
+        scope.columns.push(ScopeColumn { table: own.clone(), name: columns[k].clone(), ty: t.columns[k].ty, modifier: t.columns[k].modifier, from_table: t.oid, number: k.to_i64() + 1 })
+        scope.star.push(k)
+    }
     (core.items[0].x.clone(), move scope, height)
 }
 fn bar_nodes(bars: Vec<Bar>, mut into: Vec<Node>) { for x in bars { conjuncts(x.node.clone(), mut into) } }
@@ -158,7 +162,9 @@ fn Ctx.change_as(mut c: Ctx, db: Db, at: u64, columns: Vec<str>, bit: u64, inste
         let next: Vec<str> = []
         for n in names {
             let k = t.column(n) ?? continue
-            if k < core.items.len() && core.items[k].x is .Column { parts, .. } && own.find_index({ o => o == parts[parts.len() - 1] }) is .Some(j) && j < db.tables[under].columns.len() { next.push(db.tables[under].columns[j].name.clone()) }
+            if k < core.items.len() && core.items[k].x is .Column { parts, .. } && own.find_index({ o => o == parts[parts.len() - 1] }) is .Some(j) && j < db.tables[under].columns.len() {
+                next.push(db.tables[under].columns[j].name.clone())
+            }
         }
         names = move next
         i = under
@@ -207,8 +213,8 @@ priv fn Ctx.condition_text(mut c: Ctx, db: Db, t: Table, x: Expr) -> str fails {
     first.no_sums = "policy expressions"
     let _ = first.condition(db, x, "POLICY")?
     let home = if t.temp != 0 { "pg_temp" } else { db.schema_name(t.schema) }
-    let core = Core { distinct: false, distinct_on: [], items: [Item { x: x.clone(), name: .None }], from_: [.Table { name: [home, t.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None, group: [], having: .None }
-    let q = Select { ctes: [], body: .Core(move core), order: [], limit: .None, offset: .None }
+    let core = Core { items: [Item { x: x.clone(), name: .None }], from_: [.Table { name: [home, t.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None }
+    let q = Select { body: .Core(move core) }
     let b = Binder { me: c.me, noting: true }
     let _ = b.select(db, q)?
     settled(db, q, b)?
@@ -291,7 +297,12 @@ fn Parser.create_policy(mut p: Parser) -> Statement fails { SqlError } {
     if p.take("as") {
         let at = p.pos().at
         let word = p.label()?
-        if word == "restrictive" { s.permissive = false } else if word != "permissive" { fail SqlError { code: "42601", msg: "unrecognized row security option \"$word\"", hint: "Only PERMISSIVE or RESTRICTIVE policies are supported currently.", pos: at } }
+        if word == "restrictive" {
+            s.permissive = false
+        } else if word != "permissive" {
+            fail SqlError { code: "42601", msg: "unrecognized row security option \"$word\"", hint: "Only PERMISSIVE or RESTRICTIVE policies are supported currently.",
+                pos: at }
+        }
     }
     if p.take("for") {
         let word = p.label()?

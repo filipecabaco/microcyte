@@ -59,7 +59,25 @@ priv fn Parser.statement_of(mut p: Parser, pos: Pos) -> Statement fails { SqlErr
         let names = p.table_names()?
         let mode = ACCESS_EXCLUSIVE
         if p.take("in") {
-            mode = if p.take_all(["access", "share"]) { 1 } else if p.take_all(["access", "exclusive"]) { 8 } else if p.take_all(["row", "share"]) { 2 } else if p.take_all(["row", "exclusive"]) { 3 } else if p.take_all(["share", "update", "exclusive"]) { 4 } else if p.take_all(["share", "row", "exclusive"]) { 6 } else if p.take("share") { 5 } else if p.take("exclusive") { 7 } else { fail p.wrong() }
+            mode = if p.take_all(["access", "share"]) {
+                1
+            } else if p.take_all(["access", "exclusive"]) {
+                8
+            } else if p.take_all(["row", "share"]) {
+                2
+            } else if p.take_all(["row", "exclusive"]) {
+                3
+            } else if p.take_all(["share", "update", "exclusive"]) {
+                4
+            } else if p.take_all(["share", "row", "exclusive"]) {
+                6
+            } else if p.take("share") {
+                5
+            } else if p.take("exclusive") {
+                7
+            } else {
+                fail p.wrong()
+            }
             p.need("mode")?
         }
         return .LockTable { names: move names, nowait: p.take("nowait"), mode }
@@ -101,9 +119,9 @@ priv fn Parser.statement_of(mut p: Parser, pos: Pos) -> Statement fails { SqlErr
     fail p.wrong()
 }
 fn whole_table(name: Name, pos: Pos) -> Select {
-    let core = Core { distinct: false, distinct_on: [], items: [Item { x: .Star { table: .None, pos }, name: .None }],
-        from_: [.Table { name: if name.schema == "" { [name.name.clone()] } else { [name.schema.clone(), name.name.clone()] }, alias: .None, columns: [], pos, how: if name.only { 1 } else { 0 } }], where_: .None, group: [], having: .None }
-    Select { ctes: [], body: .Core(move core), order: [], limit: .None, offset: .None }
+    let core = Core { items: [Item { x: .Star { table: .None, pos }, name: .None }],
+        from_: [.Table { name: if name.schema == "" { [name.name.clone()] } else { [name.schema.clone(), name.name.clone()] }, alias: .None, columns: [], pos, how: if name.only { 1 } else { 0 } }], where_: .None }
+    Select { body: .Core(move core) }
 }
 fn Parser.table_names(mut p: Parser) -> Vec<Name> fails { SqlError } {
     let out: Vec<Name> = [p.table_name()?]
@@ -170,7 +188,10 @@ priv fn Parser.insert(mut p: Parser) -> Statement fails { SqlError } {
         p.need("do")?
         if p.take("nothing") { conflict = .Nothing { target: move target } } else {
             p.need("update")?
-            if target.parts.len() == 0 && target.constraint == "" { fail SqlError { code: "42601", msg: "ON CONFLICT DO UPDATE requires inference specification or constraint name", hint: "For example, ON CONFLICT (column_name)." } }
+            if target.parts.len() == 0 && target.constraint == "" {
+                fail SqlError { code: "42601", msg: "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                    hint: "For example, ON CONFLICT (column_name)." }
+            }
             p.need("set")?
             let set = p.assigns()?
             conflict = .Update { target: move target, set: move set, where_: if p.take("where") { .Some(p.expr()?) } else { .None } }
@@ -195,7 +216,7 @@ priv fn Parser.insert_source(mut p: Parser) -> Select fails { SqlError } {
         rows.push(move row)
         if !p.take(",") { break }
     }
-    Select { ctes: [], body: .Values(move rows), order: [], limit: .None, offset: .None }
+    Select { body: .Values(move rows) }
 }
 fn Parser.assigns(mut p: Parser) -> Vec<Assign> fails { SqlError } {
     let out: Vec<Assign> = []
@@ -269,7 +290,6 @@ priv fn Parser.delete(mut p: Parser) -> Statement fails { SqlError } {
     let where_ = p.choice()?
     .Delete { table: move table, alias: move alias, using: move using, where_: move where_, returning: p.returning()?, pos }
 }
-
 
 /// What follows `BEGIN` or `SET TRANSACTION`.
 priv fn Parser.modes(mut p: Parser) -> Modes fails { SqlError } {
@@ -373,7 +393,14 @@ priv fn Parser.create(mut p: Parser) -> Statement fails { SqlError } {
         if st is .CreateTable { life: l, .. } && l.server != "" { return st }
         fail p.wrong()
     }
-    if !replace && !life.temp && p.sees("default") && p.sees_at(1, "conversion") { p.i += 2; let st = p.create_thing(.Conversion, false)?; let .MakeThing(s) = st else { fail p.wrong() }; let s = s.clone(); s.replace = true; return .MakeThing(move s) }
+    if !replace && !life.temp && p.sees("default") && p.sees_at(1, "conversion") {
+        p.i += 2
+        let st = p.create_thing(.Conversion, false)?
+        let .MakeThing(s) = st else { fail p.wrong() }
+        let s = s.clone()
+        s.replace = true
+        return .MakeThing(move s)
+    }
     if !life.temp && life.state == "" {
         for w in ["function", "procedure"] { if p.take(w) { return p.create_routine(replace, w == "procedure")? } }
         if p.take("aggregate") { return p.create_sum(replace)? }

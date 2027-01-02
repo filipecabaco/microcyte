@@ -62,7 +62,6 @@ priv fn ask(mut e: Embedded, mut disk: Map<str, Vec<u8>>, id: i32, sql: str) -> 
     heard(mut e, id)
 }
 
-
 test "an answer waits until its transaction is saved, and what was saved is all there is" {
     let disk: Map<str, Vec<u8>> = Map.new()
     let e = Embedded.new([1, 2, 3])?
@@ -309,7 +308,9 @@ test "a database stays within its limits, and who uses it cannot change them" {
     e.connect(2, "postgres")
     let _ = e.feed(2, hello("postgres"), 0)
     let _ = heard(mut e, 2)
-    for sql in ["set microcyte.max_database_size = 0", "select set_config('microcyte.max_database_size', '0', false)", "do $$$$ begin set microcyte.max_database_size = 0; end $$$$"] { assert ask(mut e, mut disk, 2, sql) == "E(42501)Z" }
+    for sql in ["set microcyte.max_database_size = 0", "select set_config('microcyte.max_database_size', '0', false)", "do $$$$ begin set microcyte.max_database_size = 0; end $$$$"] {
+        assert ask(mut e, mut disk, 2, sql) == "E(42501)Z"
+    }
     assert ask(mut e, mut disk, 2, "show microcyte.max_database_size") == "D(100kB)CZ"
     assert ask(mut e, mut disk, 2, "create table t(id int primary key, v text); insert into t select n, repeat('a', 900) from generate_series(1, 100) n") == "CCZ"
     assert ask(mut e, mut disk, 2, "insert into t select n, repeat('a', 900) from generate_series(101, 200) n") == "E(53100)Z"

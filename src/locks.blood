@@ -7,7 +7,9 @@ pub struct Mark { me: u64, shaped: bool, touched: u64, pending: u64, tables: u64
 fn Db.mark(db: Db, me: u64) -> Mark {
     let shaped = me != 0 && db.shaper == me
     if !shaped { return Mark { me, shaped, touched: db.touched.len(), pending: db.pending.len(), schemas: [], sequences: [], objects: 0, dropped_objects: [], tables: 0, dropped: [] } }
-    Mark { me, shaped, touched: db.touched.len(), pending: db.pending.len(), schemas: db.schemas.clone(), sequences: db.sequences.clone(), objects: db.objects.len(), dropped_objects: if me == 0 { [] } else { [i for i in 0..db.objects.len() if db.objects[i].gone == me] }, tables: db.tables.len(), dropped: if me == 0 { [] } else { [i for i in 0..db.tables.len() if db.tables[i].gone == me] } }
+    Mark { me, shaped, touched: db.touched.len(), pending: db.pending.len(), schemas: db.schemas.clone(), sequences: db.sequences.clone(), objects: db.objects.len(),
+        dropped_objects: if me == 0 { [] } else { [i for i in 0..db.objects.len() if db.objects[i].gone == me] }, tables: db.tables.len(),
+        dropped: if me == 0 { [] } else { [i for i in 0..db.tables.len() if db.tables[i].gone == me] } }
 }
 /// Undoes what the transaction did after a mark that it made itself.
 fn Db.undo(mut db: Db, m: Mark) {
@@ -102,6 +104,10 @@ fn Ctx.lock(mut c: Ctx, f: Fun, vs: [Value]) -> Value fails { SqlError } {
         if tries { return .Bool(false) }
         fail c.waits(space, key, shared)
     }
-    if c.locks.find_index({ l => l.space == space && l.key == key && l.pid == c.pid && l.xact == xact && l.shared == shared }) is .Some(i) { c.locks[i].count += 1 } else { c.locks.push(Lock { space, key, pid: c.pid, count: 1, xact, shared }) }
+    if c.locks.find_index({ l => l.space == space && l.key == key && l.pid == c.pid && l.xact == xact && l.shared == shared }) is .Some(i) {
+        c.locks[i].count += 1
+    } else {
+        c.locks.push(Lock { space, key, pid: c.pid, count: 1, xact, shared })
+    }
     if tries { .Bool(true) } else { .Text("") }
 }

@@ -5,7 +5,9 @@ priv enum Wanted { Expr(Expr), Column(u64) }
 
 /// A query inside an expression, and whether it looks at rows outside itself.
 fn Binder.subquery(mut b: Binder, db: Db, s: Select) -> (Query, bool) fails { SqlError } {
-    if b.no_sums is "check constraints" | "DEFAULT expressions" | "EXECUTE parameters" | "column generation expressions" | "index expressions" | "index predicates" | "partition key expressions" | "transform expressions" | "trigger WHEN conditions" | "CALL arguments" | "COPY FROM WHERE conditions" { fail bad("0A000", "cannot use subquery in ${b.no_sums[0..b.no_sums.len() - 1]}") }
+    if b.no_sums is "check constraints" | "DEFAULT expressions" | "EXECUTE parameters" | "column generation expressions" | "index expressions" | "index predicates" | "partition key expressions" | "transform expressions" | "trigger WHEN conditions" | "CALL arguments" | "COPY FROM WHERE conditions" {
+        fail bad("0A000", "cannot use subquery in ${b.no_sums[0..b.no_sums.len() - 1]}")
+    }
     if b.no_sums == "partition bound" { fail bad("0A000", "cannot use subquery in partition bound") }
     let before = b.lowest
     let no_sums = std.mem.take(mut b.no_sums)
@@ -50,9 +52,10 @@ fn retype(db: Db, mut q: Query, types: Vec<Ty>, me: u64) fails { SqlError } {
         columns.push(OutColumn { name: c.name, ty: types[i], modifier: if types[i] == c.ty { c.modifier } else { -1 }, coll: c.coll })
     }
     let width = types.len()
-    let inner = std.mem.replace(mut q, Query { columns: [], body: .Values([]), order: [], limit: .None, offset: .None })
-    let core = CorePlan { from_: .Some(.Query { query: move inner, base: 0, width }), where_: [], group: .None, having: .None, targets: move targets, visible: width, distinct: false, distinct_on: 0, names: [Called { table: "*SELECT*", name: c.name.clone(), ty: c.ty } for c in columns] }
-    q = Query { columns: move columns, body: .Core(move core), order: [], limit: .None, offset: .None }
+    let inner = std.mem.replace(mut q, Query { columns: [], body: .Values([]) })
+    let core = CorePlan { from_: .Some(.Query { query: move inner, base: 0, width }), where_: [], group: .None, having: .None, targets: move targets, visible: width,
+        distinct: false, distinct_on: 0, names: [Called { table: "*SELECT*", name: c.name.clone(), ty: c.ty } for c in columns] }
+    q = Query { columns: move columns, body: .Core(move core) }
 }
 
 fn Binder.select(mut b: Binder, db: Db, s: Select) -> Query fails { SqlError } {
@@ -106,7 +109,6 @@ priv fn Binder.count(b: Binder, db: Db, move x: Bound, what: str) -> Node fails 
     convert(db, move x, ty(.Int8), -1, true, b.me)?
 }
 
-
 fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fails { SqlError } {
     match body {
         .Core(core) => return b.core(db, core, order)?,
@@ -131,11 +133,11 @@ fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fa
                 columns.push(OutColumn { name: "column${i + 1}", ty: if unknown { ty(.Text) } else { t }, modifier: -1 })
             }
             b.leave()
-            Query { columns: move columns, body: .Values(move out), order: [], limit: .None, offset: .None }
+            Query { columns: move columns, body: .Values(move out) }
         }
         .Nested(s) => {
             let inner = b.select(db, s)?
-            if order.len() == 0 { inner } else { Query { columns: inner.columns.clone(), body: .Nested(move inner), order: [], limit: .None, offset: .None } }
+            if order.len() == 0 { inner } else { Query { columns: inner.columns.clone(), body: .Nested(move inner) } }
         }
         .Set { op, all, l, r, pos } => {
             let x = b.body(db, l, [])?
@@ -149,7 +151,7 @@ fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fa
             }
             retype(db, mut x, types, b.me)?
             retype(db, mut y, types, b.me)?
-            Query { columns: x.columns.clone(), body: .Set { op, all, l: move x, r: move y }, order: [], limit: .None, offset: .None }
+            Query { columns: x.columns.clone(), body: .Set { op, all, l: move x, r: move y } }
         }
         .Core(_) => fail bad("XX000", "unreachable"),
     }
@@ -181,7 +183,10 @@ fn conjuncts(move n: Node, mut out: Vec<Node>) {
 }
 
 /// The name that a column gets when it is given none.
-fn name_of(e: Expr) -> str { named(e) ?? match e { .Cast { x, .. } if x is .Row { .. } => "row", .Cast { to, named, .. } => if to.kind is .Named { named.name.clone() } else { short_name(to) }, .Row { .. } => "row", .Case { .. } => "case", _ => "?column?" } }
+fn name_of(e: Expr) -> str { named(e) ?? match e {
+    .Cast { x, .. } if x is .Row { .. } => "row", .Cast { to, named, .. } => if to.kind is .Named { named.name.clone() } else { short_name(to) }, .Row { .. } => "row",
+    .Case { .. } => "case", _ => "?column?",
+} }
 /// A name that a type written around it does not take away.
 priv fn named(e: Expr) -> Option<str> {
     match e {
@@ -200,7 +205,8 @@ priv fn named(e: Expr) -> Option<str> {
 }
 fn short_name(t: Ty) -> str {
     match t.kind {
-        .Bool => "bool", .Int2 => "int2", .Int4 => "int4", .Int8 => "int8", .Float8 => "float8", .Varchar => "varchar", .Timestamp => "timestamp", .Timestamptz => "timestamptz", .Char => "char", .Time => "time", .Bpchar => "bpchar", .Float4 => "float4", .Timetz => "timetz", .Varbit => "varbit",
+        .Bool => "bool", .Int2 => "int2", .Int4 => "int4", .Int8 => "int8", .Float8 => "float8", .Varchar => "varchar", .Timestamp => "timestamp",
+        .Timestamptz => "timestamptz", .Char => "char", .Time => "time", .Bpchar => "bpchar", .Float4 => "float4", .Timetz => "timetz", .Varbit => "varbit",
         k => if t.id >= FIRST_OID { type_mark(t.id) } else if t.id != 0 { t.item().name() } else { info(k).name },
     }
 }
@@ -227,14 +233,26 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
             let found = false
             let from = wanted.len()
             if table is .Some(t) {
-                for i in 0..b.scopes[top].columns.len() { if b.scopes[top].columns[i].table == t && !b.scopes[top].columns[i].hidden { wanted.push(.Column(i)); names.push(b.scopes[top].columns[i].name.clone()); found = true } }
+                for i in 0..b.scopes[top].columns.len() {
+                    if b.scopes[top].columns[i].table == t && !b.scopes[top].columns[i].hidden {
+                        wanted.push(.Column(i))
+                        names.push(b.scopes[top].columns[i].name.clone())
+                        found = true
+                    }
+                }
                 if !found { for (n, k, _) in b.scopes[top].also.clone() { if n == t { wanted.push(.Expr(.Column { parts: [n.clone(), k.clone()], pos: Pos {} })); names.push(k.clone()); found = true } } }
                 if !found && b.stored == 0 && has_name(b.vars, t) is .Some(i) { for f in b.vars[i].fields { wanted.push(.Expr(.Column { parts: [t.clone(), f.0.clone()], pos })); names.push(f.0.clone()) }; continue }
                 if !found && b.scopes[top].empties.contains(t) { continue }
                 if !found { fail bad_at("42P01", "missing FROM-clause entry for table \"$t\"", pos.at) }
             } else { for i in b.scopes[top].star.clone() { wanted.push(if b.scopes[top].columns[i].others.len() > 0 { Wanted.Expr(.Column { parts: [b.scopes[top].columns[i].name.clone()], pos: Pos {} }) } else { .Column(i) }); names.push(b.scopes[top].columns[i].name.clone()) } }
             for k in from..wanted.len() { if wanted[k] is .Column(i) && b.scopes[top].columns[i].shut != "" { fail no_right(b.scopes[top].columns[i].shut) } }
-            if b.noting { let all: Vec<(str, str)> = []; for k in from..wanted.len() { if wanted[k] is .Column(i) { all.push((b.scopes[top].columns[i].table.clone(), names[k].clone())) } else { all.push(("", names[k].clone())) } }; b.stars.push((pos.at, move all)) }
+            if b.noting {
+                let all: Vec<(str, str)> = []
+                for k in from..wanted.len() {
+                    if wanted[k] is .Column(i) { all.push((b.scopes[top].columns[i].table.clone(), names[k].clone())) } else { all.push(("", names[k].clone())) }
+                }
+                b.stars.push((pos.at, move all))
+            }
             continue
         }
         if item.x is .Field { x, name: "*", pos } {
@@ -276,7 +294,11 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
         if x.is_row() { x = bound(as_record(x), ty(.Record)) }
         let (home, place): (i64, i64) = match w {
             .Column(c) => (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place),
-            .Expr(e) => if e is .Column { parts, .. } && b.scopes[top].columns.find_index({ k => k.name == parts[parts.len() - 1] && (parts.len() == 1 || k.table == parts[parts.len() - 2]) }) is .Some(c) { (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place) } else { (0, 0) },
+            .Expr(e) => if e is .Column { parts, .. } && b.scopes[top].columns.find_index({ k => k.name == parts[parts.len() - 1] && (parts.len() == 1 || k.table == parts[parts.len() - 2]) }) is .Some(c) {
+                (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place)
+            } else {
+                (0, 0)
+            },
         }
         columns.push(OutColumn { name: names[i].clone(), ty: x.whole(), modifier: x.modifier, coll: x.coll, table: home, number: place })
         targets.push(move x.node)
@@ -299,7 +321,11 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     let on: Vec<u64> = []
     for e in core.distinct_on { on.push(if order.find_index({ o => o.x == e }) is .Some(j) { sorts[j].i } else { b.target(db, e, wanted, names, mut targets, "DISTINCT ON")? }) }
     for i in 0..on.len() {
-        if i < sorts.len() { if !on.contains(sorts[i].i) { fail bad("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions") } } else { sorts.push(Sort { i: on[i], desc: false, nulls_first: false }) }
+        if i < sorts.len() {
+            if !on.contains(sorts[i].i) { fail bad("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions") }
+        } else {
+            sorts.push(Sort { i: on[i], desc: false, nulls_first: false })
+        }
     }
     if kept.len() > 0 && grouped { fail bad("0A000", "${force_name(kept[0].1)} is not allowed with aggregate functions") }
     for i in 0..kept.len() { targets.push(.Col(kept[i].0)); kept[i].0 = targets.len() - 1 }
@@ -308,7 +334,8 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     let group: Option<GroupPlan> = if grouped { .Some(GroupPlan { keys: move keys, sums: done.sums.clone() }) } else { .None }
     let windows = used_windows(done.windows.clone())
     let from: Option<Feed> = match move feed { .Some(f) => .Some(hoist(move f, mut where_)), .None => .None }
-    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: done.sets.clone(), windows: move windows, keeps: move kept, names: move titles }
+    let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible,
+        distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: done.sets.clone(), windows: move windows, keeps: move kept, names: move titles }
     Query { columns: move columns, body: .Core(move plan), order: move sorts, limit: .None, offset: .None }
 }
 /// `t.count`, which is the aggregate of the rows of `t` when there is no such column.
@@ -318,7 +345,7 @@ priv fn Binder.sum_of_row(b: Binder, x: Expr, own: Vec<str>) -> Expr {
     if !(n is 2 | 3) || !(parts[n - 1] is "count" | "json_agg" | "jsonb_agg" | "array_agg" || own.contains(parts[n - 1])) { return x.clone() }
     let all = b.scopes[b.scopes.len() - 1].columns
     if !all.any({ c => c.table == parts[n - 2] }) || all.any({ c => c.table == parts[n - 2] && c.name == parts[n - 1] }) { return x.clone() }
-    .Call { name: parts[n - 1].replace(".", DOT), args: [.Column { parts: [parts[n - 2].clone()], pos }], star: false, distinct: false, order: [], filter: .None, pos }
+    call(parts[n - 1].replace(".", DOT), [.Column { parts: [parts[n - 2].clone()], pos }], pos)
 }
 /// What a value is sorted by.
 fn in_rank(x: Bound) -> Node { if x.ty.base().is(.Jsonb) { .Call { f: .JsonRank, args: [x.node.clone()], types: [ty(.Jsonb)] } } else { x.node.clone() } }
@@ -458,7 +485,8 @@ priv fn scope_of(alias: str, names: Vec<str>, columns: Vec<OutColumn>, table: i6
     if columns.len() == 0 { s.empties.push(alias.clone()) }
     for i in 0..columns.len() {
         let c = columns[i]
-        s.columns.push(ScopeColumn { table: alias.clone(), name: if i < names.len() { names[i].clone() } else { c.name.clone() }, ty: c.ty, modifier: c.modifier, from_table: table, number: i.to_i64() + 1, coll: c.coll, home: if table != 0 { table } else { c.table }, place: if table != 0 { i.to_i64() + 1 } else { c.number } })
+        s.columns.push(ScopeColumn { table: alias.clone(), name: if i < names.len() { names[i].clone() } else { c.name.clone() }, ty: c.ty, modifier: c.modifier, from_table: table,
+            number: i.to_i64() + 1, coll: c.coll, home: if table != 0 { table } else { c.table }, place: if table != 0 { i.to_i64() + 1 } else { c.number } })
         s.star.push(i)
     }
     s
@@ -500,7 +528,8 @@ priv fn Binder.with_mark(b: Binder, feed: Feed, scope: Scope) -> Option<Feed> {
             }
             .Some(b.marked_over(.Query { query: query.clone(), base: 0, width }, query.columns, scope, base, move mark))
         }
-        .Call { f, args, numbered, base, width } if !scope.columns[0].lone => .Some(b.marked_over(.Call { f, args: args.clone(), numbered, base: 0, width }, [OutColumn { name: c.name.clone(), ty: c.ty, modifier: c.modifier } for c in scope.columns], scope, base, move mark)),
+        .Call { f, args, numbered, base, width } if !scope.columns[0].lone => .Some(b.marked_over(.Call { f, args: args.clone(), numbered, base: 0, width },
+            [OutColumn { name: c.name.clone(), ty: c.ty, modifier: c.modifier } for c in scope.columns], scope, base, move mark)),
         .With { id, base, width } => .Some(b.marked_over(.With { id, base: 0, width }, [OutColumn { name: c.name.clone(), ty: c.ty, modifier: c.modifier } for c in scope.columns], scope, base, move mark)),
         _ => .None,
     }
@@ -511,56 +540,14 @@ priv fn Binder.marked_over(b: Binder, move inner: Feed, columns: Vec<OutColumn>,
     targets.push(.Const(.Bool(true)))
     let gives = columns.clone()
     gives.push(move mark)
-    .Query { query: Query { columns: move gives, order: [], limit: .None, offset: .None,
+    .Query { query: Query { columns: move gives,
         body: .Core(CorePlan { from_: .Some(move inner), where_: [], group: .None, having: .None, targets: move targets, visible: width + 1, distinct: false, distinct_on: 0, names: if b.drawing { called_columns(scope) } else { [] } }) }, base, width: width + 1 }
 }
 /// One side of a join, which has no row at times if `missing`.
 priv fn Binder.outer_side(mut b: Binder, missing: bool) -> bool { let was = b.outer; if missing { b.outer = true }; was }
 priv fn Binder.source_of(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, Scope) fails { SqlError } {
     match s {
-        .Table { name, alias, columns, pos, how } => {
-            let short = name[name.len() - 1].clone()
-            let shown = alias ?? short.clone()
-            if marked(name) is .Some(oid) && db.table_of(oid, b.me).is_none() && db.sequences.find_index({ q => q.oid == oid && there(db, q, b.me) }) is .Some(i) { return b.counter(db, i, base, shown, columns)? }
-            if marked(name) is .Some(oid) { return b.relation(db, db.table_of(oid, b.me) ?? fail bad("42P01", "relation with OID $oid does not exist"), base, shown, columns, pos, how)? }
-            if name.len() == 1 {
-                b.reads_itself(short, pos)?
-                let i = b.named.len()
-                while i > 0 {
-                    i -= 1
-                    if b.named[i].name != short { continue }
-                    if b.named[i].mute { fail bad_at("0A000", "WITH query \"$short\" does not have a RETURNING clause", pos.at) }
-                    b.reach = std.num.max(b.reach, b.named[i].height)
-                    let width = b.named[i].columns.len()
-                    return (.With { id: b.named[i].id, base, width }, scope_of(shown, columns, b.named[i].columns, 0)?)
-                }
-            }
-            if name.len() > 2 { fail bad_at("0A000", "cross-database references are not implemented: \"${std.text.join(name, ".")}\"", pos.at) }
-            if name.len() == 1 || !(name[0] is "pg_catalog" | "information_schema") {
-                if db.table(Name { schema: if name.len() == 1 { "" } else { name[0].clone() }, name: short.clone() }, b.me) is .Some(at) {
-                    if b.stored == 0 { b.who.enters(db, db.tables[at].schema, b.me)? }
-                    return b.relation(db, at, base, shown, columns, pos, how)?
-                }
-            }
-            // `SELECT last_value FROM s`
-            if db.sequences.find_index({ q => q.name == short && there(db, q, b.me) && db.spaces(Name { schema: if name.len() == 1 { "" } else { name[0].clone() }, name: short.clone() }, b.me).contains(sequence_schema(db, q, b.me)) }) is .Some(i) {
-                return b.counter(db, i, base, shown, columns)?
-            }
-            let full = if name.len() > 1 && name[0] == "information_schema" { "information_schema.$short" } else { short.clone() }
-            if name.len() == 1 || name[0] == "pg_catalog" || name[0] == "information_schema" {
-                if system_columns(full) is .Some(found) {
-                    let width = found.len()
-                    if how & 2 != 0 && system_number(full) is .Some(oid) {
-                        let scope = scope_of(shown, columns, found, 0)?
-                        scope.columns.push(ScopeColumn { table: shown.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: 0, hidden: true })
-                        return (.System { name: "$oid $full", base, width: width + 1 }, move scope)
-                    }
-                    return (.System { name: move full, base, width }, scope_of(shown, columns, found, 0)?)
-                }
-                if in_postgres(short) { fail unsupported("the system table \"$short\"", pos.at) }
-            }
-            fail bad_at("42P01", "relation \"${std.text.join(name, ".")}\" does not exist", pos.at)
-        }
+        .Table { .. } => b.table_source(db, base, s)?,
         .Query { query, alias, columns, .. } => {
             let q = b.select(db, query)?
             known(db, mut q, b.me)?
@@ -569,89 +556,146 @@ priv fn Binder.source_of(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, 
             width += b.lift_keeps(mut q, mut scope, base)
             (.Query { query: move q, base, width }, move scope)
         }
-        .Call { call: .Call { name, args, pos: at, .. }, ordinality: false, alias, columns, .. } if name == OBJECT_ADDRESS && args.len() == 3 => b.source(db, .Query { query: address_query(args, at)?, alias: alias.clone() ?? OBJECT_ADDRESS, columns: columns.clone(), lateral: true }, base)?,
-        .Call { ordinality: true, defs, .. } if defs.len() > 0 => fail SqlError { code: "42601", msg: "WITH ORDINALITY cannot be used with a column definition list", hint: "Put the column definition list inside ROWS FROM()." },
+        .Call { call: .Call { name, args, pos: at, .. }, ordinality: false, alias, columns, .. } if name == OBJECT_ADDRESS && args.len() == 3 => b.source(db,
+            .Query { query: address_query(args, at)?, alias: alias.clone() ?? OBJECT_ADDRESS, columns: columns.clone(), lateral: true }, base)?,
+        .Call { ordinality: true, defs, .. } if defs.len() > 0 => fail SqlError {
+            code: "42601", msg: "WITH ORDINALITY cannot be used with a column definition list", hint: "Put the column definition list inside ROWS FROM()."
+        },
         .Call { call, ordinality, alias, columns, defs, pos, .. } => b.set_call(db, call, ordinality, alias, columns, defs, pos, base)?,
-        .Rows { calls, ordinality, alias, columns, .. } => {
-            let feed: Option<Feed> = .None
-            let nth: Node = .Const(.Null)
-            let targets: Vec<Node> = []
-            let gives: Vec<OutColumn> = []
-            let at: u64 = 0
-            let titles: Vec<Called> = []
-            for x in calls {
-                let .Call { call, columns: own, defs, pos, .. } = x else { continue }
-                let (f, s) = b.set_call(db, call, true, .None, own, defs, pos, at)?
-                let n = s.columns.len()
-                if b.drawing { for k in called_columns(s) { titles.push(k.clone()) } }
-                for i in 0..n - 1 { targets.push(.Col(at + i)); gives.push(OutColumn { name: s.columns[i].name.clone(), ty: s.columns[i].ty, modifier: s.columns[i].modifier }) }
-                let mine: Node = .Col(at + n - 1)
-                if feed is .Some(l) {
-                    feed = .Some(.Join { kind: .Full, l: l.clone(), r: move f, on: [.Compare { op: .Eq, l: nth.clone(), r: mine.clone() }], base: 0, width: at + n })
-                    nth = .Coalesce([nth.clone(), mine.clone()])
-                } else { feed = .Some(move f); nth = move mine }
-                at += n
-            }
-            if ordinality { targets.push(move nth); gives.push(OutColumn { name: "ordinality", ty: ty(.Int8), modifier: -1 }) }
-            let width = targets.len()
-            let scope = scope_of(alias ?? rows_name(calls), columns, gives, 0)?
-            let core = CorePlan { from_: move feed, where_: [], group: .None, having: .None, targets: move targets, visible: width, distinct: false, distinct_on: 0, names: move titles }
-            (.Query { query: Query { columns: move gives, body: .Core(move core), order: [], limit: .None, offset: .None }, base, width }, move scope)
-        }
-        .Join { kind, l, r, on, using, using_as, natural, pos } => {
-            let was = b.outer_side(kind is .Right | .Full)
-            let (left, ls) = b.source(db, l, base)?
-            b.outer = was
-            let _ = b.outer_side(kind is .Left | .Full)
-            let (right, rs) = if kind is .Inner | .Left { b.source_next_to(db, r, ls, base, base + ls.columns.len())? } else { let back = looks_back(r); b.source(db, r, base + ls.columns.len()) catch { e => fail not_from_here(e, ls, back) } }
-            b.outer = was
-            let shared = using.clone()
-            if natural { for c in ls.columns { if rs.columns.any({ o => o.name == c.name }) && !shared.contains(c.name) { shared.push(c.name.clone()) } } }
-            if natural && b.noting { b.naturals.push((pos.at, shared.clone())) }
-            let both = joined(ls, rs, pos)?
-            let width = both.columns.len()
-            let conditions: Vec<Node> = []
-            if shared.len() > 0 {
-
-                let front: Vec<u64> = []
-                for n in shared {
-                    let .Some(i) = ls.columns.find_index({ c => c.name == n && !c.merged }) else { fail bad_at("42703", "column \"$n\" specified in USING clause does not exist in left table", pos.at) }
-                    let .Some(j) = rs.columns.find_index({ c => c.name == n && !c.merged }) else { fail bad_at("42703", "column \"$n\" specified in USING clause does not exist in right table", pos.at) }
-                    let k = ls.columns.len() + j
-                    for shut in [ls.columns[i].shut.clone(), rs.columns[j].shut.clone()] { if shut != "" { fail no_right(shut) } }
-                    let (mine, theirs) = (both.columns[i].others.clone(), both.columns[k].others.clone())
-                    let x = Bound { node: either_of(base, i, mine), ty: ls.columns[i].ty.base() }
-                    let y = Bound { node: either_of(base, k, theirs), ty: rs.columns[j].ty.base() }
-                    let (a, c) = b.sides(db, "=", move x, move y, pos)?
-                    conditions.push(.Compare { op: .Eq, l: move a, r: move c })
-                    if b.noting { b.used(ls.columns[i].from_table, ls.columns[i].number); b.used(rs.columns[j].from_table, rs.columns[j].number) }
-                    // The one that is never missing stands for both.
-                    let (kept, hidden) = if kind is .Right { (k, i) } else { (i, k) }
-                    both.columns[hidden].merged = true
-                    if kind is .Full {
-                        if ls.columns[i].ty.base() != rs.columns[j].ty.base() { fail unsupported("FULL JOIN ... USING with columns of different types", pos.at) }
-                        both.columns[i].others.push(k)
-                        for o in theirs { both.columns[i].others.push(o) }
-                    }
-                    if using_as != "" { let at: Vec<u64> = [kept]; for o in both.columns[kept].others { at.push(o) }; both.also.push((using_as.clone(), n.clone(), move at)) }
-                    front.push(kept)
-                    both.star.retain({ s => s != i && s != k })
-                }
-                if using_as != "" && (both.columns.any({ c => c.table == using_as }) || ls.also.any({ o => o.0 == using_as }) || rs.also.any({ o => o.0 == using_as })) { fail bad_at("42712", "table name \"$using_as\" specified more than once", pos.at) }
-                for s in both.star { front.push(s) }
-                both.star = move front
-            }
-            if on is .Some(e) {
-                // Conditions name columns by their place in the whole row, which begins before this join.
-                b.scopes.push(moved_by(base, both))
-                b.no_sums = "JOIN conditions"
-                conjuncts(b.condition(db, e, "JOIN/ON")?, mut conditions)
-                b.no_sums = ""
-                b.leave()
-            }
-            (.Join { kind, l: move left, r: move right, on: move conditions, base, width }, move both)
+        .Rows { .. } => b.calls_source(db, base, s)?,
+        .Join { .. } => b.join_source(db, base, s)?,
+    }
+}
+priv fn Binder.table_source(mut b: Binder, db: Db, base: u64, s: Source) -> (Feed, Scope) fails { SqlError } {
+    let .Table { name, alias, columns, pos, how } = s else { fail bad("XX000", "another kind of source") }
+    let short = name[name.len() - 1].clone()
+    let shown = alias ?? short.clone()
+    if marked(name) is .Some(oid) && db.table_of(oid, b.me).is_none() && db.sequences.find_index({ q => q.oid == oid && there(db, q, b.me) }) is .Some(i) { return b.counter(db, i, base, shown, columns)? }
+    if marked(name) is .Some(oid) { return b.relation(db, db.table_of(oid, b.me) ?? fail bad("42P01", "relation with OID $oid does not exist"), base, shown, columns, pos, how)? }
+    if name.len() == 1 {
+        b.reads_itself(short, pos)?
+        let i = b.named.len()
+        while i > 0 {
+            i -= 1
+            if b.named[i].name != short { continue }
+            if b.named[i].mute { fail bad_at("0A000", "WITH query \"$short\" does not have a RETURNING clause", pos.at) }
+            b.reach = std.num.max(b.reach, b.named[i].height)
+            let width = b.named[i].columns.len()
+            return (.With { id: b.named[i].id, base, width }, scope_of(shown, columns, b.named[i].columns, 0)?)
         }
     }
+    if name.len() > 2 { fail bad_at("0A000", "cross-database references are not implemented: \"${std.text.join(name, ".")}\"", pos.at) }
+    if name.len() == 1 || !(name[0] is "pg_catalog" | "information_schema") {
+        if db.table(Name { schema: if name.len() == 1 { "" } else { name[0].clone() }, name: short.clone() }, b.me) is .Some(at) {
+            if b.stored == 0 { b.who.enters(db, db.tables[at].schema, b.me)? }
+            return b.relation(db, at, base, shown, columns, pos, how)?
+        }
+    }
+    // `SELECT last_value FROM s`
+    if db.sequences.find_index({ q => q.name == short && there(db, q, b.me) && db.spaces(Name { schema: if name.len() == 1 { "" } else { name[0].clone() }, name: short.clone() }, b.me).contains(sequence_schema(db, q, b.me)) }) is .Some(i) {
+        return b.counter(db, i, base, shown, columns)?
+    }
+    let full = if name.len() > 1 && name[0] == "information_schema" { "information_schema.$short" } else { short.clone() }
+    if name.len() == 1 || name[0] == "pg_catalog" || name[0] == "information_schema" {
+        if system_columns(full) is .Some(found) {
+            let width = found.len()
+            if how & 2 != 0 && system_number(full) is .Some(oid) {
+                let scope = scope_of(shown, columns, found, 0)?
+                scope.columns.push(ScopeColumn { table: shown.clone(), name: "tableoid", ty: ty(.Oid), modifier: -1, from_table: 0, hidden: true })
+                return (.System { name: "$oid $full", base, width: width + 1 }, move scope)
+            }
+            return (.System { name: move full, base, width }, scope_of(shown, columns, found, 0)?)
+        }
+        if in_postgres(short) { fail unsupported("the system table \"$short\"", pos.at) }
+    }
+    fail bad_at("42P01", "relation \"${std.text.join(name, ".")}\" does not exist", pos.at)
+}
+priv fn Binder.calls_source(mut b: Binder, db: Db, base: u64, s: Source) -> (Feed, Scope) fails { SqlError } {
+    let .Rows { calls, ordinality, alias, columns, .. } = s else { fail bad("XX000", "another kind of source") }
+    let feed: Option<Feed> = .None
+    let nth: Node = .Const(.Null)
+    let targets: Vec<Node> = []
+    let gives: Vec<OutColumn> = []
+    let at: u64 = 0
+    let titles: Vec<Called> = []
+    for x in calls {
+        let .Call { call, columns: own, defs, pos, .. } = x else { continue }
+        let (f, s) = b.set_call(db, call, true, .None, own, defs, pos, at)?
+        let n = s.columns.len()
+        if b.drawing { for k in called_columns(s) { titles.push(k.clone()) } }
+        for i in 0..n - 1 { targets.push(.Col(at + i)); gives.push(OutColumn { name: s.columns[i].name.clone(), ty: s.columns[i].ty, modifier: s.columns[i].modifier }) }
+        let mine: Node = .Col(at + n - 1)
+        if feed is .Some(l) {
+            feed = .Some(.Join { kind: .Full, l: l.clone(), r: move f, on: [.Compare { op: .Eq, l: nth.clone(), r: mine.clone() }], base: 0, width: at + n })
+            nth = .Coalesce([nth.clone(), mine.clone()])
+        } else { feed = .Some(move f); nth = move mine }
+        at += n
+    }
+    if ordinality { targets.push(move nth); gives.push(OutColumn { name: "ordinality", ty: ty(.Int8), modifier: -1 }) }
+    let width = targets.len()
+    let scope = scope_of(alias ?? rows_name(calls), columns, gives, 0)?
+    let core = CorePlan { from_: move feed, where_: [], group: .None, having: .None, targets: move targets, visible: width, distinct: false, distinct_on: 0, names: move titles }
+    (.Query { query: Query { columns: move gives, body: .Core(move core) }, base, width }, move scope)
+}
+priv fn Binder.join_source(mut b: Binder, db: Db, base: u64, s: Source) -> (Feed, Scope) fails { SqlError } {
+    let .Join { kind, l, r, on, using, using_as, natural, pos } = s else { fail bad("XX000", "another kind of source") }
+    let was = b.outer_side(kind is .Right | .Full)
+    let (left, ls) = b.source(db, l, base)?
+    b.outer = was
+    let _ = b.outer_side(kind is .Left | .Full)
+    let (right, rs) = if kind is .Inner | .Left {
+        b.source_next_to(db, r, ls, base, base + ls.columns.len())?
+    } else {
+        let back = looks_back(r)
+        b.source(db, r, base + ls.columns.len()) catch { e => fail not_from_here(e, ls, back) }
+    }
+    b.outer = was
+    let shared = using.clone()
+    if natural { for c in ls.columns { if rs.columns.any({ o => o.name == c.name }) && !shared.contains(c.name) { shared.push(c.name.clone()) } } }
+    if natural && b.noting { b.naturals.push((pos.at, shared.clone())) }
+    let both = joined(ls, rs, pos)?
+    let width = both.columns.len()
+    let conditions: Vec<Node> = []
+    if shared.len() > 0 {
+        let front: Vec<u64> = []
+        for n in shared {
+            let .Some(i) = ls.columns.find_index({ c => c.name == n && !c.merged }) else { fail bad_at("42703", "column \"$n\" specified in USING clause does not exist in left table", pos.at) }
+            let .Some(j) = rs.columns.find_index({ c => c.name == n && !c.merged }) else { fail bad_at("42703", "column \"$n\" specified in USING clause does not exist in right table", pos.at) }
+            let k = ls.columns.len() + j
+            for shut in [ls.columns[i].shut.clone(), rs.columns[j].shut.clone()] { if shut != "" { fail no_right(shut) } }
+            let (mine, theirs) = (both.columns[i].others.clone(), both.columns[k].others.clone())
+            let x = Bound { node: either_of(base, i, mine), ty: ls.columns[i].ty.base() }
+            let y = Bound { node: either_of(base, k, theirs), ty: rs.columns[j].ty.base() }
+            let (a, c) = b.sides(db, "=", move x, move y, pos)?
+            conditions.push(.Compare { op: .Eq, l: move a, r: move c })
+            if b.noting { b.used(ls.columns[i].from_table, ls.columns[i].number); b.used(rs.columns[j].from_table, rs.columns[j].number) }
+            // The one that is never missing stands for both.
+            let (kept, hidden) = if kind is .Right { (k, i) } else { (i, k) }
+            both.columns[hidden].merged = true
+            if kind is .Full {
+                if ls.columns[i].ty.base() != rs.columns[j].ty.base() { fail unsupported("FULL JOIN ... USING with columns of different types", pos.at) }
+                both.columns[i].others.push(k)
+                for o in theirs { both.columns[i].others.push(o) }
+            }
+            if using_as != "" { let at: Vec<u64> = [kept]; for o in both.columns[kept].others { at.push(o) }; both.also.push((using_as.clone(), n.clone(), move at)) }
+            front.push(kept)
+            both.star.retain({ s => s != i && s != k })
+        }
+        if using_as != "" && (both.columns.any({ c => c.table == using_as }) || ls.also.any({ o => o.0 == using_as }) || rs.also.any({ o => o.0 == using_as })) {
+            fail bad_at("42712", "table name \"$using_as\" specified more than once", pos.at)
+        }
+        for s in both.star { front.push(s) }
+        both.star = move front
+    }
+    if on is .Some(e) {
+        // Conditions name columns by their place in the whole row, which begins before this join.
+        b.scopes.push(moved_by(base, both))
+        b.no_sums = "JOIN conditions"
+        conjuncts(b.condition(db, e, "JOIN/ON")?, mut conditions)
+        b.no_sums = ""
+        b.leave()
+    }
+    (.Join { kind, l: move left, r: move right, on: move conditions, base, width }, move both)
 }
 /// A sequence as the one row that it is.
 priv fn Binder.counter(mut b: Binder, db: Db, i: u64, base: u64, shown: str, columns: Vec<str>) -> (Feed, Scope) fails { SqlError } {
@@ -700,7 +744,7 @@ fn Binder.relation(mut b: Binder, db: Db, at: u64, base: u64, shown: str, column
         let given = table_columns(t)
         for (n, of) in marks { given.push(OutColumn { name: n.clone(), ty: of, modifier: -1 }) }
         let inner = if alone { Feed.Table { at, base: 0, width } } else { Feed.Family { members: move members, whence, base: 0, width: wide } }
-        return (.Query { query: Query { columns: move given, order: [], limit: .None, offset: .None,
+        return (.Query { query: Query { columns: move given,
             body: .Core(CorePlan { from_: .Some(move inner), where_: move tests, group: .None, having: .None, targets: [Node.Col(i) for i in 0..wide], visible: wide, distinct: false, distinct_on: 0, names: if b.drawing { called_columns(scope) } else { [] } }) }, base, width: wide }, move scope)
     }
     let q = b.view_query(db, t, if keeps { how & KEEPING } else { 0 })?
@@ -729,7 +773,7 @@ fn Binder.view_query(mut b: Binder, db: Db, t: Table, keeps: u64) -> Query fails
     // One that reads itself can be made, but not read.
     if b.inside.contains(t.oid) {
         if b.runs { fail endless(t.name) }
-        return Query { columns: table_columns(t), body: .Values([]), order: [], limit: .None, offset: .None }
+        return Query { columns: table_columns(t), body: .Values([]) }
     }
     let (s, height) = read_query(t.view)?
     b.inside.push(t.oid)
@@ -748,7 +792,8 @@ fn endless(name: str) -> SqlError { bad("42P17", "infinite recursion detected in
 /// What a binder leaves for a while, to look at something that was stored.
 priv struct Aside { scopes: Vec<Scope>, named: Vec<Named>, no_sums: str, no_windows: str, lowest: u64, reach: u64, noting: bool, who: Who }
 fn Binder.step_aside(mut b: Binder) -> Aside {
-    let a = Aside { scopes: std.mem.take(mut b.scopes), named: std.mem.take(mut b.named), no_sums: std.mem.take(mut b.no_sums), no_windows: std.mem.take(mut b.no_windows), lowest: b.lowest, reach: b.reach, noting: b.noting, who: b.who.clone() }
+    let a = Aside { scopes: std.mem.take(mut b.scopes), named: std.mem.take(mut b.named), no_sums: std.mem.take(mut b.no_sums), no_windows: std.mem.take(mut b.no_windows),
+        lowest: b.lowest, reach: b.reach, noting: b.noting, who: b.who.clone() }
     b.reach = 0
     b.noting = false
     b.stored += 1
@@ -773,9 +818,16 @@ priv fn one(n: str, t: Ty) -> OutColumn { OutColumn { name: n.clone(), ty: t, mo
 fn set_function(name: str) -> Option<SetFun> {
     if name.starts_with("pg_") && slot_function(name) is .Some(f) { return .Some(.Slots(f)) }
     .Some(match name {
-        "json_to_record" | "jsonb_to_record" | "json_populate_record" | "jsonb_populate_record" => SetFun.JsonRows(false, false), "json_to_recordset" | "jsonb_to_recordset" | "json_populate_recordset" | "jsonb_populate_recordset" => .JsonRows(true, false),
-        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
-        "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys, "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped, "pg_event_trigger_ddl_commands" => .Commands,
+        "json_to_record" | "jsonb_to_record" | "json_populate_record" | "jsonb_populate_record" => SetFun.JsonRows(false, false),
+        "json_to_recordset" | "jsonb_to_recordset" | "json_populate_recordset" | "jsonb_populate_recordset" => .JsonRows(true, false),
+        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces,
+        "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series,
+        "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts,
+        "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems,
+        "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
+        "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys,
+        "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped,
+        "pg_event_trigger_ddl_commands" => .Commands,
         _ => return .None,
     })
 }
@@ -790,7 +842,7 @@ fn Binder.record_args(mut b: Binder, db: Db, call: Expr, defs: Vec<TypeRef>, col
     let j = if name.starts_with("jsonb") { ty(.Jsonb) } else { ty(.Json) }
     // The last one that the older two take changes nothing.
     let more = fills && all.len() == 3 && name.starts_with("json_") && turns_into(types[2], ty(.Bool))
-    if !(all.len() == at + 1 || more) || !turns_into(types[at], j) { fail SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." } }
+    if !(all.len() == at + 1 || more) || !turns_into(types[at], j) { fail no_function(name, types, pos) }
     let to = if fills { types[0].base() } else { ty(.Record) }
     if to.is(.Unknown) { fail bad("42804", "could not determine polymorphic type because input has type unknown") }
     if !to.is(.Record) || to.array { fail bad("42804", "first argument of $name must be a row type") }
@@ -799,9 +851,9 @@ fn Binder.record_args(mut b: Binder, db: Db, call: Expr, defs: Vec<TypeRef>, col
         if defs.len() > 0 { fail bad_at("42601", "a column definition list is redundant for a function returning a named composite type", pos.at) }
         for f in db.fields(to.id, b.me) { gives.push(OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 }) }
     } else { for i in 0..defs.len() { gives.push(OutColumn { name: columns[i].clone(), ty: db.meant(defs[i].ty, defs[i].named, pos.at, b.me)?, modifier: defs[i].modifier }) } }
-    let first: Node = if fills { convert(db, all[0].clone(), to, -1, false, b.me)? } else { .Const(.Null) }
+    let first: Node = if fills { b.turn(db, all[0].clone(), to)? } else { .Const(.Null) }
     let shape: Vec<(Ty, Value)> = [(k.ty, Value.Array([.Text(k.name.clone()), .Int(k.modifier)])) for k in gives]
-    ([convert(db, all[at].clone(), j, -1, false, b.me)?, move first, .Const(.Loose(move shape)), .Const(.Text(name.clone()))], move gives, to)
+    ([b.turn(db, all[at].clone(), j)?, move first, .Const(.Loose(move shape)), .Const(.Text(name.clone()))], move gives, to)
 }
 /// What a function that gives rows takes and gives. `own`: its columns are called `shown`, whatever it calls them.
 fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own: bool) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
@@ -812,7 +864,7 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
     if !(f is .Slots(_)) { for a in args { all.push(b.expr(db, a)?) } }
     if f is .Slots(k) { return b.slot_args(db, k, args, name, shown, own, pos)? }
     let types = [a.ty for a in all]
-    let wrong = SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
+    let wrong = no_function(name, types, pos)
     match f {
         .Series => {
             if all.len() < 2 || all.len() > 4 { fail move wrong }
@@ -821,7 +873,7 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
                 // Days are counted as moments, in the time zone unless one of them has none.
                 let t = ty(if apart.any({ t => t.is(.Timestamp) }) && !apart.any({ t => t.is(.Timestamptz) }) { .Timestamp } else { .Timestamptz })
                 if all.len() < 3 || !(types[2].is(.Interval) || types[2].is(.Unknown)) || (all.len() > 3 && !t.is(.Timestamptz)) { fail move wrong }
-                for i in 0..all.len() { let to = if i < 2 { t } else if i == 2 { ty(.Interval) } else { ty(.Text) }; if !turns_into(types[i], to) { fail move wrong }; nodes.push(convert(db, all[i].clone(), to, -1, false, b.me)?) }
+                for i in 0..all.len() { let to = if i < 2 { t } else if i == 2 { ty(.Interval) } else { ty(.Text) }; if !turns_into(types[i], to) { fail move wrong }; nodes.push(b.turn(db, all[i].clone(), to)?) }
                 // The zone of whoever asks counts the days.
                 if all.len() == 3 && t.is(.Timestamptz) { nodes.push(.Const(.Bool(true))) }
                 gives.push(one(shown, t))
@@ -831,7 +883,7 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
             let t = common_type(types) ?? fail move wrong
             if t.is(.Text) && types.any({ t => t.is(.Unknown) }) { t = ty(.Int4) }
             if !t.is_int() && !t.is(.Numeric) { fail move wrong }
-            for a in move all { nodes.push(convert(db, move a, t, -1, false, b.me)?) }
+            for a in move all { nodes.push(b.turn(db, move a, t)?) }
             gives.push(one(shown, t))
         }
         .Channels => { if all.len() != 0 { fail move wrong }; gives.push(one(shown, ty(.Text))) }
@@ -841,7 +893,8 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
                 [("classid", ty(.Oid)), ("objid", ty(.Oid)), ("objsubid", ty(.Int4)), ("original", ty(.Bool)), ("normal", ty(.Bool)), ("is_temporary", ty(.Bool)), ("object_type", ty(.Text)), ("schema_name", ty(.Text)),
                     ("object_name", ty(.Text)), ("object_identity", ty(.Text)), ("address_names", array_of(.Text)), ("address_args", array_of(.Text))]
             } else {
-                [("classid", ty(.Oid)), ("objid", ty(.Oid)), ("objsubid", ty(.Int4)), ("command_tag", ty(.Text)), ("object_type", ty(.Text)), ("schema_name", ty(.Text)), ("object_identity", ty(.Text)), ("in_extension", ty(.Bool)), ("command", ty(.Text))]
+                [("classid", ty(.Oid)), ("objid", ty(.Oid)), ("objsubid", ty(.Int4)), ("command_tag", ty(.Text)), ("object_type", ty(.Text)), ("schema_name", ty(.Text)),
+                    ("object_identity", ty(.Text)), ("in_extension", ty(.Bool)), ("command", ty(.Text))]
             }
             for (n, t) in shapes { gives.push(one(n, t)) }
         }
@@ -854,41 +907,41 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
         .Subscripts => {
             if all.len() < 2 || all.len() > 3 || !types[0].array { fail move wrong }
             nodes.push(all[0].node.clone())
-            nodes.push(convert(db, all[1].clone(), ty(.Int4), -1, false, b.me)?)
+            nodes.push(b.turn(db, all[1].clone(), ty(.Int4))?)
             nodes.push(.Const(.Int(if types[0].is_vector() { 0 } else { 1 })))
-            nodes.push(if all.len() > 2 { convert(db, all[2].clone(), ty(.Bool), -1, false, b.me)? } else { .Const(.Bool(false)) })
+            nodes.push(if all.len() > 2 { b.turn(db, all[2].clone(), ty(.Bool))? } else { .Const(.Bool(false)) })
             gives.push(one(shown, ty(.Int4)))
         }
         .PathRows => {
             if all.len() < 2 || all.len() > 4 { fail move wrong }
             let to = [ty(.Jsonb), path_type(), ty(.Jsonb), ty(.Bool)]
             let i: u64 = 0
-            for a in move all { if !turns_into(a.ty, to[i]) { fail move wrong }; nodes.push(convert(db, move a, to[i], -1, false, b.me)?); i += 1 }
+            for a in move all { if !turns_into(a.ty, to[i]) { fail move wrong }; nodes.push(b.turn(db, move a, to[i])?); i += 1 }
             gives.push(one(shown, ty(.Jsonb)))
         }
         .Grants => {
             if all.len() != 1 { fail move wrong }
-            for a in move all { if !turns_into(a.ty, array_of(.Text)) { fail move wrong }; nodes.push(convert(db, move a, array_of(.Text), -1, false, b.me)?) }
+            for a in move all { if !turns_into(a.ty, array_of(.Text)) { fail move wrong }; nodes.push(b.turn(db, move a, array_of(.Text))?) }
             for (n, t) in [("grantor", ty(.Oid)), ("grantee", ty(.Oid)), ("privilege_type", ty(.Text)), ("is_grantable", ty(.Bool))] { gives.push(one(n, t)) }
         }
         .Caughts | .Splits => {
             if all.len() < 2 || all.len() > 3 { fail move wrong }
-            for a in move all { if !a.ty.is_text() && !a.ty.is(.Unknown) { fail move wrong }; nodes.push(convert(db, move a, ty(.Text), -1, false, b.me)?) }
+            for a in move all { if !a.ty.is_text() && !a.ty.is(.Unknown) { fail move wrong }; nodes.push(b.turn(db, move a, ty(.Text))?) }
             gives.push(one(shown, if f is .Caughts { array_of(.Text) } else { ty(.Text) }))
         }
         .Pieces => {
             if all.len() < 2 || all.len() > 3 { fail move wrong }
-            for a in move all { nodes.push(convert(db, move a, ty(.Text), -1, false, b.me)?) }
+            for a in move all { nodes.push(b.turn(db, move a, ty(.Text))?) }
             gives.push(one(shown, ty(.Text)))
         }
         .InputError => {
             if all.len() != 2 { fail move wrong }
-            for a in move all { nodes.push(convert(db, move a, ty(.Text), -1, false, b.me)?) }
+            for a in move all { nodes.push(b.turn(db, move a, ty(.Text))?) }
             for n in ["message", "detail", "hint", "sql_error_code"] { gives.push(one(n, ty(.Text))) }
         }
         .SequenceData => {
             if all.len() != 1 { fail move wrong }
-            nodes.push(convert(db, all[0].clone(), ty(.Regclass), -1, false, b.me)?)
+            nodes.push(b.turn(db, all[0].clone(), ty(.Regclass))?)
             gives.push(one("last_value", ty(.Int8)))
             gives.push(one("is_called", ty(.Bool)))
         }
@@ -899,21 +952,23 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
         }
         .Options => {
             if all.len() != 1 || !(types[0].array || types[0].is(.Unknown)) { fail move wrong }
-            nodes.push(convert(db, all[0].clone(), array_of(.Text), -1, false, b.me)?)
+            nodes.push(b.turn(db, all[0].clone(), array_of(.Text))?)
             for n in ["option_name", "option_value"] { gives.push(one(n, ty(.Text))) }
         }
         .Split => {
             if all.len() != 2 { fail move wrong }
-            if types[0].is_oid() || types[0].is_int() { nodes.push(all[0].node.clone()) } else { nodes.push(convert(db, all[0].clone(), ty(.Text), -1, false, b.me)?) }
-            nodes.push(convert(db, all[1].clone(), ty(.Text), -1, false, b.me)?)
+            if types[0].is_oid() || types[0].is_int() { nodes.push(all[0].node.clone()) } else { nodes.push(b.turn(db, all[0].clone(), ty(.Text))?) }
+            nodes.push(b.turn(db, all[1].clone(), ty(.Text))?)
             gives.push(one("tokid", ty(.Int4)))
             gives.push(one("token", ty(.Text)))
         }
         .Debugged => {
             if all.len() == 0 || all.len() > 2 { fail move wrong }
-            nodes.push(if all.len() == 2 { convert(db, all[0].clone(), ty(.Regconfig), -1, false, b.me)? } else { .Call { f: .WordConfig, args: [], types: [] } })
-            nodes.push(convert(db, all[all.len() - 1].clone(), ty(.Text), -1, false, b.me)?)
-            for (n, t) in [("alias", ty(.Text)), ("description", ty(.Text)), ("token", ty(.Text)), ("dictionaries", array_of(.Regdictionary)), ("dictionary", ty(.Regdictionary)), ("lexemes", array_of(.Text))] { gives.push(one(n, t)) }
+            nodes.push(if all.len() == 2 { b.turn(db, all[0].clone(), ty(.Regconfig))? } else { .Call { f: .WordConfig, args: [], types: [] } })
+            nodes.push(b.turn(db, all[all.len() - 1].clone(), ty(.Text))?)
+            for (n, t) in [("alias", ty(.Text)), ("description", ty(.Text)), ("token", ty(.Text)), ("dictionaries", array_of(.Regdictionary)), ("dictionary", ty(.Regdictionary)), ("lexemes", array_of(.Text))] {
+                gives.push(one(n, t))
+            }
         }
         .Unnest if all.len() == 1 && types[0] == vector_type() => {
             nodes.push(all[0].node.clone())
@@ -929,12 +984,19 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
         _ => {
             if all.len() != 1 { fail move wrong }
             if f is .Ancestors | .Tree {
-                nodes.push(convert(db, all[0].clone(), ty(.Regclass), -1, false, b.me)?)
-                if f is .Tree { gives.push(one("relid", ty(.Regclass))); gives.push(one("parentrelid", ty(.Regclass))); gives.push(one("isleaf", ty(.Bool))); gives.push(one("level", ty(.Int4))) } else { gives.push(one(if own { shown } else { "relid" }, ty(.Regclass))) }
+                nodes.push(b.turn(db, all[0].clone(), ty(.Regclass))?)
+                if f is .Tree {
+                    gives.push(one("relid", ty(.Regclass)))
+                    gives.push(one("parentrelid", ty(.Regclass)))
+                    gives.push(one("isleaf", ty(.Bool)))
+                    gives.push(one("level", ty(.Int4)))
+                } else {
+                    gives.push(one(if own { shown } else { "relid" }, ty(.Regclass)))
+                }
             } else if f is .None { gives.push(one(shown, ty(.Regclass))) } else {
                 let j = if name.starts_with("jsonb") { ty(.Jsonb) } else { ty(.Json) }
                 if !turns_into(types[0], j) { fail move wrong }
-                nodes.push(convert(db, all[0].clone(), j, -1, false, b.me)?)
+                nodes.push(b.turn(db, all[0].clone(), j)?)
                 match f {
                     .JsonItems => gives.push(one(if own { shown } else { "value" }, j)),
                     .JsonItemsText => gives.push(one(if own { shown } else { "value" }, ty(.Text))),
@@ -971,14 +1033,31 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
         let x = b.expr(db, call)?
         if x.node is .User { ty: gives, .. } {
             lone = !gives.is(.Record)
-            let fields: Vec<OutColumn> = if x.is_row() { [OutColumn { name: x.names[i].clone(), ty: x.row[i], modifier: -1 } for i in 0..x.row.len()] } else if gives.is(.Record) { [OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 } for f in db.fields(gives.id, b.me)] } else { [OutColumn { name: shown.clone(), ty: x.whole(), modifier: -1 }] }
+            let fields: Vec<OutColumn> = if x.is_row() {
+                [OutColumn { name: x.names[i].clone(), ty: x.row[i], modifier: -1 } for i in 0..x.row.len()]
+            } else if gives.is(.Record) {
+                [OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 } for f in db.fields(gives.id, b.me)]
+            } else {
+                [OutColumn { name: shown.clone(), ty: x.whole(), modifier: -1 }]
+            }
             // The one column that it gives by name is called so.
             if !gives.is(.Record) && b.out_name(db, x.node) is .Some(n) { fields[0].name = n.clone() }
             if defs.len() > 0 {
-                if fields.len() > 0 { fail bad_at("42601", if gives.is(.Record) { "a column definition list is redundant for a function with OUT parameters" } else { "a column definition list is only allowed for functions returning \"record\"" }, pos.at) }
+                if fields.len() > 0 {
+                    fail bad_at("42601",
+                        if gives.is(.Record) {
+                            "a column definition list is redundant for a function with OUT parameters"
+                        } else {
+                            "a column definition list is only allowed for functions returning \"record\""
+                        },
+                        pos.at)
+                }
                 for i in 0..defs.len() { fields.push(OutColumn { name: columns[i].clone(), ty: db.meant(defs[i].ty, defs[i].named, pos.at, b.me)?, modifier: defs[i].modifier }) }
                 let node = x.node.clone()
-                if node is .User { oid, args, types, strict, writes, many, .. } { x.node = .User { oid, args: args.clone(), types: types.clone(), ty: gives, strict, writes, many, shape: [(k.name.clone(), k.ty, k.modifier) for k in fields] } }
+                if node is .User { oid, args, types, strict, writes, many, .. } {
+                    x.node = .User { oid, args: args.clone(), types: types.clone(), ty: gives, strict, writes, many,
+                        shape: [(k.name.clone(), k.ty, k.modifier) for k in fields] }
+                }
             }
             if gives.is(.Record) && !gives.array && defs.len() == 0 { of = gives.id }
             if fields.len() == 0 { fail bad_at("42601", "a column definition list is required for functions returning \"record\"", pos.at) }
@@ -987,7 +1066,15 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
         } else { if defs.len() > 0 { fail bad_at("42601", "a column definition list is only allowed for functions returning \"record\"", pos.at) }; ([x.node.clone()], [OutColumn { name: shown.clone(), ty: x.ty, modifier: x.modifier }]) }
     } else {
         let (nodes, one_) = b.set_args(db, call, f, shown, alias.is_some())?
-        if defs.len() > 0 { fail bad_at("42601", if one_.len() > 1 { "a column definition list is redundant for a function with OUT parameters" } else { "a column definition list is only allowed for functions returning \"record\"" }, pos.at) }
+        if defs.len() > 0 {
+            fail bad_at("42601",
+                if one_.len() > 1 {
+                    "a column definition list is redundant for a function with OUT parameters"
+                } else {
+                    "a column definition list is only allowed for functions returning \"record\""
+                },
+                pos.at)
+        }
         // Rows of a type that has fields come apart.
         if f is .Unnest && one_.len() == 1 && one_[0].ty.is(.Record) && !one_[0].ty.array && one_[0].ty.id != 0 {
             of = one_[0].ty.id

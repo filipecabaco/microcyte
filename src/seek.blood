@@ -19,7 +19,7 @@ priv fn calm(n: Node) -> bool {
         _ => false,
     }
 }
-priv fn known_before(n: Node) -> bool { let r = reach(n); r.high == 0 && !r.all }
+fn known_before(n: Node) -> bool { let r = reach(n); r.high == 0 && !r.all }
 priv fn swapped(op: Cmp) -> Cmp { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, same => same } }
 
 priv fn facts_of(base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Fact> {

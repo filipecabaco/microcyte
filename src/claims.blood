@@ -159,7 +159,6 @@ fn keeping(b: Body, of: Vec<str>, how: u64, at: u64) -> Body fails { SqlError } 
     }
 }
 priv fn kept_source(s: Source, of: Vec<str>, how: u64, maybe: bool, at: u64, mut hit: Vec<str>) -> Source fails { SqlError } {
-
     match s {
         .Table { name, alias, columns, pos, how: was } => {
             let n = alias ?? name[name.len() - 1]
@@ -177,7 +176,8 @@ priv fn kept_source(s: Source, of: Vec<str>, how: u64, maybe: bool, at: u64, mut
             .Query { query: move inner, alias: alias.clone(), columns: columns.clone(), lateral }
         }
         .Join { kind, l, r, on, using, using_as, natural, pos } =>
-            .Join { kind, l: kept_source(l, of, how, maybe || kind is .Right | .Full, at, mut hit)?, r: kept_source(r, of, how, maybe || kind is .Left | .Full, at, mut hit)?, on: on.clone(), using: using.clone(), using_as: using_as.clone(), natural, pos },
+            .Join { kind, l: kept_source(l, of, how, maybe || kind is .Right | .Full, at, mut hit)?,
+                r: kept_source(r, of, how, maybe || kind is .Left | .Full, at, mut hit)?, on: on.clone(), using: using.clone(), using_as: using_as.clone(), natural, pos },
         .Call { alias: .Some(n), .. } | .Rows { alias: .Some(n), .. } => { if of.contains(n) { fail bad_at("0A000", "${force_name(how)} cannot be applied to a function", at) }; s.clone() }
         _ => s.clone(),
     }

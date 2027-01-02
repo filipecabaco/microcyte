@@ -44,9 +44,8 @@ fn index_plan(db: Db, t: Table, i: Index, me: u64) -> IndexPlan fails { SqlError
     out
 }
 fn index_part(db: Db, t: Table, e: Expr, me: u64) -> Bound fails { SqlError } {
-    let b = binder(me)
+    let b = table_binder(t, me)
     b.lasting = "functions in index expression must be marked IMMUTABLE"
-    b.scopes.push(table_scope(t, t.name))
     b.no_sums = "index expressions"
     let x = b.expr(db, e)?
     if x.ty.is(.Unknown) { x = Bound { node: convert(db, move x, ty(.Text), -1, false, me)?, ty: ty(.Text) } }
@@ -55,9 +54,8 @@ fn index_part(db: Db, t: Table, e: Expr, me: u64) -> Bound fails { SqlError } {
     x
 }
 priv fn index_filter(db: Db, t: Table, e: Expr, me: u64) -> Node fails { SqlError } {
-    let b = binder(me)
+    let b = table_binder(t, me)
     b.lasting = "functions in index predicate must be marked IMMUTABLE"
-    b.scopes.push(table_scope(t, t.name))
     b.no_sums = "index predicates"
     let x = b.condition(db, e, "WHERE")?
     lasting(x, "predicate")?
@@ -235,7 +233,12 @@ fn Ctx.fill(mut c: Ctx, mut t: Table, build: bool) -> Option<(u64, u64)> needs {
 /// Fills the indexes of all tables, so that a statement can look rows up in them. One that cannot be filled is not used.
 fn Ctx.ready(mut c: Ctx, mut db: Db) needs { Machine } {
     for i in 0..db.tables.len() {
-        if db.tables[i].indexes.len() > 0 && seen(db.tables[i].made, db.tables[i].gone, c.me) && db.tables[i].has_special() { let plans: Vec<(u64, IndexPlan)> = plan_indexes(db, db.tables[i], c.me) catch { _ => continue }; db.tables[i].planned(plans); c.surround(db, db.tables[i]); let _: Option<(u64, u64)> = c.fill(mut db.tables[i], false) catch { _ => .None } }
+        if db.tables[i].indexes.len() > 0 && db.tables[i].there(c.me) && db.tables[i].has_special() {
+            let plans: Vec<(u64, IndexPlan)> = plan_indexes(db, db.tables[i], c.me) catch { _ => continue }
+            db.tables[i].planned(plans)
+            c.surround(db, db.tables[i])
+            let _: Option<(u64, u64)> = c.fill(mut db.tables[i], false) catch { _ => .None }
+        }
     }
 }
 /// Where the rows are that an index finds for these tests, or `.None` when it cannot tell.

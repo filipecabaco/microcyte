@@ -79,7 +79,10 @@ fn Ctx.sequence(c: Ctx, db: Db, n: Name) -> Option<u64> {
 fn Ctx.need_sequence(c: Ctx, db: Db, n: Name) -> u64 fails { SqlError } {
     if c.sequence(db, n) is .Some(i) { return i }
     if n.schema != "" { let _ = db.need_schema(n.schema, c.me)? }
-    if relation_oid(db, n, c.me).is_some() { fail SqlError { code: "42809", msg: "cannot open relation \"${n.name}\"", detail: "This operation is not supported for ${if db.index(n, c.me).is_some() { "indexes" } else { "tables" }}." } }
+    if relation_oid(db, n, c.me).is_some() {
+        fail SqlError { code: "42809", msg: "cannot open relation \"${n.name}\"",
+            detail: "This operation is not supported for ${if db.index(n, c.me).is_some() { "indexes" } else { "tables" }}." }
+    }
     fail bad("42P01", "relation \"${n.shown()}\" does not exist")
 }
 /// The schema of something new, and the connection that it is for when it is temporary.
@@ -93,12 +96,12 @@ fn Ctx.home_of(c: Ctx, db: Db, name: Name, temp: bool) -> (i64, i64) fails { Sql
 priv fn Ctx.give(c: Ctx, db: Db, mut q: Sequence, options: Vec<SeqOption>) fails { SqlError } {
     for o in options {
         let .OwnedBy(whose) = o else { continue }
-        if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) && db.tables[i].columns.any({ k => k.name == q.column && k.identity != "" }) { fail SqlError { code: "0A000", msg: "cannot change ownership of identity sequence", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+        if db.identity_table(q, c.me) is .Some(i) { fail SqlError { code: "0A000", msg: "cannot change ownership of identity sequence", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
         q.schema = sequence_schema(db, q, c.me)
         let .Some((table, column)) = whose else { q.table = 0; q.column = ""; continue }
         let at = db.need_target(table, 0, c.me)?
         if db.tables[at].schema != q.schema { fail bad("55000", "sequence must be in same schema as table it is linked to") }
-        if db.tables[at].column(column).is_none() { fail bad("42703", "column \"$column\" of relation \"${table.name}\" does not exist") }
+        if db.tables[at].column(column).is_none() { fail no_column(column, table.name) }
         q.table = db.tables[at].oid
         q.column = column.clone()
     }
@@ -133,11 +136,17 @@ fn Ctx.turn_sequence(mut c: Ctx, mut db: Db, name: Name, turn: Turn, if_exists: 
         .Rename(to) => { need_free(db, space, to, c.me)?; q.name = to.clone() }
         .Schema(to) => {
             let there = db.need_schema(to, c.me)?
-            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) { fail SqlError { code: "0A000", msg: "cannot move an owned sequence into another schema", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) {
+                fail SqlError { code: "0A000", msg: "cannot move an owned sequence into another schema",
+                    detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." }
+            }
             if there != space { if relation_in(db, there, q.name, c.me).is_some() { fail bad("42P07", "relation \"${q.name}\" already exists in schema \"$to\"") }; q.schema = there }
         }
         .Owner(who) => {
-            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) { fail SqlError { code: "0A000", msg: "cannot change owner of sequence \"${q.name}\"", detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." } }
+            if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) {
+                fail SqlError { code: "0A000", msg: "cannot change owner of sequence \"${q.name}\"",
+                    detail: "Sequence \"${q.name}\" is linked to table \"${db.tables[i].name}\"." }
+            }
             c.hand_over(mut db, "S", q.oid, who, q.temp != 0)?
             return done("ALTER SEQUENCE")
         }
@@ -149,7 +158,7 @@ fn Ctx.turn_sequence(mut c: Ctx, mut db: Db, name: Name, turn: Turn, if_exists: 
 /// The columns whose default takes from a sequence.
 priv fn takers(db: Db, oid: i64, me: u64) -> Vec<(i64, str)> {
     let out: Vec<(i64, str)> = []
-    for t in db.tables { if seen(t.made, t.gone, me) { for k in t.columns { if k.default.contains("nextval('$oid'::regclass)") { out.push((t.oid, k.name.clone())) } } } }
+    for t in db.tables { if t.there(me) { for k in t.columns { if k.default.contains("nextval('$oid'::regclass)") { out.push((t.oid, k.name.clone())) } } } }
     out
 }
 /// Takes sequences away, with the defaults that use them. Says which those were.
@@ -176,21 +185,24 @@ fn Ctx.drop_sequences(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool,
     for n in names {
         if if_exists && relation_oid(db, n, c.me).is_none() { let (_, what) = missing(db, n, "sequence", c.me); out.notices.push(move what); continue }
         if c.sequence(db, n).is_none() && relation_oid(db, n, c.me).is_none() { let (code, what) = missing(db, n, "sequence", c.me); fail bad(code, what.replace(", skipping", "")) }
-        if c.sequence(db, n).is_none() { fail SqlError { code: "42809", msg: "\"${n.name}\" is not a sequence", hint: if db.table(n, c.me).is_some() { "Use DROP TABLE to remove a table." } else { "Use DROP INDEX to remove an index." } } }
+        if c.sequence(db, n).is_none() {
+            fail SqlError { code: "42809", msg: "\"${n.name}\" is not a sequence",
+                hint: if db.table(n, c.me).is_some() { "Use DROP TABLE to remove a table." } else { "Use DROP INDEX to remove an index." } }
+        }
         let q = c.sequences[c.need_sequence(db, n)?].clone()
-        if q.table != 0 && db.table_of(q.table, c.me) is .Some(i) && db.tables[i].columns.any({ k => k.name == q.column && k.identity != "" }) {
+        if db.identity_table(q, c.me).is_some() {
             let whose = "column ${q.column} of table ${relation_name(db, q.table, c.me)}"
             fail SqlError { code: "2BP01", msg: "cannot drop sequence ${relation_name(db, q.oid, c.me)} because $whose requires it", hint: "You can drop $whose instead." }
         }
         let used = takers(db, q.oid, c.me)
         if used.len() > 0 && !cascade {
             let shown = relation_name(db, q.oid, c.me)
-            fail SqlError { code: "2BP01", msg: "cannot drop sequence $shown because other objects depend on it", detail: std.text.join(["default value for column ${k} of table ${relation_name(db, t, c.me)} depends on sequence $shown" for (t, k) in used], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+            fail in_use("sequence $shown", 1, std.text.join(["default value for column ${k} of table ${relation_name(db, t, c.me)} depends on sequence $shown" for (t, k) in used], "\n"))
         }
         oids.push(q.oid)
     }
     let more = c.dependents(db, oids, 0, true)
-    if more.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: if oids.len() == 1 { "cannot drop sequence ${relation_name(db, oids[0], c.me)} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join([d.why.clone() for d in more], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+    if more.len() > 0 && !cascade { fail in_use("sequence ${relation_name(db, oids[0], c.me)}", oids.len(), std.text.join([d.why.clone() for d in more], "\n")) }
     let also: Vec<str> = if more.len() > 0 { c.drop_oids(mut db, oids) } else { [] }
     for l in c.drop_sequence_oids(mut db, oids) { also.push(l.clone()) }
     say_also(mut out, also)

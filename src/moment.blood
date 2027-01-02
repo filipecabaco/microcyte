@@ -10,8 +10,10 @@ const MONTH_WORDS: [str; 12] = ["january", "february", "march", "april", "may", 
 const WEEKDAYS: [str; 15] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun", "mon", "tue", "wed", "thu", "fri", "sat", "tues"]
 /// Short names of time zones, and how many minutes they are ahead. They mean the same all year.
 const ZONES: [(str, i64); 44] = [
-    ("utc", 0), ("gmt", 0), ("z", 0), ("zulu", 0), ("ut", 0), ("uct", 0), ("wet", 0), ("west", 60), ("bst", 60), ("cet", 60), ("cest", 120), ("met", 60), ("mest", 120), ("eet", 120), ("eest", 180), ("msk", 180), ("msd", 240), ("ist", 120),
-    ("est", -300), ("edt", -240), ("cst", -360), ("cdt", -300), ("mst", -420), ("mdt", -360), ("pst", -480), ("pdt", -420), ("akst", -540), ("akdt", -480), ("hst", -600), ("ast", -240), ("adt", -180), ("nst", -210), ("ndt", -150),
+    ("utc", 0), ("gmt", 0), ("z", 0), ("zulu", 0), ("ut", 0), ("uct", 0), ("wet", 0), ("west", 60), ("bst", 60), ("cet", 60), ("cest", 120), ("met", 60), ("mest", 120),
+    ("eet", 120), ("eest", 180), ("msk", 180), ("msd", 240), ("ist", 120),
+    ("est", -300), ("edt", -240), ("cst", -360), ("cdt", -300), ("mst", -420), ("mdt", -360), ("pst", -480), ("pdt", -420), ("akst", -540), ("akdt", -480), ("hst", -600),
+    ("ast", -240), ("adt", -180), ("nst", -210), ("ndt", -150),
     ("brt", -180), ("brst", -120), ("art", -180), ("clt", -180), ("jst", 540), ("kst", 540), ("hkt", 480), ("aest", 600), ("aedt", 660), ("acst", 570), ("awst", 480),
 ]
 fn month_named(w: str) -> Option<i64> {
@@ -182,7 +184,10 @@ fn read_moment(s: str, t: Ty, now: i64, home: Zone) -> Moment fails { SqlError }
                 "infinity" | "inf" => { if tokens > 1 { fail move wrong }; r.moment = .Some(NEVER) }
                 "epoch" => { if tokens > 1 { fail move wrong }; r.moment = .Some(0) }
                 "now" => { if tokens > 1 { fail move wrong }; r.moment = .Some(now) }
-                "today" | "tomorrow" | "yesterday" => { if r.dated() || r.days.is_some() { fail move wrong }; r.days = .Some(floor_div(home.local(now), DAY_US) + (if word == "today" { 0 } else if word == "tomorrow" { 1 } else { -1 })) }
+                "today" | "tomorrow" | "yesterday" => {
+                    if r.dated() || r.days.is_some() { fail move wrong }
+                    r.days = .Some(floor_div(home.local(now), DAY_US) + (if word == "today" { 0 } else if word == "tomorrow" { 1 } else { -1 }))
+                }
                 "allballs" => { if r.us.is_some() { fail move wrong }; r.us = .Some(0); r.ahead = .Some(0) }
                 _ => {
                     if r.ahead.is_some() || r.zone != "" { fail move wrong }
@@ -227,7 +232,11 @@ fn read_moment(s: str, t: Ty, now: i64, home: Zone) -> Moment fails { SqlError }
     if days < -JULIAN || days > 2_145_031_948 { fail bad("22008", "${if t.is(.Date) { "date" } else { "timestamp" }} out of range: \"$s\"") }
     let m = Moment { days, us, zone: if r.ahead is .Some(by) { .Some(Zone { ahead: by / SECOND_US }) } else { .None }, timed: r.us.is_some(), dated }
     if r.zone != "" {
-        let (z, short) = zone_meant(r.zone, home, if days > 106_751_000 { 0 } else { days * DAY_US + us })? ?? fail if r.zone.contains("/") || r.zone.contains("_") { bad("22023", "time zone \"${r.zone}\" not recognized") } else { move wrong }
+        let (z, short) = zone_meant(r.zone, home, if days > 106_751_000 { 0 } else { days * DAY_US + us })? ?? fail if r.zone.contains("/") || r.zone.contains("_") {
+            bad("22023", "time zone \"${r.zone}\" not recognized")
+        } else {
+            move wrong
+        }
         m.zone = .Some(z)
         m.placed = !short
     }

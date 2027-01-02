@@ -106,7 +106,9 @@ fn Parser.create_domain(mut p: Parser) -> Statement fails { SqlError } {
             if p.take_all(["no", "inherit"]) { fail bad_at("42P17", "not-null constraints for domains cannot be marked NO INHERIT", at) }
             not_null = .Some((label, checks.len()))
         } else if p.take("null") { if not_null.is_some() { fail bad_at("42601", "conflicting NULL/NOT NULL constraints", at) }; nullable = true } else if p.take("check") { let next = p.domain_check(label)?; next.at = at; checks.push(move next) } else {
-            for (w, shown) in [("unique", "unique constraints"), ("primary", "primary key constraints"), ("references", "foreign key constraints"), ("exclude", "exclusion constraints")] { if p.sees(w) { fail bad("42601", "$shown not possible for domains") } }
+            for (w, shown) in [("unique", "unique constraints"), ("primary", "primary key constraints"), ("references", "foreign key constraints"), ("exclude", "exclusion constraints")] {
+                if p.sees(w) { fail bad("42601", "$shown not possible for domains") }
+            }
             if label != "" { fail p.wrong() }
             break
         }
@@ -178,10 +180,13 @@ fn Db.column_type(db: Db, t: Ty, named: Name, pos: u64, column: str, me: u64) ->
     if out.domain == 0 && out.id < FIRST_OID && (out.kind is .Record | .Void | .Unknown || built(out.id) is .Some(i) && BUILT[i].4 == "P") { fail bad_at("42P16", "column \"$column\" has pseudo-type ${out.name()}", 0) }
     out
 }
-fn Db.type_named_in(db: Db, schema: i64, name: str, me: u64) -> Option<u64> { db.objects.find_index({ o => o.class is .Type && o.schema == schema && o.name == name && seen(o.made, o.gone, me) }) }
+fn Db.type_named_in(db: Db, schema: i64, name: str, me: u64) -> Option<u64> { db.objects.find_index({ o => o.class is .Type && o.schema == schema && o.name == name && o.there(me) }) }
 /// Fails when a relation cannot have this name because a type has it.
 fn Db.free_of_types(db: Db, schema: i64, name: str, me: u64) fails { SqlError } {
-    if db.type_named_in(schema, name, me).is_some() { fail SqlError { code: "42710", msg: "type \"$name\" already exists", hint: "A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type." } }
+    if db.type_named_in(schema, name, me).is_some() {
+        fail SqlError { code: "42710", msg: "type \"$name\" already exists",
+            hint: "A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type." }
+    }
 }
 /// The number that `pg_class` has a composite type by.
 fn Object.relation(o: Object) -> i64 { if o.class is .Type && o.numbers[0] == A_RECORD { o.oid + 2 } else { 0 } }
@@ -193,7 +198,7 @@ fn Ctx.create_type(mut c: Ctx, mut db: Db, name: Name, made: Making) -> Answer f
     let tag = if made is .Domain { .. } { "CREATE DOMAIN" } else { "CREATE TYPE" }
     if there.is_some() && !(shell && !(made is .Shell)) { fail bad("42710", "type \"${name.name}\" already exists") }
     if made is .Fields(_) { if relation_in(db, schema, name.name, c.me).is_some() { fail bad("42P07", "relation \"${name.name}\" already exists") } }
-    if db.tables.any({ t => t.schema == schema && t.name == name.name && seen(t.made, t.gone, c.me) }) { fail bad("42710", "type \"${name.name}\" already exists") }
+    if db.tables.any({ t => t.schema == schema && t.name == name.name && t.there(c.me) }) { fail bad("42710", "type \"${name.name}\" already exists") }
     let oid = if there is .Some(i) { db.objects[i].oid } else { db.new_oid() }
     // One each for the array, what `pg_class` has of it, and for what ranges come with.
     if there.is_none() { for _ in 0..4 { let _ = db.new_oid() } }
@@ -204,7 +209,11 @@ fn Ctx.create_type(mut c: Ctx, mut db: Db, name: Name, made: Making) -> Answer f
             o.numbers = [AN_ENUM]
             for i in 0..labels.len() {
                 good_label(labels[i])?
-                if o.texts.contains(labels[i]) { fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"", detail: "Key (enumtypid, enumlabel)=($oid, ${labels[i]}) already exists.", schema: "pg_catalog", table: "pg_enum", constraint: "pg_enum_typid_label_index" } }
+                if o.texts.contains(labels[i]) {
+                    fail SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"",
+                        detail: "Key (enumtypid, enumlabel)=($oid, ${labels[i]}) already exists.", schema: "pg_catalog", table: "pg_enum",
+                        constraint: "pg_enum_typid_label_index" }
+                }
                 o.texts.push(labels[i].clone())
                 o.numbers.push((i.to_i64() + 1) * ENUM_GAP)
                 o.numbers.push(db.new_oid())
@@ -214,9 +223,15 @@ fn Ctx.create_type(mut c: Ctx, mut db: Db, name: Name, made: Making) -> Answer f
         .Range { of, named, pos, multi } => {
             let t = db.meant(of, named, pos, c.me)?
 
-            if !t.sorts() { fail SqlError { code: "42704", msg: "data type ${t.name()} has no default operator class for access method \"btree\"", hint: "You must specify an operator class for the range type or define a default operator class for the subtype." } }
+            if !t.sorts() {
+                fail SqlError { code: "42704", msg: "data type ${t.name()} has no default operator class for access method \"btree\"",
+                    hint: "You must specify an operator class for the range type or define a default operator class for the subtype." }
+            }
             let other = if multi != "" { multi.clone() } else if name.name.contains("range") { name.name.replace("range", "multirange") } else { "${name.name}_multirange" }
-            if db.type_named_in(schema, other, c.me).is_some() { fail SqlError { code: "42710", msg: "type \"$other\" already exists", detail: "Failed while creating a multirange type for type \"${name.name}\".", hint: "You can manually specify a multirange type name using the \"multirange_type_name\" attribute." } }
+            if db.type_named_in(schema, other, c.me).is_some() {
+                fail SqlError { code: "42710", msg: "type \"$other\" already exists", detail: "Failed while creating a multirange type for type \"${name.name}\".",
+                    hint: "You can manually specify a multirange type name using the \"multirange_type_name\" attribute." }
+            }
             o.numbers = [A_RANGE, t.code(), if t.array { 1 } else { 0 }]
             o.texts = [move other]
         }
@@ -226,7 +241,12 @@ fn Ctx.create_type(mut c: Ctx, mut db: Db, name: Name, made: Making) -> Answer f
             let size = if t.domain > 0 && db.type_object(t.domain, c.me) is .Some(i) { db.objects[i].numbers[3] } else { of.modifier }
             o.numbers = [A_DOMAIN, t.code(), if t.array { 1 } else { 0 }, size, 0]
             o.texts = [""]
-            o.on = if of.coll != "" { let look = db.collation_look(t, of.coll, c.me)?; if look == "collation" { db.type_collation(t, c.me) } else { std.num.parse_i64(look[10..look.len()].clone()) ?? 0 } } else { db.type_collation(t, c.me) }
+            o.on = if of.coll != "" {
+                let look = db.collation_look(t, of.coll, c.me)?
+                if look == "collation" { db.type_collation(t, c.me) } else { std.num.parse_i64(look[10..look.len()].clone()) ?? 0 }
+            } else {
+                db.type_collation(t, c.me)
+            }
             if o.on == kind_collation(t.kind) { o.on = 0 }
             if default is .Some(e) { o.texts[0] = c.domain_default(db, e, text, t, size)? }
             for i in 0..=checks.len() {
@@ -374,9 +394,14 @@ priv fn Db.reshaped(db: Db, v: Value, t: Ty, id: i64, places: Vec<Option<u64>>, 
 /// Changes all values that are stored with the type that is in them.
 fn Ctx.reshape(mut c: Ctx, mut db: Db, id: i64, places: Vec<Option<u64>>) needs { Machine } fails { SqlError } {
     for i in 0..db.tables.len() {
-        if !seen(db.tables[i].made, db.tables[i].gone, c.me) || !db.tables[i].columns.any({ k => db.holds(k.ty, id, c.me) }) || db.tables[i].kind == "v" { continue }
+        if !db.tables[i].there(c.me) || !db.tables[i].columns.any({ k => db.holds(k.ty, id, c.me) }) || db.tables[i].kind == "v" { continue }
         let next = db.tables[i].version(c.me)
-        for r in 0..next.rows.len() { c.step(1)?; let row = next.values_at(r); for j in 0..next.columns.len() { if db.holds(next.columns[j].ty, id, c.me) { row[j] = db.reshaped(row[j], next.columns[j].ty, id, places, c.me) } }; next.rewrite(r, row) }
+        for r in 0..next.rows.len() {
+            c.step(1)?
+            let row = next.values_at(r)
+            for j in 0..next.columns.len() { if db.holds(next.columns[j].ty, id, c.me) { row[j] = db.reshaped(row[j], next.columns[j].ty, id, places, c.me) } }
+            next.rewrite(r, row)
+        }
         next.tidy()
         next.reindex()
         db.replace_table(i, move next, true, c.me)
@@ -385,7 +410,7 @@ fn Ctx.reshape(mut c: Ctx, mut db: Db, id: i64, places: Vec<Option<u64>>) needs 
 /// The first column that has values of a type in it, as `t.c`.
 /// Those with arrays of it, or with something that it is a part of, are found before those of the very type.
 fn Ctx.column_with(c: Ctx, db: Db, id: i64) -> str {
-    for round in 0..3 { for t in db.tables { if seen(t.made, t.gone, c.me) { for k in t.columns {
+    for round in 0..3 { for t in db.tables { if t.there(c.me) { for k in t.columns {
         if !db.holds(k.ty, id, c.me) { continue }
         let way = if k.ty.array { 0u64 } else if k.ty.code() == id { 2 } else { 1 }
         if way == round { return "${t.name}.${k.name}" }
@@ -395,7 +420,7 @@ fn Ctx.column_with(c: Ctx, db: Db, id: i64) -> str {
 /// Fails when something that is kept as text does not mean anything any longer.
 fn Ctx.still_read(c: Ctx, db: Db, what: str) fails { SqlError } {
     for t in db.tables {
-        if !seen(t.made, t.gone, c.me) { continue }
+        if !t.there(c.me) { continue }
         let good = try {
             if t.view != "" { let b = Binder { me: c.me, stored: 1 }; let _ = b.view_query(db, t, 0)? } else {
                 let _ = check_nodes(db, t, c.me)?
@@ -407,14 +432,21 @@ fn Ctx.still_read(c: Ctx, db: Db, what: str) fails { SqlError } {
         } catch { _ => false }
         if !good { fail unsupported("$what while ${t.word()} \"${t.name}\" uses it in an expression", 0) }
     }
-    for o in db.objects { if o.class is .Type && o.numbers[0] == A_DOMAIN && seen(o.made, o.gone, c.me) { for k in 0..(o.texts.len() - 1) / 2 { let _ = domain_check(db, o, parse_expr(o.texts[2 + 2 * k])?, c.me) catch { e => { e.pos = 0; fail move e } } } } }
+    for o in db.objects {
+        if o.class is .Type && o.numbers[0] == A_DOMAIN && o.there(c.me) {
+            for k in 0..(o.texts.len() - 1) / 2 { let _ = domain_check(db, o, parse_expr(o.texts[2 + 2 * k])?, c.me) catch { e => { e.pos = 0; fail move e } } }
+        }
+    }
 }
 /// The checks of domains over a type that mean nothing any longer: the domain, and the name of the check.
 priv fn Ctx.lost_checks(c: Ctx, db: Db, of: i64) -> Vec<(i64, str)> {
     let out: Vec<(i64, str)> = []
     for o in db.objects {
-        if !(o.class is .Type) || o.numbers[0] != A_DOMAIN || o.numbers[1] != of || !seen(o.made, o.gone, c.me) { continue }
-        for k in 0..(o.texts.len() - 1) / 2 { let fine: bool = try { let _ = domain_check(db, o, parse_expr(o.texts[2 + 2 * k])?, c.me)?; true } catch { _ => false }; if !fine { out.push((o.oid, o.texts[1 + 2 * k].clone())) } }
+        if !(o.class is .Type) || o.numbers[0] != A_DOMAIN || o.numbers[1] != of || !o.there(c.me) { continue }
+        for k in 0..(o.texts.len() - 1) / 2 {
+            let fine: bool = try { let _ = domain_check(db, o, parse_expr(o.texts[2 + 2 * k])?, c.me)?; true } catch { _ => false }
+            if !fine { out.push((o.oid, o.texts[1 + 2 * k].clone())) }
+        }
     }
     out
 }
@@ -434,8 +466,7 @@ fn Ctx.alter_type(mut c: Ctx, mut db: Db, name: Name, deed: TypeDeed, word: str)
     let labels = [o.numbers[1 + 2 * k] for k in 0..(if kind == AN_ENUM { o.texts.len() } else { 0 })]
     match deed {
         .Rename(to) => {
-
-            if db.type_named_in(o.schema, to, c.me).is_some() || db.tables.any({ t => t.schema == o.schema && t.name == to && seen(t.made, t.gone, c.me) }) { fail bad("42710", "type \"$to\" already exists") }
+            if db.type_named_in(o.schema, to, c.me).is_some() || db.tables.any({ t => t.schema == o.schema && t.name == to && t.there(c.me) }) { fail bad("42710", "type \"$to\" already exists") }
             o.name = to.clone()
         }
         .Schema(to) => {
@@ -456,7 +487,12 @@ fn Ctx.alter_type(mut c: Ctx, mut db: Db, name: Name, deed: TypeDeed, word: str)
             if next_to != "" {
                 let .Some(k) = o.texts.find_index({ x => x == next_to }) else { fail bad("22023", "\"$next_to\" is not an existing enum label") }
                 let at = sorts.find_index({ n => n == labels[k] }) ?? 0
-                if before { let low = if at == 0 { sorts[0] - 2 * ENUM_GAP } else { sorts[at - 1] }; place = low + (sorts[at] - low) / 2 } else if at + 1 < sorts.len() { place = sorts[at] + (sorts[at + 1] - sorts[at]) / 2 }
+                if before {
+                    let low = if at == 0 { sorts[0] - 2 * ENUM_GAP } else { sorts[at - 1] }
+                    place = low + (sorts[at] - low) / 2
+                } else if at + 1 < sorts.len() {
+                    place = sorts[at] + (sorts[at + 1] - sorts[at]) / 2
+                }
                 if labels.contains(place) { fail unsupported("putting this many values between two of an enum", 0) }
             }
             o.texts.push(label.clone())
@@ -487,60 +523,7 @@ fn Ctx.alter_type(mut c: Ctx, mut db: Db, name: Name, deed: TypeDeed, word: str)
             c.still_read(db, "renaming an attribute")?
             return out
         }
-        .Fields { deeds, cascade } => {
-            if kind != A_RECORD { fail not_composite(o) }
-            c.may_bend(db, o, cascade)?
-            let same: Vec<Change> = []
-            for d in deeds { same.push(match d {
-                .Add(f) => .AddColumn { spec: ColumnSpec { name: f.name.clone(), ty: f.ty, named: f.named.clone(), pos: f.pos, modifier: f.modifier, looks: if f.coll == "" { [] } else { ["collation=${f.coll}"] } }, if_missing: false },
-                .Drop { name: which, if_exists } => .DropColumn { name: which.clone(), if_exists, cascade },
-                .Set(f) => .SetType { name: f.name.clone(), ty: f.ty, named: f.named.clone(), modifier: f.modifier, using: .None, text: "", coll: f.coll.clone() },
-            }) }
-            let of = o.oid
-            for d in deeds {
-                let places: Vec<Option<u64>> = [.Some(i) for i in 0..o.texts.len()]
-                match d {
-                    .Add(f) => { if o.texts.contains(f.name) { fail bad("42701", "column \"${f.name}\" of relation \"${o.name}\" already exists") }; c.add_field(db, mut o, f)?; places.push(.None) }
-                    .Drop { name: which, if_exists } => {
-                        let .Some(k) = o.texts.find_index({ x => x == which }) else {
-                            if if_exists { out.notices.push("column \"$which\" of relation \"${o.name}\" does not exist, skipping"); continue }
-                            fail bad("42703", "column \"$which\" of relation \"${o.name}\" does not exist")
-                        }
-                        let _ = o.texts.remove(k) ?? ""
-                        for _ in 0..3 { let _ = o.numbers.remove(1 + 3 * k) ?? 0 }
-                        let _ = places.remove(k) ?? Option.None
-                    }
-                    .Set(f) => {
-                        let .Some(k) = o.texts.find_index({ x => x == f.name }) else { fail bad("42703", "column \"${f.name}\" of relation \"${o.name}\" does not exist") }
-                        let user = c.column_with(db, o.oid)
-                        if user != "" { fail bad("0A000", "cannot alter type \"${o.name}\" because column \"$user\" uses it") }
-                        let one = Object { class: .Type, oid: o.oid, name: o.name.clone(), numbers: [A_RECORD] }
-                        c.add_field(db, mut one, f)?
-                        for i in 0..3 { o.numbers[1 + 3 * k + i] = one.numbers[1 + i] }
-                        db.put_object(o.clone(), c.me)
-                        continue
-                    }
-                }
-                // Values that are stored change with it.
-                c.reshape(mut db, o.oid, places)?
-                db.put_object(o.clone(), c.me)
-                if d is .Drop { name: which, .. } {
-                    let lost = c.lost_checks(db, o.oid)
-                    if lost.len() > 0 && !cascade { fail SqlError { code: "2BP01", msg: "cannot drop column $which of composite type ${type_mark(o.oid)} because other objects depend on it", detail: std.text.join(["constraint ${x.1} depends on column $which of composite type ${type_mark(o.oid)}" for x in lost], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
-                    for (domain, check) in lost {
-                        out.notices.push("drop cascades to constraint $check")
-                        let next = db.objects[db.type_object(domain, c.me) ?? continue].clone()
-                        let k = check_at(next, check) ?? continue
-                        for _ in 0..2 { let _ = next.texts.remove(1 + 2 * k) ?? ""; let _ = next.numbers.remove(5 + 2 * k) ?? 0 }
-                        db.put_object(move next, c.me)
-                    }
-                    c.guards = []
-                }
-            }
-            c.bend(mut db, of, same)?
-            c.still_read(db, "changing a type")?
-            return out
-        }
+        .Fields { deeds, cascade } => { c.alter_fields(mut db, mut o, deeds, cascade, mut out)?; return out }
         .Default { value, text } => { let t = db.type_coded(o.numbers[1], o.numbers[2] != 0) ?? ty(.Text); o.texts[0] = if value is .Some(e) { c.domain_default(db, e, text, t, o.numbers[3])? } else { "" } }
         .NotNull(on) => if !on { o.say_no_null(.None, 0) } else if o.numbers[4] == 0 { c.add_no_null(mut db, mut o, "")?; c.check_domain(db, o, .None)? },
         .NoNull(label) => if o.numbers[4] == 0 { c.add_no_null(mut db, mut o, label)?; c.check_domain(db, o, .None)? },
@@ -570,12 +553,74 @@ fn Ctx.alter_type(mut c: Ctx, mut db: Db, name: Name, deed: TypeDeed, word: str)
     db.put_object(move o, c.me)
     out
 }
+/// Adds, drops and changes the attributes of a composite type, and the values that are stored.
+priv fn Ctx.alter_fields(mut c: Ctx, mut db: Db, mut o: Object, deeds: Vec<FieldDeed>, cascade: bool, mut out: Answer) needs { Machine } fails { SqlError } {
+    let kind = o.numbers[0]
+    if kind != A_RECORD { fail not_composite(o) }
+    c.may_bend(db, o, cascade)?
+    let same: Vec<Change> = []
+    for d in deeds { same.push(match d {
+        .Add(f) => .AddColumn { spec: ColumnSpec { name: f.name.clone(), ty: f.ty, named: f.named.clone(), pos: f.pos, modifier: f.modifier, looks: if f.coll == "" { [] } else { ["collation=${f.coll}"] } },
+            if_missing: false },
+        .Drop { name: which, if_exists } => .DropColumn { name: which.clone(), if_exists, cascade },
+        .Set(f) => .SetType { name: f.name.clone(), ty: f.ty, named: f.named.clone(), modifier: f.modifier, using: .None, text: "", coll: f.coll.clone() },
+    }) }
+    let of = o.oid
+    for d in deeds {
+        let places: Vec<Option<u64>> = [.Some(i) for i in 0..o.texts.len()]
+        match d {
+            .Add(f) => { if o.texts.contains(f.name) { fail bad("42701", "column \"${f.name}\" of relation \"${o.name}\" already exists") }; c.add_field(db, mut o, f)?; places.push(.None) }
+            .Drop { name: which, if_exists } => {
+                let .Some(k) = o.texts.find_index({ x => x == which }) else {
+                    if if_exists { out.notices.push("column \"$which\" of relation \"${o.name}\" does not exist, skipping"); continue }
+                    fail no_column(which, o.name)
+                }
+                let _ = o.texts.remove(k) ?? ""
+                for _ in 0..3 { let _ = o.numbers.remove(1 + 3 * k) ?? 0 }
+                let _ = places.remove(k) ?? Option.None
+            }
+            .Set(f) => {
+                let .Some(k) = o.texts.find_index({ x => x == f.name }) else { fail no_column(f.name, o.name) }
+                let user = c.column_with(db, o.oid)
+                if user != "" { fail bad("0A000", "cannot alter type \"${o.name}\" because column \"$user\" uses it") }
+                let one = Object { class: .Type, oid: o.oid, name: o.name.clone(), numbers: [A_RECORD] }
+                c.add_field(db, mut one, f)?
+                for i in 0..3 { o.numbers[1 + 3 * k + i] = one.numbers[1 + i] }
+                db.put_object(o.clone(), c.me)
+                continue
+            }
+        }
+        // Values that are stored change with it.
+        c.reshape(mut db, o.oid, places)?
+        db.put_object(o.clone(), c.me)
+        if d is .Drop { name: which, .. } {
+            let lost = c.lost_checks(db, o.oid)
+            if lost.len() > 0 && !cascade {
+                fail in_use("column $which of composite type ${type_mark(o.oid)}", 1,
+                    std.text.join(["constraint ${x.1} depends on column $which of composite type ${type_mark(o.oid)}" for x in lost], "\n"))
+            }
+            for (domain, check) in lost {
+                out.notices.push("drop cascades to constraint $check")
+                let next = db.objects[db.type_object(domain, c.me) ?? continue].clone()
+                let k = check_at(next, check) ?? continue
+                for _ in 0..2 { let _ = next.texts.remove(1 + 2 * k) ?? ""; let _ = next.numbers.remove(5 + 2 * k) ?? 0 }
+                db.put_object(move next, c.me)
+            }
+            c.guards = []
+        }
+    }
+    c.bend(mut db, of, same)?
+    c.still_read(db, "changing a type")?
+}
 /// The tables that are of a type have to change with it, which has to be asked for.
 priv fn Ctx.may_bend(c: Ctx, db: Db, o: Object, cascade: bool) fails { SqlError } {
-    if !cascade && db.tables.any({ t => t.of == o.oid && seen(t.made, t.gone, c.me) }) { fail SqlError { code: "2BP01", msg: "cannot alter type \"${o.name}\" because it is the type of a typed table", hint: "Use ALTER ... CASCADE to alter the typed tables too." } }
+    if !cascade && db.tables.any({ t => t.of == o.oid && t.there(c.me) }) {
+        fail SqlError { code: "2BP01", msg: "cannot alter type \"${o.name}\" because it is the type of a typed table",
+            hint: "Use ALTER ... CASCADE to alter the typed tables too." }
+    }
 }
 priv fn Ctx.bend(mut c: Ctx, mut db: Db, of: i64, changes: Vec<Change>) needs { Machine } fails { SqlError } {
-    let oids: Vec<i64> = [t.oid for t in db.tables if t.of == of && seen(t.made, t.gone, c.me)]
+    let oids: Vec<i64> = [t.oid for t in db.tables if t.of == of && t.there(c.me)]
     for o in oids {
         let t = db.tables[db.table_of(o, c.me) ?? continue]
         let name = Name { schema: if t.temp != 0 { "pg_temp" } else { db.schema_name(t.schema) }, name: t.name.clone() }
@@ -591,18 +636,34 @@ priv fn Ctx.check_domain(mut c: Ctx, db: Db, o: Object, which: Option<u64>) need
     let asked: Option<Node> = if which is .Some(k) { .Some(domain_check(db, o, parse_expr(o.texts[2 + 2 * k])?, c.me)?) } else { .None }
     c.base = 0
     let user = ""
-    for least in [true, false] { for t in db.tables { if user == "" && seen(t.made, t.gone, c.me) { for k in t.columns { if user == "" && db.holds(k.ty, o.oid, c.me) && !db.straight(k.ty, o.oid, c.me) && (k.ty.array || !least) { user = "${t.name}.${k.name}" } } } } }
+    for least in [true, false] {
+        for t in db.tables {
+            if user == "" && t.there(c.me) {
+                for k in t.columns {
+                    if user == "" && db.holds(k.ty, o.oid, c.me) && !db.straight(k.ty, o.oid, c.me) && (k.ty.array || !least) { user = "${t.name}.${k.name}" }
+                }
+            }
+        }
+    }
     if user != "" { fail bad("0A000", "cannot alter type \"${type_mark(o.oid)}\" because column \"$user\" uses it") }
     for t in db.tables {
-        if !seen(t.made, t.gone, c.me) || t.kind == "v" { continue }
+        if !t.there(c.me) || t.kind == "v" { continue }
         for i in 0..t.columns.len() {
             if !db.holds(t.columns[i].ty, o.oid, c.me) { continue }
 
             for r_ in 0..t.rows.len() { let r = t.row(r_);
-                if !seen(r.made, r.gone, c.me) { continue }
+                if !r.there(c.me) { continue }
                 c.step(1)?
                 let v = r.values[i]
-                if asked is .Some(n) { if c.eval(db, n, [v.clone()])? is .Bool(false) { fail SqlError { code: "23514", msg: "column \"${t.columns[i].name}\" of table \"${t.name}\" contains values that violate the new constraint", table: t.name.clone(), space: t.schema, column: t.columns[i].name.clone() } } } else if v.is_null() { fail SqlError { code: "23502", msg: "column \"${t.columns[i].name}\" of table \"${t.name}\" contains null values", table: t.name.clone(), space: t.schema, column: t.columns[i].name.clone() } }
+                if asked is .Some(n) {
+                    if c.eval(db, n, [v.clone()])? is .Bool(false) {
+                        fail SqlError { code: "23514", msg: "column \"${t.columns[i].name}\" of table \"${t.name}\" contains values that violate the new constraint",
+                            table: t.name.clone(), space: t.schema, column: t.columns[i].name.clone() }
+                    }
+                } else if v.is_null() {
+                    fail SqlError { code: "23502", msg: "column \"${t.columns[i].name}\" of table \"${t.name}\" contains null values", table: t.name.clone(),
+                        space: t.schema, column: t.columns[i].name.clone() }
+                }
             }
         }
     }
@@ -617,23 +678,33 @@ priv fn Db.straight(db: Db, t: Ty, domain: i64, me: u64) -> bool {
 priv fn Ctx.relabel(mut c: Ctx, mut db: Db, from: str, to: str) {
     for i in 0..db.tables.len() {
         let t = db.tables[i]
-        if !seen(t.made, t.gone, c.me) { continue }
+        if !t.there(c.me) { continue }
         let used = t.view.contains(from) || t.checks.any({ k => k.text.contains(from) }) || t.columns.any({ k => k.default.contains(from) || k.made_of.contains(from) }) || t.indexes.any({ x => x.filter.contains(from) || x.texts.any({ s => s.contains(from) }) })
         if !used { continue }
         let next = db.tables[i].version(c.me)
         next.view = next.view.replace(from, to)
         for k in 0..next.checks.len() { next.checks[k].text = next.checks[k].text.replace(from, to) }
         for k in 0..next.columns.len() { next.columns[k].default = next.columns[k].default.replace(from, to); next.columns[k].made_of = next.columns[k].made_of.replace(from, to) }
-        for k in 0..next.indexes.len() { next.indexes[k].filter = next.indexes[k].filter.replace(from, to); for j in 0..next.indexes[k].texts.len() { next.indexes[k].texts[j] = next.indexes[k].texts[j].replace(from, to) } }
+        for k in 0..next.indexes.len() {
+            next.indexes[k].filter = next.indexes[k].filter.replace(from, to)
+            for j in 0..next.indexes[k].texts.len() { next.indexes[k].texts[j] = next.indexes[k].texts[j].replace(from, to) }
+        }
         db.replace_table(i, move next, false, c.me)
     }
-    for o in db.objects.clone() { if o.class is .Type && o.texts.len() > 0 && seen(o.made, o.gone, c.me) && o.numbers[0] == A_DOMAIN && o.texts.any({ s => s.contains(from) }) { let next = o.clone(); next.texts = [s.replace(from, to) for s in o.texts]; db.put_object(move next, c.me) } }
+    for o in db.objects.clone() {
+        if o.class is .Type && o.texts.len() > 0 && o.there(c.me) && o.numbers[0] == A_DOMAIN && o.texts.any({ s => s.contains(from) }) {
+            let next = o.clone()
+            next.texts = [s.replace(from, to) for s in o.texts]
+            db.put_object(move next, c.me)
+        }
+    }
 }
 
 // -- dropping ----------------------------------------------------------------
 
 fn one_change(full: Name, move x: Change) -> Statement { .AlterTable { name: full.clone(), changes: [move x], if_exists: false, pos: 0, word: "table" } }
-pub enum Loss { Routine(i64), Column { table: i64, name: str }, Default { table: i64, name: str }, Constraint { table: i64, name: str }, Relation(i64), Index { table: i64, name: str }, Type(i64), Field { of: i64, name: str }, Operator(i64), Cast(i64), Class(i64) }
+pub enum Loss { Routine(i64), Column { table: i64, name: str }, Default { table: i64, name: str }, Constraint { table: i64, name: str }, Relation(i64),
+    Index { table: i64, name: str }, Type(i64), Field { of: i64, name: str }, Operator(i64), Cast(i64), Class(i64) }
 /// What there is only as long as a type is: what it is called, the array that it may be of, and how to do away with it.
 priv fn brackets(array: bool) -> str { if array { "[]" } else { "" } }
 fn Ctx.needs_of(c: Ctx, db: Db, oid: i64) -> Vec<(str, str, Loss)> {
@@ -642,16 +713,27 @@ fn Ctx.needs_of(c: Ctx, db: Db, oid: i64) -> Vec<(str, str, Loss)> {
     let mark = type_mark(oid)
 
     for o in db.objects {
-        if !(o.class is .Type) || !seen(o.made, o.gone, c.me) { continue }
-        if o.numbers[0] is A_DOMAIN | A_RANGE && o.numbers[1] == oid { out.push(((o.oid, 0), ("type ${type_mark(o.oid)}", brackets(o.numbers[2] != 0), .Type(o.oid)))) } else if o.numbers[0] == A_DOMAIN && o.texts[0].contains(mark) { out.push(((o.oid, 0), ("type ${type_mark(o.oid)}", "", .Type(o.oid)))) }
-        if o.numbers[0] == A_RECORD { for k in 0..o.texts.len() { if o.numbers[1 + 3 * k] == oid { out.push(((o.oid, -k.to_i64()), ("column ${o.texts[k]} of composite type ${type_mark(o.oid)}", brackets(o.numbers[2 + 3 * k] != 0), .Field { of: o.oid, name: o.texts[k].clone() }))) } } }
+        if !(o.class is .Type) || !o.there(c.me) { continue }
+        if o.numbers[0] is A_DOMAIN | A_RANGE && o.numbers[1] == oid {
+            out.push(((o.oid, 0), ("type ${type_mark(o.oid)}", brackets(o.numbers[2] != 0), .Type(o.oid))))
+        } else if o.numbers[0] == A_DOMAIN && o.texts[0].contains(mark) {
+            out.push(((o.oid, 0), ("type ${type_mark(o.oid)}", "", .Type(o.oid))))
+        }
+        if o.numbers[0] == A_RECORD {
+            for k in 0..o.texts.len() {
+                if o.numbers[1 + 3 * k] == oid {
+                    out.push(((o.oid, -k.to_i64()),
+                        ("column ${o.texts[k]} of composite type ${type_mark(o.oid)}", brackets(o.numbers[2 + 3 * k] != 0), .Field { of: o.oid, name: o.texts[k].clone() })))
+                }
+            }
+        }
     }
     for r in db.routines(c.me) {
         if r.gives.code() == oid || r.args.any({ a => a.ty.code() == oid }) { out.push(((r.oid, 0), ("function ${r.shown(db, c.me)}", brackets(r.gives.code() == oid && r.gives.array), .Routine(r.oid)))) }
     }
     for (title, o, op) in c.typed_by(db, oid) { out.push(((o, 0), (title.clone(), "", match op { .Operator => .Operator(o), .Cast => .Cast(o), _ => .Class(o) }))) }
     for t in db.tables {
-        if !seen(t.made, t.gone, c.me) { continue }
+        if !t.there(c.me) { continue }
         let shown = relation_name(db, t.oid, c.me)
         if t.kind != "" { if t.view.contains(mark) || t.columns.any({ k => k.ty.code() == oid }) { out.push(((t.oid, 0), ("${t.word()} $shown", "", .Relation(t.oid)))) }; continue }
         if t.of == oid { out.push(((t.oid, 0), ("table $shown", "", .Relation(t.oid)))); continue }
@@ -659,11 +741,22 @@ fn Ctx.needs_of(c: Ctx, db: Db, oid: i64) -> Vec<(str, str, Loss)> {
         let lost = false
         for k in t.columns {
             place += 1
-            if k.ty.code() == oid || k.made_of.contains(mark) { lost = true; out.push(((t.oid, -place), ("column ${k.name} of table $shown", brackets(k.ty.array), .Column { table: t.oid, name: k.name.clone() }))) } else if k.default.contains(mark) { out.push(((t.oid, place), ("default value for column ${k.name} of table $shown", "", .Default { table: t.oid, name: k.name.clone() }))) }
+            if k.ty.code() == oid || k.made_of.contains(mark) {
+                lost = true
+                out.push(((t.oid, -place), ("column ${k.name} of table $shown", brackets(k.ty.array), .Column { table: t.oid, name: k.name.clone() })))
+            } else if k.default.contains(mark) {
+                out.push(((t.oid, place), ("default value for column ${k.name} of table $shown", "", .Default { table: t.oid, name: k.name.clone() })))
+            }
         }
         for k in t.checks { if k.text.contains(mark) { out.push(((k.oid, 0), ("constraint ${k.name} on table $shown", "", .Constraint { table: t.oid, name: k.name.clone() }))) } }
         // One over a column that goes away goes with it.
-        if !lost { for x in t.indexes { if x.filter.contains(mark) || x.texts.any({ s => s.contains(mark) }) { out.push(((x.oid, 0), ("index ${quote_name(x.name)}", "", .Index { table: t.oid, name: x.name.clone() }))) } } }
+        if !lost {
+            for x in t.indexes {
+                if x.filter.contains(mark) || x.texts.any({ s => s.contains(mark) }) {
+                    out.push(((x.oid, 0), ("index ${quote_name(x.name)}", "", .Index { table: t.oid, name: x.name.clone() })))
+                }
+            }
+        }
     }
     out.sort_by({ (a: ((i64, i64), (str, str, Loss)), b: ((i64, i64), (str, str, Loss))) -> std.Ordering => if a.0.0 == b.0.0 { a.0.1.cmp(b.0.1) } else { a.0.0.cmp(b.0.0) } })
     [x.1.clone() for x in out]
@@ -681,7 +774,7 @@ fn Ctx.drop_types(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, cas
     }
     if !cascade {
         let left = c.type_needs(db, oids, [])
-        if left.len() > 0 { fail SqlError { code: "2BP01", msg: if oids.len() == 1 { "cannot drop type ${type_mark(oids[0])} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join(left, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." } }
+        if left.len() > 0 { fail in_use("type ${type_mark(oids[0])}", oids.len(), std.text.join(left, "\n")) }
     }
     say_also(mut out, c.drop_type_oids(mut db, oids)?)
     out
@@ -698,7 +791,13 @@ fn Ctx.type_needs(c: Ctx, db: Db, oids: Vec<i64>, tables: Vec<i64>) -> Vec<str> 
             let on: i64 = match loss { .Column { table, .. } => table, .Default { table, .. } => table, .Constraint { table, .. } => table, .Index { table, .. } => table, .Relation(o) => o, _ => 0 }
             if tables.contains(on) { continue }
             out.push("$what depends on type ${type_mark(all[i])}$array")
-            if loss is .Operator(o) && db.object(.Operator, o, c.me) is .Some(at) { for u in c.oper_users(db, db.objects[at]) { if u.loss is .Class(_) { continue }; let l = "${u.what} depends on ${u.needs}"; if !out.contains(l) { out.push(move l) } } }
+            if loss is .Operator(o) && db.object(.Operator, o, c.me) is .Some(at) {
+                for u in c.oper_users(db, db.objects[at]) {
+                    if u.loss is .Class(_) { continue }
+                    let l = "${u.what} depends on ${u.needs}"
+                    if !out.contains(l) { out.push(move l) }
+                }
+            }
             if loss is .Column { table, name } && db.table_of(table, c.me) is .Some(at) && db.tables[at].column(name) is .Some(k) { for d in c.dependents(db, [table], k.to_i64() + 1, false) { out.push(d.why.clone()) } }
         }
         i += 1
@@ -738,7 +837,11 @@ fn Ctx.give_up(mut c: Ctx, mut db: Db, loss: Loss) -> Vec<str> needs { Machine }
         .Default { name, .. } => { let _ = c.alter_table(mut db, one_change(full, .SetDefault { name: name.clone(), value: .None, text: "" }))? }
         .Constraint { name, .. } => { let _ = c.alter_table(mut db, one_change(full, .DropConstraint { name: name.clone(), if_exists: false, cascade: true }))? }
         .Index { name, .. } => { let _ = c.drop_indexes(mut db, [Name { schema: full.schema.clone(), name: name.clone() }], false, true)? }
-        .Field { of, name } => { let i = db.type_object(of, c.me) ?? return also; let whole = Name { schema: db.schema_name(db.objects[i].schema), name: db.objects[i].name.clone() }; let _ = c.alter_type(mut db, whole, .Fields { deeds: [.Drop { name: name.clone(), if_exists: false }], cascade: true }, "type")? }
+        .Field { of, name } => {
+            let i = db.type_object(of, c.me) ?? return also
+            let whole = Name { schema: db.schema_name(db.objects[i].schema), name: db.objects[i].name.clone() }
+            let _ = c.alter_type(mut db, whole, .Fields { deeds: [.Drop { name: name.clone(), if_exists: false }], cascade: true }, "type")?
+        }
     }
     also
 }

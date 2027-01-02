@@ -86,6 +86,13 @@ fn Parser.label(mut p: Parser) -> str fails { SqlError } {
     p.i += 1
     found
 }
+/// A number, as it is written.
+fn Parser.digits(mut p: Parser) -> str fails { SqlError } {
+    let .Number(n) = p.words[p.i].token else { fail p.wrong() }
+    let n = n.clone()
+    p.i += 1
+    n
+}
 fn Parser.names(mut p: Parser) -> Vec<str> fails { SqlError } {
     p.need("(")?
     let out = [p.name()?]
@@ -234,7 +241,11 @@ priv fn Parser.infix(mut p: Parser, move x: Expr, s: u64) -> Expr fails { SqlErr
             if either {
                 let out: Vec<Expr> = []
                 for (a, b) in [(low.clone(), high.clone()), (high.clone(), low.clone())] {
-                    out.push(if negated { binary("or", binary("<", x.clone(), a.clone(), pos), binary(">", x.clone(), b.clone(), pos), pos) } else { binary("and", binary(">=", x.clone(), a.clone(), pos), binary("<=", x.clone(), b.clone(), pos), pos) })
+                    out.push(if negated {
+                        binary("or", binary("<", x.clone(), a.clone(), pos), binary(">", x.clone(), b.clone(), pos), pos)
+                    } else {
+                        binary("and", binary(">=", x.clone(), a.clone(), pos), binary("<=", x.clone(), b.clone(), pos), pos)
+                    })
                 }
                 return binary(if negated { "and" } else { "or" }, out[0].clone(), out[1].clone(), pos)
             }
@@ -271,7 +282,7 @@ priv fn Parser.infix(mut p: Parser, move x: Expr, s: u64) -> Expr fails { SqlErr
         if p.take("local") { return call(AT_ZONE, [move x], pos) }
         p.need("time")?
         p.need("zone")?
-        return .Call { name: AT_ZONE, args: [p.level(11)?, move x], star: false, distinct: false, order: [], filter: .None, pos }
+        return call(AT_ZONE, [p.level(11)?, move x], pos)
     }
     if p.take("::") {
         let (to, modifier, named) = p.type_name()?
@@ -425,9 +436,8 @@ priv fn Parser.word_expr(mut p: Parser, w: str, pos: Pos) -> Expr fails { SqlErr
             p.i += 1
             let now = call(w, [], pos)
             if !p.take("(") { return now }
-            let .Number(n) = p.words[p.i].token else { fail p.wrong() }
-            p.i += 1
-            p.need(")")?
+            let n = p.digits()?
+                        p.need(")")?
             let to = ty(match w { "localtime" => .Time, "localtimestamp" => .Timestamp, "current_time" => .Timetz, _ => .Timestamptz })
             .Cast { x: move now, to, modifier: std.num.min(std.num.parse_i64(n) ?? fail p.wrong(), 6), named: plain(""), pos }
         }
@@ -573,7 +583,13 @@ priv fn Parser.call_args(mut p: Parser) -> Vec<Expr> fails { SqlError } {
         let pos = p.pos()
         if p.sees("variadic") && !p.sees_at(1, ",") && !p.sees_at(1, ")") {
             p.i += 1
-            if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) { let name = p.label()?; p.i += 1; out.push(.Named { name: "$ALL_OF$name", x: p.expr()?, pos }) } else { out.push(.Named { name: "VARIADIC", x: p.expr()?, pos }) }
+            if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
+                let name = p.label()?
+                p.i += 1
+                out.push(.Named { name: "$ALL_OF$name", x: p.expr()?, pos })
+            } else {
+                out.push(.Named { name: "VARIADIC", x: p.expr()?, pos })
+            }
         } else if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
             let name = p.label()?
             p.i += 1
@@ -703,11 +719,23 @@ fn Parser.type_name(mut p: Parser) -> (Ty, i64, Name) fails { SqlError } {
                 if scale > 28 { fail unsupported("a numeric scale of $scale", pos.at) }
                 modifier = ((sizes[0] << 16) | (scale & 0x7ff)) + 4
             }
-            "timestamp" | "timestamptz" | "time" | "timetz" => { if sizes.len() != 1 || sizes[0] < 0 || sizes[0] > 6 { fail bad_at("22023", "a precision of a timestamp has to be from 0 to 6", pos.at) }; modifier = sizes[0] }
+            "timestamp" | "timestamptz" | "time" | "timetz" => {
+                if sizes.len() != 1 || sizes[0] < 0 || sizes[0] > 6 { fail bad_at("22023", "a precision of a timestamp has to be from 0 to 6", pos.at) }
+                modifier = sizes[0]
+            }
             _ => fail move refused,
         }
     }
-    if bare && w is "timestamp" | "time" { if p.sees("with") && p.sees_at(1, "time") { p.i += 2; p.need("zone")?; known = .Some(ty(if w == "time" { .Timetz } else { .Timestamptz })) } else if p.take("without") { p.need("time")?; p.need("zone")? } }
+    if bare && w is "timestamp" | "time" {
+        if p.sees("with") && p.sees_at(1, "time") {
+            p.i += 2
+            p.need("zone")?
+            known = .Some(ty(if w == "time" { .Timetz } else { .Timestamptz }))
+        } else if p.take("without") {
+            p.need("time")?
+            p.need("zone")?
+        }
+    }
     let array = false
     if p.sees("array") && !p.sees_at(1, "(") { p.i += 1; array = true; if p.take("[") { if p.words[p.i].token is .Number(_) { p.i += 1 }; p.need("]")? } }
     while p.take("[") { if p.words[p.i].token is .Number(_) { p.i += 1 }; p.need("]")?; array = true }
@@ -886,8 +914,8 @@ priv fn Parser.called_join(mut p: Parser, move inner: Source, pos: Pos) -> Sourc
     let (alias, columns) = p.alias()?
     let .Some(name) = alias else { return move inner }
     let all = Item { x: .Star { table: .None, pos }, name: .None }
-    let core = Core { distinct: false, distinct_on: [], items: [move all], from_: [move inner], where_: .None, group: [], having: .None }
-    .Query { query: Select { ctes: [], body: .Core(move core), order: [], limit: .None, offset: .None }, alias: name.clone(), columns: move columns, lateral: true }
+    let core = Core { items: [move all], from_: [move inner], where_: .None }
+    .Query { query: Select { body: .Core(move core) }, alias: name.clone(), columns: move columns, lateral: true }
 }
 fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
     let pos = p.pos()
@@ -895,7 +923,12 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
     if lateral && !p.sees("(") && !p.sees("rows") && !p.sees_at(1, "(") && !p.sees_at(1, ".") { let _ = p.name()?; fail p.wrong() }
     let how: u64 = if p.take("only") { 1 } else { 0 }
     if p.asks_whence() { how += 2 }
-    if how & 1 == 1 && p.take("(") { let n = p.table_name()?; p.need(")")?; let (alias, columns) = p.alias()?; return .Table { name: if n.schema == "" { [n.name.clone()] } else { [n.schema.clone(), n.name.clone()] }, alias: move alias, columns: move columns, pos, how } }
+    if how & 1 == 1 && p.take("(") {
+        let n = p.table_name()?
+        p.need(")")?
+        let (alias, columns) = p.alias()?
+        return .Table { name: if n.schema == "" { [n.name.clone()] } else { [n.schema.clone(), n.name.clone()] }, alias: move alias, columns: move columns, pos, how }
+    }
     if p.sees("(") {
         if !p.starts_query(1) { p.i += 1; p.deeper()?; let inner = p.joined()?; p.need(")")?; p.depth -= 1; return p.called_join(move inner, pos)? }
         p.i += 1
@@ -919,7 +952,9 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
         let ordinality = p.take_all(["with", "ordinality"])
         let (alias, columns) = p.alias()?
         // With nothing next to it, it is no more than the call.
-        if calls.len() == 1 && calls[0] is .Call { call, defs, pos: at, alias: none, .. } { if defs.len() == 0 && none.is_none() { return .Call { call: call.clone(), ordinality, alias: move alias, columns: move columns, defs: [], pos: at, lateral } } }
+        if calls.len() == 1 && calls[0] is .Call { call, defs, pos: at, alias: none, .. } {
+            if defs.len() == 0 && none.is_none() { return .Call { call: call.clone(), ordinality, alias: move alias, columns: move columns, defs: [], pos: at, lateral } }
+        }
         return .Rows { calls: move calls, ordinality, alias: move alias, columns: move columns, lateral }
     }
     let first = p.i
@@ -927,12 +962,13 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
     while p.take(".") { name.push(p.label()?) }
     if p.sees("(") {
         p.i = first
-        let call = p.column_or_call()?
+        let called = p.column_or_call()?
         let ordinality = p.take_all(["with", "ordinality"])
         // Of several arrays at once, each is a call of its own.
-        if call is .Call { name: "unnest", args, star: false, distinct: false, order, filter: none, pos: at } && args.len() > 1 && order.len() == 0 && none.is_none() {
+        if called is .Call { name: "unnest", args, star: false, distinct: false, order, filter: none, pos: at } && args.len() > 1 && order.len() == 0 && none.is_none() {
             let (alias, columns) = p.alias()?
-            return .Rows { calls: [Source.Call { call: .Call { name: "unnest", args: [x.clone()], star: false, distinct: false, order: [], filter: .None, pos: at }, ordinality: false, alias: .None, columns: [], defs: [], pos, lateral: false } for x in args], ordinality, alias: move alias, columns: move columns, lateral }
+            return .Rows { calls: [Source.Call { call: call("unnest", [x.clone()], at), ordinality: false, alias: .None, columns: [], defs: [], pos, lateral: false } for x in args],
+                ordinality, alias: move alias, columns: move columns, lateral }
         }
         let defs: Vec<TypeRef> = []
         // `f() AS (a int)` and `f() AS t(a int)`
@@ -944,10 +980,10 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
             let columns: Vec<str> = []
             while true { columns.push(p.name()?); let (t, m, n) = p.type_name()?; defs.push(TypeRef { ty: t, modifier: m, named: move n }); if !p.take(",") { break } }
             p.need(")")?
-            return .Call { call: move call, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
+            return .Call { call: move called, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
         }
         let (alias, columns) = p.alias()?
-        return .Call { call: move call, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
+        return .Call { call: move called, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
     }
     if lateral { fail p.wrong() }
     if !p.sees_at(1, "(") { let _ = p.take("*") }

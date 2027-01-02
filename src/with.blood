@@ -112,7 +112,7 @@ fn Parser.with_parts(mut p: Parser) -> Vec<Part> fails { SqlError } {
         let from = p.i
         let others = p.height
         p.height = 0
-        let query = Select { ctes: [], body: .Values([]), order: [], limit: .None, offset: .None }
+        let query = Select { body: .Values([]) }
         let st: Option<Statement> = .None
         if p.sees("insert") || p.sees("update") || p.sees("delete") || p.sees("merge") { st = .Some(p.statement()?) } else {
             if !p.starts_query(0) { fail p.wrong() }

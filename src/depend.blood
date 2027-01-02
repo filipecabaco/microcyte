@@ -26,6 +26,11 @@ priv fn Links.home(mut l: Links, class: i64, oid: i64, schema: i64) { if schema 
 fn default_oid(table: i64, column: u64) -> i64 { table * 1000 + column.to_i64() }
 
 /// The columns of a table that a condition names, by their place.
+/// Something that others need was to go without `CASCADE`. `many`: how many things were.
+fn in_use(what: str, many: u64, users: str) -> SqlError {
+    SqlError { code: "2BP01", msg: if many == 1 { "cannot drop $what because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: users.clone(),
+        hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+}
 fn named_columns(db: Db, t: Table, text: str, me: u64) -> Vec<u64> {
     let b = Binder { me, noting: true, stored: 1 }
     b.scopes.push(table_scope(t, t.name))
@@ -36,11 +41,13 @@ fn named_columns(db: Db, t: Table, text: str, me: u64) -> Vec<u64> {
 }
 fn Ctx.depend_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
     let l = Links {}
-    for t in db.tables { if seen(t.made, t.gone, c.me) { c.table_links(db, t, mut l) } }
+    for t in db.tables { if t.there(c.me) { c.table_links(db, t, mut l) } }
     for q in c.sequences {
         if !there(db, q, c.me) { continue }
         l.home(OF_TABLE, q.oid, sequence_schema(db, q, c.me))
-        if db.table_of(q.table, c.me) is .Some(i) && db.tables[i].column(q.column) is .Some(k) { l.add(OF_TABLE, q.oid, 0, OF_TABLE, q.table, k.to_i64() + 1, if db.tables[i].columns[k].identity == "" { "a" } else { "i" }) }
+        if db.table_of(q.table, c.me) is .Some(i) && db.tables[i].column(q.column) is .Some(k) {
+            l.add(OF_TABLE, q.oid, 0, OF_TABLE, q.table, k.to_i64() + 1, if db.tables[i].columns[k].identity == "" { "a" } else { "i" })
+        }
     }
     for r in db.routines(c.me) {
         l.home(OF_ROUTINE, r.oid, r.schema)
@@ -57,7 +64,7 @@ fn Ctx.depend_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
         for a in r.args { if a.ty.kind is .Record && a.ty.id != 0 { l.add(OF_ROUTINE, r.oid, 0, OF_TYPE, a.ty.id, 0, "n") } }
         if r.gives.kind is .Record && r.gives.id != 0 { l.add(OF_ROUTINE, r.oid, 0, OF_TYPE, r.gives.id, 0, "n") }
     }
-    for o in db.objects { if seen(o.made, o.gone, c.me) { c.object_links(db, o, mut l) } }
+    for o in db.objects { if o.there(c.me) { c.object_links(db, o, mut l) } }
     if db.guarded { for p in db.policies(0, c.me) { l.add(3256, p.oid, 0, OF_TABLE, p.table, 0, "a"); for (on, column) in policy_uses(db, p, c.me) { l.add(3256, p.oid, 0, OF_TABLE, on, column, "n") } } }
     move l.rows
 }
@@ -119,7 +126,10 @@ priv fn Ctx.object_links(c: Ctx, db: Db, o: Object, mut l: Links) {
             for (_, _, loss) in c.needs_of(db, o.oid) {
                 match loss {
                     .Routine(oid) => l.add(OF_ROUTINE, oid, 0, OF_TYPE, o.oid, 0, "n"), .Operator(oid) => l.add(2617, oid, 0, OF_TYPE, o.oid, 0, "n"), .Cast(oid) => l.add(2605, oid, 0, OF_TYPE, o.oid, 0, "n"),
-                    .Class(oid) => l.add(2616, oid, 0, OF_TYPE, o.oid, 0, "n"), .Index { table, name } => if db.table_of(table, c.me) is .Some(i) { for x in db.tables[i].indexes { if x.name == name { l.add(OF_TABLE, x.oid, 0, OF_TYPE, o.oid, 0, "n") } } },
+                    .Class(oid) => l.add(2616, oid, 0, OF_TYPE, o.oid, 0, "n"),
+                    .Index { table, name } => if db.table_of(table, c.me) is .Some(i) {
+                        for x in db.tables[i].indexes { if x.name == name { l.add(OF_TABLE, x.oid, 0, OF_TYPE, o.oid, 0, "n") } }
+                    },
                     .Default { table, name } => if db.table_of(table, c.me) is .Some(i) { l.add(OF_DEFAULT, default_oid(table, db.tables[i].column(name) ?? 0), 0, OF_TYPE, o.oid, 0, "n") },
                     .Constraint { table, name } => if db.table_of(table, c.me) is .Some(i) { for k in db.tables[i].checks { if k.name == name { l.add(OF_CONSTRAINT, k.oid, 0, OF_TYPE, o.oid, 0, "n") } } },
                     .Relation(oid) => if db.table_of(oid, c.me) is .Some(i) { if db.tables[i].view != "" { l.add(OF_RULE, oid + 1, 0, OF_TYPE, o.oid, 0, "n") } },

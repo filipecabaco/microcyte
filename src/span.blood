@@ -132,12 +132,21 @@ fn parse_span(s: str) -> Span fails { SqlError } {
             if size > 0 { here.us = (n.checked_mul(size) ?? fail span_range()).checked_add(part * (size / 1000) / 1000) ?? fail span_range() } else {
                 if n > 2147483648 { fail span_range() }
                 let days: i64 = match unit { "d" | "day" | "days" => 1, "w" | "week" | "weeks" => 7, _ => 0 }
-                let months: i64 = match unit { "mon" | "mons" | "month" | "months" => 1, "y" | "yr" | "yrs" | "year" | "years" => 12, "decade" | "decades" => 120, "century" | "centuries" => 1200, "millennium" | "millennia" => 12000, _ => 0 }
+                let months: i64 = match unit {
+                    "mon" | "mons" | "month" | "months" => 1, "y" | "yr" | "yrs" | "year" | "years" => 12, "decade" | "decades" => 120, "century" | "centuries" => 1200,
+                    "millennium" | "millennia" => 12000, _ => 0,
+                }
                 if days == 0 && months == 0 { fail move wrong }
                 here.days = n * days
                 here.months = n * months
                 if part > 0 {
-                    let more = if months == 0 { Span { days }.scale(part.to_f64() / 1000000.0, false)? } else if months == 1 { Span { months: 1 }.scale(part.to_f64() / 1000000.0, false)? } else { Span { months: std.f64.round_ties_even(part.to_f64() * months.to_f64() / 1000000.0).to_i64() } }
+                    let more = if months == 0 {
+                        Span { days }.scale(part.to_f64() / 1000000.0, false)?
+                    } else if months == 1 {
+                        Span { months: 1 }.scale(part.to_f64() / 1000000.0, false)?
+                    } else {
+                        Span { months: std.f64.round_ties_even(part.to_f64() * months.to_f64() / 1000000.0).to_i64() }
+                    }
                     here = here.add(more)?
                 }
             }
@@ -214,7 +223,8 @@ fn span_field(unit: str, s: Span) -> Value fails { SqlError } {
         "hour" => decimal.Decimal.from_i64(time / 3_600_000_000), "minute" => decimal.Decimal.from_i64(time / 60_000_000 % 60),
         "second" => decimal.Decimal.from_i64_scale(time % 60_000_000, 6) ?? fail span_range(),
         "milliseconds" => decimal.Decimal.from_i64_scale(time % 60_000_000, 3) ?? fail span_range(), "microseconds" => decimal.Decimal.from_i64(time % 60_000_000),
-        "decade" => decimal.Decimal.from_i64(s.months / 120), "century" => decimal.Decimal.from_i64(s.months / 1200), "millennium" => decimal.Decimal.from_i64(s.months / 12000), "quarter" => decimal.Decimal.from_i64(s.months % 12 / 3 + 1),
+        "decade" => decimal.Decimal.from_i64(s.months / 120), "century" => decimal.Decimal.from_i64(s.months / 1200),
+        "millennium" => decimal.Decimal.from_i64(s.months / 12000), "quarter" => decimal.Decimal.from_i64(s.months % 12 / 3 + 1),
         // A year has 365.25 days here.
         "epoch" => numeric_add(decimal.Decimal.from_i64_scale(time, 6) ?? fail span_range(), decimal.Decimal.from_i64((s.days + s.months % 12 * 30) * 86400 + s.months / 12 * 31_557_600))?,
         _ => fail unsupported("extract($unit) from an interval", 0),
@@ -229,7 +239,7 @@ fn bytes_of_hex(s: str) -> Vec<u8> fails { SqlError } {
     let half: Option<u8> = .None
     for c in std.bytes.of_str(s) {
         if c is ' ' | '\n' | '\t' | '\r' { continue }
-        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad("22023", "invalid hexadecimal digit: \"${std.text.from_utf8_lossy([c])}\"") }
+        let x: u8 = hex_of(c) ?? fail bad("22023", "invalid hexadecimal digit: \"${std.text.from_utf8_lossy([c])}\"")
         if half is .Some(h) { out.push(h << 4 | x); half = .None } else { half = .Some(x) }
     }
     if half.is_some() { fail bad("22023", "invalid hexadecimal data: odd number of digits") }

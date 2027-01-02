@@ -103,8 +103,10 @@ test "shrinking keeps everything" {
         let path = "$dir/a.db"
         let db = Db.open("a", path)?
         let (s, g) = (Session.new("me", "a", 1), shared())
-        let _ = run(mut s, mut db, mut g, "create table p(id serial primary key, n numeric, j jsonb, a int[], b bool, f float8, u uuid, d date, z timestamptz); create table c(p int references p on delete cascade, check (p > 0)); create index on p(n); create unique index on p((n + 1)) where b")?
-        let _ = run(mut s, mut db, mut g, "insert into p(n, j, a, b, f, u, d, z) values (1.50, '{\"a\": [1, null]}', '{1,NULL}', true, 0.1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29', '2024-02-29 10:00:00.5+00'), (null, null, null, null, 'NaN', null, null, null); insert into c values (1)")?
+        let _ = run(mut s, mut db, mut g,
+            "create table p(id serial primary key, n numeric, j jsonb, a int[], b bool, f float8, u uuid, d date, z timestamptz); create table c(p int references p on delete cascade, check (p > 0)); create index on p(n); create unique index on p((n + 1)) where b")?
+        let _ = run(mut s, mut db, mut g,
+            "insert into p(n, j, a, b, f, u, d, z) values (1.50, '{\"a\": [1, null]}', '{1,NULL}', true, 0.1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29', '2024-02-29 10:00:00.5+00'), (null, null, null, null, 'NaN', null, null, null); insert into c values (1)")?
         for i in 0..50 { let _ = run(mut s, mut db, mut g, "update p set n = n + 1")? }
         let all = "select * from p order by id"
         let before = rows(mut s, mut db, mut g, all)?

@@ -22,7 +22,7 @@ pub struct Dependent { oid: i64, on: i64, shown: str, why: str }
 /// What each view reads. It is asked for once, however many things are dropped.
 priv fn all_uses(db: Db, me: u64) -> Vec<(u64, Vec<(i64, i64)>)> {
     let out: Vec<(u64, Vec<(i64, i64)>)> = []
-    for i in 0..db.tables.len() { if db.tables[i].view != "" && seen(db.tables[i].made, db.tables[i].gone, me) { let uses: Vec<(i64, i64)> = view_uses(db, db.tables[i], me) catch { _ => [] }; out.push((i, move uses)) } }
+    for i in 0..db.tables.len() { if db.tables[i].view != "" && db.tables[i].there(me) { let uses: Vec<(i64, i64)> = view_uses(db, db.tables[i], me) catch { _ => [] }; out.push((i, move uses)) } }
     out
 }
 /// All that depends on these, and what depends on that. `number` is a column, or 0. In the order that Postgres names them.
@@ -49,7 +49,7 @@ priv fn Ctx.below(c: Ctx, db: Db, roots: Vec<i64>, oid: i64, number: i64, keys: 
     }
     if number == 0 {
         for o in db.objects {
-            if !(o.class is .Function) || !seen(o.made, o.gone, c.me) { continue }
+            if !(o.class is .Function) || !o.there(c.me) { continue }
             let .Some(r) = db.routine(o.oid, c.me) else { continue }
             if !(r.gives.is(.Record) && r.gives.id == oid) && !r.args.any({ a => a.ty.is(.Record) && a.ty.id == oid }) { continue }
             let shown = "${if r.procedure { "procedure" } else { "function" }} ${r.shown(db, c.me)}"
@@ -67,7 +67,7 @@ priv fn Ctx.below(c: Ctx, db: Db, roots: Vec<i64>, oid: i64, number: i64, keys: 
     }
     if db.ruled {
         for o in db.objects {
-            if !(o.class is .Rule) || !seen(o.made, o.gone, c.me) || ((roots.contains(o.on) || o.on == oid) && number == 0) { continue }
+            if !(o.class is .Rule) || !o.there(c.me) || ((roots.contains(o.on) || o.on == oid) && number == 0) { continue }
             if !rule_uses(db, o, c.me).any({ u => u.0 == oid && (number == 0 || u.1 == number) }) { continue }
             let shown = rule_title(db, o, c.me)
             next.push(Dependent { oid: o.oid, on: -3, shown: shown.clone(), why: "$shown depends on $what" })
@@ -75,8 +75,13 @@ priv fn Ctx.below(c: Ctx, db: Db, roots: Vec<i64>, oid: i64, number: i64, keys: 
     }
     if keys {
         for o in db.tables {
-            if !seen(o.made, o.gone, c.me) || roots.contains(o.oid) { continue }
-            for f in o.foreign { if f.target == oid { let shown = "constraint ${f.name} on table ${relation_name(db, o.oid, c.me)}"; next.push(Dependent { oid: f.oid, on: o.oid, shown: shown.clone(), why: "$shown depends on $what" }) } }
+            if !o.there(c.me) || roots.contains(o.oid) { continue }
+            for f in o.foreign {
+                if f.target == oid {
+                    let shown = "constraint ${f.name} on table ${relation_name(db, o.oid, c.me)}"
+                    next.push(Dependent { oid: f.oid, on: o.oid, shown: shown.clone(), why: "$shown depends on $what" })
+                }
+            }
         }
     }
     next.sort_by({ (a: Dependent, b: Dependent) -> std.Ordering => a.oid.cmp(b.oid) })
@@ -89,10 +94,15 @@ priv fn Ctx.below(c: Ctx, db: Db, roots: Vec<i64>, oid: i64, number: i64, keys: 
 /// After a table changed, every view of it still has to mean what it did.
 fn Ctx.check_views(c: Ctx, db: Db, oid: i64) fails { SqlError } {
     for t in db.tables {
-        if t.view == "" || !seen(t.made, t.gone, c.me) || !t.view.contains("$MARK$oid\"") { continue }
+        if t.view == "" || !t.there(c.me) || !t.view.contains("$MARK$oid\"") { continue }
         let b = Binder { me: c.me, stored: 1 }
         let q = b.view_query(db, t, 0) catch { e => fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow", detail: e.msg.clone() } }
-        for i in 0..t.columns.len() { if i >= q.columns.len() || q.columns[i].ty != t.columns[i].ty { fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow", detail: "Column \"${t.columns[i].name}\" of the view would have another type." } } }
+        for i in 0..t.columns.len() {
+            if i >= q.columns.len() || q.columns[i].ty != t.columns[i].ty {
+                fail SqlError { code: "0A000", msg: "cannot change a table in a way that its view \"${t.name}\" does not allow",
+                    detail: "Column \"${t.columns[i].name}\" of the view would have another type." }
+            }
+        }
     }
 }
 /// A column went away that no view uses: their texts do not name it any longer.
@@ -100,7 +110,7 @@ fn Ctx.forget_column(mut c: Ctx, mut db: Db, oid: i64, column: u64) fails { SqlE
     if db.guarded { c.policies_forget(mut db, oid, column)? }
     if db.ruled { c.rules_forget(mut db, oid, column)? }
     for i in 0..db.tables.len() {
-        if db.tables[i].view == "" || !seen(db.tables[i].made, db.tables[i].gone, c.me) || !db.tables[i].view.contains("$MARK$oid\"") { continue }
+        if db.tables[i].view == "" || !db.tables[i].there(c.me) || !db.tables[i].view.contains("$MARK$oid\"") { continue }
         let next = db.tables[i].version(c.me)
         next.view = forgotten(db, next.view, oid, column, c.me)?
         db.replace_table(i, move next, false, c.me)
@@ -118,7 +128,7 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
     if relation_in(db, schema, name.name, c.me).is_some() {
         if if_missing { out.notices.push("relation \"${name.name}\" already exists, skipping"); return out }
         if !replace { fail bad("42P07", "relation \"${name.name}\" already exists") }
-        there = db.tables.find_index({ t => t.schema == schema && t.name == name.name && seen(t.made, t.gone, c.me) })
+        there = db.tables.find_index({ t => t.schema == schema && t.name == name.name && t.there(c.me) })
         let is_view = if there is .Some(i) { db.tables[i].kind == "v" } else { false }
         if !is_view { fail bad("42809", "\"${name.name}\" is not a view") }
     }
@@ -129,7 +139,8 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
     let plan = b.select(db, query)?
     known(db, mut plan, c.me)?
     if columns.len() > plan.columns.len() { fail bad("42601", if materialized { "too many column names were specified" } else { "CREATE VIEW specifies more column names than columns" }) }
-    let t = Table { schema, oid: 0, name: name.name.clone(), columns: [], indexes: [], checks: [], foreign: [], temp: pid, kind: if materialized { "m" } else { "v" }, view: settled(db, query, b)?, options: life.options.clone() }
+    let t = Table { schema, oid: 0, name: name.name.clone(), columns: [], indexes: [], checks: [], foreign: [], temp: pid, kind: if materialized { "m" } else { "v" },
+        view: settled(db, query, b)?, options: life.options.clone() }
     for i in 0..plan.columns.len() {
         let q = plan.columns[i]
         let title = if i < columns.len() { columns[i].clone() } else { q.name.clone() }
@@ -158,8 +169,14 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
         if t.columns.len() < old.columns.len() { fail bad("42P16", "cannot drop columns from view") }
         for k in 0..old.columns.len() {
             let (was, now) = (old.columns[k].clone(), t.columns[k].clone())
-            if was.name != now.name { fail SqlError { code: "42P16", msg: "cannot change name of view column \"${was.name}\" to \"${now.name}\"", hint: "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead." } }
-            if was.ty != now.ty || was.modifier != now.modifier { fail bad("42P16", "cannot change data type of view column \"${was.name}\" from ${format_type(was.ty, was.modifier)} to ${format_type(now.ty, now.modifier)}") }
+            if was.name != now.name {
+                fail SqlError { code: "42P16", msg: "cannot change name of view column \"${was.name}\" to \"${now.name}\"",
+                    hint: "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead." }
+            }
+            if was.ty != now.ty || was.modifier != now.modifier {
+                fail bad("42P16",
+                    "cannot change data type of view column \"${was.name}\" from ${format_type(was.ty, was.modifier)} to ${format_type(now.ty, now.modifier)}")
+            }
             let (x, y) = (db.collation_of(was, c.me), db.collation_of(now, c.me))
             if x != y { fail SqlError { code: "42P16", msg: "cannot change collation of view column \"${was.name}\" from \"${db.collation_named(x, c.me).1}\" to \"${db.collation_named(y, c.me).1}\"" } }
             t.columns[k] = was.clone()
@@ -193,7 +210,10 @@ fn Ctx.refresh(mut c: Ctx, mut db: Db, name: Name, beside: bool, empty: bool) ->
     if beside {
         if db.tables[at].state.contains("p") { fail bad("0A000", "CONCURRENTLY cannot be used when the materialized view is not populated") }
         if empty { fail bad("42601", "REFRESH options CONCURRENTLY and WITH NO DATA cannot be used together") }
-        if !db.tables[at].indexes.any({ i => i.unique && i.whole() }) { fail SqlError { code: "55000", msg: "cannot refresh materialized view \"${db.schema_name(db.tables[at].schema)}.${db.tables[at].name}\" concurrently", hint: "Create a unique index with no WHERE clause on one or more columns of the materialized view." } }
+        if !db.tables[at].indexes.any({ i => i.unique && i.whole() }) {
+            fail SqlError { code: "55000", msg: "cannot refresh materialized view \"${db.schema_name(db.tables[at].schema)}.${db.tables[at].name}\" concurrently",
+                hint: "Create a unique index with no WHERE clause on one or more columns of the materialized view." }
+        }
     }
     let rows: Vec<Vec<Value>> = []
     if !empty { let b = c.binder(); b.stored = 1; let plan = b.view_query(db, db.tables[at], 0)?; rows = c.query(db, plan)? }
@@ -207,7 +227,9 @@ fn Ctx.refresh(mut c: Ctx, mut db: Db, name: Name, beside: bool, empty: bool) ->
         for p in 0..next.rows.len() {
             c.step(1)?
             if next.indexes[i].key(next.values_at(p)) is .Some(key) && next.find(next.indexes[i], key).len() > 1 {
-                fail SqlError { code: "23505", msg: "could not create unique index \"${next.indexes[i].name}\"", detail: "Key ${show_key(db, next, next.indexes[i].columns, next.values_at(p), c.me)} is duplicated.", table: next.name.clone(), space: next.schema, constraint: next.indexes[i].name.clone() }
+                fail SqlError { code: "23505", msg: "could not create unique index \"${next.indexes[i].name}\"",
+                    detail: "Key ${show_key(db, next, next.indexes[i].columns, next.values_at(p), c.me)} is duplicated.", table: next.name.clone(), space: next.schema,
+                    constraint: next.indexes[i].name.clone() }
             }
         }
     }
@@ -260,12 +282,15 @@ priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who,
     above.push(t.oid)
     if t.is_far() && !c.planning { fail db.no_handler(t.oid, c.me) }
     if t.kind == "" { return Aim { at, scope: table_scope(t, alias) } }
-    if t.kind == "v" && c.watch(db, at, match verb { "insert into" => ON_INSERT, "update" => ON_UPDATE, _ => ON_DELETE }, []).has(2, true) { return Aim { at, scope: table_scope(t, alias), instead: true, alias: alias.clone() } }
+    if t.kind == "v" && c.watch(db, at, match verb { "insert into" => ON_INSERT, "update" => ON_UPDATE, _ => ON_DELETE }, []).has(2, true) {
+        return Aim { at, scope: table_scope(t, alias), instead: true, alias: alias.clone() }
+    }
     if t.kind == "m" { fail bad("42809", "cannot change materialized view \"${t.name}\"") }
     let (q, _) = read_query(t.view)?
     let why = fixed(q, db.own_sums(c.me))
     let action = match verb { "insert into" => ("inserting into", "INSERT"), "update" => ("updating", "UPDATE"), _ => ("deleting from", "DELETE") }
-    let wrong = SqlError { code: "55000", msg: "cannot $verb view \"${t.name}\"", detail: why.clone(), hint: "To enable ${action.0} the view, provide an INSTEAD OF ${action.1} trigger or an unconditional ON ${action.1} DO INSTEAD rule." }
+    let wrong = SqlError { code: "55000", msg: "cannot $verb view \"${t.name}\"", detail: why.clone(),
+        hint: "To enable ${action.0} the view, provide an INSTEAD OF ${action.1} trigger or an unconditional ON ${action.1} DO INSTEAD rule." }
     if why != "" { fail move wrong }
     let .Core(core) = q.body else { fail move wrong }
     let .Table { name, alias: called, columns, .. } = core.from_[0] else { fail move wrong }
@@ -313,11 +338,23 @@ priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who,
     if !(verb == "delete from") && !out.into.any({ i => i.is_some() }) { wrong.detail = "Views that have no updatable columns are not automatically updatable."; fail move wrong }
     out.scope = Scope { columns: Vec.filled<ScopeColumn>(width, blank.clone()), star: out.slots.clone() }
     for k in 0..t.columns.len() {
-        out.scope.columns[out.slots[k]] = ScopeColumn { table: alias.clone(), name: t.columns[k].name.clone(), ty: t.columns[k].ty, modifier: t.columns[k].modifier, from_table: t.oid, number: k.to_i64() + 1, shut: shut.clone() }
+        out.scope.columns[out.slots[k]] = ScopeColumn { table: alias.clone(), name: t.columns[k].name.clone(), ty: t.columns[k].ty, modifier: t.columns[k].modifier,
+            from_table: t.oid, number: k.to_i64() + 1, shut: shut.clone() }
         out.names.push(t.columns[k].name.clone())
-        if out.into[k] is .Some(i) { if t.columns[k].default != "" { out.defaults.push((i, t.columns[k].default.clone())) } else { for (at, text) in inner.defaults { if at == i { out.defaults.push((at, text.clone())) } } } }
+        if out.into[k] is .Some(i) {
+            if t.columns[k].default != "" {
+                out.defaults.push((i, t.columns[k].default.clone()))
+            } else {
+                for (at, text) in inner.defaults { if at == i { out.defaults.push((at, text.clone())) } }
+            }
+        }
     }
-    if t.options.any({ o => o == "check_option=cascaded" }) { out.checks = inner.layers.clone(); out.checks.push((t.name.clone(), tests.clone())) } else if t.options.any({ o => o == "check_option=local" }) { out.checks.push((t.name.clone(), tests.clone())) }
+    if t.options.any({ o => o == "check_option=cascaded" }) {
+        out.checks = inner.layers.clone()
+        out.checks.push((t.name.clone(), tests.clone()))
+    } else if t.options.any({ o => o == "check_option=local" }) {
+        out.checks.push((t.name.clone(), tests.clone()))
+    }
     out.layers.push((t.name.clone(), move tests))
     out
 }
@@ -349,7 +386,11 @@ fn Ctx.within(mut c: Ctx, db: Db, a: Aim, row: Vec<Value>) needs { Machine } fai
     c.widen(db, a, mut wide)?
     c.base = 0
     for i in 0..a.checks.len() {
-        for k in 0..a.checks[i].1.len() { if !c.truth(db, a.checks[i].1[k], wide)? { fail SqlError { code: "44000", msg: "new row violates check option for view \"${a.checks[i].0}\"", detail: c.failing(db, db.tables[a.at], row) } } }
+        for k in 0..a.checks[i].1.len() {
+            if !c.truth(db, a.checks[i].1[k], wide)? {
+                fail SqlError { code: "44000", msg: "new row violates check option for view \"${a.checks[i].0}\"", detail: c.failing(db, db.tables[a.at], row) }
+            }
+        }
     }
 }
 priv fn has_over(e: Expr) -> bool { show_expr(e, 0, .Stored).contains(" OVER ") }

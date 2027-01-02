@@ -72,7 +72,8 @@ pub struct Ctx {
     /// `claimed` are ranges of numbers of things that have an owner already. `definer`: a function runs as its owner.
     /// The table that the statement changes, and the columns that it gives values to.
     given: i64 = 0, given_to: Vec<str> = [],
-    who: Who = Who {}, crew: Vec<Who> = [], login: str = "", entered: str = "", users: Option<Users> = .None, pristine: Option<Users> = .None, staged: str = "", claimed: Vec<(i64, i64)> = [], definer: bool = false, confined: bool = false,
+    who: Who = Who {}, crew: Vec<Who> = [], login: str = "", entered: str = "", users: Option<Users> = .None, pristine: Option<Users> = .None, staged: str = "",
+    claimed: Vec<(i64, i64)> = [], definer: bool = false, confined: bool = false,
 }
 /// A constraint of a table that has to hold later on. `parent` says that rows which it points at went away.
 @derive(Copy, Eq) pub struct Later { table: i64, constraint: i64, parent: bool = false }
@@ -109,13 +110,23 @@ fn Ctx.step(mut c: Ctx, n: u64) needs { Machine } fails { SqlError } {
 priv fn Ctx.look(mut c: Ctx) needs { Machine } fails { SqlError } {
     let now = Machine.now()
     if c.until != 0 && now >= c.until { fail bad("57014", "canceling statement due to statement timeout") }
-    if c.longest != 0 && now >= c.longest { fail SqlError { code: "57014", msg: "canceling statement because it runs for too long", detail: "It keeps all others waiting, and may run for as long as microcyte.max_statement_time says.", hint: "A superuser can change that with ALTER DATABASE ... SET." } }
-    if c.steps > MAX_STEPS && now == c.from { fail SqlError { code: "57014", msg: "canceling statement because it takes too many steps", detail: "microcyte stops a statement after $MAX_STEPS steps where it has no clock." } }
+    if c.longest != 0 && now >= c.longest {
+        fail SqlError { code: "57014", msg: "canceling statement because it runs for too long",
+            detail: "It keeps all others waiting, and may run for as long as microcyte.max_statement_time says.",
+            hint: "A superuser can change that with ALTER DATABASE ... SET." }
+    }
+    if c.steps > MAX_STEPS && now == c.from {
+        fail SqlError { code: "57014", msg: "canceling statement because it takes too many steps",
+            detail: "microcyte stops a statement after $MAX_STEPS steps where it has no clock." }
+    }
     c.look_at = c.steps + LOOK
 }
 fn Ctx.hold(mut c: Ctx, values: u64) fails { SqlError } {
     c.held += values
-    if c.held > c.room { fail SqlError { code: "53200", msg: "out of memory", detail: "The statement would hold more than microcyte.max_statement_memory says.", hint: "A superuser can change that with ALTER DATABASE ... SET." } }
+    if c.held > c.room {
+        fail SqlError { code: "53200", msg: "out of memory", detail: "The statement would hold more than microcyte.max_statement_memory says.",
+            hint: "A superuser can change that with ALTER DATABASE ... SET." }
+    }
 }
 /// The same for a row that was made, with its long texts.
 fn Ctx.hold_row(mut c: Ctx, row: Vec<Value>) needs { Machine } fails { SqlError } {
@@ -141,7 +152,11 @@ fn Ctx.random(mut c: Ctx) -> [u8; 32] {
 }
 
 fn is_strict(f: Fun) -> bool {
-    match f { .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps), .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .JsonRecord => false, _ => true }
+    match f {
+        .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps),
+        .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .JsonRecord => false,
+        _ => true,
+    }
 }
 priv fn str_of(v: Value) -> str { if v is .Text(s) | .Cased(s) { s.clone() } else { "" } }
 priv fn bytes_in(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
@@ -167,7 +182,7 @@ priv fn trimmed(s: str, set: str, front: bool, back: bool) -> str {
 }
 fn quote_name(s: str) -> str {
     let plain = s.len() > 0 && !std.text.is_ascii_digit(s.byte(0))
-    for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { plain = false } }
+    for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') { plain = false } }
     if plain && !is_reserved(s) { s.clone() } else { "\"${s.replace("\"", "\"\"")}\"" }
 }
 
@@ -238,10 +253,26 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Initcap => {
             let out = ""
             let inside = false
-            for ch in std.bytes.of_str(std.text.lower(s)) { let letter = is_letter(ch); if letter && !inside && ch < 128 { out.push(upper(std.text.from_utf8_lossy([ch]))) } else if ch < 128 { out.push_byte(ch) } else { return fail unsupported("initcap of text that is not ASCII", 0) }; inside = letter }
+            for ch in std.bytes.of_str(std.text.lower(s)) {
+                let letter = is_letter(ch)
+                if letter && !inside && ch < 128 {
+                    out.push(upper(std.text.from_utf8_lossy([ch])))
+                } else if ch < 128 {
+                    out.push_byte(ch)
+                } else {
+                    return fail unsupported("initcap of text that is not ASCII", 0)
+                }
+                inside = letter
+            }
             .Text(move out)
         }
-        .Chr => { let code = int_of(vs[0]); if code <= 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail bad("54000", "requested character not valid for encoding: $code") }; let out = std.bytes.Bytes.new(); push_utf8(mut out, code.to_u32()); .Text(std.text.from_utf8_lossy(out.view_of())) }
+        .Chr => {
+            let code = int_of(vs[0])
+            if code <= 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail bad("54000", "requested character not valid for encoding: $code") }
+            let out = std.bytes.Bytes.new()
+            push_utf8(mut out, code.to_u32())
+            .Text(std.text.from_utf8_lossy(out.view_of()))
+        }
         .Ascii => { if s == "" { .Int(0) } else { let d = std.text.decode_char(s, 0); let u: u32 = d.c; .Int(u.to_i64()) } }
         .QuoteIdent => .Text(quote_name(s)),
         .QuoteLiteral => .Text(as_constant(s)),
@@ -275,7 +306,13 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Round => match vs[0] { .Num(d) => .Num(numeric_round(d, 0)?), .Float(x) => .Float(std.f64.round_ties_even(x)), _ => .Null },
         .RoundTo => if vs[0] is .Num(d) { .Num(numeric_round(d, n)?) } else { .Null },
         .TruncTo => if vs[0] is .Num(d) {
-            if n >= decimal.Decimal.scale(d).to_i64() { .Num(d) } else if n < 0 { fail unsupported("trunc() to tens or hundreds", 0) } else { .Num(decimal.Decimal.rescale(d, n.to_u8(), .TowardZero) ?? fail too_precise()) }
+            if n >= decimal.Decimal.scale(d).to_i64() {
+                .Num(d)
+            } else if n < 0 {
+                fail unsupported("trunc() to tens or hundreds", 0)
+            } else {
+                .Num(decimal.Decimal.rescale(d, n.to_u8(), .TowardZero) ?? fail too_precise())
+            }
         } else { .Null },
         .Format => format_text(db, vs, types, c.me)?,
         .TimeText => .Text(c.time_text(db, int_of(vs[0]), types[0].is(.Timestamptz), str_of(vs[1]))?),
@@ -300,8 +337,17 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Sqrt | .Ln | .Exp if vs[0] is .Num(_) => { let .Num(d) = vs[0] else { return .Null }; .Num(match f { .Sqrt => numeric_sqrt(d)?, .Ln => numeric_ln(d)?, _ => numeric_exp(d)? }) }
         .Sqrt => if vs[0] is .Float(x) { if x < 0.0 { fail bad("2201F", "cannot take square root of a negative number") }; .Float(std.f64.sqrt(x)) } else { .Null },
         .Power => match (vs[0], vs[1]) { (.Num(x), .Num(y)) => .Num(numeric_power(x, y)?), (.Float(x), .Float(y)) => finite(power(x, y)?, std.f64.is_finite(x) && std.f64.is_finite(y))?, _ => .Null },
-        .Sign => match vs[0] { .Num(d) => .Num(decimal.Decimal.from_i64(if d.is_zero() { 0 } else if d.is_negative() { -1 } else { 1 })), .Float(x) => .Float(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }), _ => .Null },
-        .Ln => if vs[0] is .Float(x) { if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }; if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }; .Float(std.f64.ln(x)) } else { .Null },
+        .Sign => match vs[0] {
+            .Num(d) => .Num(decimal.Decimal.from_i64(if d.is_zero() { 0 } else if d.is_negative() { -1 } else { 1 })),
+            .Float(x) => .Float(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }), _ => .Null,
+        },
+        .Ln => if vs[0] is .Float(x) {
+            if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }
+            if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }
+            .Float(std.f64.ln(x))
+        } else {
+            .Null
+        },
         .Exp => if vs[0] is .Float(x) { finite(std.f64.exp(x), std.f64.is_finite(x))? } else { .Null },
         .Random => { let b = c.random(); let r = std.bytes.Reader.new(b); let bits = (r.u64_le() ?? 0) >> 11; .Float(bits.to_f64() / 9007199254740992.0) }
         .Greatest | .Least => {
@@ -338,7 +384,14 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             }
             if f is .DatePart && d is .Num(x) { .Float(x.to_f64()) } else { d }
         }
-        .ToTimestamp => if vs[0] is .Float(x) { if std.f64.is_infinite(x) { return .Int(if x > 0.0 { NEVER } else { ALWAYS }) }; if std.f64.is_nan(x) { fail bad("22008", "timestamp cannot be NaN") }; if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range: \"${show_float(x)}\"") }; .Int(std.f64.round_ties_even(x * 1000000.0).to_i64()) } else { .Null },
+        .ToTimestamp => if vs[0] is .Float(x) {
+            if std.f64.is_infinite(x) { return .Int(if x > 0.0 { NEVER } else { ALWAYS }) }
+            if std.f64.is_nan(x) { fail bad("22008", "timestamp cannot be NaN") }
+            if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range: \"${show_float(x)}\"") }
+            .Int(std.f64.round_ties_even(x * 1000000.0).to_i64())
+        } else {
+            .Null
+        },
         .AtZone => {
             let (home, last) = (db.zone.get(), vs.len() - 1)
             let z = if last == 0 { home } else { zone_asked(vs[0], home, if vs[last] is .Int(n) { n } else { c.now })? }
@@ -400,8 +453,10 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .CurrentDatabase => text(c.database),
         .CurrentUser => text(c.user),
         .SessionUser => text(c.login),
-        .RightTable => c.has_right(db, "r", vs)?, .RightAnyColumn => c.has_right(db, "a", vs)?, .RightColumn => c.has_right(db, "c", vs)?, .RightSchema => c.has_right(db, "n", vs)?, .RightDatabase => c.has_right(db, "d", vs)?,
-        .RightFunction => c.has_right(db, "f", vs)?, .RightSequence => c.has_right(db, "S", vs)?, .RightType => c.has_right(db, "T", vs)?, .RightLanguage => c.has_right(db, "l", vs)?, .HasRole => c.has_right(db, "m", vs)?,
+        .RightTable => c.has_right(db, "r", vs)?, .RightAnyColumn => c.has_right(db, "a", vs)?, .RightColumn => c.has_right(db, "c", vs)?,
+        .RightSchema => c.has_right(db, "n", vs)?, .RightDatabase => c.has_right(db, "d", vs)?,
+        .RightFunction => c.has_right(db, "f", vs)?, .RightSequence => c.has_right(db, "S", vs)?, .RightType => c.has_right(db, "T", vs)?,
+        .RightLanguage => c.has_right(db, "l", vs)?, .HasRole => c.has_right(db, "m", vs)?,
         .RowsSecure => {
             let oid = if vs[0] is .Int(o) { o } else { relation_oid(db, read_name(s)?, c.me) ?? fail bad("42P01", "relation \"$s\" does not exist") }
             if db.table_of(oid, c.me) is .Some(i) { .Bool(c.who.policed(db, db.tables[i], c.me)) } else { .Bool(false) }
@@ -415,7 +470,13 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .PgTypeof => .Int(t.oid()),
 
         .JsonGet | .JsonGetText | .JsonAt | .JsonAtText => {
-            let found: Option<str> = if f is .JsonGet | .JsonGetText { json_field(s, str_of(vs[1]), t.is(.Json))? } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") { .Some(s.clone()) } else { json_item(s, n) }
+            let found: Option<str> = if f is .JsonGet | .JsonGetText {
+                json_field(s, str_of(vs[1]), t.is(.Json))?
+            } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") {
+                .Some(s.clone())
+            } else {
+                json_item(s, n)
+            }
             if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
         }
         .JsonPath | .JsonPathText => {
@@ -450,19 +511,30 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .JsonBuildArray => { let xs: Vec<Json> = []; for i in 0..vs.len() { xs.push(json_of(db, vs[i], types[i], c.me)?) }; .Text(Json.List(move xs).show()) }
         .ToJson => if vs[0].is_null() { .Null } else { .Text(json_of(db, vs[0], t, c.me)?.show()) },
         .JsonTypeof => text(json_kind(s)),
-        .JsonArrayLength => match json_kind(s) { "array" => .Int(json_count(s).to_i64()), "object" => fail bad("22023", "cannot get array length of a non-array"), _ => fail bad("22023", "cannot get array length of a scalar") },
+        .JsonArrayLength => match json_kind(s) {
+            "array" => .Int(json_count(s).to_i64()), "object" => fail bad("22023", "cannot get array length of a non-array"),
+            _ => fail bad("22023", "cannot get array length of a scalar"),
+        },
         .JsonSet => {
             let .Array(path) = vs[1] else { return .Null }
             .Text(json_set(Json.parse(s)?, path, 0, Json.parse(str_of(vs[2]))?, vs.len() < 4 || vs[3] is .Bool(true))?.show())
         }
 
-
-        .NoteOf => { if vs.len() > 1 && vs[1] is .Text("pg_database") && c.users is .Some(u) { let i = int_of(vs[0]) - 5; let said = if i >= 0 && i.to_u64() < c.databases.len() { u.look_of(c.databases[i.to_u64()].0, "@note") } else { "" }; if said != "" { return .Text(move said) } }; let note = note_of(db, int_of(vs[0]), n, c.me); if note == "" { .Null } else { .Text(move note) } }
-
+        .NoteOf => {
+            if vs.len() > 1 && vs[1] is .Text("pg_database") && c.users is .Some(u) {
+                let i = int_of(vs[0]) - 5
+                let said = if i >= 0 && i.to_u64() < c.databases.len() { u.look_of(c.databases[i.to_u64()].0, "@note") } else { "" }
+                if said != "" { return .Text(move said) }
+            }
+            let note = note_of(db, int_of(vs[0]), n, c.me)
+            if note == "" { .Null } else { .Text(move note) }
+        }
 
         .Nextval | .Currval | .Setval => {
             let oid = int_of(vs[0])
-            let .Some(i) = c.sequences.find_index({ q => q.oid == oid }) else { fail SqlError { code: "42809", msg: "cannot open relation \"${relation_name(db, oid, c.me)}\"", detail: "This operation is not supported for tables." } }
+            let .Some(i) = c.sequences.find_index({ q => q.oid == oid }) else {
+                fail SqlError { code: "42809", msg: "cannot open relation \"${relation_name(db, oid, c.me)}\"", detail: "This operation is not supported for tables." }
+            }
             let needs: u64 = match f { .Nextval => A_USAGE | A_UPDATE, .Currval => A_USAGE | A_SELECT, _ => A_UPDATE }
             if c.who.limited && !(f is .Nextval && vs.len() > 1) && c.who.has(db, "S", oid, c.me) & needs == 0 { fail no_right("sequence ${c.sequences[i].name}") }
             if c.read_only && !(f is .Currval) { fail bad("25006", "cannot execute ${if f is .Nextval { "nextval" } else { "setval" }}() in a read-only transaction") }
@@ -470,7 +542,12 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             if db.shaped_by_other(c.me) { let v = c.sequences[i].version; if !db.sequences.any({ q => q.oid == oid && q.version == v && q.gone == 0 }) { c.awaits(db, db.shaper)? } }
             let counts = !(vs.len() > 2 && vs[2] is .Bool(false))
             let next = if f is .Nextval { c.sequences[i].next()? } else { c.sequences[i].jump(n, counts)?; n }
-            if f is .Nextval { c.drawn_from.retain({ d => d.0 != oid }); c.drawn_from.push((oid, next, true)) } else if counts { if c.drawn_from.find_index({ d => d.0 == oid }) is .Some(k) { c.drawn_from[k].1 = next } else { c.drawn_from.push((oid, next, false)) } }
+            if f is .Nextval {
+                c.drawn_from.retain({ d => d.0 != oid })
+                c.drawn_from.push((oid, next, true))
+            } else if counts {
+                if c.drawn_from.find_index({ d => d.0 == oid }) is .Some(k) { c.drawn_from[k].1 = next } else { c.drawn_from.push((oid, next, false)) }
+            }
             .Int(next)
         }
         .Lastval => {
@@ -482,7 +559,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             let column = str_of(vs[1])
             let .Some(at) = db.table(read_name(s)?, c.me) else { fail bad("42P01", "relation \"$s\" does not exist") }
             let oid = db.tables[at].oid
-            if db.tables[at].column(column).is_none() { fail bad("42703", "column \"$column\" of relation \"$s\" does not exist") }
+            if db.tables[at].column(column).is_none() { fail no_column(column, s) }
             for q in c.sequences { if q.table == oid && q.column == column { return .Text("${quote_name(db.schema_name(db.tables[at].schema))}.${quote_name(q.name)}") } }
             .Null
         }
@@ -493,7 +570,12 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .FunctionDef | .SqlBody | .ArgumentsOf | .IdentityOf | .ResultOf | .FunctionVisible => {
             let .Some(r) = db.routine(int_of(vs[0]), c.me) else { return .Null }
             if f is .FunctionDef && r.sums() { fail bad("42809", "\"${r.name}\" is an aggregate function") }
-            match f { .SqlBody => { let body = r.sql_body(); if body == "" { .Null } else { .Text(move body) } }, .FunctionDef => .Text(r.definition(db, c.me)), .ArgumentsOf => .Text(r.args_text(db, true, c.me)), .IdentityOf => .Text(r.args_text(db, false, c.me)), .ResultOf => if r.procedure { .Null } else { .Text(r.result_text(db, c.me)) }, _ => .Bool(db.routines_named(plain(r.name), c.me).any({ x => x.oid == r.oid })) }
+            match f {
+                .SqlBody => { let body = r.sql_body(); if body == "" { .Null } else { .Text(move body) } }, .FunctionDef => .Text(r.definition(db, c.me)),
+                .ArgumentsOf => .Text(r.args_text(db, true, c.me)), .IdentityOf => .Text(r.args_text(db, false, c.me)),
+                .ResultOf => if r.procedure { .Null } else { .Text(r.result_text(db, c.me)) },
+                _ => .Bool(db.routines_named(plain(r.name), c.me).any({ x => x.oid == r.oid })),
+            }
         }
         .TriggerDef => if db.object(.Trigger, int_of(vs[0]), c.me) is .Some(i) { .Text(db.objects[i].trigger().definition(db, vs.len() > 1 && vs[1] is .Bool(true), c.me)) } else { .Null },
         .Yes => .Bool(true),
@@ -501,8 +583,14 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .No => .Bool(false),
         .Nothing => .Null,
         .UserName => { let who = int_of(vs[0]); .Text(c.name_of(who)) }
-        .FormatType => { let .Some(found) = db.type_at(int_of(vs[0])) else { return text(if int_of(vs[0]) == 0 { "-" } else { db.type_shown(int_of(vs[0]), c.me) }) }; .Text(if vs[1].is_null() { db.spelled(found.name(), c.me) } else { db.spelled(format_type(found, n), c.me) }) }
-        .TypeVisible => { let .Some(i) = db.type_object(int_of(vs[0]), c.me) else { return if db.type_at(int_of(vs[0])).is_some() { .Bool(true) } else { .Null } }; .Bool(db.type_in(plain(db.objects[i].name), c.me) is .Some(k) && k.oid() == db.objects[i].oid) }
+        .FormatType => {
+            let .Some(found) = db.type_at(int_of(vs[0])) else { return text(if int_of(vs[0]) == 0 { "-" } else { db.type_shown(int_of(vs[0]), c.me) }) }
+            .Text(if vs[1].is_null() { db.spelled(found.name(), c.me) } else { db.spelled(format_type(found, n), c.me) })
+        }
+        .TypeVisible => {
+            let .Some(i) = db.type_object(int_of(vs[0]), c.me) else { return if db.type_at(int_of(vs[0])).is_some() { .Bool(true) } else { .Null } }
+            .Bool(db.type_in(plain(db.objects[i].name), c.me) is .Some(k) && k.oid() == db.objects[i].oid)
+        }
         .Guard => { let v = vs[0].clone(); c.vet(db, v, t)?; v }
         .RangeMake => {
             let how = if vs.len() > 2 { if vs[2].is_null() { fail bad("22004", "range constructor flags argument must not be null") }; str_of(vs[2]) } else { "[)" }
@@ -511,7 +599,10 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .RangePart => {
             let .Array(r) = vs[0] else { return .Null }
-            match str_of(vs[1]) { "lower" => r[2].clone(), "upper" => r[5].clone(), "isempty" => .Bool(!flag_of(r, 0)), "lower_inc" => .Bool(flag_of(r, 1) && !flag_of(r, 3)), "upper_inc" => .Bool(flag_of(r, 6)), "lower_inf" => .Bool(flag_of(r, 0) && !flag_of(r, 1)), _ => .Bool(flag_of(r, 4)) }
+            match str_of(vs[1]) {
+                "lower" => r[2].clone(), "upper" => r[5].clone(), "isempty" => .Bool(!flag_of(r, 0)), "lower_inc" => .Bool(flag_of(r, 1) && !flag_of(r, 3)),
+                "upper_inc" => .Bool(flag_of(r, 6)), "lower_inf" => .Bool(flag_of(r, 0) && !flag_of(r, 1)), _ => .Bool(flag_of(r, 4)),
+            }
         }
         .JsonRecord => { let all = c.json_rows(db, vs, false)?; if all.len() == 1 { all[0].clone() } else { .Null } }
         .RowOf => .Loose([(if i < types.len() { types[i].base() } else { vs[i].likely() }, vs[i].clone()) for i in 0..vs.len()]),
@@ -531,12 +622,32 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .RangeMeets | .RangeHolds | .RangeTouches | .RangeBefore | .RangeEndsIn | .RangeStartsIn | .RangeTimes => {
             let (.Array(a), .Array(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
-            match f { .RangeMeets => .Bool(ranges_meet(a, b)), .RangeHolds => .Bool(range_within(b, a)), .RangeTouches => .Bool(ranges_touch(a, b)), .RangeBefore => .Bool(range_before(a, b)), .RangeEndsIn => .Bool(range_ends_in(a, b)), .RangeStartsIn => .Bool(range_starts_in(a, b)), _ => range_common(a, b) }
+            match f {
+                .RangeMeets => .Bool(ranges_meet(a, b)), .RangeHolds => .Bool(range_within(b, a)), .RangeTouches => .Bool(ranges_touch(a, b)),
+                .RangeBefore => .Bool(range_before(a, b)), .RangeEndsIn => .Bool(range_ends_in(a, b)), .RangeStartsIn => .Bool(range_starts_in(a, b)),
+                _ => range_common(a, b),
+            }
         }
-        .RangeHoldsItem => { let .Array(a) = vs[0] else { return .Null }; let .Array(b) = range_from(vs[1], vs[1], true, true, ty(.Numeric))? else { return .Null }; let whole = types[1]; if whole.is(.Int4) || whole.is(.Int8) || whole.is(.Date) { let .Array(d) = range_from(vs[1], vs[1], true, true, whole)? else { return .Null }; return .Bool(range_within(d, a)) }; .Bool(range_within(b, a)) }
+        .RangeHoldsItem => {
+            let .Array(a) = vs[0] else { return .Null }
+            let .Array(b) = range_from(vs[1], vs[1], true, true, ty(.Numeric))? else { return .Null }
+            let whole = types[1]
+            if whole.is(.Int4) || whole.is(.Int8) || whole.is(.Date) {
+                let .Array(d) = range_from(vs[1], vs[1], true, true, whole)? else { return .Null }
+                return .Bool(range_within(d, a))
+            }
+            .Bool(range_within(b, a))
+        }
 
         .OwnEncoding => text("UTF8"),
-        .EncodingNumber => { let all: Vec<str> = ["sqlascii", "eucjp", "euccn", "euckr", "euctw", "eucjis2004", "utf8", "muleinternal", "latin1", "latin2", "latin3", "latin4", "latin5", "latin6", "latin7", "latin8", "latin9", "latin10", "win1256", "win1258", "win866", "win874", "koi8r", "win1251", "win1252", "iso88595", "iso88596", "iso88597", "iso88598", "win1250", "win1253", "win1254", "win1255", "win1257", "koi8u"]; let name = lower(str_of(vs[0])).replace("_", "").replace("-", "").replace(" ", ""); let name = if name == "unicode" { "utf8" } else { name }; .Int(if all.find_index({ x => x == name }) is .Some(i) { i.to_i64() } else { -1 }) }
+        .EncodingNumber => {
+            let all: Vec<str> = ["sqlascii", "eucjp", "euccn", "euckr", "euctw", "eucjis2004", "utf8", "muleinternal", "latin1", "latin2", "latin3", "latin4", "latin5",
+                "latin6", "latin7", "latin8", "latin9", "latin10", "win1256", "win1258", "win866", "win874", "koi8r", "win1251", "win1252", "iso88595", "iso88596",
+                "iso88597", "iso88598", "win1250", "win1253", "win1254", "win1255", "win1257", "koi8u"]
+            let name = lower(str_of(vs[0])).replace("_", "").replace("-", "").replace(" ", "")
+            let name = if name == "unicode" { "utf8" } else { name }
+            .Int(if all.find_index({ x => x == name }) is .Some(i) { i.to_i64() } else { -1 })
+        }
         // How many there were, their sum, and the sum of the squares of what they are off by.
         .FloatAccum => if vs[0] is .Array(xs) && xs.len() == 3 && xs[0] is .Float(n) && xs[1] is .Float(sum) && xs[2] is .Float(squares) && vs[1] is .Float(x) {
             let more = n + 1.0
@@ -544,7 +655,11 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             let off = x * more - all
             .Array([.Float(more), .Float(all), .Float(if n > 0.0 { squares + off * off / (more * n) } else { squares })])
         } else { fail bad("22023", "float8_accum: expected 3-element float8 array") },
-        .FloatMean => if vs[0] is .Array(xs) && xs.len() == 3 && xs[0] is .Float(n) && xs[1] is .Float(sum) { if n == 0.0 { .Null } else { .Float(sum / n) } } else { fail bad("22023", "float8_avg: expected 3-element float8 array") },
+        .FloatMean => if vs[0] is .Array(xs) && xs.len() == 3 && xs[0] is .Float(n) && xs[1] is .Float(sum) {
+            if n == 0.0 { .Null } else { .Float(sum / n) }
+        } else {
+            fail bad("22023", "float8_avg: expected 3-element float8 array")
+        },
         .Encoding => text(encoding_name(int_of(vs[0]))),
         .Expression => .Text(if vs.len() > 2 && vs[2] is .Bool(true) { let e = parse_expr(s) catch { _ => return text(unbracketed(s)) }; flatter(show_expr(e, 0, .Pretty)) } else { move s }),
         .IndexDef => { let d = index_definition(db, int_of(vs[0]), if vs.len() > 1 { n } else { 0 }, vs.len() > 2 && vs[2] is .Bool(true), c.me); if d == "" { .Null } else { .Text(move d) } }
@@ -552,7 +667,10 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .PartRoot => { let all = db.wholes(int_of(vs[0]), c.me); if all.len() == 1 && db.split_of(all[0], c.me).is_none() { .Null } else { .Int(all[all.len() - 1]) } }
         .PartRule => { let s = db.part_rule(int_of(vs[0]), c.me); if s == "" { .Null } else { .Text(move s) } }
         .ConstraintDef => { let d = constraint_definition(db, int_of(vs[0]), vs.len() > 1 && vs[1] is .Bool(true), c.me); if d == "" { .Null } else { .Text(move d) } }
-        .ViewDef => { let .Some(i) = db.table_of(int_of(vs[0]), c.me) else { return .Null }; if db.tables[i].view == "" { .Null } else { .Text(view_definition(db, db.tables[i], vs.len() > 1 && !(vs[1] is .Bool(false)), c.me)) } }
+        .ViewDef => {
+            let .Some(i) = db.table_of(int_of(vs[0]), c.me) else { return .Null }
+            if db.tables[i].view == "" { .Null } else { .Text(view_definition(db, db.tables[i], vs.len() > 1 && !(vs[1] is .Bool(false)), c.me)) }
+        }
         .TableSize | .DatabaseSize => .Int(db.size.to_i64()),
         .SizePretty => {
             let size = int_of(vs[0])
@@ -576,10 +694,15 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             c.zoned(db)
             .Text(move value)
         }
-        .Setting => { if setting_default(s) is .Some(first) { for (k, v) in c.settings { if lower(k) == lower(s) && v != "" { return text(v) } }; return text(first) }; for i in 0..c.settings.len() { if lower(c.settings[i].0) == lower(s) { return text(c.settings[i].1) } }; if vs.len() > 1 && vs[1] is .Bool(true) { return .Null }; fail bad("42704", "unrecognized configuration parameter \"$s\"") }
+        .Setting => {
+            if setting_default(s) is .Some(first) { for (k, v) in c.settings { if lower(k) == lower(s) && v != "" { return text(v) } }; return text(first) }
+            for i in 0..c.settings.len() { if lower(c.settings[i].0) == lower(s) { return text(c.settings[i].1) } }
+            if vs.len() > 1 && vs[1] is .Bool(true) { return .Null }
+            fail bad("42704", "unrecognized configuration parameter \"$s\"")
+        }
     }
 }
-fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 }
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c >= 128 }
 fn after(s: str, at: u64) -> u64 { let i = at + 1; while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }; i }
 priv fn numeric_to_whole(d: decimal.Decimal, how: decimal.Rounding) -> decimal.Decimal fails { SqlError } { decimal.Decimal.rescale(d, 0, how) ?? fail too_precise() }
 /// Why a text is not one of a type, if it is not.
@@ -676,14 +799,23 @@ priv fn json_set(j: Json, path: Vec<Value>, at: u64, new: Json, create: bool) ->
     match j {
         .Object(fs) => {
             let all = fs.clone()
-            if all.find_index({ f => f.key == key }) is .Some(i) { all[i].value = json_set(all[i].value.clone(), path, at + 1, new, create)? } else if create && at + 1 == path.len() { all.push(Field { key: move key, value: new.clone() }) }
+            if all.find_index({ f => f.key == key }) is .Some(i) {
+                all[i].value = json_set(all[i].value.clone(), path, at + 1, new, create)?
+            } else if create && at + 1 == path.len() {
+                all.push(Field { key: move key, value: new.clone() })
+            }
             .Object(ordered(move all))
         }
         .List(xs) => {
             let all = xs.clone()
             let i = try { std.num.parse_i64(key)? } catch { _ => fail bad("22P02", "path element at position ${at + 1} is not an integer: \"$key\"") }
             let k = if i < 0 { i + all.len().to_i64() } else { i }
-            if k >= 0 && k < all.len().to_i64() { all[k.to_u64()] = json_set(all[k.to_u64()].clone(), path, at + 1, new, create)? } else if create && at + 1 == path.len() { all.push(new.clone()); if k < 0 { for i in 1..all.len() { all.swap(all.len() - i, all.len() - i - 1) } } }
+            if k >= 0 && k < all.len().to_i64() {
+                all[k.to_u64()] = json_set(all[k.to_u64()].clone(), path, at + 1, new, create)?
+            } else if create && at + 1 == path.len() {
+                all.push(new.clone())
+                if k < 0 { for i in 1..all.len() { all.swap(all.len() - i, all.len() - i - 1) } }
+            }
             .List(move all)
         }
         _ => j.clone(),
@@ -733,7 +865,9 @@ priv fn time_part(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlErr
     .Num(decimal.Decimal.from_i64_scale(n, scale) ?? fail too_precise())
 }
 priv fn extract(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError } {
-    if !t.is(.Date) && unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute" { return time_part(unit, if unit == "hour" { floor_mod(us, DAY_US) } else { us }, t, ahead)? }
+    if !t.is(.Date) && unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute" {
+        return time_part(unit, if unit == "hour" { floor_mod(us, DAY_US) } else { us }, t, ahead)?
+    }
     let days = floor_div(us, DAY_US)
     let (y, m, d) = civil_of(days)
     let rest = floor_mod(us, DAY_US)
@@ -745,7 +879,11 @@ priv fn extract(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError
         "decade" => floor_div(y, 10), "century" => if y > 0 { (y + 99) / 100 } else { -((100 - y) / 100) }, "millennium" => if y > 0 { (y + 999) / 1000 } else { -((1000 - y) / 1000) },
         "isoyear" => { let (year, _) = iso_week(days); if year > 0 { year } else { year - 1 } }
         "epoch" => days * 86_400,
-        "julian" => { if t.is(.Date) { return .Num(decimal.Decimal.from_i64(days + JULIAN)) }; if rest == 0 { fail too_precise() }; return .Num(numeric_add(decimal.Decimal.from_i64(days + JULIAN), numeric_divide(decimal.Decimal.from_i64(rest), decimal.Decimal.from_i64(DAY_US))?)?) }
+        "julian" => {
+            if t.is(.Date) { return .Num(decimal.Decimal.from_i64(days + JULIAN)) }
+            if rest == 0 { fail too_precise() }
+            return .Num(numeric_add(decimal.Decimal.from_i64(days + JULIAN), numeric_divide(decimal.Decimal.from_i64(rest), decimal.Decimal.from_i64(DAY_US))?)?)
+        }
         _ => fail no_unit(unit, t),
     }
     .Num(decimal.Decimal.from_i64(n))

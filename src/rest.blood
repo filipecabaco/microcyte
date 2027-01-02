@@ -31,7 +31,14 @@ fn Conns.rest(mut all: Conns, id: i32) {
 /// Who is connected to a database, other than connections that are taken out.
 fn Conns.busy(all: Conns, slot: u64, db: Db) -> Vec<Busy> {
     let out: Vec<Busy> = []
-    for (_, held) in all.awake.entries() { let c = std.Box.view(held); if c.session.pid != 0 && c.slot == slot && !c.closing { let b = c.busy(); if c.parked { b.behind = c.session.waits_for(db); b.wants = c.session.wants; b.shares = c.session.shares; if b.behind < 0 { b.mood = 'z'; b.behind = 0 } }; out.push(move b) } }
+    for (_, held) in all.awake.entries() {
+        let c = std.Box.view(held)
+        if c.session.pid != 0 && c.slot == slot && !c.closing {
+            let b = c.busy()
+            if c.parked { b.behind = c.session.waits_for(db); b.wants = c.session.wants; b.shares = c.session.shares; if b.behind < 0 { b.mood = 'z'; b.behind = 0 } }
+            out.push(move b)
+        }
+    }
     for (_, held) in all.resting.entries() {
         let r = std.Box.view(held)
         if r.slot != slot { continue }
@@ -74,7 +81,8 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
     s.opened = r.opened
     s.unnamed = r.unnamed
     let _ = s.news()
-    Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number, since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, own: if r.confined { r.database.clone() } else { "" } }
+    Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number,
+        since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, own: if r.confined { r.database.clone() } else { "" } }
 }
 
 // -- databases ---------------------------------------------------------------

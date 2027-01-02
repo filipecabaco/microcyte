@@ -83,7 +83,16 @@ priv fn Parser.granted_things(mut p: Parser, mut g: GrantSpec) fails { SqlError 
         return
     }
     for w in ["foreign", "tablespace", "large"] { if p.sees(w) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { fail unsupported("GRANT and REVOKE ON ${upper(w)}", at) } }
-    if (p.sees("type") || p.sees("domain")) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { g.word = if p.sees("type") { "type" } else { "domain" }; p.i += 1; g.sort = "T" } else if p.sees("sequence") && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") { p.i += 1; g.sort = "S" } else { let _ = p.take("table") }
+    if (p.sees("type") || p.sees("domain")) && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") {
+        g.word = if p.sees("type") { "type" } else { "domain" }
+        p.i += 1
+        g.sort = "T"
+    } else if p.sees("sequence") && !p.sees_at(1, "to") && !p.sees_at(1, "from") && !p.sees_at(1, ",") {
+        p.i += 1
+        g.sort = "S"
+    } else {
+        let _ = p.take("table")
+    }
     g.names = p.table_names()?
 }
 priv fn Parser.grantees(mut p: Parser, move first: GrantSpec) -> GrantSpec fails { SqlError } {

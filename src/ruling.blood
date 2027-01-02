@@ -16,7 +16,11 @@ fn path_text(path: Vec<Portion>) -> str {
     for x in path {
         match x {
             .Field(n) => out.push(".${quote_name(n)}"),
-            .At { low, high, whole } => { let a = if low is .Some(e) { show_expr(e, 0, .Stored) } else { "" }; let z = if high is .Some(e) { show_expr(e, 0, .Stored) } else { "" }; out.push(if whole { "[$a:$z]" } else { "[$z]" }) }
+            .At { low, high, whole } => {
+                let a = if low is .Some(e) { show_expr(e, 0, .Stored) } else { "" }
+                let z = if high is .Some(e) { show_expr(e, 0, .Stored) } else { "" }
+                out.push(if whole { "[$a:$z]" } else { "[$z]" })
+            }
         }
     }
     out
@@ -36,13 +40,15 @@ const PAIR: str = "\u{1}pair"
 fn Deed.text(d: Deed) -> str { std.text.join([d.verb.clone(), "${d.target}", std.text.join(d.columns, INNER_CUT), "${d.form}", d.query.clone(), d.gives.clone(), std.text.join(d.parts, INNER_CUT)], CUT) }
 priv fn read_deed(s: str) -> Deed {
     let w = s.split(CUT)
-    Deed { verb: w[0].clone(), target: std.num.parse_i64(w[1]) ?? 0, columns: if w[2] == "" { [] } else { [x.clone() for x in w[2].split(INNER_CUT)] }, form: std.num.parse_u64(w[3]) ?? 0, query: w[4].clone(), gives: w[5].clone(), parts: if w.len() < 7 || w[6] == "" { [] } else { [x.clone() for x in w[6].split(INNER_CUT)] } }
+    Deed { verb: w[0].clone(), target: std.num.parse_i64(w[1]) ?? 0, columns: if w[2] == "" { [] } else { [x.clone() for x in w[2].split(INNER_CUT)] },
+        form: std.num.parse_u64(w[3]) ?? 0, query: w[4].clone(), gives: w[5].clone(),
+        parts: if w.len() < 7 || w[6] == "" { [] } else { [x.clone() for x in w[6].split(INNER_CUT)] } }
 }
 priv fn deeds(o: Object) -> Vec<Deed> { [read_deed(o.texts[i]) for i in 3..o.texts.len()] }
 /// `2` is UPDATE, `3` INSERT and `4` DELETE, as the system tables have them.
 fn event_word(event: str) -> str { match event { "3" => "INSERT", "2" => "UPDATE", _ => "DELETE" } }
 fn Db.rules_of(db: Db, table: i64, me: u64) -> Vec<Object> {
-    let out = [o.clone() for o in db.objects if o.class is .Rule && o.on == table && seen(o.made, o.gone, me)]
+    let out = [o.clone() for o in db.objects if o.class is .Rule && o.on == table && o.there(me)]
     out.sort_by({ (a: Object, b: Object) -> std.Ordering => a.name.cmp(b.name) })
     out
 }
@@ -52,7 +58,7 @@ priv fn is_on(o: Object) -> bool { o.numbers.len() < 2 || o.numbers[1] is 79 | 6
 // -- making ------------------------------------------------------------------
 
 priv fn core_of(move items: Vec<Item>, move from_: Vec<Source>, where_: Option<Expr>) -> Select {
-    Select { ctes: [], body: .Core(Core { distinct: false, distinct_on: [], items: move items, from_: move from_, where_: where_.clone(), group: [], having: .None }), order: [], limit: .None, offset: .None }
+    Select { body: .Core(Core { items: move items, from_: move from_, where_: where_.clone() }) }
 }
 
 priv fn table_source(t: Table, home: str, alias: str) -> Source { .Table { name: [home.clone(), t.name.clone()], alias: .Some(alias.clone()), columns: [], pos: Pos {}, how: if alias is "old" | "new" { 4 } else { 0 } } }
@@ -71,7 +77,11 @@ priv fn pair_sources(db: Db, t: Table, event: str) -> Vec<Source> {
     out
 }
 priv fn called_pair(s: Source) -> bool {
-    match s { .Table { alias, name, .. } => (if alias is .Some(a) { a.clone() } else { name[name.len() - 1].clone() }) is "old" | "new", .Query { alias, .. } => alias is "old" | "new", .Call { alias, .. } | .Rows { alias, .. } => alias is .Some("old" | "new"), .Join { l, r, .. } => called_pair(l) || called_pair(r) }
+    match s {
+        .Table { alias, name, .. } => (if alias is .Some(a) { a.clone() } else { name[name.len() - 1].clone() }) is "old" | "new",
+        .Query { alias, .. } => alias is "old" | "new", .Call { alias, .. } | .Rows { alias, .. } => alias is .Some("old" | "new"),
+        .Join { l, r, .. } => called_pair(l) || called_pair(r),
+    }
 }
 priv fn Ctx.kept_query(c: Ctx, db: Db, q: Select) -> str fails { SqlError } {
     let b = Binder { me: c.me, noting: true }
@@ -114,7 +124,12 @@ priv fn Ctx.read_action(c: Ctx, db: Db, t: Table, event: str, st: Statement) -> 
                     for r in all {
                         if r.len() != many { fail bad_at("42601", "VALUES lists must all be the same length", place(r[0]).at) }
                         for i in 0..many {
-                            if r[i] is .Column { parts, .. } && parts.len() == 2 && parts[0] == "" { c.may_be_unsaid(target, out.columns[i], pos)?; items.push(Item { x: .Null, name: .Some(UNSAID.clone()) }) } else { items.push(Item { x: r[i].clone(), name: .None }) }
+                            if r[i] is .Column { parts, .. } && parts.len() == 2 && parts[0] == "" {
+                                c.may_be_unsaid(target, out.columns[i], pos)?
+                                items.push(Item { x: .Null, name: .Some(UNSAID.clone()) })
+                            } else {
+                                items.push(Item { x: r[i].clone(), name: .None })
+                            }
                         }
                     }
                     out.form = all.len()
@@ -211,7 +226,10 @@ fn Ctx.try_deeds(mut c: Ctx, mut db: Db, t: Table, event: str, all: Vec<Deed>, t
             for i in 0..plan.columns.len() {
                 if i >= t.columns.len() { fail bad("42P17", "RETURNING list has too many entries") }
                 let (has, wants) = (plan.columns[i].ty, t.columns[i].ty)
-                if has != wants { fail SqlError { code: "42P17", msg: "RETURNING list's entry ${i + 1} has different type from column \"${t.columns[i].name}\"", detail: "RETURNING list entry has type ${db.spelled(has.name(), c.me)}, but column has type ${db.spelled(wants.name(), c.me)}." } }
+                if has != wants {
+                    fail SqlError { code: "42P17", msg: "RETURNING list's entry ${i + 1} has different type from column \"${t.columns[i].name}\"",
+                        detail: "RETURNING list entry has type ${db.spelled(has.name(), c.me)}, but column has type ${db.spelled(wants.name(), c.me)}." }
+                }
             }
             if plan.columns.len() < t.columns.len() { fail bad("42P17", "RETURNING list has too few entries") }
         }
@@ -275,7 +293,9 @@ priv fn Ctx.deed_statement(c: Ctx, db: Db, d: Deed, pair: Source, by: Vec<(str, 
         for k in db.tables[at].columns { if k.made_of == "" { first = .Some(k.clone()); break } }
         let _ = b
         let .Some(k) = first else { fail unsupported("DEFAULT VALUES in a rule for a table without columns", 0) }
-        return .Insert { table: move full, alias: move alias, columns: [k.name.clone()], paths: [], source: .Some(core_of([Item { x: cast_to(c.default_of(db, db.tables[at], k)?, k), name: .None }], [pair.clone()], cond)), conflict: .Fail, returning: returning.clone(), pos: 0, over: "" }
+        return .Insert { table: move full, alias: move alias, columns: [k.name.clone()], paths: [],
+            source: .Some(core_of([Item { x: cast_to(c.default_of(db, db.tables[at], k)?, k), name: .None }], [pair.clone()], cond)), conflict: .Fail,
+            returning: returning.clone(), pos: 0, over: "" }
     }
     let (whole, core) = c.shown_core(db, d.query)?
     let w = Walker { job: .Swap { by: by.clone() }, me: c.me }
@@ -301,7 +321,12 @@ priv fn Ctx.deed_statement(c: Ctx, db: Db, d: Deed, pair: Source, by: Vec<(str, 
         if d.form > 0 {
             let t = db.tables[at]
             let many = d.columns.len()
-            for i in 0..next.items.len() { if next.items[i].x is .Text(_) && d.part(i % many) == "" && t.column(d.columns[i % many]) is .Some(at_) { next.items[i].x = cast_to(next.items[i].x, t.columns[at_]) }; next.items[i].name = .None }
+            for i in 0..next.items.len() {
+                if next.items[i].x is .Text(_) && d.part(i % many) == "" && t.column(d.columns[i % many]) is .Some(at_) {
+                    next.items[i].x = cast_to(next.items[i].x, t.columns[at_])
+                }
+                next.items[i].name = .None
+            }
             let body: Option<Body> = .None
             for r in 0..d.form {
                 let one = next.clone()
@@ -310,17 +335,26 @@ priv fn Ctx.deed_statement(c: Ctx, db: Db, d: Deed, pair: Source, by: Vec<(str, 
             }
             if body is .Some(x) { out.body = x.clone() }
         } else { out.body = .Core(move next) }
-        return .Insert { table: move full, alias: move alias, columns: d.columns.clone(), paths: if d.parts.len() > 0 { move paths } else { [] }, source: .Some(move out), conflict: .Fail, returning: returning.clone(), pos: 0, over: "" }
+        return .Insert { table: move full, alias: move alias, columns: d.columns.clone(), paths: if d.parts.len() > 0 { move paths } else { [] }, source: .Some(move out),
+            conflict: .Fail, returning: returning.clone(), pos: 0, over: "" }
     }
     let (_, called) = target_of(next.from_[0])
     let rest: Vec<Source> = [pair.clone()]
     for i in 1..next.from_.len() { rest.push(next.from_[i].clone()) }
     if d.verb == "delete" { return .Delete { table: move full, alias: move called, using: move rest, where_: next.where_.clone(), returning: returning.clone(), pos: 0 } }
-    .Update { table: move full, alias: move called, set: [Assign { column: d.columns[i].clone(), value: .Some(next.items[i].x.clone()), pos: 0, path: paths[i].clone() } for i in 0..d.columns.len()], from_: move rest, where_: next.where_.clone(), returning: returning.clone(), pos: 0 }
+    .Update { table: move full, alias: move called,
+        set: [Assign { column: d.columns[i].clone(), value: .Some(next.items[i].x.clone()), pos: 0, path: paths[i].clone() } for i in 0..d.columns.len()],
+        from_: move rest, where_: next.where_.clone(), returning: returning.clone(), pos: 0 }
 }
 /// What a column gets that a statement says nothing of.
 priv fn Ctx.default_of(c: Ctx, db: Db, t: Table, k: Column) -> Expr fails { SqlError } {
-    if k.identity != "" { for q in db.sequences { if q.table == t.oid && q.column == k.name && seen(q.made, q.gone, c.me) { return .Call { name: "nextval", args: [.Cast { x: .Text("${q.oid}"), to: ty(.Regclass), modifier: -1, named: plain(""), pos: Pos {} }], star: false, distinct: false, order: [], filter: .None, pos: Pos {} } } } }
+    if k.identity != "" {
+        for q in db.sequences {
+            if q.table == t.oid && q.column == k.name && q.there(c.me) {
+                return call("nextval", [.Cast { x: .Text("${q.oid}"), to: ty(.Regclass), modifier: -1, named: plain(""), pos: Pos {} }], Pos {})
+            }
+        }
+    }
     let first = k.default.clone()
     let at = k.ty.domain
     while first == "" && db.type_object(at, c.me) is .Some(i) { first = db.objects[i].texts[0].clone(); at = db.objects[i].numbers[1] }
@@ -360,13 +394,14 @@ priv fn Ctx.pair(mut c: Ctx, db: Db, t: Table, st: Statement, used: Vec<(str, st
                 if row.len() == 0 { row.push(.Number("1")) }
                 out.push(move row)
             }
-            .Query { query: Select { ctes: [], body: .Values(move out), order: [], limit: .None, offset: .None }, alias: PAIR, lateral: false, columns: if wanted.len() == 0 { ["x"] } else { ["new.$n" for n in wanted] } }
+            .Query { query: Select { body: .Values(move out) }, alias: PAIR, lateral: false, columns: if wanted.len() == 0 { ["x"] } else { ["new.$n" for n in wanted] } }
         }
         .Update { table, alias, set, from_, where_, .. } => {
             let by = c.change_names(db, t, st)?
             let items = [named_item(x.2, "${x.0}.${x.1}") for x in by if used.any({ u => u.0 == x.0 && u.1 == x.1 })]
             if items.len() == 0 { items.push(move one) }
-            let all: Vec<Source> = [.Table { name: if table.schema == "" { [table.name.clone()] } else { [table.schema.clone(), table.name.clone()] }, alias: alias.clone(), columns: [], pos: Pos {}, how: if table.only { 1 } else { 0 } }]
+            let all: Vec<Source> = [.Table { name: if table.schema == "" { [table.name.clone()] } else { [table.schema.clone(), table.name.clone()] }, alias: alias.clone(), columns: [],
+                pos: Pos {}, how: if table.only { 1 } else { 0 } }]
             for s in from_ { all.push(s.clone()) }
             let _ = set
             .Query { query: core_of(move items, move all, where_), alias: PAIR, lateral: false, columns: [] }
@@ -375,7 +410,8 @@ priv fn Ctx.pair(mut c: Ctx, db: Db, t: Table, st: Statement, used: Vec<(str, st
             let by = c.change_names(db, t, st)?
             let items = [named_item(x.2, "${x.0}.${x.1}") for x in by if used.any({ u => u.0 == x.0 && u.1 == x.1 })]
             if items.len() == 0 { items.push(move one) }
-            let all: Vec<Source> = [.Table { name: if table.schema == "" { [table.name.clone()] } else { [table.schema.clone(), table.name.clone()] }, alias: alias.clone(), columns: [], pos: Pos {}, how: if table.only { 1 } else { 0 } }]
+            let all: Vec<Source> = [.Table { name: if table.schema == "" { [table.name.clone()] } else { [table.schema.clone(), table.name.clone()] }, alias: alias.clone(), columns: [],
+                pos: Pos {}, how: if table.only { 1 } else { 0 } }]
             for s in using { all.push(s.clone()) }
             .Query { query: core_of(move items, move all, where_), alias: PAIR, lateral: false, columns: [] }
         }
@@ -413,7 +449,7 @@ fn Ctx.has_rules(c: Ctx, db: Db, table: Name) -> Option<u64> {
     if !db.ruled { return .None }
     let at = db.table(table, c.me) ?? return .None
     let oid = db.tables[at].oid
-    if db.objects.any({ o => o.class is .Rule && o.on == oid && seen(o.made, o.gone, c.me) }) { .Some(at) } else { .None }
+    if db.objects.any({ o => o.class is .Rule && o.on == oid && o.there(c.me) }) { .Some(at) } else { .None }
 }
 /// Whether it is on: `O`, `D` for not, `A` for always and `R` only for a replica.
 fn rule_letter(o: Object) -> str { if o.numbers.len() < 2 { "O" } else { match o.numbers[1] { 68 => "D", 65 => "A", 82 => "R", _ => "O" } } }
@@ -429,7 +465,9 @@ fn Ctx.ruled(mut c: Ctx, mut db: Db, st: Statement, at: u64, event: str) -> Answ
     let t = db.tables[at].clone()
     let all = [o.clone() for o in db.rules_of(t.oid, c.me) if is_on(o)]
     let word = event_word(event)
-    if (if st is .Insert { paths, .. } { paths.len() > 0 } else if st is .Update { set, .. } { set.any({ a => a.path.len() > 0 || a.of > 0 }) } else { false }) { fail unsupported("giving a part of a column of a table that has rules", 0) }
+    if (if st is .Insert { paths, .. } { paths.len() > 0 } else if st is .Update { set, .. } { set.any({ a => a.path.len() > 0 || a.of > 0 }) } else { false }) {
+        fail unsupported("giving a part of a column of a table that has rules", 0)
+    }
     if st is .Insert { conflict, .. } && !(conflict is .Fail) && all.any({ o => o.texts[0] is "2" | "3" }) { fail bad("0A000", "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules") }
     all.retain({ o => o.texts[0] == event })
     if all.len() == 0 { return c.as_before(mut db, st)? }
@@ -440,7 +478,10 @@ fn Ctx.ruled(mut c: Ctx, mut db: Db, st: Statement, at: u64, event: str) -> Answ
     if returning.len() > 0 && returning[0].x is .Column { parts, .. } && parts[0] == BOTH { fail unsupported("old and new in the RETURNING of a change of \"${t.name}\", which has rules,", 0) }
     let speaker: Option<Deed> = .None
     if instead { for o in all { if o.texts[1] != "" && o.texts[2] == "" { for d in deeds(o) { if d.gives != "" && speaker.is_none() { speaker = .Some(d.clone()) } } } } }
-    if returning.len() > 0 && (instead || partly) && speaker.is_none() { fail SqlError { code: "0A000", msg: "cannot perform $word RETURNING on relation \"${t.name}\"", hint: "You need an unconditional ON $word DO INSTEAD rule with a RETURNING clause." } }
+    if returning.len() > 0 && (instead || partly) && speaker.is_none() {
+        fail SqlError { code: "0A000", msg: "cannot perform $word RETURNING on relation \"${t.name}\"",
+            hint: "You need an unconditional ON $word DO INSTEAD rule with a RETURNING clause." }
+    }
     let plans = all.any({ o => o.texts.len() > 3 })
     if !instead && !partly && !plans { return c.as_before(mut db, st)? }
     let names = pair_names(t)
@@ -527,9 +568,11 @@ priv fn Ctx.but(mut c: Ctx, db: Db, t: Table, st: Statement, rules: Vec<Object>)
             let from_ = c.pair(db, t, st, used)?
             if into.len() == 0 { fail unsupported("DEFAULT VALUES for a table that has a rule with INSTEAD and a condition", pos) }
             let items = [Item { x: .Column { parts: [PAIR, "new.$n"], pos: Pos {} }, name: .None } for n in into]
-            .Insert { table: table.clone(), alias: alias.clone(), columns: move into, paths: [], source: .Some(core_of(move items, [move from_], tests)), conflict: .Fail, returning: returning.clone(), pos, over: over.clone() }
+            .Insert { table: table.clone(), alias: alias.clone(), columns: move into, paths: [], source: .Some(core_of(move items, [move from_], tests)), conflict: .Fail,
+                returning: returning.clone(), pos, over: over.clone() }
         }
-        .Update { table, alias, set, from_, where_, returning, pos } => .Update { table: table.clone(), alias: alias.clone(), set: [a.clone() for a in set], from_: from_.clone(), where_: both(where_, tests), returning: returning.clone(), pos },
+        .Update { table, alias, set, from_, where_, returning, pos } => .Update { table: table.clone(), alias: alias.clone(), set: [a.clone() for a in set],
+            from_: from_.clone(), where_: both(where_, tests), returning: returning.clone(), pos },
         .Delete { table, alias, using, where_, returning, pos } => .Delete { table: table.clone(), alias: alias.clone(), using: using.clone(), where_: both(where_, tests), returning: returning.clone(), pos },
         _ => fail bad("XX000", "a rule is about no such statement"),
     }
@@ -549,8 +592,18 @@ priv fn Ctx.obey(mut c: Ctx, mut db: Db, t: Table, st: Statement, event: str, al
             if d.verb == "select" { fail unsupported("running a rule with SELECT", 0) }
             if d.verb == "notify" { c.notify(d.columns[0], d.columns[1])?; continue }
             let used = needs.clone()
-            if d.gives != "" && returning.len() > 0 { let (_, core) = c.shown_core(db, d.gives)?; let w = Walker { job: .Swap { by: [] }, me: c.me }; for i in core.items { let _ = w.expr(db, i.x)? }; for u in w.used { if !used.contains(u) { used.push(u.clone()) } } }
-            if d.query != "" { let (_, core) = c.shown_core(db, d.query)?; let w = Walker { job: .Swap { by: [] }, me: c.me }; let _ = w.body(db, .Core(move core))?; for u in w.used { if !used.contains(u) { used.push(u.clone()) } } }
+            if d.gives != "" && returning.len() > 0 {
+                let (_, core) = c.shown_core(db, d.gives)?
+                let w = Walker { job: .Swap { by: [] }, me: c.me }
+                for i in core.items { let _ = w.expr(db, i.x)? }
+                for u in w.used { if !used.contains(u) { used.push(u.clone()) } }
+            }
+            if d.query != "" {
+                let (_, core) = c.shown_core(db, d.query)?
+                let w = Walker { job: .Swap { by: [] }, me: c.me }
+                let _ = w.body(db, .Core(move core))?
+                for u in w.used { if !used.contains(u) { used.push(u.clone()) } }
+            }
             let given: Vec<Item> = if instead && o.texts[1] != "" && o.texts[2] == "" && d.gives != "" && !spoke && returning.len() > 0 { c.given_back(db, t, st, d, returning)? } else { [] }
             let from_ = c.pair(db, t, st, used)?
             let next = c.deed_statement(db, d, from_, names, cond, given)?
@@ -578,7 +631,10 @@ priv fn Ctx.obey(mut c: Ctx, mut db: Db, t: Table, st: Statement, event: str, al
 }
 /// What a statement wants back, in terms of what the action gives.
 priv fn Ctx.given_back(c: Ctx, db: Db, t: Table, st: Statement, d: Deed, returning: Vec<Item>) -> Vec<Item> fails { SqlError } {
-    let called = match st { .Insert { table, alias, .. } => alias.clone() ?? table.name.clone(), .Update { table, alias, .. } => alias.clone() ?? table.name.clone(), .Delete { table, alias, .. } => alias.clone() ?? table.name.clone(), _ => "" }
+    let called = match st {
+        .Insert { table, alias, .. } => alias.clone() ?? table.name.clone(), .Update { table, alias, .. } => alias.clone() ?? table.name.clone(),
+        .Delete { table, alias, .. } => alias.clone() ?? table.name.clone(), _ => "",
+    }
     let (_, core) = c.shown_core(db, d.gives)?
     let inner = Walker { job: .Swap { by: pair_names(t) }, me: c.me }
     for i in 0..core.items.len() { core.items[i].x = inner.expr(db, core.items[i].x)? }
@@ -611,7 +667,11 @@ fn rule_uses(db: Db, o: Object, me: u64) -> Vec<(i64, i64)> {
             for u in b.uses { if !out.contains(u) { out.push(u) } }
         }
     }
-    if o.texts[2] != "" && db.table_of(o.on, me) is .Some(i) { for k in 0..db.tables[i].columns.len() { if mentions(o.texts[2], db.tables[i].columns[k].name) && !out.contains((o.on, k.to_i64() + 1)) { out.push((o.on, k.to_i64() + 1)) } } }
+    if o.texts[2] != "" && db.table_of(o.on, me) is .Some(i) {
+        for k in 0..db.tables[i].columns.len() {
+            if mentions(o.texts[2], db.tables[i].columns[k].name) && !out.contains((o.on, k.to_i64() + 1)) { out.push((o.on, k.to_i64() + 1)) }
+        }
+    }
     out
 }
 fn rule_title(db: Db, o: Object, me: u64) -> str {
@@ -622,7 +682,7 @@ fn Ctx.lose_rule(mut c: Ctx, mut db: Db, oid: i64) { db.drop_objects_on(oid, c.m
 /// A column went away that no rule uses.
 fn Ctx.rules_forget(mut c: Ctx, mut db: Db, oid: i64, column: u64) fails { SqlError } {
     for o in db.objects.clone() {
-        if !(o.class is .Rule) || o.texts.len() < 4 || !seen(o.made, o.gone, c.me) || !o.texts.any({ s => s.contains("$MARK$oid\"") }) { continue }
+        if !(o.class is .Rule) || o.texts.len() < 4 || !o.there(c.me) || !o.texts.any({ s => s.contains("$MARK$oid\"") }) { continue }
         let next = o.clone()
         for i in 3..o.texts.len() {
             let d = read_deed(o.texts[i])
@@ -636,7 +696,7 @@ fn Ctx.rules_forget(mut c: Ctx, mut db: Db, oid: i64, column: u64) fails { SqlEr
 /// A column has another name. Queries have the names that there were, so only the lists of what is stored need to follow.
 fn Ctx.rules_follow(mut c: Ctx, mut db: Db, table: i64, was: str, to: str) {
     for o in db.objects.clone() {
-        if !(o.class is .Rule) || o.texts.len() < 4 || !seen(o.made, o.gone, c.me) { continue }
+        if !(o.class is .Rule) || o.texts.len() < 4 || !o.there(c.me) { continue }
         let next = o.clone()
         for i in 3..o.texts.len() {
             let d = read_deed(o.texts[i])
@@ -677,9 +737,16 @@ priv fn Ctx.deed_shown(c: Ctx, db: Db, d: Deed, s: Style) -> str fails { SqlErro
     if d.verb == "insert" {
         let head = "INSERT INTO $on${if alias is .Some(a) { " AS ${quote_name(a)}" } else { "" }} ($into)"
         // Postgres keeps a text as the type that it is for.
-        if db.table_of(d.target, c.me) is .Some(at) && d.form > 0 { for i in 0..core.items.len() { if d.part(i % d.columns.len()) == "" { core.items[i].x = text_for(core.items[i].x, db.tables[at], d.columns[i % d.columns.len()]) } } }
+        if db.table_of(d.target, c.me) is .Some(at) && d.form > 0 {
+            for i in 0..core.items.len() {
+                if d.part(i % d.columns.len()) == "" { core.items[i].x = text_for(core.items[i].x, db.tables[at], d.columns[i % d.columns.len()]) }
+            }
+        }
         if d.form == 1 { return "$head\n  VALUES (${std.text.join([if unsaid[i] { "DEFAULT" } else { show_expr(core.items[i].x, 0, s) } for i in 0..core.items.len()], ", ")})$ends" }
-        if d.form > 1 { let many = d.columns.len(); return "$head VALUES ${std.text.join(["(${std.text.join([if unsaid[r * many + i] { "DEFAULT" } else { show_expr(core.items[r * many + i].x, 0, s) } for i in 0..many], ",")})" for r in 0..d.form], ", ")}$ends" }
+        if d.form > 1 {
+            let many = d.columns.len()
+            return "$head VALUES ${std.text.join(["(${std.text.join([if unsaid[r * many + i] { "DEFAULT" } else { show_expr(core.items[r * many + i].x, 0, s) } for i in 0..many], ",")})" for r in 0..d.form], ", ")}$ends"
+        }
         let next = q.clone()
         next.body = nameless(.Core(move core))
         return "$head ${show_query(next, s, 1)}$ends"

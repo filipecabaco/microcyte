@@ -6,7 +6,8 @@ pub struct VacuumSpec { tables: Vec<Name> = [], columns: Vec<Vec<str>> = [], ana
 
 // -- reading -----------------------------------------------------------------
 
-priv const VACUUM_WORDS: [str; 15] = ["verbose", "analyze", "skip_locked", "buffer_usage_limit", "freeze", "full", "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "analyse"]
+priv const VACUUM_WORDS: [str; 15] = ["verbose", "analyze", "skip_locked", "buffer_usage_limit", "freeze", "full", "disable_page_skipping", "index_cleanup",
+    "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "analyse"]
 /// `(full, parallel 2)`: each option with what it says, which is empty for nothing.
 fn Parser.upkeep_options(mut p: Parser, word: str) -> Vec<(str, str)> fails { SqlError } {
     let out: Vec<(str, str)> = []
@@ -37,7 +38,12 @@ fn Parser.upkeep_options(mut p: Parser, word: str) -> Vec<(str, str)> fails { Sq
 fn Parser.vacuum(mut p: Parser) -> Statement fails { SqlError } {
     let s = VacuumSpec {}
     let options: Vec<(str, str)> = []
-    if p.sees("(") { options = p.upkeep_options("vacuum")? } else { for w in ["full", "freeze", "verbose"] { if p.take(w) { options.push((w.clone(), "")) } }; if p.take("analyze") || p.take("analyse") { options.push(("analyze", "")) } }
+    if p.sees("(") {
+        options = p.upkeep_options("vacuum")?
+    } else {
+        for w in ["full", "freeze", "verbose"] { if p.take(w) { options.push((w.clone(), "")) } }
+        if p.take("analyze") || p.take("analyse") { options.push(("analyze", "")) }
+    }
     s.analyze = options.any({ o => o.0 is "analyze" | "analyse" && o.1 != "off" })
     if options.any({ o => o.0 == "full" && o.1 != "off" }) && options.any({ o => o.0 == "parallel" && o.1 != "0" }) { fail bad("0A000", "VACUUM FULL cannot be performed in parallel") }
     p.upkeep_tables(mut s)?
@@ -60,7 +66,7 @@ fn Db.upkeep(db: Db, s: VacuumSpec, word: str, me: u64) -> Vec<str> fails { SqlE
     for i in 0..s.tables.len() {
         let t = db.tables[db.need_target(s.tables[i], 0, me)?]
         if t.kind == "v" || t.is_far() { out.push("WARNING:skipping \"${t.name}\" --- cannot $word non-tables or special system tables"); continue }
-        for c in s.columns[i] { if t.column(c).is_none() { fail bad("42703", "column \"$c\" of relation \"${t.name}\" does not exist") } }
+        for c in s.columns[i] { if t.column(c).is_none() { fail no_column(c, t.name) } }
     }
     out
 }
@@ -81,7 +87,18 @@ fn Parser.database_look(mut p: Parser, name: str) -> Statement fails { SqlError 
     let options: Vec<(str, str)> = []
     while true {
         let pos = p.pos().at
-        let what = if p.take_all(["connection", "limit"]) { "@limit" } else if p.take("allow_connections") { "@open" } else if p.take("is_template") { "@template" } else if p.words[p.i].token is .Word(w) { if options.len() == 0 || !(p.words[p.i].token is .End) { fail bad_at("42601", "option \"$w\" not recognized", pos) }; "" } else { break }
+        let what = if p.take_all(["connection", "limit"]) {
+            "@limit"
+        } else if p.take("allow_connections") {
+            "@open"
+        } else if p.take("is_template") {
+            "@template"
+        } else if p.words[p.i].token is .Word(w) {
+            if options.len() == 0 || !(p.words[p.i].token is .End) { fail bad_at("42601", "option \"$w\" not recognized", pos) }
+            ""
+        } else {
+            break
+        }
         let _ = p.take("=")
         if options.any({ o => o.0 == what }) { fail bad_at("42601", "conflicting or redundant options", pos) }
         if what == "@limit" {
@@ -180,7 +197,10 @@ fn Parser.tie(mut p: Parser, what: str) -> Option<Statement> fails { SqlError } 
 
 fn Ctx.tie(mut c: Ctx, mut db: Db, what: str, name: Name, on: Name, target: Option<RoutineRef>, extension: str, off: bool) -> Answer fails { SqlError } {
     let oid: i64 = match what {
-        "trigger" => { let at = db.need_target(on, 0, c.me)?; (db.trigger_named(db.tables[at].oid, name.name, c.me) ?? fail bad("42704", "trigger \"${name.name}\" for table \"${db.tables[at].name}\" does not exist")).oid }
+        "trigger" => {
+            let at = db.need_target(on, 0, c.me)?
+            (db.trigger_named(db.tables[at].oid, name.name, c.me) ?? fail bad("42704", "trigger \"${name.name}\" for table \"${db.tables[at].name}\" does not exist")).oid
+        }
         "index" => { let (i, k) = db.index(name, c.me) ?? fail bad("42P01", "relation \"${name.shown()}\" does not exist"); db.tables[i].indexes[k].oid }
         "materialized view" => db.tables[db.need_target(name, 0, c.me)?].oid,
         _ => { let r = c.need_routine(db, what, target ?? fail bad("42601", "syntax error"))?; r.oid }
@@ -195,11 +215,20 @@ fn Ctx.tie(mut c: Ctx, mut db: Db, what: str, name: Name, on: Name, target: Opti
 }
 /// Takes away what said that it depends on an extension that goes.
 fn Ctx.untie(mut c: Ctx, mut db: Db, extension: i64) needs { Machine } fails { SqlError } {
-    let all = [o.clone() for o in db.objects if o.class is .Tied && o.numbers[0] == extension && seen(o.made, o.gone, c.me)]
+    let all = [o.clone() for o in db.objects if o.class is .Tied && o.numbers[0] == extension && o.there(c.me)]
     for o in all {
         match o.name {
             "trigger" => if db.object(.Trigger, o.on, c.me).is_some() { c.lose_trigger(mut db, o.on) },
-            "index" => { let at: Option<(u64, u64)> = .None; for i in 0..db.tables.len() { if seen(db.tables[i].made, db.tables[i].gone, c.me) { if db.tables[i].indexes.find_index({ x => x.oid == o.on }) is .Some(k) { at = .Some((i, k)) } } }; if at is .Some((i, k)) { let n = Name { schema: db.schema_name(db.tables[i].schema), name: db.tables[i].indexes[k].name.clone() }; let _ = c.drop_indexes(mut db, [move n], false, true)? } }
+            "index" => {
+                let at: Option<(u64, u64)> = .None
+                for i in 0..db.tables.len() {
+                    if db.tables[i].there(c.me) { if db.tables[i].indexes.find_index({ x => x.oid == o.on }) is .Some(k) { at = .Some((i, k)) } }
+                }
+                if at is .Some((i, k)) {
+                    let n = Name { schema: db.schema_name(db.tables[i].schema), name: db.tables[i].indexes[k].name.clone() }
+                    let _ = c.drop_indexes(mut db, [move n], false, true)?
+                }
+            }
             "materialized view" => if db.table_of(o.on, c.me).is_some() { let _ = c.drop_oids(mut db, [o.on]) },
             _ => if db.routine(o.on, c.me).is_some() { let _ = c.drop_routine_oid(mut db, o.on)? },
         }

@@ -118,7 +118,11 @@ fn Session.plan_ahead(mut s: Session, mut db: Db, mut g: Shared, sql: str, st: S
             types = held.types.clone()
         }
         .Fetch { name, moves: false, .. } => { let k = s.cursors.find_index({ x => x.name == name }) ?? fail no_cursor(name); out.columns = s.cursors[k].columns.clone(); out.has_rows = true }
-        .Execute { name, into: .None, .. } => { let .Some(p) = s.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }; out.columns = p.columns.clone(); out.has_rows = p.has_rows }
+        .Execute { name, into: .None, .. } => {
+            let .Some(p) = s.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+            out.columns = p.columns.clone()
+            out.has_rows = p.has_rows
+        }
         .Show(name) => { out.columns = [OutColumn { name: name.clone(), ty: ty(.Text), modifier: -1 }]; out.has_rows = true }
         _ => {}
     }
@@ -149,8 +153,25 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
         (.Int(_), .Enum) => { out.push_str(show_typed(db, v, t, me)); return }
         (.Int(n), .Money | .Xid8 | .Lsn) => { push_i64(mut out, n); return }
         (.Float(f), .Float4) => { out.push_u32_be(std.f32.to_bits(f.to_f32())); return }
-        (.Text(s), .Bit | .Varbit) => { push_i32(mut out, s.len().to_i64()); let byte: u8 = 0; for i in 0..(s.len() + 7) / 8 * 8 { byte = byte << 1; if i < s.len() && s.byte(i) == '1' { byte = byte | 1 }; if i % 8 == 7 { out.push_byte(byte); byte = 0 } }; return }
-        (.Bytes(b), .Inet | .Cidr) => { let (bytes, bits) = address_parts(b); out.push_byte(if bytes.len() == 4 { 2 } else { 3 }); out.push_byte(bits.to_u8()); out.push_byte(if t.is(.Cidr) { 1 } else { 0 }); out.push_byte(bytes.len().to_u8()); out.push_bytes(bytes); return }
+        (.Text(s), .Bit | .Varbit) => {
+            push_i32(mut out, s.len().to_i64())
+            let byte: u8 = 0
+            for i in 0..(s.len() + 7) / 8 * 8 {
+                byte = byte << 1
+                if i < s.len() && s.byte(i) == '1' { byte = byte | 1 }
+                if i % 8 == 7 { out.push_byte(byte); byte = 0 }
+            }
+            return
+        }
+        (.Bytes(b), .Inet | .Cidr) => {
+            let (bytes, bits) = address_parts(b)
+            out.push_byte(if bytes.len() == 4 { 2 } else { 3 })
+            out.push_byte(bits.to_u8())
+            out.push_byte(if t.is(.Cidr) { 1 } else { 0 })
+            out.push_byte(bytes.len().to_u8())
+            out.push_bytes(bytes)
+            return
+        }
         (.Array(vs), .Timetz) => { if vs[0] is .Int(us) && vs[1] is .Int(west) { push_i64(mut out, us - west * 1_000_000); push_i32(mut out, west) }; return }
         (.Array(vs), .Point) => { for x in vs { push_binary(mut out, db, x, ty(.Float8), me)? }; return }
         (.Loose(parts), _) => { push_i32(mut out, parts.len().to_i64()); for x in parts { push_i32(mut out, x.0.oid()); push_sized(mut out, db, x.1, x.0, me)? }; return }
@@ -321,7 +342,11 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
     }
     if t == vector_type() { return pull_vector(d)? }
     if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque | .Snapshot { fail unsupported("a binary value of type ${t.name()}", 0) }
-    let size: u64 = match t.kind { .Bool => 1, .Float4 => 4, .Money | .Xid8 | .Lsn => 8, .Int2 => 2, .Xid | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4, .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len() }
+    let size: u64 = match t.kind {
+        .Bool => 1, .Float4 => 4, .Money | .Xid8 | .Lsn => 8, .Int2 => 2,
+        .Xid | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4,
+        .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len(),
+    }
     if d.len() != size { fail wrong_format() }
     match t.kind {
         .Bool => .Bool(d[0] != 0),

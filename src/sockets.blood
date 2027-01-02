@@ -76,7 +76,6 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
     s.part(mut c)
 }
 
-
 /// Reads what other threads have left.
 priv fn Server.open_letters(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
     for p in Machine.letters(s.me) {

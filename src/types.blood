@@ -45,6 +45,13 @@ fn Ty.item(t: Ty) -> Ty { Ty { kind: t.kind, id: if t.is_vector() { 0 } else { t
 fn Ty.list(t: Ty) -> Ty { Ty { kind: t.kind, array: true, id: t.id, domain: if t.domain > 0 && !t.array { -t.domain } else { 0 } } }
 fn Ty.base(t: Ty) -> Ty { Ty { kind: t.kind, array: t.array, id: t.id } }
 /// Whether Postgres can put values of a type in a hash table.
+fn no_column(column: str, table: str) -> SqlError { bad("42703", "column \"$column\" of relation \"$table\" does not exist") }
+/// There is no function `name` that takes values of those types.
+fn no_function(name: str, types: Vec<Ty>, pos: Pos) -> SqlError {
+    SqlError { code: "42883", msg: "function $name(${type_names(types)}) does not exist", pos: pos.at,
+        hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
+}
+fn type_names(types: Vec<Ty>) -> str { std.text.join([t.name() for t in types], ", ") }
 fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point) }
 
 /// Types of Postgres that share a kind: name, oid, oid of the array, size and category.
@@ -57,7 +64,8 @@ const BUILT: [(str, i64, i64, i64, str); 40] = [
     ("int8multirange", 4536, 6157, -1, "R"),
     ("int4range", 3904, 3905, -1, "R"), ("numrange", 3906, 3907, -1, "R"), ("tsrange", 3908, 3909, -1, "R"), ("tstzrange", 3910, 3911, -1, "R"), ("daterange", 3912, 3913, -1, "R"), ("int8range", 3926, 3927, -1, "R"),
     ("trigger", 2279, 0, 4, "P"), ("record", 2249, 2287, -1, "P"), ("event_trigger", 3838, 0, 4, "P"),
-    ("anyelement", 2283, 0, 4, "P"), ("anyarray", 2277, 0, -1, "P"), ("anynonarray", 2776, 0, 4, "P"), ("anyenum", 3500, 0, 4, "P"), ("anycompatible", 5077, 0, 4, "P"), ("anycompatiblearray", 5078, 0, -1, "P"), ("anycompatiblenonarray", 5079, 0, 4, "P"), ("anycompatiblerange", 5080, 0, -1, "P"),
+    ("anyelement", 2283, 0, 4, "P"), ("anyarray", 2277, 0, -1, "P"), ("anynonarray", 2776, 0, 4, "P"), ("anyenum", 3500, 0, 4, "P"), ("anycompatible", 5077, 0, 4, "P"),
+    ("anycompatiblearray", 5078, 0, -1, "P"), ("anycompatiblenonarray", 5079, 0, 4, "P"), ("anycompatiblerange", 5080, 0, -1, "P"),
 ]
 fn built(id: i64) -> Option<u64> { if id == 0 || id >= FIRST_OID { return .None }; for i in 0..BUILT.len() { if BUILT[i].1 == id { return .Some(i) } }; .None }
 priv fn built_type(i: u64) -> Ty { let n = BUILT[i].1; Ty { kind: if n == 2249 { .Record } else if n >= 3904 && n <= 3926 { .Range } else { .Opaque }, id: if n == 2249 { 0 } else { n } } }

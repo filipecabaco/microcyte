@@ -26,7 +26,9 @@ test "what clocks show twice, and never" {
     assert moment_in("Europe/Lisbon", "2024-07-01 12:00 PST") == "2024-07-01 20:00:00+00"
 }
 test "values of the setting" {
-    for (value, shown) in [("europe/LISBON", "Europe/Lisbon"), ("utc", "UTC"), ("3", "<+03>-03"), ("-3.5", "<-03:30>+03:30"), ("INTERVAL '+05:30'", "<+05:30>-05:30"), ("utc+3", "UTC+3")] { assert (zone_setting(value) ?? "?") == shown }
+    for (value, shown) in [("europe/LISBON", "Europe/Lisbon"), ("utc", "UTC"), ("3", "<+03>-03"), ("-3.5", "<-03:30>+03:30"), ("INTERVAL '+05:30'", "<+05:30>-05:30"), ("utc+3", "UTC+3")] {
+        assert (zone_setting(value) ?? "?") == shown
+    }
     for value in ["foo", "PST", "168", "INTERVAL '1 month'", ""] { assert (zone_setting(value) ?? "?") == "?" }
     assert zone_in([("TimeZone", "UTC+3")]).ahead_at(0) == -10_800_000_000
 }

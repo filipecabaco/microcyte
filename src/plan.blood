@@ -40,7 +40,7 @@ pub enum Node {
 }
 pub struct OutColumn { name: str, ty: Ty, modifier: i64, table: i64 = 0, number: i64 = 0, coll: i64 = 0 }
 pub struct Sort { i: u64, desc: bool, nulls_first: bool, json: bool = false }
-pub struct Query { columns: Vec<OutColumn>, body: Rows, order: Vec<Sort>, limit: Option<Node>, offset: Option<Node>, with_: Vec<(u64, Query)> = [],
+pub struct Query { columns: Vec<OutColumn>, body: Rows, order: Vec<Sort> = [], limit: Option<Node> = .None, offset: Option<Node> = .None, with_: Vec<(u64, Query)> = [],
     /// What `WITH` calls it.
     name: str = "" }
 pub enum Rows { Core(CorePlan), Values(Vec<Vec<Node>>), Nested(Query), Set { op: SetOp, all: bool, l: Query, r: Query },
@@ -81,7 +81,11 @@ pub enum Feed {
     Beside { feed: Feed },
 }
 fn Feed.span(f: Feed) -> (u64, u64) {
-    match f { .Beside { feed } => feed.span(), .Table { base, width, .. } => (base, width), .Family { base, width, .. } => (base, width), .System { base, width, .. } => (base, width), .Query { base, width, .. } => (base, width), .With { base, width, .. } => (base, width), .Call { base, width, .. } => (base, width), .Join { base, width, .. } => (base, width) }
+    match f {
+        .Beside { feed } => feed.span(), .Table { base, width, .. } => (base, width), .Family { base, width, .. } => (base, width),
+        .System { base, width, .. } => (base, width), .Query { base, width, .. } => (base, width), .With { base, width, .. } => (base, width),
+        .Call { base, width, .. } => (base, width), .Join { base, width, .. } => (base, width),
+    }
 }
 
 /// Above all columns, for `reads_given`.

@@ -10,13 +10,16 @@ pub struct Object {
     temp: bool = false, made: u64 = 0, gone: u64 = 0,
 }
 /// A remark has the number of the system table that its thing is in, and its text.
-@derive(Copy, Eq) pub enum Class { Note, Type, Function, Trigger, Rights, Default, Policy, Kin, Split, Extension, Statistics, Publication, Published, Collation, Config, Rule, Event, Operator, Cast, Tied, Dictionary, Conversion, Access, Wrapper, Server, Mapping, Foreign, Subscription, Family, OpClass, WordParser, WordTemplate }
-const CLASSES: [Class; 32] = [.Note, .Type, .Function, .Trigger, .Rights, .Default, .Policy, .Kin, .Split, .Extension, .Statistics, .Publication, .Published, .Collation, .Config, .Rule, .Event, .Operator, .Cast, .Tied, .Dictionary, .Conversion, .Access, .Wrapper, .Server, .Mapping, .Foreign, .Subscription, .Family, .OpClass, .WordParser, .WordTemplate]
+@derive(Copy, Eq) pub enum Class { Note, Type, Function, Trigger, Rights, Default, Policy, Kin, Split, Extension, Statistics, Publication, Published, Collation, Config,
+    Rule, Event, Operator, Cast, Tied, Dictionary, Conversion, Access, Wrapper, Server, Mapping, Foreign, Subscription, Family, OpClass, WordParser, WordTemplate }
+const CLASSES: [Class; 32] = [.Note, .Type, .Function, .Trigger, .Rights, .Default, .Policy, .Kin, .Split, .Extension, .Statistics, .Publication, .Published, .Collation,
+    .Config, .Rule, .Event, .Operator, .Cast, .Tied, .Dictionary, .Conversion, .Access, .Wrapper, .Server, .Mapping, .Foreign, .Subscription, .Family, .OpClass,
+    .WordParser, .WordTemplate]
 priv fn class_code(c: Class) -> u8 { for i in 0..CLASSES.len() { if CLASSES[i] == c { return i.to_u8() } }; 0 }
 
-fn Db.object(db: Db, class: Class, oid: i64, me: u64) -> Option<u64> { db.objects.find_index({ o => o.class == class && o.oid == oid && seen(o.made, o.gone, me) }) }
+fn Db.object(db: Db, class: Class, oid: i64, me: u64) -> Option<u64> { db.objects.find_index({ o => o.class == class && o.oid == oid && o.there(me) }) }
 /// All of one class that belong to something, or with 0 all there are.
-fn Db.objects_on(db: Db, class: Class, on: i64, me: u64) -> Vec<Object> { [o.clone() for o in db.objects if o.class == class && (on == 0 || o.on == on) && seen(o.made, o.gone, me)] }
+fn Db.objects_on(db: Db, class: Class, on: i64, me: u64) -> Vec<Object> { [o.clone() for o in db.objects if o.class == class && (on == 0 || o.on == on) && o.there(me)] }
 /// Adds something, or puts it in the place of what had its number.
 fn Db.put_object(mut db: Db, move o: Object, me: u64) {
     if db.object(o.class, o.oid, me) is .Some(i) { db.objects[i].gone = me }
@@ -39,7 +42,7 @@ fn Db.drop_object(mut db: Db, class: Class, oid: i64, me: u64) {
     db.pending.push(class_code(class))
     push_number(mut db.pending, oid.to_u64())
 }
-fn Db.drop_objects_on(mut db: Db, on: i64, me: u64) { for o in db.objects.clone() { if o.on == on && seen(o.made, o.gone, me) { db.drop_object(o.class, o.oid, me) } } }
+fn Db.drop_objects_on(mut db: Db, on: i64, me: u64) { for o in db.objects.clone() { if o.on == on && o.there(me) { db.drop_object(o.class, o.oid, me) } } }
 fn push_object(mut out: Vec<u8>, o: Object) {
     out.push(13)
     out.push(class_code(o.class))
@@ -88,7 +91,7 @@ const IN_DATABASE: i64 = 1262
 const IN_POLICY: i64 = 3256
 const IN_EXTENSION: i64 = 3079
 /// The schema `public` has one from the start, so that it is kept when somebody takes that away.
-fn other_note(db: Db, on: i64, me: u64) -> str { for o in db.objects { if o.class is .Note && o.on == on && seen(o.made, o.gone, me) { return o.texts[0].clone() } }; if on == PUBLIC { "standard public schema" } else { "" } }
+fn other_note(db: Db, on: i64, me: u64) -> str { for o in db.objects { if o.class is .Note && o.on == on && o.there(me) { return o.texts[0].clone() } }; if on == PUBLIC { "standard public schema" } else { "" } }
 fn Db.remark(mut db: Db, place: i64, on: i64, text: str, temp: bool, me: u64) {
     let oid: i64 = 0
     for o in db.objects_on(.Note, on, me) { oid = o.oid }

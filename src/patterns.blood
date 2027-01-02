@@ -26,10 +26,29 @@ priv fn read_number_pattern(f: str) -> NumberPattern fails { SqlError } {
             continue
         }
         if b[at] == '\\' && at + 1 < b.len() && b[at + 1] == '"' { p.marks.push(.Byte('"')); at += 2; continue }
-        let (m, size): (Option<Figure>, u64) = if reads(b, at, "EEEE", true) { (.Some(.Power), 4) } else if reads(b, at, "FM", true) { p.fill = false; at += 2; continue } else if reads(b, at, "MI", true) { (.Some(.Minus), 2) } else if reads(b, at, "PL", true) { (.Some(.Plus), 2) }
-            else if reads(b, at, "SG", true) { (.Some(.Either), 2) } else if reads(b, at, "PR", true) { (.Some(.Round), 2) } else if reads(b, at, "rn", false) { (.Some(.SmallRoman), 2) } else if reads(b, at, "RN", true) { (.Some(.Roman), 2) }
+        let (m, size): (Option<Figure>, u64) = if reads(b, at, "EEEE", true) {
+            (.Some(.Power), 4)
+        } else if reads(b, at, "FM", true) {
+            p.fill = false
+            at += 2
+            continue
+        } else if reads(b, at, "MI", true) {
+            (.Some(.Minus), 2)
+        } else if reads(b, at, "PL", true) {
+            (.Some(.Plus), 2)
+        }
+            else if reads(b, at, "SG", true) {
+                (.Some(.Either), 2)
+            } else if reads(b, at, "PR", true) {
+                (.Some(.Round), 2)
+            } else if reads(b, at, "rn", false) {
+                (.Some(.SmallRoman), 2)
+            } else if reads(b, at, "RN", true) {
+                (.Some(.Roman), 2)
+            }
             else if reads(b, at, "th", false) { (.Some(.SmallNth), 2) } else if reads(b, at, "TH", true) { (.Some(.Nth), 2) } else {
-                (match b[at] { '9' => .Some(.Nine), '0' => .Some(.Zero), '.' | 'D' | 'd' => .Some(.Point), ',' | 'G' | 'g' => .Some(.Group), 'S' | 's' => .Some(.Sign), 'L' | 'l' => .Some(.Money), 'V' | 'v' => .Some(.Times), _ => .None }, 1)
+                (match b[at] { '9' => .Some(.Nine), '0' => .Some(.Zero), '.' | 'D' | 'd' => .Some(.Point), ',' | 'G' | 'g' => .Some(.Group), 'S' | 's' => .Some(.Sign), 'L' | 'l' => .Some(.Money), 'V' | 'v' => .Some(.Times), _ => .None },
+                    1)
             }
         if b[at] is 'B' | 'b' | 'C' | 'c' { fail unsupported("the pattern \"${std.text.from_utf8_lossy([b[at]])}\" of a number", 0) }
         at += size
@@ -39,12 +58,18 @@ priv fn read_number_pattern(f: str) -> NumberPattern fails { SqlError } {
             .Nine | .Zero => { if p.has(.Round) { fail clash("\"9\" must be ahead of \"PR\"") }; if p.has(.Times) { p.times += 1 } else if p.has(.Point) { p.after += 1 } else { p.before += 1 } }
             .Point => { if p.has(.Point) { fail clash("multiple decimal points") }; if p.has(.Times) { fail clash("cannot use \"V\" and decimal point together") } }
             .Times => if p.has(.Point) { fail clash("cannot use \"V\" and decimal point together") },
-            .Sign => { if p.has(.Sign) { fail clash("cannot use \"S\" twice") }; if p.has(.Plus) || p.has(.Minus) || p.has(.Either) || p.has(.Round) { fail clash("cannot use \"S\" and \"PL\"/\"MI\"/\"SG\"/\"PR\" together") } }
+            .Sign => {
+                if p.has(.Sign) { fail clash("cannot use \"S\" twice") }
+                if p.has(.Plus) || p.has(.Minus) || p.has(.Either) || p.has(.Round) { fail clash("cannot use \"S\" and \"PL\"/\"MI\"/\"SG\"/\"PR\" together") }
+            }
             .Minus => if p.has(.Sign) { fail clash("cannot use \"S\" and \"MI\" together") },
             .Plus => if p.has(.Sign) { fail clash("cannot use \"S\" and \"PL\" together") },
             .Either => if p.has(.Sign) { fail clash("cannot use \"S\" and \"SG\" together") },
             .Round => if p.has(.Sign) || p.has(.Plus) || p.has(.Minus) || p.has(.Either) { fail clash("cannot use \"PR\" and \"S\"/\"PL\"/\"MI\"/\"SG\" together") },
-            .Power => if !p.fill || p.marks.any({ x => !(x is .Nine | .Zero | .Point) }) { fail SqlError { code: "42601", msg: "\"EEEE\" is incompatible with other formats", detail: "\"EEEE\" may only be used together with digit and decimal point patterns." } },
+            .Power => if !p.fill || p.marks.any({ x => !(x is .Nine | .Zero | .Point) }) {
+                fail SqlError { code: "42601", msg: "\"EEEE\" is incompatible with other formats",
+                    detail: "\"EEEE\" may only be used together with digit and decimal point patterns." }
+            },
             _ => {}
         }
         p.marks.push(mark)
@@ -55,7 +80,9 @@ priv fn read_number_pattern(f: str) -> NumberPattern fails { SqlError } {
 priv fn roman(n: i64) -> str {
     let out = ""
     let left = n
-    for (size, word) in [(1000i64, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] { while left >= size { out.push(word); left -= size } }
+    for (size, word) in [(1000i64, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+        while left >= size { out.push(word); left -= size }
+    }
     out
 }
 priv fn nth(digits: str) -> str {
@@ -195,14 +222,14 @@ fn number_from(s: str, f: str) -> decimal.Decimal fails { SqlError } {
                 if !signed && digits == 0 && at < b.len() && b[at] is '-' | '+' | '<' { minus = b[at] != '+'; signed = true; at += 1 }
                 while at < b.len() && b[at] == ' ' { at += 1 }
                 if at >= b.len() { continue }
-                if b[at] >= '0' && b[at] <= '9' { if !(m is .Point) { out.push_byte(b[at]); digits += 1; at += 1 } } else if b[at] == '.' && !point { if m is .Point || p.has(.Point) { point = true; out.push("."); at += 1 } }
+                if is_digit(b[at]) { if !(m is .Point) { out.push_byte(b[at]); digits += 1; at += 1 } } else if b[at] == '.' && !point { if m is .Point || p.has(.Point) { point = true; out.push("."); at += 1 } }
             }
             .Group => if b[at] == ',' { at += 1 },
             .Sign | .Either => if b[at] is '-' | '+' { minus = b[at] == '-'; signed = true; at += 1 },
             .Minus => if b[at] == '-' { minus = true; at += 1 } else if b[at] == ' ' { at += 1 },
             .Plus => if b[at] == '+' { at += 1 },
             .Round => if b[at] == '>' { at += 1 },
-            .Money => if !(b[at] >= '0' && b[at] <= '9') && !(b[at] is '-' | '+' | '.' | ',') { at += 1 },
+            .Money => if !is_digit(b[at]) && !(b[at] is '-' | '+' | '.' | ',') { at += 1 },
             .Nth | .SmallNth => at += 2,
             .Times => {}
             .Byte(_) => at += 1,
@@ -291,7 +318,9 @@ fn moment_text(us: i64, span: Option<Span>, f: str, ahead: i64, zone: str) -> st
         if t.literal { out.push(t.word); continue }
         let w = t.word
         if span.is_some() {
-            if w is "TZ" | "tz" | "TZH" | "TZM" | "OF" | "D" | "ID" | "AD" | "BC" | "A.D." | "B.C." | "ad" | "bc" | "a.d." | "b.c." || lower(w) is "month" | "mon" | "day" | "dy" { fail SqlError { code: "22007", msg: "invalid format specification for an interval value", hint: "Intervals are not tied to specific calendar dates." } }
+            if w is "TZ" | "tz" | "TZH" | "TZM" | "OF" | "D" | "ID" | "AD" | "BC" | "A.D." | "B.C." | "ad" | "bc" | "a.d." | "b.c." || lower(w) is "month" | "mon" | "day" | "dy" {
+                fail SqlError { code: "22007", msg: "invalid format specification for an interval value", hint: "Intervals are not tied to specific calendar dates." }
+            }
             if w is "IYYY" | "IYY" | "IY" | "I" | "J" | "Q" | "CC" | "RM" | "rm" | "W" | "WW" | "IW" | "IDDD" | "DDD" | "Y,YYY" { fail unsupported("the pattern \"$w\" of an interval", 0) }
         }
         let no = t.plain
@@ -299,16 +328,22 @@ fn moment_text(us: i64, span: Option<Span>, f: str, ahead: i64, zone: str) -> st
         let shown: str = match w {
             "YYYY" => figures(y, 4, no), "YYY" => figures(y % 1000, 3, no), "YY" => figures(y % 100, 2, no), "Y" => "${y % 10}", "Y,YYY" => if no && y < 1000 { "$y" } else { "${y / 1000},${pad(y % 1000, 3)}" },
             "IYYY" => figures(iso_year, 4, no), "IYY" => figures(iso_year % 1000, 3, no), "IY" => figures(iso_year % 100, 2, no), "I" => "${iso_year % 10}",
-            "MM" => figures(m, 2, no), "DD" => if d < 0 { "$d" } else { figures(d, 2, no) }, "DDD" => figures(days - days_of(y, 1, 1) + 1, 3, no), "D" => "${weekday + 1}", "ID" => "${if weekday == 0 { 7 } else { weekday }}",
+            "MM" => figures(m, 2, no), "DD" => if d < 0 { "$d" } else { figures(d, 2, no) }, "DDD" => figures(days - days_of(y, 1, 1) + 1, 3, no),
+            "D" => "${weekday + 1}", "ID" => "${if weekday == 0 { 7 } else { weekday }}",
             "IDDD" => figures((week - 1) * 7 + (if weekday == 0 { 7 } else { weekday }), 3, no), "WW" => figures((days - days_of(y, 1, 1)) / 7 + 1, 2, no), "W" => "${(d - 1) / 7 + 1}", "IW" => figures(week, 2, no),
-            "CC" => figures((y + 99) / 100, 2, no), "J" => "${days + 2_440_588}", "Q" => "${(m - 1) / 3 + 1}", "RM" => wide(ROMAN_MONTHS[(m - 1).to_u64()], no, 4), "rm" => wide(lower(ROMAN_MONTHS[(m - 1).to_u64()]), no, 4),
+            "CC" => figures((y + 99) / 100, 2, no), "J" => "${days + 2_440_588}", "Q" => "${(m - 1) / 3 + 1}", "RM" => wide(ROMAN_MONTHS[(m - 1).to_u64()], no, 4),
+            "rm" => wide(lower(ROMAN_MONTHS[(m - 1).to_u64()]), no, 4),
             "HH24" => figures(hour, 2, no), "HH" | "HH12" => figures(twelve, 2, no), "MI" => figures(minute, 2, no), "SS" => figures(second, 2, no), "SSSS" | "SSSSS" => "${rest / 1_000_000}",
-            "MS" | "FF3" => pad(part / 1000, 3), "US" | "FF6" => pad(part, 6), "FF1" => "${part / 100_000}", "FF2" => figures(part / 10_000, 2, false), "FF4" => figures(part / 100, 4, false), "FF5" => figures(part / 10, 5, false),
+            "MS" | "FF3" => pad(part / 1000, 3), "US" | "FF6" => pad(part, 6), "FF1" => "${part / 100_000}", "FF2" => figures(part / 10_000, 2, false),
+            "FF4" => figures(part / 100, 4, false), "FF5" => figures(part / 10, 5, false),
             "AM" | "PM" | "am" | "pm" | "A.M." | "P.M." | "a.m." | "p.m." => half_word(w, hour % 24 >= 12),
             "AD" | "BC" => "AD", "ad" | "bc" => "ad", "A.D." | "B.C." => "A.D.", "a.d." | "b.c." => "a.d.",
-            "TZ" => zone.clone(), "tz" => lower(zone), "TZH" => ahead_text(ahead, false)[0..3].clone(), "TZM" => pad((if ahead < 0 { -ahead } else { ahead }) / 60 % 60, 2), "OF" => { let all = ahead_text(ahead, false); if all.len() > 6 { all[0..6].clone() } else { all } }
+            "TZ" => zone.clone(), "tz" => lower(zone), "TZH" => ahead_text(ahead, false)[0..3].clone(),
+            "TZM" => pad((if ahead < 0 { -ahead } else { ahead }) / 60 % 60, 2),
+            "OF" => { let all = ahead_text(ahead, false); if all.len() > 6 { all[0..6].clone() } else { all } }
             // Whole names are as wide as the longest one.
-            "Month" => wide(month, no, 9), "MONTH" => wide(upper(month), no, 9), "month" => wide(lower(month), no, 9), "Mon" => month[0..3].clone(), "MON" => upper(month[0..3].clone()), "mon" => lower(month[0..3].clone()),
+            "Month" => wide(month, no, 9), "MONTH" => wide(upper(month), no, 9), "month" => wide(lower(month), no, 9), "Mon" => month[0..3].clone(),
+            "MON" => upper(month[0..3].clone()), "mon" => lower(month[0..3].clone()),
             "Day" => wide(day, no, 9), "DAY" => wide(upper(day), no, 9), "day" => wide(lower(day), no, 9), "Dy" => day[0..3].clone(), "DY" => upper(day[0..3].clone()), "dy" => lower(day[0..3].clone()),
             _ => fail unsupported("the pattern \"$w\" in to_char", 0),
         }
@@ -318,9 +353,8 @@ fn moment_text(us: i64, span: Option<Span>, f: str, ahead: i64, zone: str) -> st
     out
 }
 
-priv fn figure(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn gap(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' }
-priv fn is_mark(c: u8) -> bool { c < 128 && c > 32 && !figure(c) && !is_letter(c) }
+priv fn is_mark(c: u8) -> bool { c < 128 && c > 32 && !is_digit(c) && !is_letter(c) }
 priv fn not_word(got: str, w: str, detail: str) -> SqlError { SqlError { code: "22007", msg: "invalid value \"$got\" for \"$w\"", detail: detail.clone() } }
 priv fn no_such_time(s: str) -> SqlError { bad("22008", "date/time field value out of range: \"$s\"") }
 priv const NOT_ALLOWED: str = "The given value did not match any of the allowed values for this field."
@@ -343,7 +377,7 @@ fn moment_from(s: str, f: str, only_day: bool, home: Zone) -> i64 fails { SqlErr
         if t.literal {
             for c in std.bytes.of_str(t.word) {
                 if at >= b.len() { break }
-                if gap(c) || is_mark(c) { if gap(b[at]) || is_mark(b[at]) { at += 1 } } else if !figure(b[at]) || figure(c) { at += 1; while at < b.len() && b[at] & 0xc0 == 0x80 { at += 1 } }
+                if gap(c) || is_mark(c) { if gap(b[at]) || is_mark(b[at]) { at += 1 } } else if !is_digit(b[at]) || is_digit(c) { at += 1; while at < b.len() && b[at] & 0xc0 == 0x80 { at += 1 } }
                 while at < b.len() && gap(b[at]) { at += 1 }
             }
             continue
@@ -369,22 +403,30 @@ fn moment_from(s: str, f: str, only_day: bool, home: Zone) -> i64 fails { SqlErr
         }
         if low is "am" | "pm" | "a.m." | "p.m." | "ad" | "bc" | "a.d." | "b.c." {
             let got = if at + w.len() <= b.len() { lower(std.text.from_utf8_lossy(b[at..at + w.len()])) } else { "" }
-            if low is "am" | "pm" && got is "am" | "pm" || low is "a.m." | "p.m." && got is "a.m." | "p.m." { late = got.starts_with("p"); early = !late; twelve = true } else if low is "ad" | "bc" && got is "ad" | "bc" || low is "a.d." | "b.c." && got is "a.d." | "b.c." { old = got.starts_with("b") } else { fail not_word(std.text.from_utf8_lossy(b[at..std.num.min(at + w.len(), b.len())]), w, NOT_ALLOWED) }
+            if low is "am" | "pm" && got is "am" | "pm" || low is "a.m." | "p.m." && got is "a.m." | "p.m." {
+                late = got.starts_with("p")
+                early = !late
+                twelve = true
+            } else if low is "ad" | "bc" && got is "ad" | "bc" || low is "a.d." | "b.c." && got is "a.d." | "b.c." {
+                old = got.starts_with("b")
+            } else {
+                fail not_word(std.text.from_utf8_lossy(b[at..std.num.min(at + w.len(), b.len())]), w, NOT_ALLOWED)
+            }
             at += w.len()
             continue
         }
         if low is "rm" | "cc" { fail unsupported("the pattern \"$w\" in to_timestamp", 0) }
         if low is "tz" | "of" {
             let from = at
-            if low == "tz" && is_letter(b[at]) && !figure(b[at]) {
-                while at < b.len() && is_letter(b[at]) && !figure(b[at]) { at += 1 }
+            if low == "tz" && is_letter(b[at]) && !is_digit(b[at]) {
+                while at < b.len() && is_letter(b[at]) && !is_digit(b[at]) { at += 1 }
                 short = std.text.from_utf8_lossy(b[from..at])
                 if zone_meant(short, home, 0)? is .Some((_, true)) && (at >= b.len() || gap(b[at])) { zoned = true; continue }
                 while at < b.len() && !gap(b[at]) { at += 1 }
                 fail not_word(std.text.from_utf8_lossy(b[from..at]), w, "Time zone abbreviation is not recognized.")
             }
             if b[at] is '+' | '-' { at += 1 }
-            while at < b.len() && (figure(b[at]) || (b[at] == ':' && at + 1 < b.len() && figure(b[at + 1]))) { at += 1 }
+            while at < b.len() && (is_digit(b[at]) || (b[at] == ':' && at + 1 < b.len() && is_digit(b[at + 1]))) { at += 1 }
             let said = std.text.from_utf8_lossy(b[from..at])
             let bare = if b[from] is '+' | '-' { said[1..said.len()].clone() } else { said.clone() }
             zone = (zone_offset(bare) ?? fail not_word(said, w, "Value must be an integer.")) / 60_000_000 * (if b[from] == '-' { -1 } else { 1 })
@@ -392,14 +434,17 @@ fn moment_from(s: str, f: str, only_day: bool, home: Zone) -> i64 fails { SqlErr
             continue
         }
         // A number: as many digits as the pattern has, or all when something else stands after it.
-        let width: u64 = match w { "YYYY" | "IYYY" => 4, "Y,YYY" => 5, "YYY" | "IYY" | "DDD" | "IDDD" | "MS" | "FF3" => 3, "Y" | "I" | "D" | "ID" | "W" | "Q" | "FF1" => 1, "US" | "FF6" => 6, "FF4" => 4, "FF5" => 5, "SSSS" | "SSSSS" => 5, "J" => 7, _ => 2 }
-        let free = t.plain || k + 1 == marks.len() || (marks[k + 1].literal && !(marks[k + 1].word.len() > 0 && figure(marks[k + 1].word.byte(0))))
+        let width: u64 = match w {
+            "YYYY" | "IYYY" => 4, "Y,YYY" => 5, "YYY" | "IYY" | "DDD" | "IDDD" | "MS" | "FF3" => 3, "Y" | "I" | "D" | "ID" | "W" | "Q" | "FF1" => 1, "US" | "FF6" => 6,
+            "FF4" => 4, "FF5" => 5, "SSSS" | "SSSSS" => 5, "J" => 7, _ => 2,
+        }
+        let free = t.plain || k + 1 == marks.len() || (marks[k + 1].literal && !(marks[k + 1].word.len() > 0 && is_digit(marks[k + 1].word.byte(0))))
         let from = at
         let minus = false
         if w == "TZH" && b[at] is '+' | '-' { zone_sign = if b[at] == '-' { -1 } else { 1 }; at += 1; from = at } else if b[at] is '-' | '+' && w is "YYYY" { minus = b[at] == '-'; at += 1 }
         let first = at
         let fraction = w is "MS" | "US" || w.starts_with("FF")
-        while at < b.len() && (figure(b[at]) || (w == "Y,YYY" && b[at] == ',')) && (at - first < width || (free && !fraction)) { at += 1 }
+        while at < b.len() && (is_digit(b[at]) || (w == "Y,YYY" && b[at] == ',')) && (at - first < width || (free && !fraction)) { at += 1 }
         if at == first {
             let end = at
             while end < b.len() && end < from + width && !gap(b[end]) { end += 1 }
@@ -413,14 +458,32 @@ fn moment_from(s: str, f: str, only_day: bool, home: Zone) -> i64 fails { SqlErr
         if t.ends > 0 { at = std.num.min(at + 2, b.len()) }
         match w {
             "YYYY" | "Y,YYY" => { year = n; had_year = true }
-            "YYY" | "YY" | "Y" => { year = if digits.len() >= 4 { n } else if digits.len() == 3 { if n >= 100 { n + (if n < 520 { 2000 } else { 1000 }) } else { n + 2000 } } else if n < 70 { n + 2000 } else { n + 1900 }; had_year = true }
+            "YYY" | "YY" | "Y" => {
+                year = if digits.len() >= 4 {
+                    n
+                } else if digits.len() == 3 {
+                    if n >= 100 { n + (if n < 520 { 2000 } else { 1000 }) } else { n + 2000 }
+                } else if n < 70 {
+                    n + 2000
+                } else {
+                    n + 1900
+                }
+                had_year = true
+            }
             "IYYY" => { iso = n; had_year = true }
             "IYY" | "IY" | "I" => { iso = if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else if n < 520 { n + 2000 } else { n + 1000 }; had_year = true }
             "MM" => month = n, "DD" => day = n, "DDD" => doy = n, "IW" => week = n, "ID" => iso_day = n, "D" | "W" | "Q" => {}
             "WW" => doy = (n - 1) * 7 + 1,
             "IDDD" => { week = (n - 1) / 7 + 1; iso_day = (n - 1) % 7 + 1 }
             "J" => julian = n,
-            "HH24" => hour = n, "HH12" | "HH" => { hour = n; twelve = true; if n < 1 || n > 12 { fail SqlError { code: "22007", msg: "hour \"$n\" is invalid for the 12-hour clock", hint: "Use the 24-hour clock, or give an hour between 1 and 12." } } }
+            "HH24" => hour = n,
+            "HH12" | "HH" => {
+                hour = n
+                twelve = true
+                if n < 1 || n > 12 {
+                    fail SqlError { code: "22007", msg: "hour \"$n\" is invalid for the 12-hour clock", hint: "Use the 24-hour clock, or give an hour between 1 and 12." }
+                }
+            }
             "MI" => minute = n, "SS" => second = n, "SSSS" | "SSSSS" => of_day = n, "TZH" => { zone = zone_sign * n * 60; zoned = true }, "TZM" => zone += zone_sign * n,
             _ => { let unit: i64 = 1; for _ in digits.len()..6 { unit *= 10 }; part += n * unit }
         }

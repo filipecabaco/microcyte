@@ -76,12 +76,14 @@ fn Session.news(mut s: Session) -> Vec<(str, str)> {
 }
 const SETTINGS: [(str, str); 22] = [
     ("server_version", "18.0"), ("server_version_num", "180000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC"), ("IntervalStyle", "postgres"),
-    ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("application_name", ""), ("search_path", "\"$$user\", public"), ("transaction_isolation", "read committed"), ("default_transaction_isolation", "read committed"),
+    ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("application_name", ""), ("search_path", "\"$$user\", public"),
+    ("transaction_isolation", "read committed"), ("default_transaction_isolation", "read committed"),
     ("default_transaction_read_only", "off"), ("is_superuser", "on"), ("in_hot_standby", "off"), ("port", ""), ("max_identifier_length", "63"), ("password_encryption", "scram-sha-256"),
     ("session_authorization", ""), ("role", "none"), ("default_text_search_config", "pg_catalog.english"),
 ]
 fn Session.new(user: str, database: str, pid: i64) -> Session {
-    Session { user: user.clone(), database: database.clone(), pid, prepared: Map.new(), settings: [(SETTINGS[i].0, if SETTINGS[i].0 == "session_authorization" { user } else { SETTINGS[i].1 }) for i in 0..SETTINGS.len()] }
+    Session { user: user.clone(), database: database.clone(), pid, prepared: Map.new(),
+        settings: [(SETTINGS[i].0, if SETTINGS[i].0 == "session_authorization" { user } else { SETTINGS[i].1 }) for i in 0..SETTINGS.len()] }
 }
 /// Who the session is, and who acts in it.
 fn Session.login(s: Session) -> str { s.value("session_authorization") }
@@ -98,15 +100,29 @@ fn Session.becomes(s: Session, g: Shared, name: str, value: str) fails { SqlErro
 fn Session.setting(s: Session, name: str) -> Option<u64> { for i in 0..s.settings.len() { if lower(s.settings[i].0) == lower(name) { return .Some(i) } }; .None }
 
 fn writes(st: Statement) -> bool {
-    match st { .Dynamic { st: inner, .. } => writes(inner), .Explain(x) => x.analyze && writes(x.st), .With { parts, st: inner, .. } => parts.any({ x => x.st.is_some() }) || writes(inner), .Merge { .. } => true, .Declare(d) => writes(d.st), .Copy(s) => if s.query is .Some(q) { writes(q) } else { false }, .CopyRows(_) => true, .Account { .. } | .AlterRole { .. } | .GrantRole(_) | .Grant(_) | .GrantLater(_) | .Reassign { .. } | .DropOwned { .. } | .CreatePolicy(_) | .AlterPolicy { .. } | .DropPolicy { .. } | .CreateRoutine(_) | .AlterRoutine { .. } | .DropRoutine { .. } | .CommentRoutine { .. } | .CreateTrigger(_) | .DropTrigger { .. } | .RenameTrigger { .. } | .MakeThing(_) | .DropThing { .. } | .AlterThing { .. } | .CreateOperator(_) | .DropOperator { .. } | .AlterOperator { .. } | .CreateCast(_) | .DropCast { .. } | .CommentCast { .. } | .CreateSum(_) | .Tie { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .CreateTable { .. } | .CreateTableAs { .. } | .CreateView { .. } | .Refresh { .. } | .DropTable { .. } | .AlterTable { .. } | .CreateType { .. } | .AlterType { .. } | .DropType { .. } | .CreateIndex { .. } | .DropIndex { .. } | .RenameIndex { .. } | .Comment { .. } | .Truncate { .. } | .CreateSchema { .. } | .RenameSchema { .. } | .DropSchema { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .DropSequence { .. } | .AlterRelation { .. } | .DiscardTemp | .Locking { .. } | .LockTable { mode: 4 | 5 | 6 | 7 | 8, .. } => true, _ => false }
+    match st {
+        .Dynamic { st: inner, .. } => writes(inner), .Explain(x) => x.analyze && writes(x.st),
+        .With { parts, st: inner, .. } => parts.any({ x => x.st.is_some() }) || writes(inner), .Merge { .. } => true, .Declare(d) => writes(d.st),
+        .Copy(s) => if s.query is .Some(q) { writes(q) } else { false }, .CopyRows(_) => true,
+        .Account { .. } | .AlterRole { .. } | .GrantRole(_) | .Grant(_) | .GrantLater(_) | .Reassign { .. } | .DropOwned { .. } | .CreatePolicy(_) | .AlterPolicy { .. } | .DropPolicy { .. } | .CreateRoutine(_) | .AlterRoutine { .. } | .DropRoutine { .. } | .CommentRoutine { .. } | .CreateTrigger(_) | .DropTrigger { .. } | .RenameTrigger { .. } | .MakeThing(_) | .DropThing { .. } | .AlterThing { .. } | .CreateOperator(_) | .DropOperator { .. } | .AlterOperator { .. } | .CreateCast(_) | .DropCast { .. } | .CommentCast { .. } | .CreateSum(_) | .Tie { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .CreateTable { .. } | .CreateTableAs { .. } | .CreateView { .. } | .Refresh { .. } | .DropTable { .. } | .AlterTable { .. } | .CreateType { .. } | .AlterType { .. } | .DropType { .. } | .CreateIndex { .. } | .DropIndex { .. } | .RenameIndex { .. } | .Comment { .. } | .Truncate { .. } | .CreateSchema { .. } | .RenameSchema { .. } | .DropSchema { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .DropSequence { .. } | .AlterRelation { .. } | .DiscardTemp | .Locking { .. } | .LockTable { mode: 4 | 5 | 6 | 7 | 8,
+            .. } => true,
+        _ => false,
+    }
 }
 /// Whether all that a statement does to rows is to keep them.
 fn only_keeps(st: Statement) -> bool {
-    match st { .Dynamic { st: inner, .. } => only_keeps(inner), .With { parts, st: inner, .. } => !parts.any({ x => x.st.is_some() }) && only_keeps(inner), .Declare(d) => only_keeps(d.st), .Explain(x) => only_keeps(x.st), .Locking { .. } | .LockTable { .. } => true, _ => false }
+    match st {
+        .Dynamic { st: inner, .. } => only_keeps(inner), .With { parts, st: inner, .. } => !parts.any({ x => x.st.is_some() }) && only_keeps(inner),
+        .Declare(d) => only_keeps(d.st), .Explain(x) => only_keeps(x.st), .Locking { .. } | .LockTable { .. } => true, _ => false,
+    }
 }
 /// Whether all that a statement can do is to change rows. Without `FOR UPDATE`, which has to keep what it read.
 priv fn only_changes(st: Statement) -> bool {
-    match st { .Insert { .. } | .Update { .. } | .Delete { .. } => true, .Dynamic { st: inner, .. } => only_changes(inner), .With { parts, st: inner, .. } => !parts.any({ x => if x.st is .Some(y) { !only_changes(y) } else { false } }) && (only_changes(inner) || !writes(inner)), _ => false }
+    match st {
+        .Insert { .. } | .Update { .. } | .Delete { .. } => true, .Dynamic { st: inner, .. } => only_changes(inner),
+        .With { parts, st: inner, .. } => !parts.any({ x => if x.st is .Some(y) { !only_changes(y) } else { false } }) && (only_changes(inner) || !writes(inner)),
+        _ => false,
+    }
 }
 priv fn first_table(st: Statement) -> str {
     if st is .Locking { query, .. } && query.body is .Core(k) { for f in k.from_ { if f is .Table { name, how, .. } && how & KEEPS != 0 { return " in relation \"${name[name.len() - 1]}\"" } } }
@@ -116,23 +132,36 @@ priv fn first_table(st: Statement) -> str {
 fn ends(st: Statement) -> bool { st is .Commit | .Rollback | .RollbackTo(_) | .EndChained(_) }
 /// Statements that are about the connection and not about data.
 priv fn aside(st: Statement) -> bool {
-    match st { .Prepare { .. } | .Fetch { .. } | .Close(_) | .Begin { .. } | .Commit | .Rollback | .EndChained(_) | .Savepoint(_) | .Release(_) | .RollbackTo(_) | .Set { .. } | .Reset(_) | .SetTransaction(_) | .Show(_) | .Forget(_) | .DiscardAll | .Nothing(_) | .Say { .. } | .Vacuum(_) | .CreateDatabase { .. } | .DropDatabase { .. } | .OwnDatabase { .. } | .Turn { .. } | .Listen(_) | .Notify(_) => true, _ => false }
+    match st {
+        .Prepare { .. } | .Fetch { .. } | .Close(_) | .Begin { .. } | .Commit | .Rollback | .EndChained(_) | .Savepoint(_) | .Release(_) | .RollbackTo(_) | .Set { .. } | .Reset(_) | .SetTransaction(_) | .Show(_) | .Forget(_) | .DiscardAll | .Nothing(_) | .Say { .. } | .Vacuum(_) | .CreateDatabase { .. } | .DropDatabase { .. } | .OwnDatabase { .. } | .Turn { .. } | .Listen(_) | .Notify(_) => true,
+        _ => false,
+    }
 }
 fn command(st: Statement) -> str {
     match st {
         .Explain(x) => command(x.st), .Set { .. } => "SET",
         .With { st: inner, .. } => if inner is .Select(_) | .Locking { .. } { "SELECT" } else { command(inner) },
-        .Dynamic { st: inner, .. } => command(inner), .CreateRoutine(r) => if r.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, .AlterRoutine { what, .. } => "ALTER ${upper(what)}", .DropRoutine { what, .. } => "DROP ${upper(what)}", .CommentRoutine { .. } => "COMMENT",
-        .Account { deed, .. } => match deed { .Create => "CREATE ROLE", .Alter => "ALTER ROLE", .Drop => "DROP ROLE" }, .AlterRole { .. } => "ALTER ROLE", .GrantRole(g) => if g.group { "ALTER ROLE" } else if g.give { "GRANT ROLE" } else { "REVOKE ROLE" }, .Grant(g) => if g.give { "GRANT" } else { "REVOKE" }, .GrantLater(_) => "ALTER DEFAULT PRIVILEGES",
+        .Dynamic { st: inner, .. } => command(inner), .CreateRoutine(r) => if r.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" },
+        .AlterRoutine { what, .. } => "ALTER ${upper(what)}", .DropRoutine { what, .. } => "DROP ${upper(what)}", .CommentRoutine { .. } => "COMMENT",
+        .Account { deed, .. } => match deed { .Create => "CREATE ROLE", .Alter => "ALTER ROLE", .Drop => "DROP ROLE" }, .AlterRole { .. } => "ALTER ROLE",
+        .GrantRole(g) => if g.group { "ALTER ROLE" } else if g.give { "GRANT ROLE" } else { "REVOKE ROLE" }, .Grant(g) => if g.give { "GRANT" } else { "REVOKE" },
+        .GrantLater(_) => "ALTER DEFAULT PRIVILEGES",
         .Reassign { .. } => "REASSIGN OWNED", .DropOwned { .. } => "DROP OWNED", .CreatePolicy(_) => "CREATE POLICY", .AlterPolicy { .. } => "ALTER POLICY", .DropPolicy { .. } => "DROP POLICY",
-        .CreateOperator(_) => "CREATE OPERATOR", .DropOperator { .. } => "DROP OPERATOR", .AlterOperator { turn: .Note(_), .. } | .CommentCast { .. } => "COMMENT", .AlterOperator { .. } => "ALTER OPERATOR", .CreateCast(_) => "CREATE CAST", .DropCast { .. } => "DROP CAST",
-        .CreateSum(_) => "CREATE AGGREGATE", .MakeThing(s) => "CREATE ${thing_tag(s.class)}", .DropThing { class, .. } => "DROP ${thing_tag(class)}", .AlterThing { turn: .Note(_), .. } => "COMMENT", .AlterThing { class, .. } => "ALTER ${thing_tag(class)}",
+        .CreateOperator(_) => "CREATE OPERATOR", .DropOperator { .. } => "DROP OPERATOR", .AlterOperator { turn: .Note(_), .. } | .CommentCast { .. } => "COMMENT",
+        .AlterOperator { .. } => "ALTER OPERATOR", .CreateCast(_) => "CREATE CAST", .DropCast { .. } => "DROP CAST",
+        .CreateSum(_) => "CREATE AGGREGATE", .MakeThing(s) => "CREATE ${thing_tag(s.class)}", .DropThing { class, .. } => "DROP ${thing_tag(class)}",
+        .AlterThing { turn: .Note(_), .. } => "COMMENT", .AlterThing { class, .. } => "ALTER ${thing_tag(class)}",
         .CreateTrigger(_) => "CREATE TRIGGER", .DropTrigger { .. } => "DROP TRIGGER", .RenameTrigger { .. } => "ALTER TRIGGER", .Tie { what, .. } => "ALTER ${upper(what)}",
-        .Merge { .. } => "MERGE", .Insert { .. } => "INSERT", .Update { .. } => "UPDATE", .Delete { .. } => "DELETE", .CreateTable { life, .. } => if life.server != "" { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" }, .CreateTableAs { .. } => "CREATE TABLE AS", .DropTable { word, .. } => "DROP ${upper(word)}", .Refresh { .. } => "REFRESH MATERIALIZED VIEW", .CreateView { materialized, .. } => if materialized { "CREATE MATERIALIZED VIEW" } else { "CREATE VIEW" },
+        .Merge { .. } => "MERGE", .Insert { .. } => "INSERT", .Update { .. } => "UPDATE", .Delete { .. } => "DELETE",
+        .CreateTable { life, .. } => if life.server != "" { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" }, .CreateTableAs { .. } => "CREATE TABLE AS",
+        .DropTable { word, .. } => "DROP ${upper(word)}", .Refresh { .. } => "REFRESH MATERIALIZED VIEW",
+        .CreateView { materialized, .. } => if materialized { "CREATE MATERIALIZED VIEW" } else { "CREATE VIEW" },
         .CreateSequence { .. } => "CREATE SEQUENCE", .AlterSequence { .. } => "ALTER SEQUENCE", .DropSequence { .. } => "DROP SEQUENCE", .AlterRelation { .. } => "ALTER",
         .CreateType { made, .. } => if made is .Domain { .. } { "CREATE DOMAIN" } else { "CREATE TYPE" }, .AlterType { word, .. } => "ALTER ${upper(word)}", .DropType { word, .. } => "DROP ${upper(word)}",
         .CreateSchema { .. } => "CREATE SCHEMA", .RenameSchema { .. } => "ALTER SCHEMA", .DropSchema { .. } => "DROP SCHEMA",
-        .AlterTable { word, .. } => "ALTER ${upper(word)}", .CreateIndex { .. } => "CREATE INDEX", .DropIndex { .. } => "DROP INDEX", .RenameIndex { .. } => "ALTER INDEX", .Comment { .. } => "COMMENT", .Truncate { .. } => "TRUNCATE TABLE", .Locking { .. } => "SELECT FOR UPDATE", .LockTable { .. } => "LOCK TABLE", _ => "nextval()",
+        .AlterTable { word, .. } => "ALTER ${upper(word)}", .CreateIndex { .. } => "CREATE INDEX", .DropIndex { .. } => "DROP INDEX",
+        .RenameIndex { .. } => "ALTER INDEX", .Comment { .. } => "COMMENT", .Truncate { .. } => "TRUNCATE TABLE", .Locking { .. } => "SELECT FOR UPDATE",
+        .LockTable { .. } => "LOCK TABLE", _ => "nextval()",
     }
 }
 
@@ -164,7 +193,11 @@ fn Session.waits_for(s: Session, db: Db) -> i64 {
 priv fn Session.is_strict(s: Session) -> bool { if s.state is .Idle { s.above("default_transaction_isolation") } else { s.strict } }
 /// Makes the transaction one that writes.
 priv fn Session.take_turn(mut s: Session, mut db: Db, st: Statement) fails { SqlError } {
-    if db.barred(s.me, s.pid, s.strict, only_keeps(st)) != 0 { fail SqlError { code: "55P03", msg: if st is .LockTable { names, .. } { "could not obtain lock on relation \"${names[0].name}\"" } else { "could not obtain lock on row${first_table(st)}" }, detail: "A transaction that is REPEATABLE READ or SERIALIZABLE has the database to itself." } }
+    if db.barred(s.me, s.pid, s.strict, only_keeps(st)) != 0 {
+        fail SqlError { code: "55P03",
+            msg: if st is .LockTable { names, .. } { "could not obtain lock on relation \"${names[0].name}\"" } else { "could not obtain lock on row${first_table(st)}" },
+            detail: "A transaction that is REPEATABLE READ or SERIALIZABLE has the database to itself." }
+    }
     if s.me == 0 { s.me = db.enter(s.pid) }
     if s.strict && db.alone == 0 { db.alone = s.me }
 }
@@ -208,7 +241,9 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         .Savepoint(name) => {
             s.inside("SAVEPOINT")?
             let me = s.pid
-            s.saves.push(SavePoint { name: name.clone(), mark: db.mark(s.me), settings: s.settings.clone(), kept: s.kept.clone(), locks: [l.clone() for l in db.locks if l.pid == me && l.xact], claims: next_claim(db.claims), put_off: s.put_off.len(), staged: s.staged.len(), signals: s.signals.len(), hearings: s.hearings.len(), opened: s.opened })
+            s.saves.push(SavePoint { name: name.clone(), mark: db.mark(s.me), settings: s.settings.clone(), kept: s.kept.clone(),
+                locks: [l.clone() for l in db.locks if l.pid == me && l.xact], claims: next_claim(db.claims), put_off: s.put_off.len(), staged: s.staged.len(),
+                signals: s.signals.len(), hearings: s.hearings.len(), opened: s.opened })
             return (done("SAVEPOINT"), .None)
         }
         .Release(name) => {
@@ -285,15 +320,24 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
             if local && (s.state is .Idle || s.implicit) { return (Answer { tag: "SET", notices: ["WARNING:SET LOCAL can only be used in transaction blocks"] }, .None) }
             s.becomes(g, name, value)?
             if is_limit(name) { may_limit(name, value, !s.confined && s.sees(g).is_super(s.acting()))? }
-            if lower(name) == "default_text_search_config" && value != "" { let _ = config_number(db, read_name(value)?, s.me) catch { _ => fail bad("22023", "invalid value for parameter \"default_text_search_config\": \"$value\"") } }
+            if lower(name) == "default_text_search_config" && value != "" {
+                let _ = config_number(db, read_name(value)?, s.me) catch { _ => fail bad("22023", "invalid value for parameter \"default_text_search_config\": \"$value\"") }
+            }
             s.set(name, value, local)?
             return (done("SET"), .None)
         }
         .Reset(name) => { if name == "all" { s.reset_all() } else { s.set(name, "", false)? }; return (done("RESET"), .None) }
         .Show(name) => {
             if name == "all" { fail unsupported("SHOW ALL", 0) }
-            if lower(name) == "transaction_read_only" { return (Answer { tag: "SHOW", columns: [OutColumn { name: lower(name), ty: ty(.Text), modifier: -1 }], rows: [[.Text(if s.read_only { "on" } else { "off" })]], has_rows: true }, .None) }
-            if setting_default(name) is .Some(first) { let v = s.value(name); return (Answer { tag: "SHOW", columns: [OutColumn { name: lower(name), ty: ty(.Text), modifier: -1 }], rows: [[.Text(if v == "" { first } else { v })]], has_rows: true }, .None) }
+            if lower(name) == "transaction_read_only" {
+                return (Answer { tag: "SHOW", columns: [OutColumn { name: lower(name), ty: ty(.Text), modifier: -1 }], rows: [[.Text(if s.read_only { "on" } else { "off" })]], has_rows: true },
+                    .None)
+            }
+            if setting_default(name) is .Some(first) {
+                let v = s.value(name)
+                return (Answer { tag: "SHOW", columns: [OutColumn { name: lower(name), ty: ty(.Text), modifier: -1 }], rows: [[.Text(if v == "" { first } else { v })]], has_rows: true },
+                    .None)
+            }
             let .Some(i) = s.setting(name) else { fail bad("42704", "unrecognized configuration parameter \"$name\"") }
             let shown = if s.settings[i].0 == "is_superuser" { if s.sees(g).is_super(s.acting()) { "on" } else { "off" } } else { s.settings[i].1.clone() }
             return (Answer { tag: "SHOW", columns: [OutColumn { name: s.settings[i].0.clone(), ty: ty(.Text), modifier: -1 }], rows: [[.Text(move shown)]], has_rows: true }, .None)
@@ -329,7 +373,10 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if asked is .Some(x) { let whole = x.clone(); whole.st = move st; whole.kept = s.settings.any({ y => y.0 == "plan_cache_mode" && y.1 == "force_generic_plan" }); st = .Explain(move whole); of = .None }
     if st is .Copy(x) { if x.reads && s.read_only { fail bad("25006", "cannot execute COPY FROM in a read-only transaction") } }
     if st is .Declare(d) { if !d.hold && s.implicit { fail bad("25P01", "DECLARE CURSOR can only be used in transaction blocks") } }
-    if s.read_only && (writes(st) || s.writes_all) { fail bad("25006", "cannot execute ${if !writes(st) && lower(s.text).contains("setval") && !lower(s.text).contains("nextval") { "setval()" } else { command(st) }} in a read-only transaction") }
+    if s.read_only && (writes(st) || s.writes_all) {
+        fail bad("25006",
+            "cannot execute ${if !writes(st) && lower(s.text).contains("setval") && !lower(s.text).contains("nextval") { "setval()" } else { command(st) }} in a read-only transaction")
+    }
     if s.takes_turn(db, st) { s.take_turn(mut db, st)? }
     if st is .LockTable { .. } && s.implicit { fail bad("25P01", "LOCK TABLE can only be used in transaction blocks") }
     s.ran = true
@@ -378,7 +425,11 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         } else {
         let a = c.run(mut db, st)?
         if s.me != 0 { db.has_room(most, s.me)? }
-        if of is .Some(p) { if p.has_rows && (a.columns.len() != p.columns.len() || [i for i in 0..a.columns.len()].any({ i => a.columns[i].ty != p.columns[i].ty })) { fail bad("0A000", "cached plan must not change result type") } }
+        if of is .Some(p) {
+            if p.has_rows && (a.columns.len() != p.columns.len() || [i for i in 0..a.columns.len()].any({ i => a.columns[i].ty != p.columns[i].ty })) {
+                fail bad("0A000", "cached plan must not change result type")
+            }
+        }
         a }
     }
     c.leave(mut db, mut g)
@@ -442,7 +493,10 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         // Numbers that were taken are gone, also when the statement failed.
         db.keep_numbers(c.sequences, s.me)
         // One that found nothing to change does not hold up who wants to change something next.
-        if result is .Ok(_) && !wrote && !s.implicit && !s.strict && !s.writes_all && db.writer == s.me && db.idle_turn() && s.put_off.len() == 0 && only_changes(st) && !db.may_write(s.called, s.me) { db.rollback(s.me); s.me = 0 }
+        if result is .Ok(_) && !wrote && !s.implicit && !s.strict && !s.writes_all && db.writer == s.me && db.idle_turn() && s.put_off.len() == 0 && only_changes(st) && !db.may_write(s.called, s.me) {
+            db.rollback(s.me)
+            s.me = 0
+        }
     }
     match move result {
         .Err(e) => { s.said = c.heard(db, c.said); fail db.spoken(e, c.me) }
@@ -509,14 +563,23 @@ fn Ctx.leave(mut c: Ctx, mut db: Db, mut g: Shared) {
     if was is .Some(u) { g.users = u.clone() } else if now is .Some(u) { g.users = u.clone() }
 }
 /// Whether a statement looks into tables, or stores into them.
-priv fn uses_rows(st: Statement) -> bool { match st { .Explain(x) => uses_rows(x.st), .CopyRows(_) | .Select(_) | .With { .. } | .Merge { .. } | .Locking { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .CreateTableAs { .. } | .CreateView { materialized: true, .. } | .Refresh { .. } => true, _ => false } }
+priv fn uses_rows(st: Statement) -> bool { match st {
+    .Explain(x) => uses_rows(x.st),
+    .CopyRows(_) | .Select(_) | .With { .. } | .Merge { .. } | .Locking { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .CreateTableAs { .. } | .CreateView { materialized: true,
+        .. } | .Refresh { .. } => true,
+    _ => false,
+} }
 priv fn Session.alone(s: Session, what: str) fails { SqlError } {
     if s.confined && what != "VACUUM" { fail SqlError { code: "42501", msg: "$what is not allowed on the port of a database", hint: "Connect to the port that all databases share." } }
     if !(s.state is .Idle) || s.waiting.len() > 0 { fail bad("25001", "$what cannot run inside a transaction block") }
 }
 
 /// Statements after which others may own things, or be able to do more.
-priv fn turns_rights(st: Statement) -> bool { match st { .Dynamic { st: inner, .. } => turns_rights(inner), .Account { .. } | .AlterRole { .. } | .GrantRole(_) | .Reassign { .. } | .DropOwned { .. } | .AlterTable { .. } | .AlterRelation { .. } | .AlterRoutine { .. } | .AlterType { .. } => true, _ => false } }
+priv fn turns_rights(st: Statement) -> bool { match st {
+    .Dynamic { st: inner, .. } => turns_rights(inner),
+    .Account { .. } | .AlterRole { .. } | .GrantRole(_) | .Reassign { .. } | .DropOwned { .. } | .AlterTable { .. } | .AlterRelation { .. } | .AlterRoutine { .. } | .AlterType { .. } => true,
+    _ => false,
+} }
 fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
     if c.planning { return c.carry_out(mut db, st)? }
     c.entitled(db, st)?
@@ -544,7 +607,14 @@ fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fa
 }
 fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
     if !c.planning && uses_rows(st) { c.ready(mut db) }
-    if !c.planning { match st { .Truncate { names, .. } | .DropTable { names, .. } => c.needs_tables(db, names, ACCESS_EXCLUSIVE)?, .AlterTable { name, .. } => c.needs_tables(db, [name.clone()], ACCESS_EXCLUSIVE)?, .CreateIndex { table, .. } => c.needs_tables(db, [table.clone()], SHARE_LOCK)?, .CreateTrigger(x) => c.needs_tables(db, [x.table.clone()], SHARE_ROW)?, _ => {} } }
+    if !c.planning {
+        match st {
+            .Truncate { names, .. } | .DropTable { names, .. } => c.needs_tables(db, names, ACCESS_EXCLUSIVE)?,
+            .AlterTable { name, .. } => c.needs_tables(db, [name.clone()], ACCESS_EXCLUSIVE)?,
+            .CreateIndex { table, .. } => c.needs_tables(db, [table.clone()], SHARE_LOCK)?, .CreateTrigger(x) => c.needs_tables(db, [x.table.clone()], SHARE_ROW)?,
+            _ => {},
+        }
+    }
     match st {
         .LockTable { names, nowait, mode } => {
             for n in names {
@@ -600,7 +670,7 @@ fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machin
         .AlterRelation { what, name, turn, if_exists } => c.turn_relation(mut db, what, name, turn, if_exists)?,
         .DiscardTemp => {
             let mine = c.pid
-            let _ = c.drop_oids(mut db, [t.oid for t in db.tables if t.temp == mine && seen(t.made, t.gone, c.me)])
+            let _ = c.drop_oids(mut db, [t.oid for t in db.tables if t.temp == mine && t.there(c.me)])
             let _ = c.drop_sequence_oids(mut db, [q.oid for q in c.sequences if q.temp == mine && there(db, q, c.me)])
             done("DISCARD TEMP")
         }

@@ -22,6 +22,8 @@ fn assignable(db: Db, move x: Bound, col: Column, pos: Pos, me: u64) -> Node fai
 }
 /// A binder for an expression that is stored.
 fn binder(me: u64) -> Binder { Binder { me, fixed: true } }
+/// For an expression over the columns of a table.
+fn table_binder(t: Table, me: u64) -> Binder { let b = binder(me); b.scopes.push(table_scope(t, t.name)); b }
 /// The default of a column, which is kept as text.
 fn default_node(db: Db, oid: i64, col: Column, me: u64) -> Node fails { SqlError } {
     if col.identity != "" {
@@ -54,8 +56,8 @@ fn parse_expr(sql: str) -> Expr fails { SqlError } {
 fn check_nodes(db: Db, t: Table, me: u64) -> Vec<Node> fails { SqlError } {
     let out: Vec<Node> = []
     for k in t.checks {
-        let b = binder(me)
-        b.scopes.push(table_scope(t, t.name))
+        let b = table_binder(t, me)
+
         b.no_sums = "check constraints"
         if k.state.contains("e") { out.push(.Const(.Bool(true))); continue }
         out.push(b.condition(db, parse_expr(k.text)?, "CHECK")?)
@@ -84,13 +86,15 @@ priv fn Ctx.sound(mut c: Ctx, db: Db, at: u64, checks: Vec<Node>, row: Vec<Value
     let t = db.tables[at]
     for i in 0..row.len() {
         if t.columns[i].not_null && row[i].is_null() {
-            fail SqlError { code: "23502", msg: "null value in column \"${t.columns[i].name}\" of relation \"${t.name}\" violates not-null constraint", detail: c.failing(db, t, row), table: t.name.clone(), space: t.schema, column: t.columns[i].name.clone() }
+            fail SqlError { code: "23502", msg: "null value in column \"${t.columns[i].name}\" of relation \"${t.name}\" violates not-null constraint",
+                detail: c.failing(db, t, row), table: t.name.clone(), space: t.schema, column: t.columns[i].name.clone() }
         }
     }
     c.base = 0
     for i in 0..checks.len() {
         if c.eval(db, checks[i], row)? is .Bool(false) {
-            fail SqlError { code: "23514", msg: "new row for relation \"${t.name}\" violates check constraint \"${t.checks[i].name}\"", detail: c.failing(db, t, row), table: t.name.clone(), space: t.schema, constraint: t.checks[i].name.clone() }
+            fail SqlError { code: "23514", msg: "new row for relation \"${t.name}\" violates check constraint \"${t.checks[i].name}\"", detail: c.failing(db, t, row),
+                table: t.name.clone(), space: t.schema, constraint: t.checks[i].name.clone() }
         }
     }
     c.fenced(db, at, row)?
@@ -129,7 +133,8 @@ fn Ctx.duplicate(mut c: Ctx, db: Db, at: u64, index: u64, row: Vec<Value>) -> Sq
         return clash_error(t, index, c.excluded_key(db, t, index, row), if other is .Some(p) { c.excluded_key(db, t, index, t.values_at(p)) } else { "" })
     }
     let shown = if c.tells(db, t, t.indexes[index].names_in(t)) { c.shown_key(db, t, index, row) } else { "" }
-    SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"${t.indexes[index].name}\"", detail: if shown == "" { "" } else { "Key $shown already exists." }, table: t.name.clone(), space: t.schema, constraint: t.indexes[index].name.clone() }
+    SqlError { code: "23505", msg: "duplicate key value violates unique constraint \"${t.indexes[index].name}\"",
+        detail: if shown == "" { "" } else { "Key $shown already exists." }, table: t.name.clone(), space: t.schema, constraint: t.indexes[index].name.clone() }
 }
 
 /// The columns that it is over, or none when a part is more than a column.
@@ -156,10 +161,23 @@ fn Binder.returning(mut b: Binder, db: Db, at: u64, items: Vec<Item>, width: u64
             // The name of a table of the statement hides one that nobody asked for.
             let taken = b.scopes[top].columns.any({ x => x.table == parts[k] })
             if taken && parts[k + 2] != "" { fail bad_at("42712", "table name \"${parts[k]}\" specified more than once", pos.at) }
-            for i in 0..width { let next = b.scopes[top].columns[i].clone(); next.table = if taken || next.table == "" { "" } else { parts[k].clone() }; next.merged = true; if next.table == "" { next.name = "" }; b.scopes[top].columns.push(move next) }
+            for i in 0..width {
+                let next = b.scopes[top].columns[i].clone()
+                next.table = if taken || next.table == "" { "" } else { parts[k].clone() }
+                next.merged = true
+                if next.table == "" { next.name = "" }
+                b.scopes[top].columns.push(move next)
+            }
         }
     }
-    for item in items { if item.x is .Column { parts, .. } && parts[0] == BOTH { continue }; if item.x is .Field { x, name: "*", pos } { for n in b.part_names(db, x, pos)? { all.push(Item { x: .Field { x: x.clone(), name: n.clone(), pos }, name: .None }) } } else { all.push(item.clone()) } }
+    for item in items {
+        if item.x is .Column { parts, .. } && parts[0] == BOTH { continue }
+        if item.x is .Field { x, name: "*", pos } {
+            for n in b.part_names(db, x, pos)? { all.push(Item { x: .Field { x: x.clone(), name: n.clone(), pos }, name: .None }) }
+        } else {
+            all.push(item.clone())
+        }
+    }
     for item in all {
         if item.x is .Star { table, pos } {
             let which = b.scopes[top].star.clone()
@@ -199,34 +217,23 @@ fn answer(verb: str, count: u64, move columns: Vec<OutColumn>, move rows: Vec<Ve
     Answer { tag: "$verb $count", columns: move columns, rows: move rows, has_rows }
 }
 
+/// Where a statement that changes the table at `named` finds its rows.
+priv fn Ctx.aim_on(mut c: Ctx, db: Db, named: u64, table: Name, shown: str, verb: str) -> Aim fails { SqlError } {
+    let aim = c.aim(db, named, shown, verb)?
+    if table.whence && db.tables[named].columns.len() > 0 { aim.with_whence() }
+    c.who.shut(db, db.tables[named], mut aim.scope, c.me)
+    aim
+}
 fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
     let .Insert { table, alias, columns, paths, source, conflict, returning, pos, over } = s else { return done("") }
     let merged = c.merged.take()
     let shown = alias.clone() ?? table.name.clone()
     let named = db.need_table(table, pos, c.me)?
     if table.schema != "" { c.who.enters(db, db.tables[named].schema, c.me)? }
-
-
-    let aim = c.aim(db, named, shown, "insert into")?
-    if table.whence && db.tables[named].columns.len() > 0 { aim.with_whence() }
-    c.who.shut(db, db.tables[named], mut aim.scope, c.me)
+    let aim = c.aim_on(db, named, table, shown, "insert into")?
     let at = aim.at
     let width = db.tables[at].columns.len()
-    // Which columns are given, in which order.
-    let into: Vec<u64> = []
-    for n in columns {
-        let i = aim.place(db, n, pos, "insert into", table.name)?
-        let k = into.len()
-        for j in 0..k { if into[j] == i && !(paths.len() > 0 && paths[j].len() > 0 && paths[k].len() > 0) { fail bad_at("42701", "column \"$n\" specified more than once", pos) } }
-        into.push(i)
-    }
-    if columns.len() == 0 && aim.view == 0 { for i in 0..width { into.push(i) } }
-    if columns.len() == 0 && aim.view != 0 {
-        // Those that are given have to be columns of the table.
-        let given = if source is .Some(q) { if q.body is .Values(rows) { rows[0].len() } else { let b = c.binder(); b.select(db, q)?.columns.len() } } else { 0 }
-        for k in 0..aim.into.len() { if k < given { into.push(aim.into[k] ?? fail fixed_column(aim.names[k], "insert into", table.name)) } }
-        if given > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", pos) }
-    }
+    let into = c.insert_places(db, aim, table, columns, paths, source, pos)?
     let stored: Vec<str> = if columns.len() > 0 { columns.clone() } else if source.is_none() { [] } else if aim.view != 0 { [aim.names[k].clone() for k in 0..into.len()] } else {
         // Those that get a value, when it is plain how many there are.
         let many = if source is .Some(q) && q.body is .Values(rows) { rows[0].len() } else { db.tables[at].columns.len() }
@@ -237,58 +244,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
     // Rows as they are given, where `.None` asks for the default.
     let given: Vec<Vec<Option<Value>>> = []
     if source is .Some(q) {
-        if q.body is .Values(rows) && q.order.len() == 0 && q.limit.is_none() && q.ctes.len() == 0 {
-            let b = c.binder()
-            b.scopes.push(Scope {})
-            b.no_sums = "VALUES"
-            let spread: Vec<Vec<Expr>> = []
-            for r in rows { spread.push(b.spread_stars(db, r)?) }
-            let rows = move spread
-            for r in rows { if r.len() != rows[0].len() { fail bad_at("42601", "VALUES lists must all be the same length", if r.len() == 0 { pos } else { place(r[0]).at }) } }
-            for r in rows {
-                if r.len() > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", place(r[into.len()]).at) }
-                if columns.len() > 0 && r.len() < into.len() { fail bad_at("42601", "INSERT has more target columns than expressions", pos) }
-                let row: Vec<Option<Value>> = []
-                for i in 0..r.len() {
-                    if r[i] is .Column { parts, .. } && parts.len() == 2 && parts[0] == "" { if paths.len() > 0 && paths[i].len() > 0 { fail bad("0A000", if paths[i][0] is .Field(_) { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }) }; row.push(.None); continue }
-                    let x = b.expr(db, r[i])?
-                    if paths.len() > 0 && paths[i].len() > 0 {
-                        // What was given of this column before is in it already.
-                        let base: Node = .Const(.Null)
-                        if !c.idle() { for j in 0..i { if into[j] == into[i] && row[j] is .Some(v) { base = .Const(v.clone()) } } }
-                        let node = b.part_node(db, base, db.tables[at].columns[into[i]], paths[i], move x, place(r[i]))?
-                        if c.idle() { c.learn(node) } else { row.push(.Some(c.compute(mut db, node, [])?)) }
-                        continue
-                    }
-                    let node = assignable(db, move x, db.tables[at].columns[into[i]], place(r[i]), c.me)?
-                    if c.idle() { c.learn(node) } else { row.push(.Some(c.compute(mut db, node, [])?)) }
-                }
-                given.push(move row)
-            }
-        } else {
-            let b = c.binder()
-            let plan = b.select(db, q)?
-            if c.planning {
-                c.learn_query(plan)
-                // A parameter that is stored as it is has the type of its column.
-                if plan.body is .Core(p) { for i in 0..std.num.min(p.visible, into.len()) { if p.targets[i] is .Param { n, .. } { c.learn_type(n, db.tables[at].columns[into[i]].ty) } } }
-            }
-            if plan.columns.len() > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", pos) }
-            if columns.len() > 0 && plan.columns.len() < into.len() { fail bad_at("42601", "INSERT has more target columns than expressions", pos) }
-            let nodes: Vec<Node> = []
-            // What stands in the brackets sees nothing.
-            b.scopes.push(Scope {})
-            for i in 0..plan.columns.len() { if paths.len() > 0 && paths[i].len() > 0 {
-                let base: Node = .Const(.Null)
-                for j in 0..i { if into[j] == into[i] { base = nodes[j].clone() } }
-                nodes.push(b.part_node(db, base, db.tables[at].columns[into[i]], paths[i], Bound { node: .Col(i), ty: plan.columns[i].ty, modifier: plan.columns[i].modifier }, Pos {})?)
-                continue
-            }; nodes.push(assignable(db, Bound { node: .Col(i), ty: plan.columns[i].ty, modifier: plan.columns[i].modifier }, db.tables[at].columns[into[i]], Pos {}, c.me)?) }
-            if !c.planning { c.draw_source(db, plan) }
-            let rows: Vec<Vec<Value>> = if c.idle() { [] } else { c.query_writing(mut db, plan)? }
-            c.base = 0
-            for r in rows { let row: Vec<Option<Value>> = []; for n in nodes { row.push(.Some(c.eval(db, n, r)?)) }; given.push(move row) }
-        }
+        given = c.source_rows(mut db, at, q, into, columns, paths, pos)?
     } else if merged is .Some(m) { given = m.given.clone() } else if c.handed.is_none() { given.push([]) }
     let wanted: Option<Node> = .None
     let wrong: Option<SqlError> = .None
@@ -378,17 +334,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
         c.step(1)?
         nth += 1
         c.base = 0
-        let row: Vec<Value> = Vec.filled<Value>(width, .Null)
-        for i in 0..width {
-            let k = into.find_index({ x => x == i })
-            if paths.len() > 0 { for j in 0..into.len() { if into[j] == i { k = .Some(j) } } }
-            let value: Option<Value> = if k is .Some(j) { if j < g.len() { g[j].clone() } else { .None } } else { .None }
-            if value.is_some() && !(over == "user" && db.tables[at].columns[i].identity != "") && value is .Some(v) {
-                if db.tables[at].columns[i].identity == "a" && over != "system" { fail SqlError { code: "428C9", msg: "cannot insert a non-DEFAULT value into column \"${db.tables[at].columns[i].name}\"", detail: "Column \"${db.tables[at].columns[i].name}\" is an identity column defined as GENERATED ALWAYS.", hint: "Use OVERRIDING SYSTEM VALUE to override." } }
-                if db.tables[at].columns[i].made_of != "" { fail SqlError { code: "428C9", msg: "cannot insert a non-DEFAULT value into column \"${db.tables[at].columns[i].name}\"", detail: "Column \"${db.tables[at].columns[i].name}\" is a generated column." } }
-                row[i] = v.clone()
-            } else { row[i] = c.compute(mut db, defaults[i], [])? }
-        }
+        let row = c.filled_row(mut db, at, into, paths, g, defaults, over)?
         if by_copy { c.handed_at = .Some(turn); turn += 1 }
         if wanted is .Some(n) { if !c.truth(db, n, row)? { continue } }
         let s: u64 = 0
@@ -416,7 +362,10 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
         c.within(db, aim, row)?
         if !(conflict is .Fail) && c.rival(mut db, here, own, spots[s].arbiters)? is .Some((_, p)) {
             if conflict is .Nothing { .. } { continue }
-            if spots[s].fresh.contains(p) || (c.joint.is_some() && !c.shows(db, here, p)) { fail SqlError { code: "21000", msg: "ON CONFLICT DO UPDATE command cannot affect row a second time", hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." } }
+            if spots[s].fresh.contains(p) || (c.joint.is_some() && !c.shows(db, here, p)) {
+                fail SqlError { code: "21000", msg: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+                    hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." }
+            }
             let was = db.tables[here].values_at(p)
             let old = spots[s].m.lift(was, width)
             // First of all what policies ask: a view could call something that tells what is in the row.
@@ -481,7 +430,13 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
     if order.len() > 0 || w.all.len() + again.all.len() > 0 {
         let (was, now, added): (Vec<Vec<Value>>, Vec<Vec<Value>>, Vec<Vec<Value>>) = ([], [], [])
         for (changed, s, i) in order { if changed { was.push(spots[s].m.lift(spots[s].was[i], width)); now.push(spots[s].m.lift(spots[s].now[i], width)) } else { added.push(spots[s].m.lift(spots[s].added[i], width)) } }
-        for (changed, s, i) in order { if changed { c.after_row(mut db, spots[s].again, spots[s].m.at, .Some(spots[s].was[i].clone()), .Some(spots[s].now[i].clone()), was, now)? } else { c.after_row(mut db, spots[s].w, spots[s].m.at, .None, .Some(spots[s].added[i].clone()), [], added)? } }
+        for (changed, s, i) in order {
+            if changed {
+                c.after_row(mut db, spots[s].again, spots[s].m.at, .Some(spots[s].was[i].clone()), .Some(spots[s].now[i].clone()), was, now)?
+            } else {
+                c.after_row(mut db, spots[s].w, spots[s].m.at, .None, .Some(spots[s].added[i].clone()), [], added)?
+            }
+        }
         c.for_statement(mut db, again, at, 1, was, now)?
         c.for_statement(mut db, w, at, 1, [], added)?
     }
@@ -489,13 +444,121 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
     if merged.is_some() { c.merged = .Some(Merged { done: move held }) }
     answer("INSERT 0", kept.len(), move out_columns, move rows)
 }
+/// Which columns a row is given for, in which order.
+priv fn Ctx.insert_places(mut c: Ctx, db: Db, aim: Aim, table: Name, columns: Vec<str>, paths: Vec<Vec<Portion>>, source: Option<Select>, pos: u64) -> Vec<u64> fails { SqlError } {
+    let width = db.tables[aim.at].columns.len()
+    let into: Vec<u64> = []
+    for n in columns {
+        let i = aim.place(db, n, pos, "insert into", table.name)?
+        let k = into.len()
+        for j in 0..k { if into[j] == i && !(paths.len() > 0 && paths[j].len() > 0 && paths[k].len() > 0) { fail bad_at("42701", "column \"$n\" specified more than once", pos) } }
+        into.push(i)
+    }
+    if columns.len() == 0 && aim.view == 0 { for i in 0..width { into.push(i) } }
+    if columns.len() == 0 && aim.view != 0 {
+        // Those that are given have to be columns of the table.
+        let given = if source is .Some(q) { if q.body is .Values(rows) { rows[0].len() } else { let b = c.binder(); b.select(db, q)?.columns.len() } } else { 0 }
+        for k in 0..aim.into.len() { if k < given { into.push(aim.into[k] ?? fail fixed_column(aim.names[k], "insert into", table.name)) } }
+        if given > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", pos) }
+    }
+    into
+}
+/// The rows that a query or `VALUES` gives, where `.None` asks for the default.
+priv fn Ctx.source_rows(mut c: Ctx, mut db: Db, at: u64, q: Select, into: Vec<u64>, columns: Vec<str>, paths: Vec<Vec<Portion>>, pos: u64) -> Vec<Vec<Option<Value>>> needs { Machine } fails { SqlError } {
+    let given: Vec<Vec<Option<Value>>> = []
+    if q.body is .Values(rows) && q.order.len() == 0 && q.limit.is_none() && q.ctes.len() == 0 {
+        let b = c.binder()
+        b.scopes.push(Scope {})
+        b.no_sums = "VALUES"
+        let spread: Vec<Vec<Expr>> = []
+        for r in rows { spread.push(b.spread_stars(db, r)?) }
+        let rows = move spread
+        for r in rows { if r.len() != rows[0].len() { fail bad_at("42601", "VALUES lists must all be the same length", if r.len() == 0 { pos } else { place(r[0]).at }) } }
+        for r in rows {
+            if r.len() > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", place(r[into.len()]).at) }
+            if columns.len() > 0 && r.len() < into.len() { fail bad_at("42601", "INSERT has more target columns than expressions", pos) }
+            let row: Vec<Option<Value>> = []
+            for i in 0..r.len() {
+                if r[i] is .Column { parts, .. } && parts.len() == 2 && parts[0] == "" {
+                    if paths.len() > 0 && paths[i].len() > 0 {
+                        fail bad("0A000", if paths[i][0] is .Field(_) { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" })
+                    }
+                    row.push(.None)
+                    continue
+                }
+                let x = b.expr(db, r[i])?
+                if paths.len() > 0 && paths[i].len() > 0 {
+                    // What was given of this column before is in it already.
+                    let base: Node = .Const(.Null)
+                    if !c.idle() { for j in 0..i { if into[j] == into[i] && row[j] is .Some(v) { base = .Const(v.clone()) } } }
+                    let node = b.part_node(db, base, db.tables[at].columns[into[i]], paths[i], move x, place(r[i]))?
+                    if c.idle() { c.learn(node) } else { row.push(.Some(c.compute(mut db, node, [])?)) }
+                    continue
+                }
+                let node = assignable(db, move x, db.tables[at].columns[into[i]], place(r[i]), c.me)?
+                if c.idle() { c.learn(node) } else { row.push(.Some(c.compute(mut db, node, [])?)) }
+            }
+            given.push(move row)
+        }
+    } else {
+        let b = c.binder()
+        let plan = b.select(db, q)?
+        if c.planning {
+            c.learn_query(plan)
+            // A parameter that is stored as it is has the type of its column.
+            if plan.body is .Core(p) { for i in 0..std.num.min(p.visible, into.len()) { if p.targets[i] is .Param { n, .. } { c.learn_type(n, db.tables[at].columns[into[i]].ty) } } }
+        }
+        if plan.columns.len() > into.len() { fail bad_at("42601", "INSERT has more expressions than target columns", pos) }
+        if columns.len() > 0 && plan.columns.len() < into.len() { fail bad_at("42601", "INSERT has more target columns than expressions", pos) }
+        let nodes: Vec<Node> = []
+        // What stands in the brackets sees nothing.
+        b.scopes.push(Scope {})
+        for i in 0..plan.columns.len() { if paths.len() > 0 && paths[i].len() > 0 {
+            let base: Node = .Const(.Null)
+            for j in 0..i { if into[j] == into[i] { base = nodes[j].clone() } }
+            nodes.push(b.part_node(db, base, db.tables[at].columns[into[i]], paths[i], Bound { node: .Col(i), ty: plan.columns[i].ty, modifier: plan.columns[i].modifier }, Pos {})?)
+            continue
+        }; nodes.push(assignable(db, Bound { node: .Col(i), ty: plan.columns[i].ty, modifier: plan.columns[i].modifier }, db.tables[at].columns[into[i]], Pos {}, c.me)?) }
+        if !c.planning { c.draw_source(db, plan) }
+        let rows: Vec<Vec<Value>> = if c.idle() { [] } else { c.query_writing(mut db, plan)? }
+        c.base = 0
+        for r in rows { let row: Vec<Option<Value>> = []; for n in nodes { row.push(.Some(c.eval(db, n, r)?)) }; given.push(move row) }
+    }
+    given
+}
+/// A whole row out of the values `g` for the columns `into`.
+priv fn Ctx.filled_row(mut c: Ctx, mut db: Db, at: u64, into: Vec<u64>, paths: Vec<Vec<Portion>>, g: Vec<Option<Value>>, defaults: Vec<Node>, over: str) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let width = db.tables[at].columns.len()
+    let row: Vec<Value> = Vec.filled<Value>(width, .Null)
+    for i in 0..width {
+        let k = into.find_index({ x => x == i })
+        if paths.len() > 0 { for j in 0..into.len() { if into[j] == i { k = .Some(j) } } }
+        let value: Option<Value> = if k is .Some(j) { if j < g.len() { g[j].clone() } else { .None } } else { .None }
+        if value.is_some() && !(over == "user" && db.tables[at].columns[i].identity != "") && value is .Some(v) {
+            if db.tables[at].columns[i].identity == "a" && over != "system" {
+                fail SqlError { code: "428C9", msg: "cannot insert a non-DEFAULT value into column \"${db.tables[at].columns[i].name}\"",
+                    detail: "Column \"${db.tables[at].columns[i].name}\" is an identity column defined as GENERATED ALWAYS.",
+                    hint: "Use OVERRIDING SYSTEM VALUE to override." }
+            }
+            if db.tables[at].columns[i].made_of != "" {
+                fail SqlError { code: "428C9", msg: "cannot insert a non-DEFAULT value into column \"${db.tables[at].columns[i].name}\"",
+                    detail: "Column \"${db.tables[at].columns[i].name}\" is a generated column." }
+            }
+            row[i] = v.clone()
+        } else { row[i] = c.compute(mut db, defaults[i], [])? }
+    }
+    row
+}
 /// One table that a statement changes rows of, and what happened there. Its rows are as that table has them.
-struct Spot { m: Heir, checks: Vec<Node> = [], made: Vec<(u64, Node)> = [], w: Watch = Watch {}, again: Watch = Watch {}, arbiters: Vec<u64> = [], kept: Vec<Vec<Value>> = [], fresh: Vec<u64> = [], added: Vec<Vec<Value>> = [], was: Vec<Vec<Value>> = [], now: Vec<Vec<Value>> = [] }
+struct Spot { m: Heir, checks: Vec<Node> = [], made: Vec<(u64, Node)> = [], w: Watch = Watch {}, again: Watch = Watch {}, arbiters: Vec<u64> = [],
+    kept: Vec<Vec<Value>> = [], fresh: Vec<u64> = [], added: Vec<Vec<Value>> = [], was: Vec<Vec<Value>> = [], now: Vec<Vec<Value>> = [] }
 priv fn Ctx.sound_as(mut c: Ctx, db: Db, root: u64, m: Heir, checks: Vec<Node>, row: Vec<Value>) needs { Machine } fails { SqlError } {
     c.sound(db, m.at, checks, row) catch { e => {
         // The row is shown with the columns of the table that was named.
         let out = move e
-        if m.at != root && out.code is "23502" | "23514" && out.table == db.tables[m.at].name { out.detail = c.failing(db, db.tables[root], if m.map.len() > 0 { m.lift(row, db.tables[root].columns.len()) } else { row.clone() }) }
+        if m.at != root && out.code is "23502" | "23514" && out.table == db.tables[m.at].name {
+            out.detail = c.failing(db, db.tables[root], if m.map.len() > 0 { m.lift(row, db.tables[root].columns.len()) } else { row.clone() })
+        }
         fail move out
     } }
 }
@@ -517,8 +580,9 @@ priv fn Binder.nth_of(mut b: Binder, db: Db, e: Expr, a: Assign) -> Expr fails {
     let .Scalar { query, pos } = e else { return e.clone() }
     let (q, _) = b.subquery(db, query)?
     if q.columns.len() != a.of { fail bad_at("42601", "number of columns does not match number of values", pos.at) }
-    let core = Core { distinct: false, distinct_on: [], items: [Item { x: .Column { parts: ["f${a.nth}"], pos }, name: .None }], from_: [.Query { query: query.clone(), alias: " values", columns: ["f$i" for i in 0..a.of], lateral: false }], where_: .None, group: [], having: .None }
-    .Scalar { query: Select { ctes: [], body: .Core(move core), order: [], limit: .None, offset: .None }, pos }
+    let core = Core { items: [Item { x: .Column { parts: ["f${a.nth}"], pos }, name: .None }],
+        from_: [.Query { query: query.clone(), alias: " values", columns: ["f$i" for i in 0..a.of], lateral: false }], where_: .None }
+    .Scalar { query: Select { body: .Core(move core) }, pos }
 }
 /// Binds `SET`. `.None` is the default of the column.
 fn Binder.assigns(mut b: Binder, db: Db, aim: Aim, set: Vec<Assign>, shown: str) -> Vec<(u64, Option<Node>)> fails { SqlError } {
@@ -531,8 +595,14 @@ fn Binder.assigns(mut b: Binder, db: Db, aim: Aim, set: Vec<Assign>, shown: str)
         let before = out.find_index({ o => o.0 == i })
         if before.is_some() && (a.path.len() == 0 || whole_.contains(i)) { fail bad_at("42601", "multiple assignments to same column \"${a.column}\"", a.pos) }
         if a.path.len() == 0 { whole_.push(i) }
-        if db.tables[at].columns[i].identity == "a" && a.value.is_some() { fail SqlError { code: "428C9", msg: "column \"${a.column}\" can only be updated to DEFAULT", detail: "Column \"${a.column}\" is an identity column defined as GENERATED ALWAYS." } }
-        if db.tables[at].columns[i].made_of != "" { if a.value.is_none() { continue }; fail SqlError { code: "428C9", msg: "column \"${a.column}\" can only be updated to DEFAULT", detail: "Column \"${a.column}\" is a generated column." } }
+        if db.tables[at].columns[i].identity == "a" && a.value.is_some() {
+            fail SqlError { code: "428C9", msg: "column \"${a.column}\" can only be updated to DEFAULT",
+                detail: "Column \"${a.column}\" is an identity column defined as GENERATED ALWAYS." }
+        }
+        if db.tables[at].columns[i].made_of != "" {
+            if a.value.is_none() { continue }
+            fail SqlError { code: "428C9", msg: "column \"${a.column}\" can only be updated to DEFAULT", detail: "Column \"${a.column}\" is a generated column." }
+        }
         let node: Option<Node> = .None
         if a.path.len() > 0 && a.value.is_none() { fail bad("0A000", if a.path[0] is .Field(_) { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }) }
         if a.path.len() > 0 && a.value is .Some(e) {
@@ -542,7 +612,13 @@ fn Binder.assigns(mut b: Binder, db: Db, aim: Aim, set: Vec<Assign>, shown: str)
             if before is .Some(k) { out[k].1 = .Some(move next) } else { out.push((i, .Some(move next))) }
             continue
         }
-        if a.of > 0 && a.value is .Some(e) { let x = b.expr(db, b.nth_of(db, e, a)?)?; node = .Some(assignable(db, move x, db.tables[at].columns[i], place(e), b.me)?) } else if a.value is .Some(e) { let x = b.expr(db, e)?; node = .Some(assignable(db, move x, db.tables[at].columns[i], place(e), b.me)?) }
+        if a.of > 0 && a.value is .Some(e) {
+            let x = b.expr(db, b.nth_of(db, e, a)?)?
+            node = .Some(assignable(db, move x, db.tables[at].columns[i], place(e), b.me)?)
+        } else if a.value is .Some(e) {
+            let x = b.expr(db, e)?
+            node = .Some(assignable(db, move x, db.tables[at].columns[i], place(e), b.me)?)
+        }
         out.push((i, move node))
     }
     b.no_sums = ""
@@ -682,9 +758,7 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
     let named = db.need_table(table, pos, c.me)?
     if table.schema != "" { c.who.enters(db, db.tables[named].schema, c.me)? }
     let whose = c.change_as(db, named, [a.column.clone() for a in set], A_UPDATE, false)?
-    let aim = c.aim(db, named, alias.clone() ?? table.name.clone(), "update")?
-    if table.whence && db.tables[named].columns.len() > 0 { aim.with_whence() }
-    c.who.shut(db, db.tables[named], mut aim.scope, c.me)
+    let aim = c.aim_on(db, named, table, alias.clone() ?? table.name.clone(), "update")?
     let at = aim.at
     let width = db.tables[at].columns.len()
     let b = c.binder()
@@ -768,7 +842,12 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
         moves.push(Move { from_, p, to, was: move was, now: move own })
     }
     if !each {
-        for m in moves { let here = spots[m.from_].m.at; c.untouched(db, here, m.p, "updated")?; c.needs_place(db, here, m.p, if m.from_ == m.to { db.tables[here].force_of_change(m.was, m.now) } else { TO_REMOVE })?; db.remove(here, m.p, c.me) }
+        for m in moves {
+            let here = spots[m.from_].m.at
+            c.untouched(db, here, m.p, "updated")?
+            c.needs_place(db, here, m.p, if m.from_ == m.to { db.tables[here].force_of_change(m.was, m.now) } else { TO_REMOVE })?
+            db.remove(here, m.p, c.me)
+        }
         for m in moves {
             let there = spots[m.to].m.at
             if c.rival(mut db, there, m.now, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, m.now) }
@@ -828,9 +907,7 @@ fn Ctx.delete(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
     let named = db.need_table(table, pos, c.me)?
     if table.schema != "" { c.who.enters(db, db.tables[named].schema, c.me)? }
     let whose = c.change_as(db, named, [], A_DELETE, false)?
-    let aim = c.aim(db, named, alias.clone() ?? table.name.clone(), "delete from")?
-    if table.whence && db.tables[named].columns.len() > 0 { aim.with_whence() }
-    c.who.shut(db, db.tables[named], mut aim.scope, c.me)
+    let aim = c.aim_on(db, named, table, alias.clone() ?? table.name.clone(), "delete from")?
     let at = aim.at
     let width = db.tables[at].columns.len()
     let b = c.binder()
@@ -925,7 +1002,7 @@ priv fn exists_with(db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>, me: u64) -
 priv fn stands_with(db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>, me: u64) -> bool {
     let t = db.tables[at]
     if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == columns }) is .Some(i) { for p in t.find(t.indexes[i], key) { if t.sees(p, me) { return true } }; return false }
-    for r_ in 0..t.rows.len() { let r = t.row(r_); if seen(r.made, r.gone, me) && key_at(r.values, columns) is .Some(k) { if k == key { return true } } }
+    for r_ in 0..t.rows.len() { let r = t.row(r_); if r.there(me) && key_at(r.values, columns) is .Some(k) { if k == key { return true } } }
     false
 }
 /// The same for a row that this transaction stores: whoever is taking away what it points at has to end first, and nobody can do that later.
@@ -934,7 +1011,11 @@ priv fn Ctx.leans_with(mut c: Ctx, db: Db, at: u64, columns: Vec<u64>, key: Vec<
     for m in members {
         let own = if m.map.len() == 0 { columns.clone() } else { [m.map[k] for k in columns] }
         let t = db.tables[m.at]
-        let places: Vec<u64> = if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == own }) is .Some(i) { t.find(t.indexes[i], key) } else { [p for p in 0..t.rows.len() if t.sees(p, c.me) && key_at(t.values_at(p), own) is .Some(k) && k == key] }
+        let places: Vec<u64> = if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == own }) is .Some(i) {
+            t.find(t.indexes[i], key)
+        } else {
+            [p for p in 0..t.rows.len() if t.sees(p, c.me) && key_at(t.values_at(p), own) is .Some(k) && k == key]
+        }
         for p in places {
             if !t.sees(p, c.me) { continue }
             let by = t.disputed(p, c.me)
@@ -959,7 +1040,7 @@ priv fn Ctx.held_in(mut c: Ctx, db: Db, there: u64, f: Foreign, row: Vec<Value>,
         let first = at.slice(0, n)
         c.step(db.tables[m.at].rows.len())?
         if own_ { c.awaits_table(db, m.at)? }
-        for r_ in 0..db.tables[m.at].rows.len() { let r = db.tables[m.at].row(r_); if seen(r.made, r.gone, c.me) && r.values[at[n]] is .Array(x) && key_at(r.values, first) is .Some(k) { if k == own { parts.push(x.clone()) } } }
+        for r_ in 0..db.tables[m.at].rows.len() { let r = db.tables[m.at].row(r_); if r.there(c.me) && r.values[at[n]] is .Array(x) && key_at(r.values, first) is .Some(k) { if k == own { parts.push(x.clone()) } } }
     }
     ranges_cover(parts, time)?
 }
@@ -970,7 +1051,7 @@ priv fn Ctx.time_lost(mut c: Ctx, db: Db, m: Shift, at: u64, f: Foreign) -> Opti
     let n = f.columns.len() - 1
     c.awaits_table(db, at)?
     for r_ in 0..db.tables[at].rows.len() { let r = db.tables[at].row(r_);
-        if !seen(r.made, r.gone, c.me) { continue }
+        if !r.there(c.me) { continue }
         let .Some(key) = key_at(r.values, f.columns) else { continue }
         let .Some(own) = key_at(r.values, f.columns.slice(0, n)) else { continue }
         let .Array(time) = r.values[f.columns[n]] else { continue }
@@ -997,13 +1078,18 @@ fn Ctx.points_somewhere(mut c: Ctx, db: Db, at: u64, rows: Vec<Vec<Value>>, was:
         for i in 0..rows.len() {
             c.step(1)?
             let .Some(key) = turned_key(db, rows[i], f.columns, turns, c.me)? else {
-                if full && f.columns.any({ k => !rows[i][k].is_null() }) { fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "MATCH FULL does not allow mixing of null and nonnull key values.", table: t.name.clone(), space: t.schema, constraint: f.name.clone() } }
+                if full && f.columns.any({ k => !rows[i][k].is_null() }) {
+                    fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"",
+                        detail: "MATCH FULL does not allow mixing of null and nonnull key values.", table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+                }
                 continue
             }
             if late { continue }
             if i < was.len() && turned_key(db, was[i], f.columns, turns, c.me)? is .Some(before) && before == key { continue }
             if !c.held_in(db, there, f, rows[i], key, true)? {
-                fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "${c.lost_key(db, t, f.columns, rows[i])} is not present in table \"${db.tables[there].name}\".", table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+                fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"",
+                    detail: "${c.lost_key(db, t, f.columns, rows[i])} is not present in table \"${db.tables[there].name}\".", table: t.name.clone(), space: t.schema,
+                    constraint: f.name.clone() }
             }
         }
     }
@@ -1047,7 +1133,7 @@ fn Ctx.prove(mut c: Ctx, db: Db, l: Later) needs { Machine } fails { SqlError } 
             return
         }
         for r_ in 0..t.rows.len() { let r = t.row(r_);
-            if !seen(r.made, r.gone, c.me) { continue }
+            if !r.there(c.me) { continue }
             c.step(1)?
             let .Some(key) = t.indexes[i].key(r.values) else { continue }
             if r.made != 0 { for p in t.find(t.indexes[i], key) { let by = t.disputed(p, c.me); if by != 0 { c.awaits(db, by)? } } }
@@ -1060,17 +1146,26 @@ fn Ctx.prove(mut c: Ctx, db: Db, l: Later) needs { Machine } fails { SqlError } 
     let .Some(there) = db.table_of(f.target, c.me) else { return }
     let turns = key_turns(db, t, f, c.me)
     for r_ in 0..t.rows.len() { let r = t.row(r_);
-        if !seen(r.made, r.gone, c.me) { continue }
+        if !r.there(c.me) { continue }
         c.step(1)?
         let .Some(key) = turned_key(db, r.values, f.columns, turns, c.me)? else {
-            if f.state.contains("f") && f.columns.any({ k => !r.values[k].is_null() }) { fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "MATCH FULL does not allow mixing of null and nonnull key values.", table: t.name.clone(), space: t.schema, constraint: f.name.clone() } }
+            if f.state.contains("f") && f.columns.any({ k => !r.values[k].is_null() }) {
+                fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"",
+                    detail: "MATCH FULL does not allow mixing of null and nonnull key values.", table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+            }
             continue
         }
         if c.held_in(db, there, f, r.values, key, r.made != 0)? { continue }
         let parent = db.tables[there]
         if l.parent && parent.gone_from(f, r.values, c.me) is .Some(k) { fail still_there(db, Shift { at: there, old: [parent.values_at(k)], new: .None }, 0, at, f, c) }
-        if l.parent { fail SqlError { code: "23503", msg: "update or delete on table \"${parent.name}\" violates foreign key constraint \"${f.name}\" on table \"${t.name}\"", detail: "Key${if c.tells(db, parent, [parent.columns[k].name.clone() for k in f.target_columns]) { " (${column_list(parent, f.target_columns)})=(${std.text.join([show_typed(db, r.values[k], t.columns[k].ty, c.me) for k in f.columns], ", ")})" } else { "" }} is still referenced from table \"${t.name}\".", table: t.name.clone(), space: t.schema, constraint: f.name.clone() } }
-        fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "${c.lost_key(db, t, f.columns, r.values)} is not present in table \"${parent.name}\".", table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+        if l.parent {
+            fail SqlError { code: "23503", msg: "update or delete on table \"${parent.name}\" violates foreign key constraint \"${f.name}\" on table \"${t.name}\"",
+                detail: "Key${if c.tells(db, parent, [parent.columns[k].name.clone() for k in f.target_columns]) { " (${column_list(parent, f.target_columns)})=(${std.text.join([show_typed(db, r.values[k], t.columns[k].ty, c.me) for k in f.columns], ", ")})" } else { "" }} is still referenced from table \"${t.name}\".",
+                table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+        }
+        fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"",
+            detail: "${c.lost_key(db, t, f.columns, r.values)} is not present in table \"${parent.name}\".", table: t.name.clone(), space: t.schema,
+            constraint: f.name.clone() }
     }
 }
 /// Looks at what was put off: all of it, or only what may not wait any longer.
@@ -1078,7 +1173,18 @@ fn Ctx.settle(mut c: Ctx, mut db: Db, all: bool) needs { Machine } fails { SqlEr
     c.fire_waiting(mut db, all)?
     let left: Vec<Later> = []
     for l in c.later.clone() {
-        let state = if db.table_of(l.table, c.me) is .Some(at) { let t = db.tables[at]; if t.foreign.find_index({ f => f.oid == l.constraint }) is .Some(i) { t.foreign[i].state.clone() } else if t.indexes.find_index({ i => i.constraint_oid == l.constraint }) is .Some(i) { t.indexes[i].state.clone() } else { "" } } else { "" }
+        let state = if db.table_of(l.table, c.me) is .Some(at) {
+            let t = db.tables[at]
+            if t.foreign.find_index({ f => f.oid == l.constraint }) is .Some(i) {
+                t.foreign[i].state.clone()
+            } else if t.indexes.find_index({ i => i.constraint_oid == l.constraint }) is .Some(i) {
+                t.indexes[i].state.clone()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
         if !all && c.is_late(state, l.constraint) { left.push(l) } else { c.prove(db, l)? }
     }
     c.later = move left
@@ -1090,7 +1196,7 @@ fn Ctx.set_constraints(mut c: Ctx, mut db: Db, names: Vec<Name>, deferred: bool)
         let found = false
         for s in db.spaces(n, c.me) {
             for t in db.tables {
-                if t.schema != s || !seen(t.made, t.gone, c.me) { continue }
+                if t.schema != s || !t.there(c.me) { continue }
                 let hits: Vec<(i64, str)> = [(f.oid, f.state.clone()) for f in t.foreign if f.name == n.name]
                 for i in t.indexes { if i.constraint && i.name == n.name { hits.push((i.constraint_oid, i.state.clone())) } }
                 for x in db.triggers(t.oid, c.me) { if x.constraint != 0 && x.name == n.name { hits.push((x.constraint, x.state())) } }
@@ -1168,7 +1274,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
     while n < work.len() {
         let oids = db.wholes(db.tables[work[n].at].oid, c.me)
         for i in 0..db.tables.len() {
-            if !seen(db.tables[i].made, db.tables[i].gone, c.me) { continue }
+            if !db.tables[i].there(c.me) { continue }
             for j in 0..db.tables[i].foreign.len() {
                 if c.copies() || !oids.contains(db.tables[i].foreign[j].target) || db.tables[i].foreign[j].state.contains("e") { continue }
                 let f = db.tables[i].foreign[j].clone()

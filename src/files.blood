@@ -7,7 +7,7 @@ fn file_name(name: str) -> str {
     let out = Vec.new<u8>()
     for i in 0..name.len() {
         let b = name.byte(i)
-        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' { out.push(b) } else { out.push('%'); out.push_hex(b.to_u64(), 2, .Lower) }
+        if (b >= 'a' && b <= 'z') || is_digit(b) || b == '_' || b == '-' { out.push(b) } else { out.push('%'); out.push_hex(b.to_u64(), 2, .Lower) }
     }
     std.text.from_utf8_lossy(out)
 }

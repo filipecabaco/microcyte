@@ -43,7 +43,7 @@ priv fn bits(s: str) -> Vec<Bit> fails { SqlError } {
             continue
         }
         let from = i
-        while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '0' && b[i] <= '9') || b[i] is '_' | '/' || b[i] > 127) { i += 1 }
+        while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || is_digit(b[i]) || b[i] is '_' | '/' || b[i] > 127) { i += 1 }
         if i == from { i += 1; out.push(Bit { kind: 'p', text: std.text.from_utf8_lossy(b[from..i]) }) } else { out.push(Bit { kind: 'w', text: std.text.from_utf8_lossy(b[from..i]) }) }
     }
     if out.len() > 0 && out[out.len() - 1].kind == 'p' && out[out.len() - 1].text == ";" { let _ = out.pop() ?? fail no_sense() }
@@ -76,7 +76,8 @@ priv fn option_on(v: Option<str>) -> bool { if v is .Some(w) { lower(w) is "true
 /// Whether this is a command for replication. They are written in capitals, and everything else is SQL.
 fn flow_command(sql: str) -> bool {
     let w = sql.trim()
-    ["IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY", "BASE_BACKUP", "UPLOAD_MANIFEST"].any({ x => w.starts_with(x) && (w.len() == x.len() || w[x.len()..x.len() + 1] is " " | ";" | "\n" | "\t" | "(") })
+    ["IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY",
+        "BASE_BACKUP", "UPLOAD_MANIFEST"].any({ x => w.starts_with(x) && (w.len() == x.len() || w[x.len()..x.len() + 1] is " " | ";" | "\n" | "\t" | "(") })
 }
 /// Does a command, or says with which SQL it is done.
 fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine } fails { SqlError } {
@@ -106,7 +107,19 @@ fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine }
                     }
                 }
             } else {
-                while o.i < o.all.len() { if o.take("EXPORT_SNAPSHOT") { snapshot = "export" } else if o.take("NOEXPORT_SNAPSHOT") { snapshot = "nothing" } else if o.take("USE_SNAPSHOT") { snapshot = "use" } else if o.take("TWO_PHASE") { two = true } else { fail no_sense() } }
+                while o.i < o.all.len() {
+                    if o.take("EXPORT_SNAPSHOT") {
+                        snapshot = "export"
+                    } else if o.take("NOEXPORT_SNAPSHOT") {
+                        snapshot = "nothing"
+                    } else if o.take("USE_SNAPSHOT") {
+                        snapshot = "use"
+                    } else if o.take("TWO_PHASE") {
+                        two = true
+                    } else {
+                        fail no_sense()
+                    }
+                }
             }
             o.ends()?
             let within = c.session.state is .Open
@@ -117,14 +130,14 @@ fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine }
                 if c.session.ran { fail bad("XX000", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called before any query") }
             }
             let shown = if snapshot == "export" { "lpad(upper(to_hex(pg_current_xact_id()::text::int8)), 8, '0') || '-00000001-1'" } else { "null" }
-            "select slot_name::text, lsn::text as consistent_point, ($shown)::text as snapshot_name, ${in_quotes(plugin)}::text as output_plugin from pg_create_logical_replication_slot(${in_quotes(name)}, ${in_quotes(plugin)}, ${!lasts}, $two)"
+            "select slot_name::text, lsn::text as consistent_point, ($shown)::text as snapshot_name, ${as_literal(plugin)}::text as output_plugin from pg_create_logical_replication_slot(${as_literal(name)}, ${as_literal(plugin)}, ${!lasts}, $two)"
         }
         "DROP_REPLICATION_SLOT" => {
             let name = o.name()?
             let _ = o.take("WAIT")
             o.ends()?
             c.wal[0].mute = true
-            "select pg_drop_replication_slot(${in_quotes(name)})"
+            "select pg_drop_replication_slot(${as_literal(name)})"
         }
         "READ_REPLICATION_SLOT" => {
             let name = o.name()?
@@ -139,7 +152,6 @@ fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine }
     }
 }
 priv fn lpad_zero(s: str, n: u64) -> str { let out = s.clone(); while out.len() < n { out = "0$out" }; out }
-priv fn in_quotes(s: str) -> str { "'${s.replace("'", "''")}'" }
 
 // -- sending -----------------------------------------------------------------
 
@@ -256,7 +268,9 @@ priv fn Server.stop_flow(mut s: Server, mut c: Conn) {
     s.slots[c.slot].db[0].stops(pid, name)
     c.wal[0].teller = .None
 }
-priv fn Db.stops(mut db: Db, pid: i64, name: str) { if db.news.len() > 0 { for i in 0..db.news[0].slots.len() { if db.news[0].slots[i].pid == pid && db.news[0].slots[i].name == name { db.news[0].slots[i].streams = false } } } }
+priv fn Db.stops(mut db: Db, pid: i64, name: str) { if db.news.len() > 0 {
+    for i in 0..db.news[0].slots.len() { if db.news[0].slots[i].pid == pid && db.news[0].slots[i].name == name { db.news[0].slots[i].streams = false } }
+} }
 /// A client has kept everything up to a place in the log.
 priv fn Db.has_kept(mut db: Db, pid: i64, name: str, to: i64) {
     if db.news.len() == 0 { return }

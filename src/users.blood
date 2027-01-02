@@ -191,7 +191,8 @@ fn Users.note(mut u: Users, line: str) -> bool {
             let secret: Option<Verifier> = if w[4] == "-" { .None } else { .Some(Verifier.read(w[4]) ?? return false) }
             let name = real_name(w[2]) ?? return false
             let f = w[3].clone()
-            let x = User { number, all: f.contains("s"), creates: f.contains("d"), enters: f.contains("l"), secret: move secret, makes: f.contains("r"), inherits: !f.contains("n"), copies: f.contains("p"), free: f.contains("b") }
+            let x = User { number, all: f.contains("s"), creates: f.contains("d"), enters: f.contains("l"), secret: move secret, makes: f.contains("r"),
+                inherits: !f.contains("n"), copies: f.contains("p"), free: f.contains("b") }
             if w.len() == 7 { x.most = std.num.parse_i64(w[5]) ?? return false; x.until = if w[6] == "-" { "" } else { real_name(w[6]) ?? return false } }
             if u.of.remove(name) is .Some(old) { if old.enters && old.secret.is_some() { u.doors -= 1 }; x.note = old.note.clone() }
             if x.enters && x.secret.is_some() { u.doors += 1 }
@@ -218,8 +219,12 @@ fn Users.write(mut u: Users, lines: str) needs { Machine } fails { SqlError } {
     for l in lines.split("\n") {
         let w: Vec<str> = [x.clone() for x in l.split(" ")]
         if w[0] is "gone" | "rename" { gone.push(w[1].clone()) }
-        if w[0] == "user" && !gone.contains(w[2]) && u.of.get_cloned(real_name(w[2]) ?? "") is .Some(x) && "${x.number}" != w[1] { fail bad("23505", "role \"${real_name(w[2]) ?? ""}\" was created by another transaction") }
-        if w[0] == "user" && u.of.get_cloned(real_name(w[2]) ?? "").is_none() && u.of.entries().any({ e => "${e.1.number}" == w[1] }) && !lines.contains("rename ") { fail bad("40001", "could not serialize access due to concurrent changes of roles") }
+        if w[0] == "user" && !gone.contains(w[2]) && u.of.get_cloned(real_name(w[2]) ?? "") is .Some(x) && "${x.number}" != w[1] {
+            fail bad("23505", "role \"${real_name(w[2]) ?? ""}\" was created by another transaction")
+        }
+        if w[0] == "user" && u.of.get_cloned(real_name(w[2]) ?? "").is_none() && u.of.entries().any({ e => "${e.1.number}" == w[1] }) && !lines.contains("rename ") {
+            fail bad("40001", "could not serialize access due to concurrent changes of roles")
+        }
     }
     try { Machine.append(u.file, u.size, whole, .Stable)? } catch { e => fail disk("write down the users", e) }
     u.size += whole.len()
@@ -327,7 +332,12 @@ fn Users.rows(u: Users, me: str) -> Vec<RoleRow> {
     let out: Vec<RoleRow> = []
     let first = false
     for (n, x) in u.of.entries() { if x.number == OWNER { first = true }; out.push(RoleRow { number: x.number, name: n.clone(), user: x.clone() }) }
-    if !first && u.open() { let name = u.name_of(OWNER, me) ?? "postgres"; if !u.of.contains(name.clone()) { out.push(RoleRow { number: OWNER, name: move name, user: User { number: OWNER, all: true, creates: true, enters: true, makes: true, copies: true, free: true } }) } }
+    if !first && u.open() {
+        let name = u.name_of(OWNER, me) ?? "postgres"
+        if !u.of.contains(name.clone()) {
+            out.push(RoleRow { number: OWNER, name: move name, user: User { number: OWNER, all: true, creates: true, enters: true, makes: true, copies: true, free: true } })
+        }
+    }
     for i in 0..BUILT_ROLES.len() { out.push(RoleRow { number: BUILT_ROLES[i].0, name: BUILT_ROLES[i].1.clone(), user: User { number: BUILT_ROLES[i].0 } }) }
     out.sort_by({ (a: RoleRow, b: RoleRow) -> std.Ordering => a.number.cmp(b.number) })
     out
@@ -356,7 +366,14 @@ fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, s
         let verb = if create { "create" } else { "alter" }
         for (what, asked, has) in [("SUPERUSER", if create { c.all == Option.Some(true) } else { c.all.is_some() || x.all }, false), ("REPLICATION", c.copies.is_some() && (!create || c.copies == Option.Some(true)), if u.of.get_cloned(by.name) is .Some(o) { o.copies } else { false }), ("BYPASSRLS", c.free.is_some() && (!create || c.free == Option.Some(true)), by.free), ("CREATEDB", c.creates.is_some() && (!create || c.creates == Option.Some(true)), if u.of.get_cloned(by.name) is .Some(o) { o.creates } else { false })] {
             if !asked || has { continue }
-            fail denied("permission denied to $verb role", if create { "Only roles with the $what attribute may create roles with the $what attribute." } else if what == "SUPERUSER" && c.all.is_none() { "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute." } else { "Only roles with the $what attribute may change the $what attribute." })
+            fail denied("permission denied to $verb role",
+                if create {
+                    "Only roles with the $what attribute may create roles with the $what attribute."
+                } else if what == "SUPERUSER" && c.all.is_none() {
+                    "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."
+                } else {
+                    "Only roles with the $what attribute may change the $what attribute."
+                })
         }
         // Everyone can change their own password.
         let own = by.name == name && c.makes.is_none() && c.enters.is_none() && c.inherits.is_none() && c.most.is_none() && c.until.is_none()
@@ -373,14 +390,26 @@ fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, s
     if c.until is .Some(s) { x.until = if s == "infinity" { "" } else { show_value(parse_value(s, ty(.Timestamptz))?, ty(.Timestamptz)) } }
     if c.password is .Some(p) { x.secret = if p is .Some(word) { .Some(Verifier.of(word, salt)?) } else { .None } }
     let door = x.enters && x.secret.is_some()
-    if first && door && !x.all { fail SqlError { code: "55000", msg: "the first user with a password has to be a superuser", hint: "CREATE USER name SUPERUSER PASSWORD '...'. From then on every connection needs a user and a password." } }
+    if first && door && !x.all {
+        fail SqlError { code: "55000", msg: "the first user with a password has to be a superuser",
+            hint: "CREATE USER name SUPERUSER PASSWORD '...'. From then on every connection needs a user and a password." }
+    }
     if !first && !(x.all && door) && !u.another_super(name) { fail last_super() }
     let out = user_line(name, x)
     let giver = if by.limited { by.number } else { OWNER }
     // Whoever creates a role without being a superuser may say who is in it.
     if create && by.limited { out.push(member_line(Member { role: x.number, member: by.number, by: OWNER, admin: true, inherit: false, set: false })) }
-    for r in c.inside { let role = u.number_of(r) ?? fail no_role(r); if !u.leads(by, role) { fail denied("permission denied to grant role \"$r\"", "Only roles with the ADMIN option on role \"$r\" may grant this role.") }; out.push(member_line(Member { role, member: x.number, by: giver, inherit: x.inherits })) }
-    for (list, admin) in [(c.holds.clone(), false), (c.admins.clone(), true)] { for m in list { let y = u.of.get_cloned(m) ?? fail no_role(m); out.push(member_line(Member { role: x.number, member: y.number, by: giver, admin, inherit: y.inherits })) } }
+    for r in c.inside {
+        let role = u.number_of(r) ?? fail no_role(r)
+        if !u.leads(by, role) { fail denied("permission denied to grant role \"$r\"", "Only roles with the ADMIN option on role \"$r\" may grant this role.") }
+        out.push(member_line(Member { role, member: x.number, by: giver, inherit: x.inherits }))
+    }
+    for (list, admin) in [(c.holds.clone(), false), (c.admins.clone(), true)] {
+        for m in list {
+            let y = u.of.get_cloned(m) ?? fail no_role(m)
+            out.push(member_line(Member { role: x.number, member: y.number, by: giver, admin, inherit: y.inherits }))
+        }
+    }
     for m in c.leaves { let y = u.of.get_cloned(m) ?? fail no_role(m); out.push("out ${x.number} ${y.number} $giver\n") }
     out
 }
@@ -402,7 +431,14 @@ fn Users.may_drop(u: Users, by: Who, name: str) fails { SqlError } {
 fn Users.renamed(u: Users, by: Who, name: str, to: str) -> str fails { SqlError } {
     let x = u.of.get_cloned(name) ?? fail no_role(name)
     let may = !by.limited || (if u.of.get_cloned(by.name) is .Some(o) { o.makes } else { false })
-    if by.limited && (!may || x.all || !u.leads(by, x.number)) { fail denied("permission denied to rename role", if x.all { "Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute." } else { "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may rename this role." }) }
+    if by.limited && (!may || x.all || !u.leads(by, x.number)) {
+        fail denied("permission denied to rename role",
+            if x.all {
+                "Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute."
+            } else {
+                "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may rename this role."
+            })
+    }
     free_role_name(to)?
     if u.number_of(to).is_some() || to == by.name { fail bad("42710", "role \"$to\" already exists") }
     "rename ${file_name(name)} ${file_name(to)}\n"

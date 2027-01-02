@@ -463,7 +463,7 @@ fn Ctx.word_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
 // -- operators ----------------------------------------------------------------
 
 priv fn Binder.word_fun(mut b: Binder, db: Db, f: Fun, x: Bound, y: Bound, takes: (Ty, Ty), gives: Ty) -> Option<Bound> fails { SqlError } {
-    .Some(bound(.Call { f, args: [convert(db, x.clone(), takes.0, -1, false, b.me)?, convert(db, y.clone(), takes.1, -1, false, b.me)?], types: [takes.0, takes.1] }, gives))
+    .Some(bound(.Call { f, args: [b.turn(db, x.clone(), takes.0)?, b.turn(db, y.clone(), takes.1)?], types: [takes.0, takes.1] }, gives))
 }
 /// The operators of both types, or `.None` if it is none of them.
 fn Binder.words(mut b: Binder, db: Db, op: str, x: Bound, y: Bound, pos: Pos) -> Option<Bound> fails { SqlError } {
@@ -483,7 +483,7 @@ fn Binder.words(mut b: Binder, db: Db, op: str, x: Bound, y: Bound, pos: Pos) ->
     let t = if l.is_words() { l } else { r }
     if !((l == t || l == open) && (r == t || r == open)) { return .None }
     if op is "=" | "<>" {
-        return .Some(bound(.Compare { op: if op == "=" { .Eq } else { .Ne }, l: convert(db, x.clone(), t, -1, false, b.me)?, r: convert(db, y.clone(), t, -1, false, b.me)? }, yes))
+        return .Some(bound(.Compare { op: if op == "=" { .Eq } else { .Ne }, l: b.turn(db, x.clone(), t)?, r: b.turn(db, y.clone(), t)? }, yes))
     }
     if t == v { return if op == "||" { b.word_fun(db, .VectorJoin, x, y, (v, v), v)? } else { .None } }
     match op {

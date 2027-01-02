@@ -27,7 +27,7 @@ fn Tally.add_stat(mut t: Tally, s: Stat, args: Vec<Value>) fails { SqlError } {
         t.best = .Num(if t.best is .Num(had) { numeric_add(had, square)? } else { square })
         return
     }
-    let (x, y): (f64, f64) = if s.of_two() { (real(args[1]), real(args[0])) } else { (real(args[0]), 0.0) }
+    let (x, y): (f64, f64) = if s.of_two() { (float_of(args[1]), float_of(args[0])) } else { (float_of(args[0]), 0.0) }
     if t.sums.len() == 0 { t.sums = [0.0, 0.0, 0.0, 0.0, 0.0] }
     let n = t.count.to_f64()
     t.sums[0] += x
@@ -40,7 +40,6 @@ fn Tally.add_stat(mut t: Tally, s: Stat, args: Vec<Value>) fails { SqlError } {
         t.sums[4] += dx * dy * scale
     } else if !std.f64.is_finite(x) || !std.f64.is_finite(y) { t.sums[1] = std.f64.NAN; t.sums[3] = std.f64.NAN; t.sums[4] = std.f64.NAN }
 }
-priv fn real(v: Value) -> f64 { if v is .Float(x) { x } else { 0.0 } }
 fn Tally.stat(t: Tally, s: Stat, ty_: Ty) -> Value fails { SqlError } {
     if s is .Count { return .Int(t.count) }
     if t.count == 0 || (t.count == 1 && s is .VarSamp | .DevSamp | .CovarSamp) { return .Null }

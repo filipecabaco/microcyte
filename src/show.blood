@@ -9,7 +9,7 @@ namespace microcyte
     Alone }
 fn Style.inward(s: Style) -> u64 { if s is .Alone { 0 } else { 1 } }
 
-priv fn as_literal(s: str) -> str { "'${s.replace("'", "''")}'" }
+fn as_literal(s: str) -> str { "'${s.replace("'", "''")}'" }
 priv fn strength_of(op: str) -> u64 { match op { "or" => 1, "and" => 2, "=" | "<>" | "<" | ">" | "<=" | ">=" => 5, "~~" | "!~~" | "~~*" | "!~~*" => 6, "+" | "-" => 8, "*" | "/" | "%" => 9, "^" => 10, _ => 7 } }
 /// The parts of a chain of one operator, from left to right.
 priv fn links(e: Expr, op: str, mut out: Vec<Expr>) { if e is .Binary { op: o, l, r, .. } && o == op { links(l, op, mut out); links(r, op, mut out) } else { out.push(e.clone()) } }
@@ -23,7 +23,15 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
     match e {
         .Null => "NULL",
         .Bool(b) => if b { "true" } else { "false" },
-        .Number(n) => if n.starts_with("-") { if s is .Stored { "($n)" } else { "'$n'::${if n.contains(".") || n.contains("e") { "numeric" } else if (std.num.parse_i64(n) catch { _ => 0 }) < -2147483648 { "bigint" } else { "integer" }}" } } else { n.clone() },
+        .Number(n) => if n.starts_with("-") {
+            if s is .Stored {
+                "($n)"
+            } else {
+                "'$n'::${if n.contains(".") || n.contains("e") { "numeric" } else if (std.num.parse_i64(n) catch { _ => 0 }) < -2147483648 { "bigint" } else { "integer" }}"
+            }
+        } else {
+            n.clone()
+        },
         .Text(t) => as_literal(t),
         .Param { n, .. } => "$$$n",
         .Column { parts, .. } => std.text.join([quote_name(p) for p in parts], "."),
@@ -55,10 +63,23 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
         .Over { call, window } => "${show_expr(call, 0, s)} OVER ${show_window(window, s)}",
         .Row { items, .. } => "ROW(${show_exprs(items, s)})",
         .Field { x, name, .. } => "(${show_expr(x, 0, s)}).${quote_name(name)}",
-        .Cast { x: .Call { name, args, .. }, to, modifier, .. } if modifier >= 0 && args.len() == 0 && (match name { "current_timestamp" => to == ty(.Timestamptz), "current_time" => to == ty(.Timetz), "localtimestamp" => to == ty(.Timestamp), "localtime" => to == ty(.Time), _ => false }) => "${upper(name)}($modifier)",
+        .Cast { x: .Call { name, args, .. }, to, modifier, .. } if modifier >= 0 && args.len() == 0 && (match name {
+            "current_timestamp" => to == ty(.Timestamptz), "current_time" => to == ty(.Timetz), "localtimestamp" => to == ty(.Timestamp), "localtime" => to == ty(.Time),
+            _ => false,
+        }) => "${upper(name)}($modifier)",
         .Cast { x, to, modifier, named, .. } => {
             let named = if to.kind is .Named { "${if named.schema == "" { "" } else { "${quote_name(named.schema)}." }}${quote_name(named.name)}${if to.array { "[]" } else { "" }}" } else { format_type(to, modifier) }
-            if x is .Text(t) { "${as_literal(t)}::$named" } else if x is .Star { .. } && to.is(.Record) { "${show_expr(x, 0, s)}::$named" } else if x is .Null { "NULL::$named" } else if s is .Pretty { "${show_expr(x, 14, s)}::$named" } else { "(${show_expr(x, 14, s)})::$named" }
+            if x is .Text(t) {
+                "${as_literal(t)}::$named"
+            } else if x is .Star { .. } && to.is(.Record) {
+                "${show_expr(x, 0, s)}::$named"
+            } else if x is .Null {
+                "NULL::$named"
+            } else if s is .Pretty {
+                "${show_expr(x, 14, s)}::$named"
+            } else {
+                "(${show_expr(x, 14, s)})::$named"
+            }
         }
         .Case { on, arms, other } => {
             let out = "CASE"
@@ -68,7 +89,11 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
             if other is .Some(x) { out.push("${gap}ELSE ${show_expr(x, 0, s)}") } else if !(s is .Stored) { out.push("${gap}ELSE NULL") }
             "$out${end}END"
         }
-        .In { x, list, negated, .. } => if s is .Stored { "(${show_expr(x, 6, s)} ${if negated { "NOT IN" } else { "IN" }} (${show_exprs(list, s)}))" } else { boxed("${show_expr(x, 6, s)} ${if negated { "<> ALL" } else { "= ANY" }} (ARRAY[${show_exprs(list, s)}])", 6, least, s) },
+        .In { x, list, negated, .. } => if s is .Stored {
+            "(${show_expr(x, 6, s)} ${if negated { "NOT IN" } else { "IN" }} (${show_exprs(list, s)}))"
+        } else {
+            boxed("${show_expr(x, 6, s)} ${if negated { "<> ALL" } else { "= ANY" }} (ARRAY[${show_exprs(list, s)}])", 6, least, s)
+        },
         .InQuery { x, query, negated: true, .. } if !(s is .Stored) => boxed("NOT (${show_expr(x, 6, s)} IN (${show_query(query, s, s.inward())}))", 3, least, s),
         .InQuery { x, query, negated, .. } => boxed("${show_expr(x, 6, s)} ${if negated { "NOT IN" } else { "IN" }} (${show_query(query, s, s.inward())})", 6, least, s),
         .Exists { query } => boxed("EXISTS (${show_query(query, s, s.inward())})", 13, least, s),
@@ -81,7 +106,13 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
         .IsDistinct { l, r, negated, .. } => boxed("${show_expr(l, 4, s)} IS ${if negated { "" } else { "NOT " }}DISTINCT FROM ${show_expr(r, 4, s)}", 4, least, s),
         .Item { x, i, .. } => "${show_base(x, s)}[${show_expr(i, 0, s)}]",
         .Slice { x, from_, to, .. } => "${show_base(x, s)}[${if from_ is .Some(y) { show_expr(y, 0, s) } else { "" }}:${if to is .Some(y) { show_expr(y, 0, s) } else { "" }}]",
-        .Named { name, x, .. } => if name == "VARIADIC" { "VARIADIC ${show_expr(x, 0, s)}" } else if spread_name(name) is .Some(n) { "VARIADIC ${quote_name(n)} => ${show_expr(x, 0, s)}" } else { "${quote_name(name)} => ${show_expr(x, 0, s)}" },
+        .Named { name, x, .. } => if name == "VARIADIC" {
+            "VARIADIC ${show_expr(x, 0, s)}"
+        } else if spread_name(name) is .Some(n) {
+            "VARIADIC ${quote_name(n)} => ${show_expr(x, 0, s)}"
+        } else {
+            "${quote_name(name)} => ${show_expr(x, 0, s)}"
+        },
     }
 }
 /// What a query is sorted or grouped by. Postgres puts brackets around all but columns.
@@ -157,9 +188,17 @@ fn show_source(f: Source, s: Style, depth: u64) -> str {
         .Table { name, alias, columns, how, .. } => "${if how & 1 == 1 { "ONLY " } else { "" }}${std.text.join([quote_name(n) for n in name], ".")}${also_called(alias, columns)}",
         .Query { query, alias, columns, lateral } => "${if lateral { "LATERAL " } else { "" }}(${show_query(query, s, depth + 1)})${also_called(.Some(alias.clone()), columns)}",
         .Call { lateral: true, call, ordinality, alias, columns, defs, pos } => "LATERAL ${show_source(.Call { lateral: false, call: call.clone(), ordinality, alias: alias.clone(), columns: columns.clone(), defs: [TypeRef { ty: d.ty, modifier: d.modifier, named: d.named.clone() } for d in defs], pos }, s, depth)}",
-        .Call { call, ordinality, alias, columns, defs, .. } => if defs.len() > 0 { "${show_expr(call, 0, s)} ${quote_name(alias ?? name_of(call))}(${std.text.join(["${quote_name(columns[i])} ${format_type(defs[i].ty, defs[i].modifier)}" for i in 0..defs.len()], ", ")})" } else { "${show_expr(call, 0, s)}${if ordinality { " WITH ORDINALITY" } else { "" }}${also_called(alias, columns)}" },
+        .Call { call, ordinality, alias, columns, defs, .. } => if defs.len() > 0 {
+            "${show_expr(call, 0, s)} ${quote_name(alias ?? name_of(call))}(${std.text.join(["${quote_name(columns[i])} ${format_type(defs[i].ty, defs[i].modifier)}" for i in 0..defs.len()], ", ")})"
+        } else {
+            "${show_expr(call, 0, s)}${if ordinality { " WITH ORDINALITY" } else { "" }}${also_called(alias, columns)}"
+        },
         .Rows { calls, ordinality, alias, columns, lateral } => {
-            let each = [if x is .Call { call, columns: own, defs, .. } && defs.len() > 0 { "${show_expr(call, 0, s)} AS (${std.text.join(["${quote_name(own[i])} ${format_type(defs[i].ty, defs[i].modifier)}" for i in 0..defs.len()], ", ")})" } else { show_source(x, s, depth) } for x in calls]
+            let each = [if x is .Call { call, columns: own, defs, .. } && defs.len() > 0 {
+                "${show_expr(call, 0, s)} AS (${std.text.join(["${quote_name(own[i])} ${format_type(defs[i].ty, defs[i].modifier)}" for i in 0..defs.len()], ", ")})"
+            } else {
+                show_source(x, s, depth)
+            } for x in calls]
             let arrays: Vec<str> = []
             for x in calls { if x is .Call { call, .. } && call is .Call { name: "unnest", args, .. } && args.len() == 1 { arrays.push(show_expr(args[0], 0, s)) } }
             let what = if arrays.len() == calls.len() { "UNNEST(${std.text.join(arrays, ", ")})" } else { "ROWS FROM(${std.text.join(each, ", ")})" }
@@ -167,7 +206,13 @@ fn show_source(f: Source, s: Style, depth: u64) -> str {
         }
         .Join { kind, l, r, on, using, using_as, natural, .. } => {
             let word = match kind { .Inner => if on.is_none() && using.len() == 0 && !natural { "CROSS JOIN" } else { "JOIN" }, .Left => "LEFT JOIN", .Right => "RIGHT JOIN", .Full => "FULL JOIN" }
-            let end = if on is .Some(x) { if s is .Pretty { " ON ${show_expr(x, 0, s)}" } else { " ON (${show_expr(x, 0, s)})" } } else if using.len() > 0 { " USING (${std.text.join([quote_name(n) for n in using], ", ")})${if using_as != "" { " AS ${quote_name(using_as)}" } else { "" }}" } else { "" }
+            let end = if on is .Some(x) {
+                if s is .Pretty { " ON ${show_expr(x, 0, s)}" } else { " ON (${show_expr(x, 0, s)})" }
+            } else if using.len() > 0 {
+                " USING (${std.text.join([quote_name(n) for n in using], ", ")})${if using_as != "" { " AS ${quote_name(using_as)}" } else { "" }}"
+            } else {
+                ""
+            }
             let gap = if s is .Stored { " " } else { "\n${" ".repeat(depth * 8)}     " }
             let text = "${show_source(l, s, depth)}$gap${if natural { "NATURAL " } else { "" }}$word ${show_source(r, s, depth)}$end"
             if s is .Pretty { text } else { "($text)" }
@@ -215,13 +260,19 @@ fn Walker.exprs(mut w: Walker, db: Db, xs: Vec<Expr>) -> Vec<Expr> fails { SqlEr
 priv fn Walker.items(mut w: Walker, db: Db, xs: Vec<Expr>) -> Vec<Expr> fails { SqlError } { let out: Vec<Expr> = []; for x in xs { out.push(w.item(db, x)?) }; out }
 priv fn Walker.item(mut w: Walker, db: Db, x: Expr) -> Expr fails { SqlError } {
     let out = w.expr(db, x)?
-    if w.job is .Settle && x is .Column { pos, .. } && out is .Star { .. } && w.wholes.find_index({ r => r.0 == pos.at }) is .Some(i) { return .Cast { x: move out, to: Ty { kind: .Record, id: w.wholes[i].2 }, modifier: -1, named: plain(""), pos } }
+    if w.job is .Settle && x is .Column { pos, .. } && out is .Star { .. } && w.wholes.find_index({ r => r.0 == pos.at }) is .Some(i) {
+        return .Cast { x: move out, to: Ty { kind: .Record, id: w.wholes[i].2 }, modifier: -1, named: plain(""), pos }
+    }
     out
 }
 priv fn Walker.maybe(mut w: Walker, db: Db, x: Option<Expr>) -> Option<Expr> fails { SqlError } { if x is .Some(e) { .Some(w.expr(db, e)?) } else { .None } }
 priv fn Walker.order(mut w: Walker, db: Db, order: Vec<Order>) -> Vec<Order> fails { SqlError } { let out: Vec<Order> = []; for o in order { out.push(Order { x: w.expr(db, o.x)?, desc: o.desc, nulls_first: o.nulls_first }) }; out }
 priv fn Walker.window(mut w: Walker, db: Db, x: WindowSpec) -> WindowSpec fails { SqlError } {
-    let frame: Option<WindowFrame> = if x.frame is .Some(f) { .Some(WindowFrame { unit: f.unit, from_: f.from_, to: f.to, from_by: w.maybe(db, f.from_by)?, to_by: w.maybe(db, f.to_by)?, exclude: f.exclude, pos: f.pos }) } else { .None }
+    let frame: Option<WindowFrame> = if x.frame is .Some(f) {
+        .Some(WindowFrame { unit: f.unit, from_: f.from_, to: f.to, from_by: w.maybe(db, f.from_by)?, to_by: w.maybe(db, f.to_by)?, exclude: f.exclude, pos: f.pos })
+    } else {
+        .None
+    }
     WindowSpec { of: x.of.clone(), whole: x.whole, partition: w.exprs(db, x.partition)?, order: w.order(db, x.order)?, frame: move frame, pos: x.pos }
 }
 fn Walker.expr(mut w: Walker, db: Db, e: Expr) -> Expr fails { SqlError } {
@@ -235,7 +286,13 @@ fn Walker.expr(mut w: Walker, db: Db, e: Expr) -> Expr fails { SqlError } {
         .Column { parts, pos } => {
             w.met += 1
             if w.job is .Fill { names, by } {
-                let which: Option<u64> = if parts.len() == 1 { names.find_index({ n => n == parts[0] && n != "" }) } else if parts.len() == 2 && parts[0] == by { names.find_index({ n => n == parts[1] && n != "" }) } else { .None }
+                let which: Option<u64> = if parts.len() == 1 {
+                    names.find_index({ n => n == parts[0] && n != "" })
+                } else if parts.len() == 2 && parts[0] == by {
+                    names.find_index({ n => n == parts[1] && n != "" })
+                } else {
+                    .None
+                }
                 if which is .Some(i) { return .Param { n: i + 1, pos } }
             }
             if w.job is .Swap { by } {
@@ -250,7 +307,7 @@ fn Walker.expr(mut w: Walker, db: Db, e: Expr) -> Expr fails { SqlError } {
             if w.job is .Settle {
                 if parts.len() == 1 && w.wholes.find_index({ r => r.0 == pos.at }) is .Some(i) { return .Star { table: .Some(w.wholes[i].1.clone()), pos } }
                 // `t.f` is a function of the row.
-                if parts.len() == 2 && w.wholes.any({ r => r.0 == pos.at && r.1 == parts[0] }) { return .Call { name: parts[1].replace(".", DOT), args: [.Star { table: .Some(parts[0].clone()), pos }], star: false, distinct: false, order: [], filter: .None, pos } }
+                if parts.len() == 2 && w.wholes.any({ r => r.0 == pos.at && r.1 == parts[0] }) { return call(parts[1].replace(".", DOT), [.Star { table: .Some(parts[0].clone()), pos }], pos) }
                 if parts.len() == 1 && w.refs.find_index({ r => r.0 == pos.at }) is .Some(i) { return .Column { parts: [w.refs[i].1.clone(), parts[0].clone()], pos } }
                 if parts.len() == 3 { return .Column { parts: [parts[1].clone(), parts[2].clone()], pos } }
             }
@@ -323,7 +380,12 @@ fn Walker.select(mut w: Walker, db: Db, q: Select) -> Select fails { SqlError } 
     // Only the outermost query of a view leaves out what its one source is called.
     if w.job is .Reveal && w.depth == 1 {
         w.alone = ""
-        if q.body is .Core(c) && c.from_.len() == 1 { w.alone = match c.from_[0] { .Table { name, alias, .. } => alias.clone() ?? name[name.len() - 1].clone(), .Query { alias, .. } => alias.clone(), .Rows { alias, calls, .. } => alias.clone() ?? rows_name(calls), .Call { alias, call, .. } => alias.clone() ?? name_of(call), .Join { .. } => "" } }
+        if q.body is .Core(c) && c.from_.len() == 1 {
+            w.alone = match c.from_[0] {
+                .Table { name, alias, .. } => alias.clone() ?? name[name.len() - 1].clone(), .Query { alias, .. } => alias.clone(),
+                .Rows { alias, calls, .. } => alias.clone() ?? rows_name(calls), .Call { alias, call, .. } => alias.clone() ?? name_of(call), .Join { .. } => "",
+            }
+        }
     }
     let ctes: Vec<Cte> = []
     for c in q.ctes {
@@ -354,7 +416,13 @@ priv fn meant(c: Core, x: Expr) -> Expr {
 /// Gives the columns of a query these names.
 priv fn titled(mut b: Body, names: Vec<str>) {
     match b.clone() {
-        .Core(c) => { let core = c.clone(); for i in 0..std.num.min(core.items.len(), names.len()) { core.items[i].name = if name_of(core.items[i].x) == names[i] && core.items[i].x is .Column { .. } { .None } else { .Some(names[i].clone()) } }; b = .Core(move core) }
+        .Core(c) => {
+            let core = c.clone()
+            for i in 0..std.num.min(core.items.len(), names.len()) {
+                core.items[i].name = if name_of(core.items[i].x) == names[i] && core.items[i].x is .Column { .. } { .None } else { .Some(names[i].clone()) }
+            }
+            b = .Core(move core)
+        }
         .Set { op, all, l, r, pos } => { let left = l.clone(); titled(mut left, names); b = .Set { op, all, l: move left, r: r.clone(), pos } }
         _ => {}
     }
@@ -393,7 +461,9 @@ fn Walker.body(mut w: Walker, db: Db, b: Body) -> Body fails { SqlError } {
             }
             let windows: Vec<NamedWindow> = []
             for x in c.windows { windows.push(NamedWindow { name: x.name.clone(), window: w.window(db, x.window)?, pos: x.pos }) }
-            .Core(Core { distinct: c.distinct, distinct_on: w.exprs(db, c.distinct_on)?, items: move items, from_: move sources, where_: w.maybe(db, c.where_)?, group: w.exprs(db, if w.job is .Reveal { [meant(c, g) for g in c.group] } else { c.group.clone() })?, having: w.maybe(db, c.having)?, windows: move windows })
+            .Core(Core { distinct: c.distinct, distinct_on: w.exprs(db, c.distinct_on)?, items: move items, from_: move sources, where_: w.maybe(db, c.where_)?,
+                group: w.exprs(db, if w.job is .Reveal { [meant(c, g) for g in c.group] } else { c.group.clone() })?, having: w.maybe(db, c.having)?,
+                windows: move windows })
         }
     }
 }
@@ -401,15 +471,27 @@ fn Walker.body(mut w: Walker, db: Db, b: Body) -> Body fails { SqlError } {
 fn rows_name(calls: Vec<Source>) -> str { if calls.len() > 0 && calls[0] is .Call { call, .. } { name_of(call) } else { "" } }
 fn Walker.source(mut w: Walker, db: Db, s: Source) -> Source fails { SqlError } {
     match s {
-        .Query { query, alias, columns, lateral } => { let inner = w.select(db, query)?; w.renames.push(Renamed { was: alias.clone(), now: alias.clone(), columns: [] }); .Query { query: move inner, alias: alias.clone(), columns: columns.clone(), lateral } }
-        .Call { call, ordinality, alias, columns, defs, pos, lateral } => { let met = w.met; let known = alias.clone() ?? name_of(call); w.renames.push(Renamed { was: known.clone(), now: move known, columns: [] }); let given = w.expr(db, call)?; .Call { lateral: lateral || w.met != met, call: move given, ordinality, alias: alias.clone(), columns: columns.clone(), defs: [TypeRef { ty: db.meant(d.ty, d.named, 0, w.me)?, modifier: d.modifier, named: plain("") } for d in defs], pos } }
+        .Query { query, alias, columns, lateral } => {
+            let inner = w.select(db, query)?
+            w.renames.push(Renamed { was: alias.clone(), now: alias.clone(), columns: [] })
+            .Query { query: move inner, alias: alias.clone(), columns: columns.clone(), lateral }
+        }
+        .Call { call, ordinality, alias, columns, defs, pos, lateral } => {
+            let met = w.met
+            let known = alias.clone() ?? name_of(call)
+            w.renames.push(Renamed { was: known.clone(), now: move known, columns: [] })
+            let given = w.expr(db, call)?
+            .Call { lateral: lateral || w.met != met, call: move given, ordinality, alias: alias.clone(), columns: columns.clone(),
+                defs: [TypeRef { ty: db.meant(d.ty, d.named, 0, w.me)?, modifier: d.modifier, named: plain("") } for d in defs], pos }
+        }
         .Rows { calls, ordinality, alias, columns, lateral } => {
             let met = w.met
             let known = alias.clone() ?? rows_name(calls)
             let all: Vec<Source> = []
             for x in calls { all.push(w.source(db, x)?) }
             w.renames.push(Renamed { was: known.clone(), now: move known, columns: [] })
-            .Rows { calls: [if x is .Call { call, columns: own, defs, pos, .. } { Source.Call { call: call.clone(), ordinality: false, alias: .None, columns: own.clone(), defs: [TypeRef { ty: d.ty, modifier: d.modifier, named: d.named.clone() } for d in defs], pos, lateral: false } } else { x.clone() } for x in all], ordinality, alias: alias.clone(), columns: columns.clone(), lateral: lateral || w.met != met }
+            .Rows { calls: [if x is .Call { call, columns: own, defs, pos, .. } { Source.Call { call: call.clone(), ordinality: false, alias: .None, columns: own.clone(), defs: [TypeRef { ty: d.ty, modifier: d.modifier, named: d.named.clone() } for d in defs], pos, lateral: false } } else { x.clone() } for x in all],
+                ordinality, alias: alias.clone(), columns: columns.clone(), lateral: lateral || w.met != met }
         }
         // The columns that both sides had are fixed: others may come to have the same name.
         .Join { kind, l, r, on, using, using_as, natural, pos } => {
@@ -435,7 +517,8 @@ fn Walker.source(mut w: Walker, db: Db, s: Source) -> Source fails { SqlError } 
                     }
                     if name.len() < 3 && relation_oid(db, full, w.me) is .Some(oid) && system_columns(full.name).is_none() {
                         if !db.sequences.any({ q => q.oid == oid }) { fail unsupported("a view of this relation", pos.at) }
-                        return .Table { name: if here.is_some() { ["$MARK$oid"] } else { ["$MARK$oid", "same"] }, alias: .Some(here ?? full.name.clone()), columns: if columns.len() == 3 { columns.clone() } else { ["last_value", "log_cnt", "is_called"] }, pos, how: how & 3 }
+                        return .Table { name: if here.is_some() { ["$MARK$oid"] } else { ["$MARK$oid", "same"] }, alias: .Some(here ?? full.name.clone()),
+                            columns: if columns.len() == 3 { columns.clone() } else { ["last_value", "log_cnt", "is_called"] }, pos, how: how & 3 }
                     }
                     if name.len() == 1 { return .Table { name: ["pg_catalog", name[0].clone()], alias: .Some(here ?? name[0].clone()), columns: columns.clone(), pos, how } }
                     s.clone()
@@ -450,10 +533,12 @@ fn Walker.source(mut w: Walker, db: Db, s: Source) -> Source fails { SqlError } 
                             if name.len() == 2 { shown = now_.clone() }
                             w.renames.push(Renamed { was: move was, now: shown.clone(), columns: [] })
                             let alone = relation_oid(db, plain(now_), w.me) == Option.Some(oid)
-                            return .Table { name: if alone { [now_.clone()] } else { [db.schema_name(sequence_schema(db, db.sequences[i], w.me)), now_.clone()] }, alias: if shown == now_ { .None } else { .Some(move shown) }, columns: [], pos, how }
+                            return .Table { name: if alone { [now_.clone()] } else { [db.schema_name(sequence_schema(db, db.sequences[i], w.me)), now_.clone()] },
+                                alias: if shown == now_ { .None } else { .Some(move shown) }, columns: [], pos, how }
                         }
                         w.renames.push(Renamed { was: shown.clone(), now: shown.clone(), columns: [] })
-                        return .Table { name: if name.len() == 2 && name[0] == "pg_catalog" { [name[1].clone()] } else { name.clone() }, alias: if shown == name[name.len() - 1] { .None } else { .Some(move shown) }, columns: columns.clone(), pos, how }
+                        return .Table { name: if name.len() == 2 && name[0] == "pg_catalog" { [name[1].clone()] } else { name.clone() },
+                            alias: if shown == name[name.len() - 1] { .None } else { .Some(move shown) }, columns: columns.clone(), pos, how }
                     }
                     let t = db.tables[at]
                     let now: Vec<(str, str)> = []

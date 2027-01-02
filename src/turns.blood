@@ -17,7 +17,8 @@ priv const NOWHERE: u64 = std.u64.MAX
 
 priv fn Db.set_aside(mut db: Db) {
     if db.writer == 0 { return }
-    db.others.push(Work { me: db.writer, pid: db.writer_pid, backs: db.backs, touched: std.mem.take(mut db.touched), pending: std.mem.take(mut db.pending), pairs: std.mem.take(mut db.pairs), cut: std.mem.take(mut db.cut) })
+    db.others.push(Work { me: db.writer, pid: db.writer_pid, backs: db.backs, touched: std.mem.take(mut db.touched), pending: std.mem.take(mut db.pending),
+        pairs: std.mem.take(mut db.pairs), cut: std.mem.take(mut db.cut) })
     db.writer = 0
     db.writer_pid = 0
 }

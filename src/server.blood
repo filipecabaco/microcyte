@@ -77,7 +77,8 @@ pub struct Server {
 
 fn Server.new(dir: str, port: u64, sync: std.os.SyncMode) -> Server needs { Machine } fails { SqlError } {
     let secret = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
-    Server { dir: dir.clone(), shared: Shared { secret: move secret, sync, users: Users.load(dir)? }, open: Map.new(), conns: Conns.new(), by_pid: Map.new(), port, doors: Map.new(), door_of: Map.new(), timers: std.BinaryHeap.new() }
+    Server { dir: dir.clone(), shared: Shared { secret: move secret, sync, users: Users.load(dir)? }, open: Map.new(), conns: Conns.new(), by_pid: Map.new(), port,
+        doors: Map.new(), door_of: Map.new(), timers: std.BinaryHeap.new() }
 }
 /// Makes it one of several threads. Their connections have different numbers, which say whose they are.
 fn Server.on_thread(mut s: Server, me: u64, width: u64, nap: i64) {
@@ -89,7 +90,6 @@ fn Server.on_thread(mut s: Server, me: u64, width: u64, nap: i64) {
     s.shared.users.step = width.to_i64()
 }
 fn Server.first_pid(s: Server) -> i64 { (s.me + s.width).to_i64() }
-
 
 // -- databases ---------------------------------------------------------------
 
@@ -153,13 +153,13 @@ fn Server.open_doors(mut s: Server) -> Vec<(str, u64)> needs { Machine } fails {
     for (name, port) in mine {
         let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
         if got is .Err(e) {
-            if e.kind != in_use() { fail bad("53000", "could not listen on port $port: ${e.kind}. Every database takes an open file: raise the limit with `ulimit -n`, or start with `--ports none`") }
+            if e.kind != port_taken() { fail bad("53000", "could not listen on port $port: ${e.kind}. Every database takes an open file: raise the limit with `ulimit -n`, or start with `--ports none`") }
             shut.push((name.clone(), port))
         }
     }
     shut
 }
-priv fn in_use() -> std.sys.IoKind { .Other { code: std.os.EADDRINUSE } }
+priv fn port_taken() -> std.sys.IoKind { .Other { code: std.os.EADDRINUSE } }
 /// Gives a new database its port, which is listened to and written down before the database is there.
 priv fn Server.new_door(mut s: Server, name: str) needs { Machine } fails { SqlError } {
     let .Some(p) = Machine.take_ports() else { return }
@@ -171,7 +171,7 @@ priv fn Server.new_door(mut s: Server, name: str) needs { Machine } fails { SqlE
         match got {
             .Ok(_) => { p.give(port, .Some(name.clone())) catch { e => { s.close_door(name); fail move e } }; return }
             // Another program has it.
-            .Err(e) => { if e.kind != in_use() { fail disk("listen on port $port", e) }; if port == tried { fail full(p) }; if tried == 0 { tried = port }; p.at = port }
+            .Err(e) => { if e.kind != port_taken() { fail disk("listen on port $port", e) }; if port == tried { fail full(p) }; if tried == 0 { tried = port }; p.at = port }
         }
     }
 }
@@ -284,7 +284,14 @@ fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
             .Hello => if !s.greet(mut c) { return },
             .Proving => if !s.prove(mut c) { return },
             _ if !s.shared.users.open() && !(c.proved && s.shared.users.has(c.session.user, c.number)) => {
-                say_error(mut c.outbox, "FATAL", if c.proved { bad("57P01", "terminating connection because its user was dropped") } else { SqlError { code: "57P01", msg: "terminating connection because it has shown no password", detail: "Every connection needs one since the first user was created." } }, "")
+                say_error(mut c.outbox, "FATAL",
+                    if c.proved {
+                        bad("57P01", "terminating connection because its user was dropped")
+                    } else {
+                        SqlError { code: "57P01", msg: "terminating connection because it has shown no password",
+                            detail: "Every connection needs one since the first user was created." }
+                    },
+                    "")
                 c.closing = true
             }
             .Running => {
@@ -447,7 +454,11 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             s.slots[c.slot].db[0].zone.set(zone_in(c.session.settings))
             for i in 0..n {
                 let .Some((from, to)) = p.sized()? else { values.push(.Null); continue }
-                values.push(if is_binary(kinds, i) { read_binary(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)? } else { read_text(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)? })
+                values.push(if is_binary(kinds, i) {
+                    read_binary(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)?
+                } else {
+                    read_text(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)?
+                })
             }
             let formats = p.formats()?
             if formats.len() > 1 && formats.len() != of.columns.len() { fail bad("08P01", "bind message has ${formats.len()} result formats but query has ${of.columns.len()} columns") }
@@ -551,7 +562,14 @@ priv fn Server.step(mut s: Server, mut c: Conn) -> (Answer, Errand) needs { Mach
     defer { s.shared.databases = []; s.shared.busy = .None }
     let from = Machine.now()
     let until: i64 = from + PATIENCE
-    let got: Result<(Answer, Errand), SqlError> = if c.owed.take() is .Some((a, e, t)) { until = t; c.session.owes = false; .Ok((a.clone(), e.clone())) } else { try c.session.step(mut s.slots[c.slot].db[0], mut s.shared, from) }
+    let got: Result<(Answer, Errand),
+    SqlError> = if c.owed.take() is .Some((a, e, t)) {
+        until = t
+        c.session.owes = false
+        .Ok((a.clone(), e.clone()))
+    } else {
+        try c.session.step(mut s.slots[c.slot].db[0], mut s.shared, from)
+    }
     // Connections that have just been closed are gone in a moment.
     if got is .Ok((a, .Drop { name, if_exists })) && from < until && Machine.wakes() && name != s.slots[c.slot].name && has_database(s.dir, name) {
         if Machine.hold(name) { Machine.let_go(name) } else {
@@ -713,7 +731,9 @@ fn Server.expire(mut s: Server, now: i64) needs { Machine } {
 
 /// A new connection, known by a number that no other one has. It sees only the database `own`, if that is not empty.
 fn Server.join(mut s: Server, id: i32, own: str) {
-    s.conns.insert(id, Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), session: Session { user: "", database: "", pid: 0, settings: [], prepared: Map.new() }, portals: Map.new(), own: own.clone() })
+    s.conns.insert(id,
+        Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), session: Session { user: "", database: "", pid: 0, settings: [], prepared: Map.new() },
+            portals: Map.new(), own: own.clone() })
 }
 /// Undoes what a connection that is gone did not confirm, and lets go of what it held.
 fn Server.part(mut s: Server, mut c: Conn) needs { Machine } {

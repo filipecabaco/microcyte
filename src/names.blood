@@ -5,7 +5,7 @@ fn Name.shown(n: Name) -> str { if n.schema == "" { n.name.clone() } else { "${n
 fn plain(name: str) -> Name { Name { name: name.clone() } }
 
 fn Db.schema(db: Db, name: str, me: u64) -> Option<i64> {
-    for s in db.schemas { if s.name == name && seen(s.made, s.gone, me) { return .Some(s.oid) } }
+    for s in db.schemas { if s.name == name && s.there(me) { return .Some(s.oid) } }
     match name { "pg_temp" if db.temp != 0 => .Some(db.temp), "pg_catalog" => .Some(CATALOG), "information_schema" => .Some(INFORMATION), _ => .None }
 }
 fn Db.schema_name(db: Db, oid: i64) -> str {
@@ -32,14 +32,14 @@ fn Db.home(db: Db, n: Name, me: u64) -> i64 fails { SqlError } {
     oid
 }
 fn Db.table(db: Db, n: Name, me: u64) -> Option<u64> {
-    for s in db.spaces(n, me) { if db.tables.find_index({ t => t.schema == s && t.name == n.name && seen(t.made, t.gone, me) }) is .Some(i) { return .Some(i) } }
+    for s in db.spaces(n, me) { if db.tables.find_index({ t => t.schema == s && t.name == n.name && t.there(me) }) is .Some(i) { return .Some(i) } }
     .None
 }
 /// An index: the place of its table, and its place there.
 fn Db.index(db: Db, n: Name, me: u64) -> Option<(u64, u64)> {
     for s in db.spaces(n, me) {
         for i in 0..db.tables.len() {
-            if db.tables[i].schema != s || !seen(db.tables[i].made, db.tables[i].gone, me) { continue }
+            if db.tables[i].schema != s || !db.tables[i].there(me) { continue }
             if db.tables[i].indexes.find_index({ k => k.name == n.name }) is .Some(k) { return .Some((i, k)) }
         }
     }
@@ -47,7 +47,7 @@ fn Db.index(db: Db, n: Name, me: u64) -> Option<(u64, u64)> {
 }
 fn sequence_schema(db: Db, q: Sequence, me: u64) -> i64 { if q.table == 0 { q.schema } else if db.table_of(q.table, me) is .Some(i) { db.tables[i].schema } else { 0 } }
 /// Whether a sequence is there: neither dropped nor gone with its table.
-fn there(db: Db, q: Sequence, me: u64) -> bool { seen(q.made, q.gone, me) && (q.table == 0 || db.table_of(q.table, me).is_some()) }
+fn there(db: Db, q: Sequence, me: u64) -> bool { q.there(me) && (q.table == 0 || db.table_of(q.table, me).is_some()) }
 /// As `need_table`, for statements that look for the schema first.
 fn Db.need_target(db: Db, n: Name, pos: u64, me: u64) -> u64 fails { SqlError } {
     if n.schema != "" { let _ = db.need_schema(n.schema, me)? }
@@ -56,12 +56,12 @@ fn Db.need_target(db: Db, n: Name, pos: u64, me: u64) -> u64 fails { SqlError } 
 /// Whatever has this name in a schema: a table, an index or a sequence.
 fn relation_in(db: Db, schema: i64, name: str, me: u64) -> Option<i64> {
     for x in db.tables {
-        if x.schema != schema || !seen(x.made, x.gone, me) { continue }
+        if x.schema != schema || !x.there(me) { continue }
         if x.name == name { return .Some(x.oid) }
         for k in x.indexes { if k.name == name { return .Some(k.oid) } }
     }
     for q in db.sequences { if q.name == name && there(db, q, me) && sequence_schema(db, q, me) == schema { return .Some(q.oid) } }
-    for o in db.objects { if o.schema == schema && o.name == name && o.relation() != 0 && seen(o.made, o.gone, me) { return .Some(o.relation()) } }
+    for o in db.objects { if o.schema == schema && o.name == name && o.relation() != 0 && o.there(me) { return .Some(o.relation()) } }
     .None
 }
 fn relation_oid(db: Db, n: Name, me: u64) -> Option<i64> {
@@ -77,12 +77,12 @@ fn visible(db: Db, oid: i64, me: u64) -> Option<bool> {
 /// The schema and the name of a table, index or sequence.
 priv fn relation(db: Db, oid: i64, me: u64) -> Option<(i64, str)> {
     for x in db.tables {
-        if !seen(x.made, x.gone, me) { continue }
+        if !x.there(me) { continue }
         if x.oid == oid { return .Some((x.schema, x.name.clone())) }
         for k in x.indexes { if k.oid == oid { return .Some((x.schema, k.name.clone())) } }
     }
     for q in db.sequences { if q.oid == oid && there(db, q, me) { return .Some((sequence_schema(db, q, me), q.name.clone())) } }
-    for o in db.objects { if o.relation() == oid && oid != 0 && seen(o.made, o.gone, me) { return .Some((o.schema, o.name.clone())) } }
+    for o in db.objects { if o.relation() == oid && oid != 0 && o.there(me) { return .Some((o.schema, o.name.clone())) } }
     .None
 }
 /// How it is written in a statement: with its schema where a bare name would not find it.
@@ -192,7 +192,7 @@ fn Ctx.rename_schema(mut c: Ctx, mut db: Db, name: str, to: str) -> Answer fails
     if oid == CATALOG || oid == INFORMATION { fail bad("42501", "permission denied for schema $name") }
     if db.schema(to, c.me).is_some() { fail bad("42P06", "schema \"$to\" already exists") }
     good_schema(to)?
-    for i in 0..db.schemas.len() { if db.schemas[i].oid == oid && seen(db.schemas[i].made, db.schemas[i].gone, c.me) { db.schemas[i].gone = c.me } }
+    for i in 0..db.schemas.len() { if db.schemas[i].oid == oid && db.schemas[i].there(c.me) { db.schemas[i].gone = c.me } }
     db.add_schema(oid, to, c.me)
     done("ALTER SCHEMA")
 }
@@ -207,26 +207,47 @@ fn Ctx.drop_schemas(mut c: Ctx, mut db: Db, names: Vec<str>, if_exists: bool, ca
         if oid == CATALOG || oid == INFORMATION { fail SqlError { code: "2BP01", msg: "cannot drop schema $n because it is required by the database system" } }
         if !gone.contains(oid) { gone.push(oid) }
     }
-    let tables = [t.oid for t in db.tables if seen(t.made, t.gone, c.me) && gone.contains(t.schema)]
+    let tables = [t.oid for t in db.tables if t.there(c.me) && gone.contains(t.schema)]
     let sequences = [q.oid for q in c.sequences if q.table == 0 && there(db, q, c.me) && gone.contains(q.schema)]
 
     let all = tables.clone()
     for q in sequences { all.push(q) }
-    let types = [o.oid for o in db.objects if o.class is .Type && seen(o.made, o.gone, c.me) && gone.contains(o.schema)]
+    let types = [o.oid for o in db.objects if o.class is .Type && o.there(c.me) && gone.contains(o.schema)]
     for o in types { all.push(o) }
-    let routines = [o.oid for o in db.objects if o.class is .Function && seen(o.made, o.gone, c.me) && gone.contains(o.schema)]
+    let routines = [o.oid for o in db.objects if o.class is .Function && o.there(c.me) && gone.contains(o.schema)]
     for o in routines { all.push(o) }
-    let things = [o.oid for o in db.objects if is_thing(o.class) && seen(o.made, o.gone, c.me) && gone.contains(o.schema) && !(o.class is .Statistics && tables.contains(o.on))]
+    let things = [o.oid for o in db.objects if is_thing(o.class) && o.there(c.me) && gone.contains(o.schema) && !(o.class is .Statistics && tables.contains(o.on))]
     for o in things { all.push(o) }
     all.sort_by({ (a: i64, b: i64) -> std.Ordering => a.cmp(b) })
     if all.len() > 0 && !cascade {
         let left: Vec<str> = []
-        for oid in all { left.push(if things.contains(oid) && db.thing_by(oid, c.me) is .Some(o) { "${db.thing_title(o, c.me)} depends on schema ${quote_name(db.schema_name(o.schema))}" } else if routines.contains(oid) && db.routine(oid, c.me) is .Some(r) { "${r.shown_as(db, c.me)} depends on schema ${quote_name(db.schema_name(r.schema))}" } else if types.contains(oid) { "type ${type_mark(oid)} depends on schema ${quote_name(db.schema_name(if db.type_object(oid, c.me) is .Some(i) { db.objects[i].schema } else { 0 }))}" } else if db.table_of(oid, c.me) is .Some(i) { "${db.tables[i].word()} ${relation_name(db, oid, c.me)} depends on schema ${quote_name(db.schema_name(db.tables[i].schema))}" } else { let space = [q.schema for q in c.sequences if q.oid == oid]; "sequence ${relation_name(db, oid, c.me)} depends on schema ${quote_name(db.schema_name(space[0]))}" }) }
+        for oid in all {
+            left.push(if things.contains(oid) && db.thing_by(oid, c.me) is .Some(o) {
+                "${db.thing_title(o, c.me)} depends on schema ${quote_name(db.schema_name(o.schema))}"
+            } else if routines.contains(oid) && db.routine(oid, c.me) is .Some(r) {
+                "${r.shown_as(db, c.me)} depends on schema ${quote_name(db.schema_name(r.schema))}"
+            } else if types.contains(oid) {
+                "type ${type_mark(oid)} depends on schema ${quote_name(db.schema_name(if db.type_object(oid, c.me) is .Some(i) { db.objects[i].schema } else { 0 }))}"
+            } else if db.table_of(oid, c.me) is .Some(i) {
+                "${db.tables[i].word()} ${relation_name(db, oid, c.me)} depends on schema ${quote_name(db.schema_name(db.tables[i].schema))}"
+            } else {
+                let space = [q.schema for q in c.sequences if q.oid == oid]
+                "sequence ${relation_name(db, oid, c.me)} depends on schema ${quote_name(db.schema_name(space[0]))}"
+            })
+        }
         for d in c.dependents(db, tables, 0, true) { left.push(d.why.clone()) }
         for l in c.type_needs(db, types, tables) { if !left.contains(l) { left.push(l.clone()) } }
-        fail SqlError { code: "2BP01", msg: if gone.len() == 1 { "cannot drop schema ${quote_name(db.schema_name(gone[0]))} because other objects depend on it" } else { "cannot drop desired object(s) because other objects depend on them" }, detail: std.text.join(left, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+        fail in_use("schema ${quote_name(db.schema_name(gone[0]))}", gone.len(), std.text.join(left, "\n"))
     }
-    let also = [if things.contains(o) && db.thing_by(o, c.me) is .Some(x) { "drop cascades to ${db.thing_title(x, c.me)}" } else if routines.contains(o) && db.routine(o, c.me) is .Some(r) { "drop cascades to ${r.shown_as(db, c.me)}" } else if types.contains(o) { db.spelled("drop cascades to type ${type_mark(o)}", c.me) } else { "drop cascades to ${if sequences.contains(o) { "sequence" } else if db.table_of(o, c.me) is .Some(i) { db.tables[i].word() } else { "table" }} ${relation_name(db, o, c.me)}" } for o in all]
+    let also = [if things.contains(o) && db.thing_by(o, c.me) is .Some(x) {
+        "drop cascades to ${db.thing_title(x, c.me)}"
+    } else if routines.contains(o) && db.routine(o, c.me) is .Some(r) {
+        "drop cascades to ${r.shown_as(db, c.me)}"
+    } else if types.contains(o) {
+        db.spelled("drop cascades to type ${type_mark(o)}", c.me)
+    } else {
+        "drop cascades to ${if sequences.contains(o) { "sequence" } else if db.table_of(o, c.me) is .Some(i) { db.tables[i].word() } else { "table" }} ${relation_name(db, o, c.me)}"
+    } for o in all]
     // A partition goes with its table without a word.
     let silent: Vec<str> = ["drop cascades to table ${relation_name(db, o, c.me)}" for o in tables if db.part_of(o, c.me) is .Some(p) && tables.contains(p.numbers[0])]
     also.retain({ l => !silent.contains(l) })
@@ -242,7 +263,7 @@ fn Ctx.drop_schemas(mut c: Ctx, mut db: Db, names: Vec<str>, if_exists: bool, ca
         db.drop_object(o.class, oid, c.me)
     }
     for oid in gone { db.drop_objects_on(oid, c.me) }
-    for i in 0..db.schemas.len() { if gone.contains(db.schemas[i].oid) && seen(db.schemas[i].made, db.schemas[i].gone, c.me) { db.schemas[i].gone = c.me } }
+    for i in 0..db.schemas.len() { if gone.contains(db.schemas[i].oid) && db.schemas[i].there(c.me) { db.schemas[i].gone = c.me } }
     for oid in gone { db.pending.push(10); push_number(mut db.pending, oid.to_u64()) }
     say_also(mut out, also)
     out
@@ -269,7 +290,7 @@ fn shown_default(db: Db, text: str, me: u64) -> str {
     if text.len() < 18 && lower(text) is "current_user" | "session_user" | "current_role" | "user" | "current_date" | "current_timestamp" | "localtimestamp" | "localtime" | "current_time" { return upper(text) }
     if !text.starts_with(head) { return dressed(db, .None, text, false, me) }
     let end = head.len()
-    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    while end < text.len() && is_digit(text.byte(end)) { end += 1 }
     if end == head.len() || end >= text.len() || text.byte(end) != '\'' { return text.clone() }
     let oid: i64 = std.num.parse_i64(text[head.len()..end]) catch { _ => return text.clone() }
     "$head${relation_name(db, oid, me).replace("'", "''")}${text[end..text.len()]}"

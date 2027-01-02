@@ -96,7 +96,7 @@ fn Parser.alter_far(mut p: Parser, class: Class) -> ThingTurn fails { SqlError }
 
 priv fn Ctx.role_shown(c: Ctx, number: i64) -> str { if number == 0 { "public" } else { c.name_of(number) } }
 priv fn Ctx.mapping_role(c: Ctx, name: str) -> i64 fails { SqlError } { if name == "public" { 0 } else { c.role_number(name)? } }
-fn Db.mapping(db: Db, server: i64, role: i64, me: u64) -> Option<Object> { for o in db.objects { if o.class is .Mapping && o.on == server && o.numbers[0] == role && seen(o.made, o.gone, me) { return .Some(o.clone()) } }; .None }
+fn Db.mapping(db: Db, server: i64, role: i64, me: u64) -> Option<Object> { for o in db.objects { if o.class is .Mapping && o.on == server && o.numbers[0] == role && o.there(me) { return .Some(o.clone()) } }; .None }
 fn Ctx.make_far(mut c: Ctx, mut db: Db, s: ThingSpec, mut o: Object) fails { SqlError } {
     if s.class is .Wrapper {
         if c.who.limited { fail SqlError { code: "42501", msg: "permission denied to create foreign-data wrapper \"${s.name.name}\"", hint: "Must be superuser to create a foreign-data wrapper." } }
@@ -167,7 +167,7 @@ fn Ctx.hangers(c: Ctx, db: Db, of: Object) -> Vec<Hanger> {
     let needs = c.far_title(db, of)
     let near: Vec<(i64, Option<Object>)> = []
     for o in db.objects {
-        if !seen(o.made, o.gone, c.me) { continue }
+        if !o.there(c.me) { continue }
         let hangs = match of.class {
             .Wrapper => o.class is .Server && o.numbers[1] == of.oid,
             .Server => o.class is .Mapping && o.on == of.oid,
@@ -212,7 +212,7 @@ fn Ctx.need_server(c: Ctx, db: Db, name: str) -> i64 fails { SqlError } {
     s.oid
 }
 /// The options of a foreign table, or of a column of it.
-priv fn Db.far_part(db: Db, table: i64, column: str, me: u64) -> Option<Object> { for o in db.objects { if o.class is .Foreign && o.on == table && o.name == column && seen(o.made, o.gone, me) { return .Some(o.clone()) } }; .None }
+priv fn Db.far_part(db: Db, table: i64, column: str, me: u64) -> Option<Object> { for o in db.objects { if o.class is .Foreign && o.on == table && o.name == column && o.there(me) { return .Some(o.clone()) } }; .None }
 fn Db.far_column(db: Db, table: i64, column: str, me: u64) -> Value { if db.far_part(table, column, me) is .Some(o) { far_shown(o.texts) } else { .Null } }
 fn Ctx.keep_far(mut c: Ctx, mut db: Db, t: Table, column: str, said: Vec<(str, str, str)>, server: i64) fails { SqlError } {
     if !t.is_far() { fail bad("42809", "\"${t.name}\" is not a foreign table") }
@@ -234,13 +234,19 @@ fn Ctx.far_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
     let out: Vec<Vec<Value>> = []
     let sort: Class = match name { "pg_foreign_data_wrapper" => .Wrapper, "pg_foreign_server" => .Server, "pg_foreign_table" => .Foreign, _ => .Mapping }
     for o in db.objects {
-        if o.class != sort || !seen(o.made, o.gone, c.me) { continue }
+        if o.class != sort || !o.there(c.me) { continue }
         match name {
             "pg_foreign_data_wrapper" => out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(0), .Int(0), c.acl_of(db, "x", o.oid, ""), far_shown(o.texts)]),
-            "pg_foreign_server" => out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(o.numbers[1]), if o.texts[0] == "" { .Null } else { .Text(o.texts[0].clone()) }, if o.texts[1] == "" { .Null } else { .Text(o.texts[1].clone()) }, c.acl_of(db, "x", o.oid, ""), far_shown([o.texts[i].clone() for i in 2..o.texts.len()])]),
+            "pg_foreign_server" => out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(o.numbers[1]), if o.texts[0] == "" { .Null } else { .Text(o.texts[0].clone()) },
+                if o.texts[1] == "" { .Null } else { .Text(o.texts[1].clone()) }, c.acl_of(db, "x", o.oid, ""), far_shown([o.texts[i].clone() for i in 2..o.texts.len()])]),
             "pg_foreign_table" => { if o.name == "" { out.push([.Int(o.on), .Int(o.numbers[0]), far_shown(o.texts)]) } }
             "pg_user_mapping" => out.push([.Int(o.oid), .Int(o.numbers[0]), .Int(o.on), far_shown(o.texts)]),
-            _ => { let server = if db.object(.Server, o.on, c.me) is .Some(i) { db.objects[i].name.clone() } else { "" }; let role = c.role_shown(o.numbers[0]); out.push([.Int(o.oid), .Int(o.on), .Text(move server), .Int(o.numbers[0]), .Text(move role), if c.who.limited && !c.who.roles.contains(o.numbers[0]) { .Null } else { far_shown(o.texts) }]) }
+            _ => {
+                let server = if db.object(.Server, o.on, c.me) is .Some(i) { db.objects[i].name.clone() } else { "" }
+                let role = c.role_shown(o.numbers[0])
+                out.push([.Int(o.oid), .Int(o.on), .Text(move server), .Int(o.numbers[0]), .Text(move role),
+                    if c.who.limited && !c.who.roles.contains(o.numbers[0]) { .Null } else { far_shown(o.texts) }])
+            }
         }
     }
     out

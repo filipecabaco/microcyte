@@ -161,7 +161,12 @@ fn no_slot(name: str) -> SqlError { bad("42704", "replication slot \"$name\" doe
 fn slot_name_error(name: str) -> Option<SqlError> {
     if name.len() == 0 { return .Some(bad("42602", "replication slot name \"$name\" is too short")) }
     if name.len() > 63 { return .Some(bad("42622", "replication slot name \"$name\" is too long")) }
-    for c in std.bytes.of_str(name) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return .Some(SqlError { code: "42602", msg: "replication slot name \"$name\" contains invalid character", hint: "Replication slot names may only contain lower case letters, numbers, and the underscore character." }) } }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') {
+            return .Some(SqlError { code: "42602", msg: "replication slot name \"$name\" contains invalid character",
+                hint: "Replication slot names may only contain lower case letters, numbers, and the underscore character." })
+        }
+    }
     .None
 }
 fn Ctx.may_replicate(c: Ctx) fails { SqlError } {
@@ -175,7 +180,9 @@ fn Ctx.make_slot(mut c: Ctx, db: Db, name: str, plugin: str) -> i64 fails { SqlE
     if slot_name_error(name) is .Some(e) { fail e.clone() }
     if c.news.len() > 0 && c.news[0].slots.any({ s => s.name == name }) { fail bad("42710", "replication slot \"$name\" already exists") }
     if c.me != 0 && db.writer == c.me && db.touched.len() + db.pending.len() > 0 { fail bad("25001", "cannot create logical replication slot in transaction that has performed writes") }
-    if !(plugin is "wal2json" | "pgoutput" | "test_decoding") { fail SqlError { code: "42501", msg: "library \"$plugin\" may not be used as an output plugin", hint: "microcyte has wal2json, pgoutput and test_decoding." } }
+    if !(plugin is "wal2json" | "pgoutput" | "test_decoding") {
+        fail SqlError { code: "42501", msg: "library \"$plugin\" may not be used as an output plugin", hint: "microcyte has wal2json, pgoutput and test_decoding." }
+    }
     // What another transaction did before this would be missing.
     if db.goes_on(0, c.pid) != 0 { c.awaits(db, 0)? }
     if c.news.len() == 0 { c.news = [News {}] }
@@ -212,7 +219,10 @@ fn slot_function(name: str) -> Option<u8> {
         _ => return .None,
     })
 }
-fn slot_function_name(f: u8) -> str { match f { 0 => "pg_logical_slot_get_changes", 1 => "pg_logical_slot_peek_changes", 2 => "pg_logical_slot_get_binary_changes", 3 => "pg_logical_slot_peek_binary_changes", 4 => "pg_create_logical_replication_slot", 5 => "pg_replication_slot_advance", 6 => "pg_snapshot_xip", _ => "pg_create_physical_replication_slot" } }
+fn slot_function_name(f: u8) -> str { match f {
+    0 => "pg_logical_slot_get_changes", 1 => "pg_logical_slot_peek_changes", 2 => "pg_logical_slot_get_binary_changes", 3 => "pg_logical_slot_peek_binary_changes",
+    4 => "pg_create_logical_replication_slot", 5 => "pg_replication_slot_advance", 6 => "pg_snapshot_xip", _ => "pg_create_physical_replication_slot",
+} }
 /// What each takes, with the names, and how many it needs. The first four take any number of options after these.
 fn slot_takes(f: u8) -> (Vec<(str, Ty)>, u64) {
     match f {
@@ -248,7 +258,10 @@ fn Ctx.slot_call(mut c: Ctx, db: Db, f: u8, vs: Vec<Value>) -> Vec<Vec<Value>> n
         c.news[0].slots[i] = move s
         return [[text(name), .Int(to)]]
     }
-    if !(vs[2] is .Bool(true)) { fail SqlError { code: "0A000", msg: "microcyte does not support a replication slot that is not temporary", hint: "Pass true for \"temporary\". Such a slot lasts as long as its connection." } }
+    if !(vs[2] is .Bool(true)) {
+        fail SqlError { code: "0A000", msg: "microcyte does not support a replication slot that is not temporary",
+            hint: "Pass true for \"temporary\". Such a slot lasts as long as its connection." }
+    }
     if vs[3] is .Bool(true) { fail unsupported("a replication slot with two_phase", 0) }
     if vs[4] is .Bool(true) { fail unsupported("a replication slot with failover", 0) }
     let at = c.make_slot(db, name, words_of(vs[1]))?
@@ -267,7 +280,10 @@ priv fn Ctx.slot_changes(mut c: Ctx, db: Db, f: u8, vs: Vec<Value>) -> Vec<Vec<V
     let at = c.slot_at(name)?
     let s = c.news[0].slots[at].clone()
     if s.lost { fail lost_slot(name) }
-    if s.plugin == "pgoutput" && f < 2 { fail bad("0A000", "logical decoding output plugin \"pgoutput\" produces binary output, but function \"${slot_function_name(f)}(name,pg_lsn,integer,text[])\" expects textual data") }
+    if s.plugin == "pgoutput" && f < 2 {
+        fail bad("0A000",
+            "logical decoding output plugin \"pgoutput\" produces binary output, but function \"${slot_function_name(f)}(name,pg_lsn,integer,text[])\" expects textual data")
+    }
     let asks = read_asks(s.plugin, asked) catch { e => { let e2 = e.clone(); if e2.context == "" { e2.context = "slot \"$name\", output plugin \"${s.plugin}\", in the startup callback" }; fail move e2 } }
     let upto: i64 = if vs[1] is .Int(n) { n } else { db.lsn() }
     let most: u64 = if vs[2] is .Int(n) && n > 0 { n.to_u64() } else { std.u64.MAX }
@@ -328,7 +344,7 @@ fn snapshot_parts(s: str) -> (i64, i64, Vec<i64>) {
 fn read_snapshot(s: str) -> Option<str> {
     let parts = s.split(":")
     if parts.len() != 3 { return .None }
-    for p in parts { for c in std.bytes.of_str(p) { if !(c >= '0' && c <= '9') && c != ',' { return .None } } }
+    for p in parts { for c in std.bytes.of_str(p) { if !is_digit(c) && c != ',' { return .None } } }
     let (low, high, all) = snapshot_parts(s)
     if low <= 0 || high < low || parts[0].contains(",") || parts[1].contains(",") { return .None }
     let out: Vec<i64> = []
@@ -435,13 +451,13 @@ fn Binder.slot_args(mut b: Binder, db: Db, f: u8, args: Vec<Expr>, name: str, sh
     for i in 0..takes.len() { if found[i] is .Some(v) { if !turns_into(v.ty, takes[i].1) { good = false } } else if i < least { good = false } }
     for v in more { if !turns_into(v.ty, ty(.Text)) { good = false } }
     if spread is .Some(v) { if f > 3 || more.len() > 0 || !(v.ty.is(.Unknown) || v.ty == array_of(.Text)) { good = false } }
-    if !good { fail SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." } }
+    if !good { fail no_function(name, types, pos) }
     let nodes: Vec<Node> = []
-    for i in 0..takes.len() { nodes.push(if found[i] is .Some(v) { convert(db, v.clone(), takes[i].1, -1, false, b.me)? } else { .Const(.Bool(false)) }) }
+    for i in 0..takes.len() { nodes.push(if found[i] is .Some(v) { b.turn(db, v.clone(), takes[i].1)? } else { .Const(.Bool(false)) }) }
     if f < 4 {
-        nodes.push(if spread is .Some(v) { convert(db, v.clone(), array_of(.Text), -1, false, b.me)? } else {
+        nodes.push(if spread is .Some(v) { b.turn(db, v.clone(), array_of(.Text))? } else {
             let all: Vec<Node> = []
-            for v in more { all.push(convert(db, v.clone(), ty(.Text), -1, false, b.me)?) }
+            for v in more { all.push(b.turn(db, v.clone(), ty(.Text))?) }
             .List(move all)
         })
     }
@@ -453,8 +469,8 @@ fn Binder.places(b: Binder, db: Db, op: str, x: Bound, y: Bound) -> Option<Bound
     let lsn = ty(.Lsn)
     if !(op is "+" | "-") { return .None }
     let apart = l.is(.Lsn) && op == "-" && (r.is(.Lsn) || r.is(.Unknown))
-    if apart { return .Some(Bound { node: .Call { f: .Plus(.LsnDiff), args: [x.node.clone(), convert(db, y.clone(), lsn, -1, false, b.me)?], types: [lsn, lsn] }, ty: ty(.Numeric) }) }
+    if apart { return .Some(Bound { node: .Call { f: .Plus(.LsnDiff), args: [x.node.clone(), b.turn(db, y.clone(), lsn)?], types: [lsn, lsn] }, ty: ty(.Numeric) }) }
     let (place, by) = if l.is(.Lsn) { (x.clone(), y.clone()) } else if op == "+" { (y.clone(), x.clone()) } else { return .None }
     if !(by.ty.is_number() || by.ty.is(.Unknown)) { return .None }
-    .Some(Bound { node: .Call { f: .Plus(if op == "+" { .LsnPlus } else { .LsnMinus }), args: [place.node.clone(), convert(db, by.clone(), ty(.Numeric), -1, false, b.me)?], types: [lsn, ty(.Numeric)] }, ty: lsn })
+    .Some(Bound { node: .Call { f: .Plus(if op == "+" { .LsnPlus } else { .LsnMinus }), args: [place.node.clone(), b.turn(db, by.clone(), ty(.Numeric))?], types: [lsn, ty(.Numeric)] }, ty: lsn })
 }

@@ -65,8 +65,16 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
             }
         }
         .Numeric => .Num(parse_numeric(s)?),
-        .Xid => { let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail bad("22003", "value \"$s\" is out of range for type xid") }; if n < -2147483648 || n > 4294967295 { fail bad("22003", "value \"$s\" is out of range for type xid") }; .Int(n & 0xffff_ffff) }
-        .Xid8 => { let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail unsupported("an xid8 above 9223372036854775807", 0) }; if n < 0 { fail unsupported("an xid8 above 9223372036854775807", 0) }; .Int(n) }
+        .Xid => {
+            let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail bad("22003", "value \"$s\" is out of range for type xid") }
+            if n < -2147483648 || n > 4294967295 { fail bad("22003", "value \"$s\" is out of range for type xid") }
+            .Int(n & 0xffff_ffff)
+        }
+        .Xid8 => {
+            let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail unsupported("an xid8 above 9223372036854775807", 0) }
+            if n < 0 { fail unsupported("an xid8 above 9223372036854775807", 0) }
+            .Int(n)
+        }
         .Lsn => .Int(read_lsn(s) ?? fail malformed(t, s)),
         .Snapshot => .Text(read_snapshot(s) ?? fail malformed(t, s)),
         .Date | .Timestamp | .Timestamptz => read_when(s, t, 0, Zone {})?,
@@ -114,7 +122,7 @@ priv fn parse_uuid(s: str) -> Value fails { SqlError } {
     for i in 0..b.len() {
         let c = b[i]
         let low = if c >= 'A' && c <= 'F' { c + 32 } else { c }
-        if (low >= '0' && low <= '9') || (low >= 'a' && low <= 'f') {
+        if is_digit(low) || (low >= 'a' && low <= 'f') {
             if out.len() is 8 | 13 | 18 | 23 { out.push("-") }
             if out.len() >= 36 { fail malformed(ty(.Uuid), s) }
             out.push_byte(low)
@@ -312,7 +320,14 @@ fn compare(a: Value, b: Value) -> std.Ordering {
         }
         (.Grid { .. }, _) | (_, .Grid { .. }) => grid_order(a, b),
         (.Loose(x), .Loose(y)) => {
-            for i in 0..std.num.min(x.len(), y.len()) { let o = if x[i].1.is_null() || y[i].1.is_null() { (if x[i].1.is_null() { 1u8 } else { 0u8 }).cmp(if y[i].1.is_null() { 1u8 } else { 0u8 }) } else { compare(x[i].1, y[i].1) }; if o != .Equal { return o } }
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let o = if x[i].1.is_null() || y[i].1.is_null() {
+                    (if x[i].1.is_null() { 1u8 } else { 0u8 }).cmp(if y[i].1.is_null() { 1u8 } else { 0u8 })
+                } else {
+                    compare(x[i].1, y[i].1)
+                }
+                if o != .Equal { return o }
+            }
             x.len().cmp(y.len())
         }
         _ => .Equal,

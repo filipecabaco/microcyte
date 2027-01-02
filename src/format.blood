@@ -27,7 +27,12 @@ fn format_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails {
         if at < f.len() && f.byte(at) == '*' {
             at += 1
             let from = digits_at(f, mut at)?
-            if from is .Some(n) { if !(at < f.len() && f.byte(at) == '$') { fail if at >= f.len() { cut.clone() } else { bad("22023", "width argument position must be ended by \"$\"") } }; at += 1; if n == 0 { fail bad("22023", "format specifies argument 0, but arguments are numbered from 1") }; next = n }
+            if from is .Some(n) {
+                if !(at < f.len() && f.byte(at) == '$') { fail if at >= f.len() { cut.clone() } else { bad("22023", "width argument position must be ended by \"$\"") } }
+                at += 1
+                if n == 0 { fail bad("22023", "format specifies argument 0, but arguments are numbered from 1") }
+                next = n
+            }
             if next >= vs.len() { fail bad("22023", "too few arguments for format()") }
             wide = match vs[next] { .Null => 0, .Int(n) => n, x => { let said = show_typed(db, x, types[next], me); if parse_value(said, ty(.Int4))? is .Int(n) { n } else { 0 } } }
             next += 1
@@ -62,7 +67,7 @@ fn format_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails {
 priv fn digits_at(f: str, mut at: u64) -> Option<u64> fails { SqlError } {
     let n: u64 = 0
     let from = at
-    while at < f.len() && f.byte(at) >= '0' && f.byte(at) <= '9' { n = n * 10 + (f.byte(at) - '0').to_u64(); at += 1; if n > 2_147_483_647 { fail bad("22003", "number is out of range") } }
+    while at < f.len() && is_digit(f.byte(at)) { n = n * 10 + (f.byte(at) - '0').to_u64(); at += 1; if n > 2_147_483_647 { fail bad("22003", "number is out of range") } }
     if at == from { .None } else { .Some(n) }
 }
 /// What `to_json` writes: no spaces, and `json` stays as it was written.
@@ -72,7 +77,12 @@ fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
         .Text(s) if t.is_json() => s.clone(),
         .Array(xs) if t.array => { let out: Vec<str> = []; for x in xs { out.push(json_text_of(db, x, t.item(), me)?) }; "[${std.text.join(out, ",")}]" }
         .Grid { sides, items } => { let out: Vec<str> = []; for x in items { out.push(json_text_of(db, x, t.item(), me)?) }; grid_text(sides, move out, "[", "]", false) }
-        .Array(xs) if t.is(.Record) => { let fields = db.fields(t.id, me); let out: Vec<str> = []; for i in 0..std.num.min(xs.len(), fields.len()) { out.push("${Json.Str(fields[i].0.clone()).show()}:${json_text_of(db, xs[i], fields[i].1.base(), me)?}") }; "{${std.text.join(out, ",")}}" }
+        .Array(xs) if t.is(.Record) => {
+            let fields = db.fields(t.id, me)
+            let out: Vec<str> = []
+            for i in 0..std.num.min(xs.len(), fields.len()) { out.push("${Json.Str(fields[i].0.clone()).show()}:${json_text_of(db, xs[i], fields[i].1.base(), me)?}") }
+            "{${std.text.join(out, ",")}}"
+        }
         .Loose(parts) => { let out: Vec<str> = []; for i in 0..parts.len() { out.push("\"f${i + 1}\":${json_text_of(db, parts[i].1, parts[i].0, me)?}") }; "{${std.text.join(out, ",")}}" }
         _ => json_of(db, v, t, me)?.show(),
     }

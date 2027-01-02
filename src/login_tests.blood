@@ -91,7 +91,8 @@ priv fn with_admin() -> Embedded fails { SqlError } {
 test "the verifier of a password is the one that Postgres makes" {
     // Made by Postgres 18 for `pencil`. With the same salt, the keys have to come out the same.
     let theirs = Verifier.read("SCRAM-SHA-256$$4096:ZpR15uuGcWiLpbEGll4pkg==$$1tc2Nw3f3F57zuva7RzElVAk+2S7poqaRFrtPY+awfY=:YW1fz6ZdNetzNOWDL5IXistesa0WgSfbLwZ6DXnMvqE=") ?? fail bad("XX000", "not read")
-    std.test.assert_eq("same", (Verifier.made("pencil", theirs.salt, 4096) ?? return).shown(), "SCRAM-SHA-256$$4096:ZpR15uuGcWiLpbEGll4pkg==$$1tc2Nw3f3F57zuva7RzElVAk+2S7poqaRFrtPY+awfY=:YW1fz6ZdNetzNOWDL5IXistesa0WgSfbLwZ6DXnMvqE=")
+    std.test.assert_eq("same", (Verifier.made("pencil", theirs.salt, 4096) ?? return).shown(),
+        "SCRAM-SHA-256$$4096:ZpR15uuGcWiLpbEGll4pkg==$$1tc2Nw3f3F57zuva7RzElVAk+2S7poqaRFrtPY+awfY=:YW1fz6ZdNetzNOWDL5IXistesa0WgSfbLwZ6DXnMvqE=")
     for bad_one in ["", "x", "SCRAM-SHA-256$$4096:$$a:b", "SCRAM-SHA-256$$0:MDEy$$a:b", "SCRAM-SHA-256$$4096:MDEy$$MDEy:MDEy", "SCRAM-SHA-1$$1:a$$b:c"] { assert Verifier.read(bad_one).is_none() }
 }
 test "from the first user on, every connection needs a password" {
@@ -119,7 +120,8 @@ test "a login cannot be cheated" {
     let _ = told(mut e, 2)
     assert say(mut e, 2, "select 1") == "E(08P01)"
     let id: i32 = 10
-    let firsts = [("p=tls-unique,,n=,r=abc", "E(08P01)"), ("x,,n=,r=abc", "E(08P01)"), ("n,a=admin,n=,r=abc", "E(0A000)"), ("n,,m=x,n=,r=abc", "E(0A000)"), ("n,,n=", "E(08P01)"), ("n,,n=,r=", "E(08P01)"), ("n,,n=,r=a b", "E(08P01)"), ("", "E(08P01)"), ("n", "E(08P01)"), ("n,", "E(0A000)")]
+    let firsts = [("p=tls-unique,,n=,r=abc", "E(08P01)"), ("x,,n=,r=abc", "E(08P01)"), ("n,a=admin,n=,r=abc", "E(0A000)"), ("n,,m=x,n=,r=abc", "E(0A000)"),
+        ("n,,n=", "E(08P01)"), ("n,,n=,r=", "E(08P01)"), ("n,,n=,r=a b", "E(08P01)"), ("", "E(08P01)"), ("n", "E(08P01)"), ("n,", "E(0A000)")]
     for (text, want) in firsts {
         id += 1
         e.connect(id, "")
@@ -197,7 +199,9 @@ test "a user reaches their own databases and no others" {
     assert say(mut e, 7, "select current_database()") == "D(bob_db)Z"
     assert say(mut e, 2, "select datname from pg_database") == "D(ann_db)Z"
     assert say(mut e, 2, "select rolname from pg_roles where rolname !~ '^pg_' order by 1") == "D(admin)D(ann)Z"
-    for sql in ["create user eve", "alter user bob password 'x'", "alter user ann superuser", "alter user ann password 'x' createdb", "drop user bob", "create database more", "drop database bob_db", "alter database bob_db owner to ann", "alter database ann_db owner to bob"] { assert say(mut e, 2, sql) == "E(42501)Z" }
+    for sql in ["create user eve", "alter user bob password 'x'", "alter user ann superuser", "alter user ann password 'x' createdb", "drop user bob", "create database more", "drop database bob_db", "alter database bob_db owner to ann", "alter database ann_db owner to bob"] {
+        assert say(mut e, 2, sql) == "E(42501)Z"
+    }
     for sql in ["set is_superuser = on", "reset is_superuser"] { assert say(mut e, 2, sql) == "E(55P02)Z" }
     for sql in ["discard all", "reset all"] { assert say(mut e, 2, sql) == "Z" }
     assert say(mut e, 2, "select current_setting('is_superuser')") == "D(off)Z"

@@ -35,7 +35,10 @@ fn Parser.declare(mut p: Parser) -> Statement fails { SqlError } {
     if !["select", "with", "values", "table", "("].any({ w => p.sees(w) }) { fail p.wrong() }
     let st = p.statement()?
     if st is .CreateTableAs { .. } { fail bad("42601", "SELECT ... INTO is not allowed here") }
-    if st is .With { parts, st: inner, .. } { if inner is .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } { fail bad("42601", "a cursor is for a query") }; if parts.len() > 0 { fail bad_at("0A000", "DECLARE CURSOR must not contain data-modifying statements in WITH", 0) } }
+    if st is .With { parts, st: inner, .. } {
+        if inner is .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } { fail bad("42601", "a cursor is for a query") }
+        if parts.len() > 0 { fail bad_at("0A000", "DECLARE CURSOR must not contain data-modifying statements in WITH", 0) }
+    }
     if st is .Locking { .. } && scroll == .Some(true) { fail SqlError { code: "0A000", msg: "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", detail: "Scrollable cursors must be READ ONLY." } }
     if st is .Locking { .. } && hold { fail SqlError { code: "0A000", msg: "DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported", detail: "Holdable cursors must be READ ONLY." } }
     .Declare(CursorSpec { name: move name, st: move st, hold, scroll })
@@ -76,7 +79,8 @@ fn Session.prepare_named(mut s: Session, mut db: Db, mut g: Shared, name: str, o
     let types: Vec<Ty> = []
     for f in of { types.push(db.meant(f.ty, f.named, f.pos, s.me)?.base()) }
     let w = lower(text)
-    let made = s.plan_ahead(mut db, mut g, text, st, move types, Prepared { sql: s.text.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true })?
+    let made = s.plan_ahead(mut db, mut g, text, st, move types,
+        Prepared { sql: s.text.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true })?
     if s.prepared.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
     made.since = s.clock
     s.prepared.insert(name.clone(), move made)
@@ -118,7 +122,8 @@ fn Ctx.prepare_within(mut c: Ctx, mut db: Db, name: str, of: Vec<FieldSpec>, st:
     let (answer, _) = c.only_planned(mut db, st, types, types.len())?
     if c.prepared is .Some(all) && all.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
     let w = lower(text)
-    let made = Prepared { sql: "prepare $name as $text", statement: .Some(st.clone()), types: move types, columns: answer.columns.clone(), has_rows: answer.has_rows, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true, since: c.now }
+    let made = Prepared { sql: "prepare $name as $text", statement: .Some(st.clone()), types: move types, columns: answer.columns.clone(), has_rows: answer.has_rows,
+        writes_all: takes_numbers(w), called: deeds_of(text).1, named: true, since: c.now }
     let all = c.prepared.take() ?? Map.new()
     all.insert(name.clone(), move made)
     c.prepared = .Some(move all)
@@ -216,7 +221,7 @@ fn walks_back(q: Select) -> bool {
     match q.body {
         .Values(_) => true,
         .Nested(x) => walks_back(x),
-        .Set { op, all, l, r, .. } => op is .Union && all && walks_back(Select { ctes: [], body: l.clone(), order: [], limit: .None, offset: .None }) && walks_back(Select { ctes: [], body: r.clone(), order: [], limit: .None, offset: .None }),
+        .Set { op, all, l, r, .. } => op is .Union && all && walks_back(Select { body: l.clone() }) && walks_back(Select { body: r.clone() }),
         .Core(k) => {
             if k.from_.len() != 1 || k.distinct || k.distinct_on.len() > 0 || k.group.len() > 0 || k.having.is_some() || k.windows.len() > 0 || k.items.any({ i => has_sum(i.x, []) }) { return false }
             match k.from_[0] { .Table { .. } | .Call { .. } => true, .Query { query, .. } => walks_back(query), .Join { .. } | .Rows { .. } => false }
@@ -307,7 +312,8 @@ fn Ctx.held_rows(c: Ctx, what: str) -> Vec<Vec<Value>> {
     let .Some(all) = c.prepared else { return out }
     for (name, p) in all.entries() {
         let early = if p.types.len() == 0 { 0 } else { std.num.min(p.uses, 5) }
-        out.push([.Text(name.clone()), .Text(p.sql.clone()), .Int(p.since), .Array([Value.Int(t.oid()) for t in p.types]), if p.has_rows { .Array([Value.Int(k.ty.oid()) for k in p.columns]) } else { .Null }, .Bool(p.named), .Int(p.uses - early), .Int(early)])
+        out.push([.Text(name.clone()), .Text(p.sql.clone()), .Int(p.since), .Array([Value.Int(t.oid()) for t in p.types]),
+            if p.has_rows { .Array([Value.Int(k.ty.oid()) for k in p.columns]) } else { .Null }, .Bool(p.named), .Int(p.uses - early), .Int(early)])
     }
     out
 }

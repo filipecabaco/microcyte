@@ -56,10 +56,10 @@ fn Db.type_at(db: Db, oid: i64) -> Option<Ty> {
 fn Db.type_in(db: Db, n: Name, me: u64) -> Option<Ty> {
     if marked([n.name.clone()]) is .Some(oid) { return db.type_at(oid) }
     if n.schema is "" | "pg_catalog" { if type_named(n.name) is .Some(t) { return .Some(t) } }
-    if n.name == "citext" { for o in db.objects { if o.class is .Extension && o.name == "citext" && seen(o.made, o.gone, me) && db.schema_name(o.schema) == n.schema { return .Some(ty(.Citext)) } } }
+    if n.name == "citext" { for o in db.objects { if o.class is .Extension && o.name == "citext" && o.there(me) && db.schema_name(o.schema) == n.schema { return .Some(ty(.Citext)) } } }
     for s in db.spaces(n, me) {
-        for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && seen(o.made, o.gone, me) { return db.type_coded(o.oid, false) } }
-        for t in db.tables { if t.schema == s && t.name == n.name && seen(t.made, t.gone, me) { return .Some(Ty { kind: .Record, id: t.oid }) } }
+        for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && o.there(me) { return db.type_coded(o.oid, false) } }
+        for t in db.tables { if t.schema == s && t.name == n.name && t.there(me) { return .Some(Ty { kind: .Record, id: t.oid }) } }
     }
     if n.name.starts_with("_") && n.name.len() > 1 { if db.type_in(Name { schema: n.schema.clone(), name: n.name[1..n.name.len()].clone() }, me) is .Some(t) && !t.array { return .Some(t.list()) } }
     .None
@@ -69,7 +69,7 @@ fn Db.meant(db: Db, t: Ty, n: Name, pos: u64, me: u64) -> Ty fails { SqlError } 
     if !(t.kind is .Named) { return t }
     if n.schema != "" && !(n.schema is "pg_catalog") && db.schema(n.schema, me).is_none() { fail bad_at("3F000", "schema \"${n.schema}\" does not exist", pos) }
     let .Some(found) = db.type_in(n, me) else {
-        for s in db.spaces(n, me) { for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && seen(o.made, o.gone, me) { fail bad_at("42704", "type \"${n.shown()}\" is only a shell", pos) } } }
+        for s in db.spaces(n, me) { for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && o.there(me) { fail bad_at("42704", "type \"${n.shown()}\" is only a shell", pos) } } }
 
         fail bad_at("42704", "type \"${n.shown()}${if t.array { "[]" } else { "" }}\" does not exist", pos)
     }
@@ -95,14 +95,14 @@ fn Db.type_shown(db: Db, oid: i64, me: u64) -> str {
     }
     let o = db.objects[i]
     let found = false
-    for s in db.spaces(plain(o.name), me) { if db.objects.find_index({ x => x.class is .Type && x.schema == s && x.name == o.name && seen(x.made, x.gone, me) }) is .Some(k) { found = db.objects[k].oid == oid; break } }
+    for s in db.spaces(plain(o.name), me) { if db.objects.find_index({ x => x.class is .Type && x.schema == s && x.name == o.name && x.there(me) }) is .Some(k) { found = db.objects[k].oid == oid; break } }
     if found && type_named(o.name).is_none() { quote_name(o.name) } else { "${quote_name(db.schema_name(o.schema))}.${quote_name(o.name)}" }
 }
 /// A text with the names of types where it has their numbers.
 /// The type `citext` has the schema of its extension, which is said when it is not on the path.
 priv fn Db.with_citext(db: Db, text: str, me: u64) -> str {
     for o in db.objects {
-        if !(o.class is .Extension) || o.name != "citext" || !seen(o.made, o.gone, me) || db.search.contains(o.schema) { continue }
+        if !(o.class is .Extension) || o.name != "citext" || !o.there(me) || db.search.contains(o.schema) { continue }
         let home = quote_name(db.schema_name(o.schema))
         return if text is "citext" | "citext[]" { "$home.$text" } else { text.replace("::citext", "::$home.citext") }
     }
@@ -157,16 +157,27 @@ fn Db.fixed_names(db: Db, text: str, places: Vec<(u64, u64, Name)>, me: u64) -> 
 fn Db.fields(db: Db, id: i64, me: u64) -> Vec<(str, Ty, i64)> {
     let out: Vec<(str, Ty, i64)> = []
     if db.type_object(id, me).is_none() && id >= FIRST_OID && db.table_of(id, me) is .Some(i) { return [(k.name.clone(), k.ty, k.modifier) for k in db.tables[i].columns] }
-    if db.type_object(id, me) is .Some(i) { let o = db.objects[i]; for k in 0..o.texts.len() { out.push((o.texts[k].clone(), db.type_coded(o.numbers[1 + 3 * k], o.numbers[2 + 3 * k] != 0) ?? ty(.Text), o.numbers[3 + 3 * k])) } }
+    if db.type_object(id, me) is .Some(i) {
+        let o = db.objects[i]
+        for k in 0..o.texts.len() { out.push((o.texts[k].clone(), db.type_coded(o.numbers[1 + 3 * k], o.numbers[2 + 3 * k] != 0) ?? ty(.Text), o.numbers[3 + 3 * k])) }
+    }
     out
 }
 /// What a range is of.
 fn Db.range_of(db: Db, id: i64) -> Ty {
-    match id { 3904 => ty(.Int4), 3906 => ty(.Numeric), 3908 => ty(.Timestamp), 3910 => ty(.Timestamptz), 3912 => ty(.Date), 3926 => ty(.Int8), _ => if db.type_object(id, 0) is .Some(i) { db.type_coded(db.objects[i].numbers[1], db.objects[i].numbers[2] != 0) ?? ty(.Text) } else { ty(.Text) } }
+    match id {
+        3904 => ty(.Int4), 3906 => ty(.Numeric), 3908 => ty(.Timestamp), 3910 => ty(.Timestamptz), 3912 => ty(.Date), 3926 => ty(.Int8),
+        _ => if db.type_object(id, 0) is .Some(i) { db.type_coded(db.objects[i].numbers[1], db.objects[i].numbers[2] != 0) ?? ty(.Text) } else { ty(.Text) },
+    }
 }
 /// Reads a value of any type from text.
 fn read_typed(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
-    if t.array && !t.is_vector() { let (sides, words) = split_array(s)?; let out: Vec<Value> = []; for w in words { out.push(if w is .Some(x) { read_typed(db, x, t.item(), me)? } else { Value.Null }) }; return grid(move sides, move out) }
+    if t.array && !t.is_vector() {
+        let (sides, words) = split_array(s)?
+        let out: Vec<Value> = []
+        for w in words { out.push(if w is .Some(x) { read_typed(db, x, t.item(), me)? } else { Value.Null }) }
+        return grid(move sides, move out)
+    }
     if t.is_oid() { return read_reg(db, s, t, me)? }
     match t.kind {
         .Date | .Timestamp | .Timestamptz => read_when(s, t, db.now, db.zone.get())?,
@@ -193,7 +204,17 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
     match (v, t.kind) {
         (.Int(us), .Timestamptz) => db.zone.get().show(us, false),
         (.Int(oid), .Regclass) => relation_name(db, oid, me),
-        (.Int(oid), .Regproc) => if db.routine(oid, me) is .Some(r) { let s = r.shown(db, me); let near = db.routines_named(plain(r.name), me); if near.len() == 1 && near[0].oid == oid { quote_name(r.name) } else { "${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}" } } else if oid == 0 { "-" } else if handler_name(oid) is .Some(n) { move n } else { "$oid" },
+        (.Int(oid), .Regproc) => if db.routine(oid, me) is .Some(r) {
+            let s = r.shown(db, me)
+            let near = db.routines_named(plain(r.name), me)
+            if near.len() == 1 && near[0].oid == oid { quote_name(r.name) } else { "${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}" }
+        } else if oid == 0 {
+            "-"
+        } else if handler_name(oid) is .Some(n) {
+            move n
+        } else {
+            "$oid"
+        },
         (.Int(oid), .Regprocedure) => if db.routine(oid, me) is .Some(r) { db.spelled(r.shown(db, me), me) } else if oid == 0 { "-" } else { "$oid" },
         (.Int(oid), .Regnamespace) => { let name = db.schema_name(oid); if name == "" { "$oid" } else { quote_name(name) } }
         (.Int(oid), .Regrole) => if oid == 0 { "-" } else if db.role_name(oid) is .Some(n) { quote_name(n) } else { "$oid" },
@@ -201,7 +222,10 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
         (.Int(oid), .Regdictionary) => dictionary_shown(db, oid, me),
         (.Int(oid), .Regtype) => if db.type_at(oid) is .Some(found) { db.spelled(found.name(), me) } else if oid == 0 { "-" } else { let shown = db.type_shown(oid, me); if shown == "???" { "$oid" } else { shown } },
         (.Int(n), .Enum) => { if db.type_object(t.id, me) is .Some(i) { let o = db.objects[i]; for k in 0..o.texts.len() { if o.numbers[1 + 2 * k] == n { return o.texts[k].clone() } } }; "$n" }
-        (.Array(vs), .Record) => { let types = db.fields(t.id, me); "(${std.text.join([if vs[i].is_null() { "" } else { field_word(show_typed(db, vs[i], if i < types.len() { types[i].1.base() } else { ty(.Text) }, me)) } for i in 0..vs.len()], ",")})" }
+        (.Array(vs), .Record) => {
+            let types = db.fields(t.id, me)
+            "(${std.text.join([if vs[i].is_null() { "" } else { field_word(show_typed(db, vs[i], if i < types.len() { types[i].1.base() } else { ty(.Text) }, me)) } for i in 0..vs.len()], ",")})"
+        }
         (.Array(vs), .Range) => show_range(db, vs, db.range_of(t.id), me),
         _ => show_value(v, t),
     }
@@ -226,7 +250,14 @@ priv fn next_word(b: [u8], mut at: u64, ends: str) -> Option<str> {
         let c = b[at]
         if !inside && std.bytes.find_byte(ends, 0, ends.len(), c) < ends.len() { break }
         any = true
-        if c == '\\' && at + 1 < b.len() { at += 1; out.push_byte(b[at]) } else if c == '"' { if inside && at + 1 < b.len() && b[at + 1] == '"' { out.push_byte(c); at += 1 } else { inside = !inside } } else { out.push_byte(c) }
+        if c == '\\' && at + 1 < b.len() {
+            at += 1
+            out.push_byte(b[at])
+        } else if c == '"' {
+            if inside && at + 1 < b.len() && b[at + 1] == '"' { out.push_byte(c); at += 1 } else { inside = !inside }
+        } else {
+            out.push_byte(c)
+        }
         at += 1
     }
     if any { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
@@ -235,7 +266,6 @@ priv fn malformed_record(s: str, why: str) -> SqlError { SqlError { code: "22P02
 priv fn malformed_range(s: str, why: str) -> SqlError { SqlError { code: "22P02", msg: "malformed range literal: \"$s\"", detail: why.clone() } }
 priv fn flag(yes: bool) -> Value { .Int(if yes { 1 } else { 0 }) }
 priv fn read_record(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
-
     if t.id == 0 { fail bad("0A000", "input of anonymous composite types is not implemented") }
     let fields = db.fields(t.id, me)
     let b: [u8] = s

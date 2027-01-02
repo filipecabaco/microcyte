@@ -22,7 +22,7 @@ fn Object.trigger(o: Object) -> Trigger {
 }
 /// Those of a table, in the order that they run in.
 fn Db.triggers(db: Db, table: i64, me: u64) -> Vec<Trigger> {
-    let out = [o.trigger() for o in db.objects if o.class is .Trigger && o.on == table && seen(o.made, o.gone, me)]
+    let out = [o.trigger() for o in db.objects if o.class is .Trigger && o.on == table && o.there(me)]
     out.sort_by({ (a: Trigger, b: Trigger) -> std.Ordering => a.name.cmp(b.name) })
     out
 }
@@ -36,7 +36,8 @@ priv fn names_rows(e: Expr, mut out: Vec<str>) fails { SqlError } {
     match e {
         .Column { parts, .. } => out.push(parts[0].clone()),
         .Star { table: .Some(t), .. } => out.push(t.clone()),
-        .Unary { x, .. } => names_rows(x, mut out)?, .Cast { x, .. } => names_rows(x, mut out)?, .Field { x, .. } => names_rows(x, mut out)?, .IsNull { x, .. } => names_rows(x, mut out)?, .IsBool { x, .. } => names_rows(x, mut out)?, .Named { x, .. } => names_rows(x, mut out)?,
+        .Unary { x, .. } => names_rows(x, mut out)?, .Cast { x, .. } => names_rows(x, mut out)?, .Field { x, .. } => names_rows(x, mut out)?,
+        .IsNull { x, .. } => names_rows(x, mut out)?, .IsBool { x, .. } => names_rows(x, mut out)?, .Named { x, .. } => names_rows(x, mut out)?,
         .Binary { l, r, .. } => { names_rows(l, mut out)?; names_rows(r, mut out)? }
         .IsDistinct { l, r, .. } => { names_rows(l, mut out)?; names_rows(r, mut out)? }
         .Item { x, i, .. } => { names_rows(x, mut out)?; names_rows(i, mut out)? }
@@ -55,7 +56,8 @@ priv fn Db.row_vars(db: Db, at: u64, old: Option<Vec<Value>>, new: Option<Vec<Va
     let t = db.tables[at]
     let fields = [(k.name.clone(), k.ty, k.modifier) for k in t.columns]
     let of = Ty { kind: .Record, id: t.oid }
-    [Var { name: "new", ty: of, value: if new is .Some(r) { .Array(r.clone()) } else { .Null }, fields: fields.clone(), shaped: true }, Var { name: "old", ty: of, value: if old is .Some(r) { .Array(r.clone()) } else { .Null }, fields, shaped: true }]
+    [Var { name: "new", ty: of, value: if new is .Some(r) { .Array(r.clone()) } else { .Null }, fields: fields.clone(), shaped: true },
+        Var { name: "old", ty: of, value: if old is .Some(r) { .Array(r.clone()) } else { .Null }, fields, shaped: true }]
 }
 priv fn Ctx.when_node(mut c: Ctx, db: Db, text: str, vars: Vec<Var>) -> Node fails { SqlError } {
     let mine = std.mem.replace(mut c.vars, vars.clone())
@@ -83,7 +85,7 @@ fn Ctx.create_trigger(mut c: Ctx, mut db: Db, s: TriggerSpec) -> Answer fails { 
     }
     if s.constraint && (s.timing != 1 || !s.each) { fail bad_at("42601", if s.each { "syntax error at or near \"BEFORE\"" } else { "CREATE CONSTRAINT TRIGGER requires FOR EACH ROW" }, s.pos) }
     if s.late > 0 && !s.constraint { fail bad_at("42601", "syntax error at or near \"deferrable\"", s.pos) }
-    for n in s.columns { if t.column(n).is_none() { fail bad("42703", "column \"$n\" of relation \"${t.name}\" does not exist") } }
+    for n in s.columns { if t.column(n).is_none() { fail no_column(n, t.name) } }
     if s.old != "" || s.new != "" {
         if s.timing != 1 { fail bad("42P17", "transition table name can only be specified for an AFTER trigger") }
         if s.events & ON_TRUNCATE != 0 { fail bad("42P17", "TRUNCATE triggers with transition tables are not supported") }
@@ -105,7 +107,11 @@ fn Ctx.create_trigger(mut c: Ctx, mut db: Db, s: TriggerSpec) -> Answer fails { 
     }
     let known = if s.call.schema is "" | "pg_catalog" { given_trigger(s.call.name) } else { 0 }
     let given = known != 0
-    let r: Routine = if given { Routine { oid: known, gives: Ty { kind: .Record, id: 2279 } } } else { c.need_routine(db, "function", RoutineRef { name: s.call.clone(), args: .Some([]) }) catch { e => { let out = move e; if out.code == "42883" { out.msg = "function ${s.call.shown()}() does not exist" }; fail move out } } }
+    let r: Routine = if given {
+        Routine { oid: known, gives: Ty { kind: .Record, id: 2279 } }
+    } else {
+        c.need_routine(db, "function", RoutineRef { name: s.call.clone(), args: .Some([]) }) catch { e => { let out = move e; if out.code == "42883" { out.msg = "function ${s.call.shown()}() does not exist" }; fail move out } }
+    }
     if !given && !r.trigger() { fail bad("42P17", "function ${r.name} must return type trigger") }
     let table = t.oid
     let name = t.name.clone()
@@ -116,7 +122,8 @@ fn Ctx.create_trigger(mut c: Ctx, mut db: Db, s: TriggerSpec) -> Answer fails { 
     }
     let oid = if there is .Some(o) { o.oid } else { db.new_oid() }
     let constraint = if s.constraint { db.new_oid() } else { 0 }
-    db.put_object((Trigger { oid, name: s.name.clone(), table, function: r.oid, timing: s.timing, events: s.events, each: s.each, code: FIRES, constraint, late: s.late, when: move when, old: s.old.clone(), new: s.new.clone(), columns: s.columns.clone(), args: s.args.clone() }).object(temp), c.me)
+    db.put_object((Trigger { oid, name: s.name.clone(), table, function: r.oid, timing: s.timing, events: s.events, each: s.each, code: FIRES, constraint, late: s.late, when: move when, old: s.old.clone(), new: s.new.clone(), columns: s.columns.clone(), args: s.args.clone() }).object(temp),
+        c.me)
     done("CREATE TRIGGER")
 }
 fn Ctx.drop_trigger(mut c: Ctx, mut db: Db, name: str, table: Name, if_exists: bool) -> Answer fails { SqlError } {
@@ -185,7 +192,7 @@ fn Ctx.triggers_follow(mut c: Ctx, mut db: Db, table: i64, was: str, now: str) f
 fn Trigger.bits(t: Trigger) -> i64 {
     (if t.each { 1 } else { 0 }) + (if t.timing == 0 { 2 } else if t.timing == 2 { 64 } else { 0 }) + (if t.events & ON_INSERT != 0 { 4 } else { 0 }) + (if t.events & ON_DELETE != 0 { 8 } else { 0 }) + (if t.events & ON_UPDATE != 0 { 16 } else { 0 }) + (if t.events & ON_TRUNCATE != 0 { 32 } else { 0 })
 }
-fn Db.fires(db: Db, table: i64, me: u64) -> bool { db.objects.any({ o => o.class is .Trigger && o.on == table && seen(o.made, o.gone, me) }) }
+fn Db.fires(db: Db, table: i64, me: u64) -> bool { db.objects.any({ o => o.class is .Trigger && o.on == table && o.there(me) }) }
 /// How it is called, as the last part of its definition has it.
 fn Trigger.action(t: Trigger, db: Db, me: u64) -> str {
     let called: str = if given_trigger_name(t.function) != "" { given_trigger_name(t.function) } else if db.routine(t.function, me) is .Some(r) { let s = r.shown(db, me); s[0..s.len() - 2].clone() } else { "?" }
@@ -245,7 +252,10 @@ fn Ctx.watch(c: Ctx, db: Db, at: u64, op: i64, changed: Vec<str>) -> Watch {
 }
 /// Fails when a trigger changed the row that is about to change.
 fn Ctx.untouched(c: Ctx, db: Db, at: u64, p: u64, what: str) fails { SqlError } {
-    if !db.tables[at].sees(p, c.me) { fail SqlError { code: "27000", msg: "tuple to be $what was already modified by an operation triggered by the current command", hint: "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows." } }
+    if !db.tables[at].sees(p, c.me) {
+        fail SqlError { code: "27000", msg: "tuple to be $what was already modified by an operation triggered by the current command",
+            hint: "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows." }
+    }
 }
 /// Runs one trigger, and gives what it returned.
 priv fn Ctx.fire(mut c: Ctx, mut db: Db, t: Trigger, at: u64, op: i64, old: Option<Vec<Value>>, new: Option<Vec<Value>>, olds: Vec<Vec<Value>>, news: Vec<Vec<Value>>) -> Value needs { Machine } fails { SqlError } {
@@ -262,7 +272,9 @@ priv fn Ctx.fire(mut c: Ctx, mut db: Db, t: Trigger, at: u64, op: i64, old: Opti
     let name = db.tables[at].name.clone()
     let more: Vec<Var> = vars
     for (n, k, v) in [("tg_name", Kind.Name, Value.Text(t.name.clone())), ("tg_when", .Text, .Text(match t.timing { 0 => "BEFORE", 1 => "AFTER", _ => "INSTEAD OF" })), ("tg_level", .Text, .Text(if t.each { "ROW" } else { "STATEMENT" })),
-        ("tg_op", .Text, .Text(match op { ON_INSERT => "INSERT", ON_DELETE => "DELETE", ON_UPDATE => "UPDATE", _ => "TRUNCATE" })), ("tg_relid", .Oid, .Int(db.tables[at].oid)), ("tg_relname", .Name, .Text(name.clone())), ("tg_table_name", .Name, .Text(name.clone())), ("tg_table_schema", .Name, .Text(schema.clone())),
+        ("tg_op", .Text, .Text(match op { ON_INSERT => "INSERT", ON_DELETE => "DELETE", ON_UPDATE => "UPDATE", _ => "TRUNCATE" })),
+        ("tg_relid", .Oid, .Int(db.tables[at].oid)), ("tg_relname", .Name, .Text(name.clone())), ("tg_table_name", .Name, .Text(name.clone())),
+        ("tg_table_schema", .Name, .Text(schema.clone())),
         ("tg_nargs", .Int4, .Int(t.args.len().to_i64()))] { more.push(Var { name: n.clone(), ty: ty(k), value: v.clone() }) }
     more.push(Var { name: "tg_argv", ty: array_of(.Text), value: .Array([.Text(a.clone()) for a in t.args]) })
     let rows: Vec<(u64, Vec<Vec<Value>>)> = []
@@ -278,13 +290,16 @@ priv fn Ctx.fire(mut c: Ctx, mut db: Db, t: Trigger, at: u64, op: i64, old: Opti
     f.watching(move more, move named, move rows)
     let out = c.perform(mut db, move f)?
     // Another version of the table is there now, and the places of its rows are others.
-    if !seen(db.tables[at].made, db.tables[at].gone, c.me) { fail SqlError { code: "55006", msg: "cannot change table \"$name\" because it is being used by active queries in this session" } }
+    if !db.tables[at].there(c.me) { fail SqlError { code: "55006", msg: "cannot change table \"$name\" because it is being used by active queries in this session" } }
     if out.len() == 0 { .Null } else { out[0].clone() }
 }
 priv fn Ctx.returned(c: Ctx, db: Db, v: Value, at: u64) -> Option<Vec<Value>> fails { SqlError } {
     let .Array(row) = v else { return .None }
     let _ = c.me
-    if row.len() != db.tables[at].columns.len() { fail SqlError { code: "42804", msg: "returned row structure does not match the structure of the triggering table", detail: "Number of returned columns (${row.len()}) does not match expected column count (${db.tables[at].columns.len()})." } }
+    if row.len() != db.tables[at].columns.len() {
+        fail SqlError { code: "42804", msg: "returned row structure does not match the structure of the triggering table",
+            detail: "Number of returned columns (${row.len()}) does not match expected column count (${db.tables[at].columns.len()})." }
+    }
     .Some(row.clone())
 }
 fn Ctx.for_statement(mut c: Ctx, mut db: Db, w: Watch, at: u64, timing: i64, olds: Vec<Vec<Value>>, news: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
@@ -342,7 +357,11 @@ fn Ctx.fire_waiting(mut c: Ctx, mut db: Db, all: bool) needs { Machine } fails {
         for x in work {
             if !all && c.is_late(x.state, x.constraint) { c.waiting.push(x.clone()); continue }
             let .Some(at) = db.table_of(x.table, c.me) else { continue }
-            for whole in db.wholes(x.table, c.me) { for t in db.triggers(whole, c.me) { if t.oid == x.trigger { ran = true; let next = t.clone(); next.when = ""; let _ = c.fire(mut db, next, at, x.op, x.old, x.new, [], [])? } } }
+            for whole in db.wholes(x.table, c.me) {
+                for t in db.triggers(whole, c.me) {
+                    if t.oid == x.trigger { ran = true; let next = t.clone(); next.when = ""; let _ = c.fire(mut db, next, at, x.op, x.old, x.new, [], [])? }
+                }
+            }
         }
         if !ran || c.waiting.len() == 0 { return }
     }

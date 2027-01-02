@@ -123,12 +123,14 @@ fn Binder.over(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
         let all: Vec<Bound> = []
         for a in args { all.push(b.expr(db, a)?) }
         let types = [a.ty for a in all]
-        if f is .Lag | .Lead | .First | .Last | .Nth && (types.len() == 1 || types.len() == 2) && types[0].is(.Unknown) { fail bad_at("42804", "could not determine polymorphic type because input has type unknown", pos.at) }
-        let (takes, t) = window_types(f, types) ?? fail SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
+        if f is .Lag | .Lead | .First | .Last | .Nth && (types.len() == 1 || types.len() == 2) && types[0].is(.Unknown) {
+            fail bad_at("42804", "could not determine polymorphic type because input has type unknown", pos.at)
+        }
+        let (takes, t) = window_types(f, types) ?? fail no_function(name, types, pos)
         gives = t
         let nodes: Vec<Node> = []
         let i: u64 = 0
-        for a in move all { nodes.push(convert(db, move a, takes[i], -1, false, b.me)?); i += 1 }
+        for a in move all { nodes.push(b.turn(db, move a, takes[i])?); i += 1 }
         WindowCall { f, args: move nodes, sum: .None, slot }
     } else {
         let s = b.aggregate(db, call)?
@@ -182,7 +184,8 @@ priv fn Binder.resolved(b: Binder, w: WindowSpec) -> WindowSpec fails { SqlError
     if w.partition.len() > 0 { fail bad_at("42P20", "cannot override PARTITION BY clause of window \"${w.of}\"", w.pos.at) }
     if w.order.len() > 0 && base.order.len() > 0 { fail bad_at("42P20", "cannot override ORDER BY clause of window \"${w.of}\"", w.pos.at) }
     if base.frame.is_some() {
-        fail SqlError { code: "42P20", msg: "cannot copy window \"${w.of}\" because it has a frame clause", pos: w.pos.at, hint: if w.order.len() == 0 && w.frame.is_none() { "Omit the parentheses in this OVER clause." } else { "" } }
+        fail SqlError { code: "42P20", msg: "cannot copy window \"${w.of}\" because it has a frame clause", pos: w.pos.at,
+            hint: if w.order.len() == 0 && w.frame.is_none() { "Omit the parentheses in this OVER clause." } else { "" } }
     }
     WindowSpec { partition: base.partition.clone(), order: if w.order.len() > 0 { w.order.clone() } else { base.order.clone() }, frame: w.frame.clone(), pos: w.pos }
 }
@@ -220,8 +223,11 @@ priv fn Binder.window(mut b: Binder, db: Db, spec: WindowSpec) -> u64 fails { Sq
 }
 priv fn Binder.window_key(mut b: Binder, db: Db, e: Expr, what: str) -> Bound fails { SqlError } {
     let x = b.expr(db, e)?
-    if !x.ty.sorts() { fail SqlError { code: "42883", msg: "could not identify an $what operator for type ${x.ty.name()}", pos: place(e).at, hint: if what == "ordering" { "Use an explicit ordering operator or modify the query." } else { "" } } }
-    if x.ty.is(.Unknown) { return bound(convert(db, move x, ty(.Text), -1, false, b.me)?, ty(.Text)) }
+    if !x.ty.sorts() {
+        fail SqlError { code: "42883", msg: "could not identify an $what operator for type ${x.ty.name()}", pos: place(e).at,
+            hint: if what == "ordering" { "Use an explicit ordering operator or modify the query." } else { "" } }
+    }
+    if x.ty.is(.Unknown) { return bound(b.turn(db, move x, ty(.Text))?, ty(.Text)) }
     x
 }
 priv fn Binder.numbered(mut b: Binder, e: Expr) -> u64 {
@@ -249,7 +255,7 @@ priv fn Binder.frame_offset(mut b: Binder, db: Db, e: Expr, word: str, key: Boun
     if r.all || r.high > 0 { fail bad_at("42P10", "argument of $word must not contain variables", place(e).at) }
     if word != "RANGE" {
         if !turns_into(x.ty, ty(.Int8)) { fail bad_at("42804", "argument of $word must be type bigint, not type ${x.ty.name()}", place(e).at) }
-        return (convert(db, move x, ty(.Int8), -1, false, b.me)?, .None)
+        return (b.turn(db, move x, ty(.Int8))?, .None)
     }
     let k = key.ty
     // Integers are counted as `numeric`, which has room for what is beyond their ends.
@@ -257,10 +263,11 @@ priv fn Binder.frame_offset(mut b: Binder, db: Db, e: Expr, word: str, key: Boun
         fail bad_at("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${k.name()}", place(e).at)
     }
     if !turns_into(x.ty, by) || (k.is_int() && !(x.ty.is_int() || x.ty.is(.Unknown))) {
-        fail SqlError { code: "0A000", msg: "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${k.name()} and offset type ${x.ty.name()}", pos: place(e).at, hint: "Cast the offset value to an appropriate type." }
+        fail SqlError { code: "0A000", msg: "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${k.name()} and offset type ${x.ty.name()}",
+            pos: place(e).at, hint: "Cast the offset value to an appropriate type." }
     }
-    let offset = convert(db, if k.is_int() && x.ty.is(.Unknown) { bound(convert(db, move x, k, -1, false, b.me)?, k) } else { move x }, by, -1, false, b.me)?
-    let own = convert(db, bound(key.node.clone(), k), as_, -1, false, b.me)?
+    let offset = b.turn(db, if k.is_int() && x.ty.is(.Unknown) { bound(b.turn(db, move x, k)?, k) } else { move x }, by)?
+    let own = b.turn(db, bound(key.node.clone(), k), as_)?
     out.key = .Some(own.clone())
     out.zero = parse_value("0", by)?
     let at = b.operator(db, if down { "-" } else { "+" }, bound(move own, as_), bound(offset.clone(), by), Pos {})?

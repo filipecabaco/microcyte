@@ -64,7 +64,14 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
                 c.base = base
                 c.outer.truncate(c.outer.len() - 1)
                 let f = Found { rows: [], keys: std.Set.new<Vec<u8>>(), has_null: false }
-                if use_ is .In | .NotIn && query.columns.len() > 1 { for r in rows { if !r.any({ v => v.is_null() }) { let _ = f.keys.insert(key_of(r)) } else { f.has_null = true } }; f.rows = move rows } else if use_ is .In | .NotIn { for r in rows { if r[0].is_null() { f.has_null = true } else { let _ = f.keys.insert(key_of(r)) } } } else { f.rows = move rows }
+                if use_ is .In | .NotIn && query.columns.len() > 1 {
+                    for r in rows { if !r.any({ v => v.is_null() }) { let _ = f.keys.insert(key_of(r)) } else { f.has_null = true } }
+                    f.rows = move rows
+                } else if use_ is .In | .NotIn {
+                    for r in rows { if r[0].is_null() { f.has_null = true } else { let _ = f.keys.insert(key_of(r)) } }
+                } else {
+                    f.rows = move rows
+                }
                 c.found.insert(id, move f)
             }
             let .Some(f) = c.found.get_view(id) else { return .Null }
@@ -86,7 +93,15 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
                         let whole = !vs.any({ v => v.is_null() })
                         if whole && f.keys.contains(key_of(vs)) { return .Bool(use_ is .In) }
                         // With nulls on either side a row may be the same, unless something else in it is not.
-                        if !whole || f.has_null { for r in f.rows { let apart = false; for i in 0..vs.len() { if !vs[i].is_null() && !r[i].is_null() && key_of([vs[i].clone()]) != key_of([r[i].clone()]) { apart = true; break } }; if !apart { return .Null } } }
+                        if !whole || f.has_null {
+                            for r in f.rows {
+                                let apart = false
+                                for i in 0..vs.len() {
+                                    if !vs[i].is_null() && !r[i].is_null() && key_of([vs[i].clone()]) != key_of([r[i].clone()]) { apart = true; break }
+                                }
+                                if !apart { return .Null }
+                            }
+                        }
                         return .Bool(use_ is .NotIn)
                     }
                     if left.is_null() { return .Null }
@@ -305,13 +320,12 @@ fn Ctx.core_rows(mut c: Ctx, db: Db, p: CorePlan) -> Vec<Vec<Value>> needs { Mac
     if p.windows.len() > 0 { rows = c.windows(db, p.windows, move rows)?; if count { c.note("#w", rows.len(), 0) } }
     rows
 }
-priv fn blind(n: Node) -> bool { let r = reach(n); r.high == 0 && !r.all }
 /// Whether nothing looks into the rows once they are found, as in `select count(*) from t where x = 1`.
 priv fn only_counts(p: CorePlan, f: Feed, filters: Vec<Filter>) -> bool {
     let .Some(g) = p.group else { return false }
     if !(f is .Table { .. } | .Family { .. } | .System { .. }) { return false }
     let (base, width) = f.span()
-    g.keys.len() == 0 && g.sums.all({ s => s.args.all({ n => blind(n) }) && s.order.all({ o => blind(o.0) }) && (if s.filter is .Some(n) { blind(n) } else { true }) })
+    g.keys.len() == 0 && g.sums.all({ s => s.args.all({ n => known_before(n) }) && s.order.all({ o => known_before(o.0) }) && (if s.filter is .Some(n) { known_before(n) } else { true }) })
         && filters.all({ x => x.fits(base, width) || (x.reach.high == 0 && !x.reach.all) })
 }
 /// How many databases are looked at in one go.
@@ -583,7 +597,15 @@ priv fn Ctx.join(mut c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<N
     let no_filters: Vec<Filter> = []
     // A side that can be filled up with nulls must not be filtered by `WHERE` before that.
     let left = if kind is .Inner | .Left { c.feed(db, l, tests, mut filters)? } else if kind is .Right { c.feed(db, l, on, mut own)? } else { c.feed(db, l, none, mut no_filters)? }
-    let right: Vec<Vec<Value>> = if r is .Beside { .. } { [] } else if kind is .Inner | .Right { c.feed(db, r, tests, mut filters)? } else if kind is .Left { c.feed(db, r, on, mut own)? } else { c.feed(db, r, none, mut no_filters)? }
+    let right: Vec<Vec<Value>> = if r is .Beside { .. } {
+        []
+    } else if kind is .Inner | .Right {
+        c.feed(db, r, tests, mut filters)?
+    } else if kind is .Left {
+        c.feed(db, r, on, mut own)?
+    } else {
+        c.feed(db, r, none, mut no_filters)?
+    }
     let (lb, lw) = l.span()
     let (rb, rw) = r.span()
     if r is .Beside { feed } {
@@ -755,11 +777,17 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         .Unnest if vs[0] is .Text(_) => if vs[0] is .Text(s) {
             for x in read_vector(s)? {
                 let none = x.places.len() == 0
-                out.push([.Text(x.word.clone()), if none { .Null } else { .Array([Value.Int(p.0) for p in x.places]) }, if none { .Null } else { .Array([text(match p.1 { 3 => "A", 2 => "B", 1 => "C", _ => "D" }) for p in x.places]) }])
+                out.push([.Text(x.word.clone()), if none { .Null } else { .Array([Value.Int(p.0) for p in x.places]) },
+                    if none { .Null } else { .Array([text(match p.1 { 3 => "A", 2 => "B", 1 => "C", _ => "D" }) for p in x.places]) }])
             }
         },
         .Split => if vs[1] is .Text(s) {
-            if vs[0] is .Text(n) { if !(n is "default" | "pg_catalog.default") { if db.thing(.WordParser, read_name(n)?, 0, c.me).is_none() { fail bad("42704", "text search parser \"$n\" does not exist") }; fail unsupported("a text search parser of its own", 0) } }
+            if vs[0] is .Text(n) {
+                if !(n is "default" | "pg_catalog.default") {
+                    if db.thing(.WordParser, read_name(n)?, 0, c.me).is_none() { fail bad("42704", "text search parser \"$n\" does not exist") }
+                    fail unsupported("a text search parser of its own", 0)
+                }
+            }
             if vs[0] is .Int(n) { if n != 3722 { fail bad("XX000", "cache lookup failed for text search parser $n") } }
             for (kind, word) in split_text(s) { c.step(1)?; out.push([.Int(kind), .Text(word.clone())]) }
         },
@@ -786,11 +814,23 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         },
         .InputError => if vs[0] is .Text(s) && vs[1] is .Text(t) {
             let none = Value.Null
-            out.push(if c.input_error(db, s, t)? is .Some(e) { [.Text(e.msg.clone()), if e.detail == "" { none.clone() } else { .Text(e.detail.clone()) }, if e.hint == "" { none.clone() } else { .Text(e.hint.clone()) }, .Text(e.code.clone())] } else { [.Null, .Null, .Null, .Null] })
+            out.push(if c.input_error(db, s, t)? is .Some(e) {
+                [.Text(e.msg.clone()), if e.detail == "" { none.clone() } else { .Text(e.detail.clone()) },
+                    if e.hint == "" { none.clone() } else { .Text(e.hint.clone()) }, .Text(e.code.clone())]
+            } else {
+                [.Null, .Null, .Null, .Null]
+            })
         },
         .SequenceData => if vs[0] is .Int(oid) { for q in c.sequences { if q.oid == oid { out.push([.Int(q.last), .Bool(q.called)]) } }; if out.len() == 0 { out.push([.Null, .Null]) } },
         .Tokens => for i in 0..TOKENS.len() { out.push([.Int(i.to_i64() + 1), .Text(TOKENS[i].0.clone()), .Text(TOKENS[i].1.clone())]) },
-        .Options => if vs[0] is .Array(xs) { for x in xs { if x is .Text(s) { let w = s.split_once("=") catch { _ => std.text.Pair { before: s.clone(), after: "" } }; out.push([.Text(w.before.clone()), .Text(w.after.clone())]) } } },
+        .Options => if vs[0] is .Array(xs) {
+            for x in xs {
+                if x is .Text(s) {
+                    let w = s.split_once("=") catch { _ => std.text.Pair { before: s.clone(), after: "" } }
+                    out.push([.Text(w.before.clone()), .Text(w.after.clone())])
+                }
+            }
+        },
         .Dropped | .Commands => return c.told_rows(f is .Dropped)?,
         .Extensions => for (n, v, what) in EXTENSIONS { out.push([.Text(n.clone()), .Text(v.clone()), .Text(what.clone())]) },
         .One | .None | .User(_) | .JsonRows(_, _) => {}
@@ -901,7 +941,11 @@ fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
         return match s.f {
             .StringAgg => {
                 let out = std.bytes.Bytes.new()
-                for i in 0..items.len() { if i > 0 && items[i][1] is .Text(by) { out.push_str(by) }; if items[i][0] is .Text(w) { out.push_str(w) }; if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") } }
+                for i in 0..items.len() {
+                    if i > 0 && items[i][1] is .Text(by) { out.push_str(by) }
+                    if items[i][0] is .Text(w) { out.push_str(w) }
+                    if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
+                }
                 .Text(std.text.from_utf8_lossy(out.view_of()))
             }
             .ArrayAgg => .Array([x[0].clone() for x in items]),
@@ -909,12 +953,22 @@ fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
             .JsonAgg => .Text("[${std.text.join([if x[0] is .Text(j) { j.clone() } else { "null" } for x in items], if on_lines(s) { ", \n " } else { ", " })}]"),
             _ if s.ty.is(.Json) => {
                 let out: Vec<str> = []
-                for x in items { let .Text(k) = x[0] else { fail bad("22023", "field name must not be null") }; out.push("${if Json.parse(k)? is .Str(_) { k.clone() } else { Json.Str(k.clone()).show() }} : ${if x[1] is .Text(j) { j.clone() } else { "null" }}") }
+                for x in items {
+                    let .Text(k) = x[0] else { fail bad("22023", "field name must not be null") }
+                    out.push("${if Json.parse(k)? is .Str(_) { k.clone() } else { Json.Str(k.clone()).show() }} : ${if x[1] is .Text(j) { j.clone() } else { "null" }}")
+                }
                 .Text(if out.len() == 0 { "{}" } else { "{ ${std.text.join(out, ", ")} }" })
             }
             _ => {
                 let fs: Vec<Field> = []
-                for x in items { if x[0] is .Text(k) { let key = match Json.parse(k)? { .Str(w) => w.clone(), j => j.show() }; fs.push(Field { key: move key, value: if x[1] is .Text(j) { Json.parse(j)? } else { .Null } }) } else { fail bad("22023", "field name must not be null") } }
+                for x in items {
+                    if x[0] is .Text(k) {
+                        let key = match Json.parse(k)? { .Str(w) => w.clone(), j => j.show() }
+                        fs.push(Field { key: move key, value: if x[1] is .Text(j) { Json.parse(j)? } else { .Null } })
+                    } else {
+                        fail bad("22023", "field name must not be null")
+                    }
+                }
                 .Text(Json.Object(ordered(move fs)).show())
             }
         }
