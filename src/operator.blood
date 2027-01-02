@@ -637,6 +637,7 @@ priv fn type_number(t: Ty) -> Value { if t.is(.Unknown) { .Int(0) } else { .Int(
 priv fn or_none(s: str) -> Value { .Text(if s == "" { "-" } else { s.clone() }) }
 fn Ctx.oper_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
     let out: Vec<Vec<Value>> = []
+    for o in OPERS { out.push([.Int(o.0), .Text(o.1.clone()), .Int(11), .Int(10), .Text(if o.2 == 0 { "l" } else { "b" }), .Bool(o.7 % 2 == 1), .Bool(o.7 > 1), .Int(o.2), .Int(o.3), .Int(o.4), .Int(o.5), .Int(o.6), .Int(o.8), or_none(o.10), or_none(o.11)]) }
     for o in db.objects_on(.Operator, 0, c.me) {
         let x = o.oper(db)
         let n = o.numbers

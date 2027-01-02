@@ -78,6 +78,7 @@ fn Var.bound(v: Var, field: Option<str>, pos: Pos) -> Bound fails { SqlError } {
         return Bound { node: .Const(if v.value is .Array(vs) && k < vs.len() { vs[k].clone() } else { .Null }), ty: t.base(), modifier: v.fields[k].2, domain: t.domain }
     }
     if v.ty.is(.Record) && v.ty.id == 0 {
+        if v.value.is_null() && v.fields.len() == 0 { return bound(.Const(.Null), ty(.Record)) }
         let out = bound(.List([]), ty(.Record))
         let nodes: Vec<Node> = []
         for k in 0..v.fields.len() {
@@ -109,7 +110,13 @@ fn Ctx.open(mut c: Ctx, db: Db, r: Routine, args: Vec<Value>, types: Vec<Ty>, gi
         let value: Value = if given { args[takes].clone() } else { .Null }
         if given { takes += 1; params.push((t, value.clone())) }
         let v = Var { name: if a.name == "" { "$$$takes" } else { a.name.clone() }, block: r.name.clone(), ty: t, value: move value }
-        if t.is(.Record) { v.fields = db.fields(t.id, c.me); v.shaped = t.id != 0; v.record = t.id == 0 }
+        if t.is(.Record) { v.fields = db.fields(t.id, c.me); v.shaped = true; v.record = t.id == 0 }
+        // A row of no type tells what is in it.
+        if v.record && v.value is .Loose(parts) {
+            let row: Vec<Value> = []
+            for k in 0..parts.len() { v.fields.push(("f${k + 1}", parts[k].0, -1)); row.push(parts[k].1.clone()) }
+            v.value = .Array(move row)
+        }
         vars.push(move v)
     }
     let fixed = vars.len()

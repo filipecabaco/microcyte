@@ -8,7 +8,9 @@ pub enum Value { Null, Bool(bool), Int(i64), Float(f64), Num(decimal.Decimal), T
     /// An array with more than one dimension, or that does not begin at 1: where each side begins and how long it is, and the items row by row.
     Grid { sides: Vec<(i64, i64)>, items: Vec<Value> },
     /// `character(n)`, with the spaces at its end that no comparison sees.
-    Padded(str) }
+    Padded(str),
+    /// A row of values that has no type of its own, so each says what it is.
+    Loose(Vec<(Ty, Value)>) }
 /// Without the spaces at the end.
 fn unpadded(s: str) -> str { let end = s.len(); while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }; s[0..end].clone() }
 
@@ -160,6 +162,7 @@ fn show_value(v: Value, t: Ty) -> str {
         .Array(vs) if t.is(.Timetz) => show_timetz(vs),
         .Array(vs) if t.is(.Point) => "(${show_value(vs[0], ty(.Float8))},${show_value(vs[1], ty(.Float8))})",
         .Span(s) => show_span(s),
+        .Loose(parts) => "(${std.text.join([if x.1.is_null() { "" } else { field_word(show_value(x.1, x.0)) } for x in parts], ",")})",
         .Array(vs) => {
             let out = "{"
             for i in 0..vs.len() {
@@ -314,6 +317,10 @@ fn compare(a: Value, b: Value) -> std.Ordering {
             x.len().cmp(y.len())
         }
         (.Grid { .. }, _) | (_, .Grid { .. }) => grid_order(a, b),
+        (.Loose(x), .Loose(y)) => {
+            for i in 0..std.num.min(x.len(), y.len()) { let o = if x[i].1.is_null() || y[i].1.is_null() { (if x[i].1.is_null() { 1u8 } else { 0u8 }).cmp(if y[i].1.is_null() { 1u8 } else { 0u8 }) } else { compare(x[i].1, y[i].1) }; if o != .Equal { return o } }
+            x.len().cmp(y.len())
+        }
         _ => .Equal,
     }
 }
@@ -359,6 +366,7 @@ fn push_key(mut out: Vec<u8>, v: Value) {
         .Grid { sides, items } => { out.push(12); out.push_u32_le(sides.len().to_u32()); for s in sides { out.push_u64_le(s.0.to_u64()); out.push_u64_le(s.1.to_u64()) }; for x in items { push_key(mut out, x) } }
         .Bytes(b) => { out.push(8); for x in b { out.push(x); if x == 0 { out.push(255) } }; out.push(0); out.push(0) }
         .Cased(s) => { out.push(9); out.push_bytes(std.text.lower(s)); out.push(0) }
+        .Loose(parts) => { out.push(13); out.push_u32_le(parts.len().to_u32()); for x in parts { push_key(mut out, x.1) } }
         .Span(s) => { let (a, r) = s.days_and_rest(); out.push(10); out.push_u64_be(a.to_u64() ^ 0x8000000000000000); out.push_u64_be(r.to_u64()) }
     }
 }

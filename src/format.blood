@@ -38,6 +38,7 @@ fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
         .Array(xs) if t.array => { let out: Vec<str> = []; for x in xs { out.push(json_text_of(db, x, t.item(), me)?) }; "[${std.text.join(out, ",")}]" }
         .Grid { sides, items } => { let out: Vec<str> = []; for x in items { out.push(json_text_of(db, x, t.item(), me)?) }; grid_text(sides, move out, "[", "]", false) }
         .Array(xs) if t.is(.Record) => { let fields = db.fields(t.id, me); let out: Vec<str> = []; for i in 0..std.num.min(xs.len(), fields.len()) { out.push("${Json.Str(fields[i].0.clone()).show()}:${json_text_of(db, xs[i], fields[i].1.base(), me)?}") }; "{${std.text.join(out, ",")}}" }
+        .Loose(parts) => { let out: Vec<str> = []; for i in 0..parts.len() { out.push("\"f${i + 1}\":${json_text_of(db, parts[i].1, parts[i].0, me)?}") }; "{${std.text.join(out, ",")}}" }
         _ => json_of(db, v, t, me)?.show(),
     }
 }
@@ -52,6 +53,36 @@ fn json_object_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, row: bool, me: u64) 
     "{${std.text.join(out, if row { "," } else { ", " })}}"
 }
 /// `jsonb - 'key'`, `jsonb - 1` and `jsonb - array['a', 'b']`
+/// Without what is at the end of a path.
+fn json_cut(j: Json, path: Vec<Value>, at: u64) -> Json fails { SqlError } {
+    if at == 0 && !(j is .Object(_) | .List(_)) { fail bad("22023", "cannot delete path in scalar") }
+    if at >= path.len() { return j.clone() }
+    let .Text(w) = path[at] else { fail bad("22004", "path element at position ${at + 1} is null") }
+    let last = at + 1 == path.len()
+    match j {
+        .Object(fs) => {
+            let out: Vec<Field> = []
+            for f in fs { if f.key != w { out.push(f.clone()) } else if !last { out.push(Field { key: f.key.clone(), value: json_cut(f.value, path, at + 1)? }) } }
+            .Object(move out)
+        }
+        .List(xs) => {
+            let n = std.num.parse_i64(w) ?? fail bad("22P02", "path element at position ${at + 1} is not an integer: \"$w\"")
+            let i = if n < 0 { n + xs.len().to_i64() } else { n }
+            let out: Vec<Json> = []
+            for k in 0..xs.len() { if k.to_i64() != i { out.push(xs[k].clone()) } else if !last { out.push(json_cut(xs[k], path, at + 1)?) } }
+            .List(move out)
+        }
+        _ => j.clone(),
+    }
+}
+/// What puts `jsonb` in order: null, texts, numbers, booleans, lists and objects, with the smaller ones of these first. An empty list on its own comes before all.
+fn json_rank(j: Json, top: bool) -> Value fails { SqlError } {
+    .Array(match j {
+        .Null => [Value.Int(0)], .Str(s) => [.Int(1), .Text(s.clone())], .Num(n) => [.Int(2), .Num(parse_numeric(n)?)], .Bool(b) => [.Int(3), .Bool(b)],
+        .List(xs) => { let out: Vec<Value> = [.Int(if top && xs.len() == 0 { -1 } else { 4 }), .Int(xs.len().to_i64())]; for x in xs { out.push(json_rank(x, false)?) }; move out }
+        .Object(fs) => { let out: Vec<Value> = [.Int(5), .Int(fs.len().to_i64())]; for x in fs { out.push(.Text(x.key.clone())); out.push(json_rank(x.value, false)?) }; move out }
+    })
+}
 fn json_without(j: Json, v: Value) -> Json fails { SqlError } {
     match (j, v) {
         (.Object(fs), .Text(k)) => .Object([f.clone() for f in fs if f.key != k]),

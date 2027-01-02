@@ -165,6 +165,36 @@ priv fn with_unit(n: i64, unit: str) -> str {
     "$left$now"
 }
 fn tuning_names() -> Vec<str> { let out = [TUNING[i].0.clone() for i in 0..TUNING.len()]; for i in 0..FIXED.len() { out.push(FIXED[i].0.clone()) }; out.push("session_replication_role"); out }
+/// Who may change them in Postgres, where that is not everyone.
+const SET_BY: [(str, str); 4] = [
+    ("internal", " in_hot_standby integer_datetimes max_identifier_length server_encoding server_version server_version_num "),
+    ("postmaster", " max_connections max_replication_slots max_wal_senders port wal_level "),
+    ("sighup", " max_slot_wal_keep_size synchronous_standby_names "),
+    ("superuser", " deadlock_timeout lc_messages log_duration log_error_verbosity log_executor_stats log_lock_waits log_min_duration_statement log_min_error_statement log_min_messages log_parser_stats log_planner_stats log_statement log_statement_stats log_temp_files session_preload_libraries session_replication_role temp_file_limit track_activities track_counts track_functions track_io_timing "),
+]
+/// Those that do not say above what they can be, where it is not any text.
+const MADE_OF: [(str, str); 11] = [
+    ("max_connections", "1 262143"), ("max_replication_slots", "0 262143"), ("max_wal_senders", "0 262143"), ("max_slot_wal_keep_size", "-1 2147483647"), ("port", "1 65535"), ("server_version_num", "180000 180000"), ("max_identifier_length", "63 63"),
+    ("IntervalStyle", "postgres|postgres_verbose|sql_standard|iso_8601"), ("session_replication_role", "origin|replica|local"), ("transaction_isolation", "serializable|repeatable read|read committed|read uncommitted"), ("default_transaction_isolation", "serializable|repeatable read|read committed|read uncommitted"),
+]
+/// Who may change a setting, what it is, the least and the most, and the words that fit.
+fn setting_facts(name: str, value: str) -> (str, str, str, str, Vec<str>) {
+    let by = if is_limit(name) { "superuser" } else { "user" }
+    for (who, those) in SET_BY { if those.contains(" $name ") { by = who.clone() } }
+    if tuning_at(name) is .Some(i) {
+        let (_, kind, _, least, most, _) = TUNING[i]
+        return match kind { "b" => (move by, "bool", "", "", []), "i" => (move by, "integer", least.clone(), most.clone(), []), "r" => (move by, "real", least.clone(), most.clone(), []), _ => (move by, "enum", "", "", [w.clone() for w in kind.split(" ")]) }
+    }
+    for (n, of) in MADE_OF {
+        if n != name { continue }
+        if of.contains("|") { return (move by, "enum", "", "", [w.clone() for w in of.split("|")]) }
+        let ends = [w.clone() for w in of.split(" ")]
+        return (move by, "integer", ends[0].clone(), ends[1].clone(), [])
+    }
+    // Only one of their words can be set here.
+    if name is "bytea_output" | "xmloption" | "wal_level" | "password_encryption" { return (move by, "enum", "", "", [value.clone()]) }
+    (move by, if value is "on" | "off" { "bool" } else { "string" }, "", "", [])
+}
 /// A setting in its own unit, and that unit, as `pg_settings` has them.
 fn bare_setting(name: str, value: str) -> (str, str) {
     let shown = if value == "" { setting_default(name) ?? "" } else { value.clone() }

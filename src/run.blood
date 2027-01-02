@@ -231,12 +231,18 @@ fn Ctx.count(mut c: Ctx, db: Db, n: Option<Node>, what: str) -> Option<u64> need
     if v < 0 { fail bad(if what == "LIMIT" { "2201W" } else { "2201X" }, "$what must not be negative") }
     .Some(v.to_u64())
 }
+/// As `jsonb` is put in order.
+fn json_order(a: Value, b: Value) -> std.Ordering {
+    let x = try { json_rank(Json.parse(words_of(a))?, true)? } catch { _ => Value.Null }
+    let y = try { json_rank(Json.parse(words_of(b))?, true)? } catch { _ => Value.Null }
+    compare(x, y)
+}
 fn by_order(a: Vec<Value>, b: Vec<Value>, order: Vec<Sort>) -> std.Ordering {
     for o in order {
         let (x, y) = (a[o.i].is_null(), b[o.i].is_null())
         if x && y { continue }
         if x || y { return if x == o.nulls_first { .Less } else { .Greater } }
-        let r = compare(a[o.i], b[o.i])
+        let r = if o.json { json_order(a[o.i], b[o.i]) } else { compare(a[o.i], b[o.i]) }
         if r != .Equal { return if o.desc { if r == .Less { .Greater } else { .Less } } else { r } }
     }
     .Equal
@@ -701,6 +707,11 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
     for a in args { vs.push(c.eval(db, a, row)?) }
     if f is .One { return [[vs[0].clone()]] }
     if f is .Slots(k) { return if c.planning { [] } else { c.slot_call(db, k, vs)? } }
+    if f is .JsonRows(many, whole) {
+        let got = c.json_rows(db, vs, many)?
+        let width = if vs[2] is .Loose(shape) { shape.len() } else { 0u64 }
+        return [if whole { [v.clone()] } else if v is .Array(xs) { xs.clone() } else { Vec.filled<Value>(width, .Null) } for v in got]
+    }
     for v in vs { if v.is_null() { return [] } }
     let out: Vec<Vec<Value>> = []
     match f {
@@ -780,16 +791,16 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         .Options => if vs[0] is .Array(xs) { for x in xs { if x is .Text(s) { let w = s.split_once("=") catch { _ => std.text.Pair { before: s.clone(), after: "" } }; out.push([.Text(w.before.clone()), .Text(w.after.clone())]) } } },
         .Dropped | .Commands => return c.told_rows(f is .Dropped)?,
         .Extensions => for (n, v, what) in EXTENSIONS { out.push([.Text(n.clone()), .Text(v.clone()), .Text(what.clone())]) },
-        .One | .None | .User(_) => {}
+        .One | .None | .User(_) | .JsonRows(_, _) => {}
         _ => {
             let .Text(s) = vs[0] else { return out }
 
-            match (f, Json.parse(s)?) {
-                (.JsonItems, .List(xs)) => for x in xs { out.push([.Text(x.show())]) },
-                (.JsonItemsText, .List(xs)) => for x in xs { out.push([as_text(x)]) },
-                (.JsonEach, .Object(fs)) => for e in fs { out.push([.Text(e.key.clone()), .Text(e.value.show())]) },
-                (.JsonEachText, .Object(fs)) => for e in fs { out.push([.Text(e.key.clone()), as_text(e.value)]) },
-                (.JsonKeys, .Object(fs)) => for e in fs { out.push([.Text(e.key.clone())]) },
+            match (f, json_parts(s)?) {
+                (.JsonItems, .List(xs)) => for x in xs { out.push([.Text(x.clone())]) },
+                (.JsonItemsText, .List(xs)) => for x in xs { out.push([json_part_text(x)?]) },
+                (.JsonEach, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone()), .Text(e.1.clone())]) },
+                (.JsonEachText, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone()), json_part_text(e.1)?]) },
+                (.JsonKeys, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone())]) },
                 (.JsonItems | .JsonItemsText, .Object(_)) => fail bad("22023", "cannot extract elements from an object"),
                 (.JsonItems | .JsonItemsText, _) => fail bad("22023", "cannot extract elements from a scalar"),
                 _ => fail bad("22023", "cannot call this function on a non-object"),
@@ -918,7 +929,6 @@ fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
         _ => t.best.clone(),
     }
 }
-priv fn as_text(j: Json) -> Value { match j { .Null => .Null, .Str(w) => .Text(w.clone()), x => .Text(x.show()) } }
 priv fn inside(q: Reach, from: u64, size: u64) -> bool { !q.all && q.high > 0 && q.low >= from && q.high <= from + size }
 /// Moves conditions of inner joins up to `WHERE`, where each is tested as early as it can be.
 fn hoist(move f: Feed, mut where_: Vec<Node>) -> Feed {

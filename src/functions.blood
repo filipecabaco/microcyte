@@ -129,7 +129,7 @@ fn Ctx.random(mut c: Ctx) -> [u8; 32] {
 }
 
 fn is_strict(f: Fun) -> bool {
-    match f { .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps), .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText => false, _ => true }
+    match f { .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps), .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .JsonRecord => false, _ => true }
 }
 priv fn str_of(v: Value) -> str { if v is .Text(s) | .Cased(s) { s.clone() } else { "" } }
 priv fn bytes_in(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
@@ -376,22 +376,29 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .PgTypeof => .Int(t.oid()),
 
-        .JsonGet => json_answer(Json.parse(s)?.field(str_of(vs[1])), t),
-        .JsonGetText => json_text(Json.parse(s)?.field(str_of(vs[1]))),
-        .JsonAt => json_answer(Json.parse(s)?.item(n), t),
-        .JsonAtText => json_text(Json.parse(s)?.item(n)),
+        .JsonGet | .JsonGetText | .JsonAt | .JsonAtText => {
+            let found: Option<str> = match json_parts(s)? { .Object(fs) => if f is .JsonGet | .JsonGetText { part_called(fs, str_of(vs[1])) } else { .None }, .List(xs) => if f is .JsonAt | .JsonAtText { part_at(xs, n) } else { .None }, _ => .None }
+            if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
+        }
         .JsonPath | .JsonPathText => {
-            let j: Option<Json> = .Some(Json.parse(s)?)
+            let j: Option<str> = .Some(s.clone())
             let keys = if vs[1] is .Array(ks) { ks.clone() } else { vs.slice(1, vs.len()) }
             for k in keys {
                 let .Some(here) = j else { break }
                 let w = str_of(k)
-                j = if here is .List(_) { here.item(std.num.parse_i64(w) ?? std.i64.MAX / 2) } else { here.field(w) }
+                j = match json_parts(here)? { .List(xs) => part_at(xs, std.num.parse_i64(w) ?? std.i64.MAX / 2), .Object(fs) => part_called(fs, w), _ => .None }
             }
-            if f is .JsonPath { json_answer(j, t) } else { json_text(j) }
+            if j is .Some(x) { if f is .JsonPath { .Text(x.trim().clone()) } else { json_part_text(x)? } } else { .Null }
         }
         .JsonContains => .Bool(Json.parse(s)?.contains(Json.parse(str_of(vs[1]))?)),
-        .JsonHasKey => { let k = str_of(vs[1]); .Bool(match Json.parse(s)? { .Object(fs) => fs.any({ f => f.key == k }), .List(xs) => xs.any({ x => if x is .Str(w) { w == k } else { false } }), .Str(w) => w == k, _ => false }) }
+        .JsonHasKey => .Bool(has_key(Json.parse(s)?, str_of(vs[1]))),
+        .JsonHasAny | .JsonHasAll => {
+            let j = Json.parse(s)?
+            let asked = [k.clone() for k in cells(vs[1]) if !k.is_null()]
+            .Bool(if f is .JsonHasAny { asked.any({ k => has_key(j, words_of(k)) }) } else { asked.all({ k => has_key(j, words_of(k)) }) })
+        }
+        .JsonCut => .Text(json_cut(Json.parse(s)?, cells(vs[1]), 0)?.show()),
+        .JsonRank => json_rank(Json.parse(s)?, true)?,
         .JsonJoin => .Text(json_join(Json.parse(s)?, Json.parse(str_of(vs[1]))?)?.show()),
         .JsonBuildObject => {
             if vs.len() % 2 == 1 { fail SqlError { code: "22023", msg: "argument list must have even number of elements", hint: "The arguments of json_build_object() must consist of alternating keys and values." } }
@@ -466,6 +473,13 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             let .Array(r) = vs[0] else { return .Null }
             match str_of(vs[1]) { "lower" => r[2].clone(), "upper" => r[5].clone(), "isempty" => .Bool(!flag_of(r, 0)), "lower_inc" => .Bool(flag_of(r, 1) && !flag_of(r, 3)), "upper_inc" => .Bool(flag_of(r, 6)), "lower_inf" => .Bool(flag_of(r, 0) && !flag_of(r, 1)), _ => .Bool(flag_of(r, 4)) }
         }
+        .JsonRecord => { let all = c.json_rows(db, vs, false)?; if all.len() == 1 { all[0].clone() } else { .Null } }
+        .RowOf => .Loose([(if i < types.len() { types[i].base() } else { vs[i].likely() }, vs[i].clone()) for i in 0..vs.len()]),
+        .Updatable => if vs[0] is .Int(oid) { .Int(if db.table_of(oid, c.me) is .Some(i) { c.changeable(db, i, vs[1] is .Bool(true)) } else { 0 }) } else { .Null },
+        .OtherTemp => if vs[0] is .Int(oid) { .Bool(oid < 0 && oid != db.temp) } else { .Null },
+        .OwnTemp => .Int(if db.tables.any({ x => x.schema == db.temp }) { db.temp } else { 0 }),
+        .RightSetting => c.may_set(vs)?,
+        .TypeFact(what) => match (vs[0], vs[1]) { (.Int(of), .Int(m)) => type_fact(what, of, m), _ => .Null },
         .RowText => {
             let words: Vec<str> = []
             for i in 0..vs.len() { words.push(if vs[i].is_null() { "" } else { field_word(show_typed(db, vs[i], if i < types.len() { types[i] } else { vs[i].likely() }, c.me)) }) }
@@ -605,8 +619,7 @@ fn Ctx.pattern(mut c: Ctx, p: str, any_case: bool) -> u64 fails { SqlError } {
     c.patterns.len() - 1
 }
 
-priv fn json_answer(j: Option<Json>, _t: Ty) -> Value { if j is .Some(x) { .Text(x.show()) } else { .Null } }
-priv fn json_text(j: Option<Json>) -> Value { match j { .None | .Some(.Null) => .Null, .Some(.Str(s)) => text(s), .Some(x) => .Text(x.show()) } }
+priv fn has_key(j: Json, k: str) -> bool { match j { .Object(fs) => fs.any({ f => f.key == k }), .List(xs) => xs.any({ x => if x is .Str(w) { w == k } else { false } }), .Str(w) => w == k, _ => false } }
 priv fn json_join(a: Json, b: Json) -> Json fails { SqlError } {
     match (a, b) {
         (.Object(xs), .Object(ys)) => { let all = xs.clone(); for y in ys { all.push(y.clone()) }; .Object(ordered(move all)) }

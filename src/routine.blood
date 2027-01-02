@@ -441,7 +441,7 @@ fn suits_call(r: Routine, given: Vec<Ty>, names: Vec<str>, easy: Vec<(Ty, Ty)>) 
         for i in 0..wanted.len() {
             wanted[i] = stands_for(wanted[i], any)
             let .Some(k) = places[i] else { continue }
-            if given[k].base() == wanted[i].base() { same += 4 } else if given[k].is(.Unknown) { same += if wanted[i].is_text() { 2 } else { 0 } } else if turns_into(given[k], wanted[i]) || easy.contains((given[k].base(), wanted[i].base())) || given[k].is(.Record) && given[k].id == 0 && wanted[i].is(.Record) { same += 1 } else { good = false }
+            if wanted[i].is(.Record) && wanted[i].id == 0 && given[k].is(.Record) && given[k].id != 0 { wanted[i] = given[k].base(); same += 1 } else if given[k].base() == wanted[i].base() { same += 4 } else if given[k].is(.Unknown) { same += if wanted[i].is_text() { 2 } else { 0 } } else if turns_into(given[k], wanted[i]) || easy.contains((given[k].base(), wanted[i].base())) || given[k].is(.Record) && given[k].id == 0 && wanted[i].is(.Record) { same += 1 } else { good = false }
         }
         if !good { continue }
         // One that takes just as many comes before one with defaults or for any number.
@@ -527,6 +527,7 @@ fn Ctx.create_routine(mut c: Ctx, mut db: Db, s: RoutineSpec) -> Answer needs { 
     let many = if r.language == 0 { "SQL" } else { "PL/pgSQL" }
     if r.args.any({ a => a.ty.is(.Unknown) && !a.ty.array }) { fail bad(if r.language == 0 { "42P13" } else { "0A000" }, if r.language == 0 { "SQL functions cannot have arguments of type unknown" } else { "PL/pgSQL functions cannot accept type unknown" }) }
     if r.gives.is(.Unknown) && !r.gives.array { fail bad(if r.language == 0 { "42P13" } else { "0A000" }, "$many functions cannot return type unknown") }
+    if r.language == 0 && r.args.any({ a => a.mode != "o" && a.ty.is(.Record) && a.ty.id == 0 }) { fail bad("42P13", "SQL functions cannot have arguments of type record") }
     if r.language == 0 && (r.trigger() || r.gives.id == 3838) { fail bad("42P13", "SQL functions cannot return type ${r.gives.name()}") }
     r.body = move body
     for l in s.looks { r.look(c, l)? }

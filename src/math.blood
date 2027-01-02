@@ -329,7 +329,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
             let fields = db.fields(t.id, me)
             let out: Vec<Field> = []
             for i in 0..std.num.min(vs.len(), fields.len()) { out.push(Field { key: fields[i].0.clone(), value: json_of(db, vs[i], fields[i].1.base(), me)? }) }
-            return .Object(move out)
+            return .Object(ordered(move out))
         }
         if t.is_oid() || t.kind is .Xid | .Xid8 | .Lsn | .Enum | .Range | .Timetz | .Money | .Point | .Bpchar { return .Str(show_typed(db, v, t, me)) }
         if t.is(.Float4) && v is .Float(f) { return if std.f64.is_finite(f) { .Num(parse_numeric(show_real(f))?.to_str()) } else { .Str(show_real(f)) } }
@@ -343,6 +343,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
         .Num(d) => .Num(d.to_str()),
         .Text(s) => if t.is_json() { Json.parse(s)? } else { .Str(s.clone()) },
         .Array(vs) => { let out: Vec<Json> = []; for x in vs { out.push(json_of(db, x, t.item(), me)?) }; .List(move out) }
+        .Loose(parts) => { let out: Vec<Field> = []; for i in 0..parts.len() { out.push(Field { key: "f${i + 1}", value: json_of(db, parts[i].1, parts[i].0, me)? }) }; .Object(ordered(move out)) }
         .Grid { sides, items } => { let out: Vec<Json> = []; for x in items { out.push(json_of(db, x, t.item(), me)?) }; grid_json(sides, move out) }
     }
 }

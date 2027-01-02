@@ -153,6 +153,53 @@ fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
     }
 }
 
+/// A value of `json` with its parts as they were written: spaces, order and equal keys stay.
+pub enum JsonPieces { Null, Word(str), Str(str), List(Vec<str>), Object(Vec<(str, str)>) }
+fn json_parts(s: str) -> JsonPieces fails { SqlError } {
+    let r = JsonReader {}
+    let b: [u8] = s
+    r.space(b)
+    if r.at >= b.len() { fail r.wrong(b) }
+    let first = b[r.at]
+    let from = r.at
+    let out: JsonPieces = if first is '[' | '{' {
+        r.at += 1
+        let end: u8 = if first == '[' { ']' } else { '}' }
+        let items: Vec<str> = []
+        let fields: Vec<(str, str)> = []
+        r.space(b)
+        if r.at < b.len() && b[r.at] == end { r.at += 1 } else {
+            while true {
+                r.space(b)
+                let key = ""
+                if first == '{' { if r.at >= b.len() || b[r.at] != '"' { fail r.wrong(b) }; key = r.string(b)?; r.space(b); r.word(b, ":")?; r.space(b) }
+                let at = r.at
+                let _ = r.value(b, 1)?
+                let part = std.text.from_utf8_lossy(b[at..r.at])
+                if first == '{' { fields.push((move key, move part)) } else { items.push(move part) }
+                r.space(b)
+                if r.at < b.len() && b[r.at] == ',' { r.at += 1 } else { r.word(b, if first == '[' { "]" } else { "}" })?; break }
+            }
+        }
+        if first == '[' { .List(move items) } else { .Object(move fields) }
+    } else { match r.value(b, 0)? { .Null => .Null, .Str(w) => .Str(w.clone()), _ => .Word(std.text.from_utf8_lossy(b[from..r.at])) } }
+    r.space(b)
+    if r.at < b.len() { fail r.wrong(b) }
+    out
+}
+/// The last of the fields that have this name.
+fn part_called(fs: Vec<(str, str)>, key: str) -> Option<str> {
+    let i = fs.len()
+    while i > 0 { i -= 1; if fs[i].0 == key { return .Some(fs[i].1.clone()) } }
+    .None
+}
+fn part_at(xs: Vec<str>, i: i64) -> Option<str> {
+    let at = if i < 0 { i + xs.len().to_i64() } else { i }
+    if at < 0 || at >= xs.len().to_i64() { .None } else { .Some(xs[at.to_u64()].clone()) }
+}
+/// What `->>` makes of a part.
+fn json_part_text(s: str) -> Value fails { SqlError } { match json_parts(s)? { .Null => .Null, .Str(w) => .Text(w.clone()), _ => .Text(s.trim().clone()) } }
+
 /// The text of a `jsonb`, with Postgres's spaces.
 fn Json.show(j: Json) -> str {
     match j {

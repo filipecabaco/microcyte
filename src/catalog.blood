@@ -24,12 +24,16 @@ namespace microcyte
     /// Words of texts, and looking for them.
     VectorOf, VectorJoin, VectorWeigh, VectorStrip, VectorLength, VectorWords, VectorMake, VectorDrop, VectorKeep, QueryOf, QueryPlain, QueryPhrase, QueryWeb, QueryBoth, QueryEither, QueryNext, QueryNot, QueryHolds, QuerySize, QueryTree,
     Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
+    /// A row of values without a type of its own.
+    RowOf, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
     Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { Members(u64), Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys, One, None,
+@derive(Copy, Eq) pub enum SetFun { Members(u64), Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys,
+    /// Makes rows of `json`. Whether it gives many, and whether each stays one value.
+    JsonRows(bool, bool), One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
     User(u64) }
 
@@ -37,7 +41,14 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 312] = [
+const SIGS: [(str, str, str, Fun); 326] = [
+    ("information_schema._pg_char_max_length", "oi", "i", .TypeFact(0)),
+    ("information_schema._pg_char_octet_length", "oi", "i", .TypeFact(1)),
+    ("information_schema._pg_numeric_precision", "oi", "i", .TypeFact(2)),
+    ("information_schema._pg_numeric_precision_radix", "oi", "i", .TypeFact(3)),
+    ("information_schema._pg_numeric_scale", "oi", "i", .TypeFact(4)),
+    ("information_schema._pg_datetime_precision", "oi", "i", .TypeFact(5)),
+    ("pg_relation_is_updatable", "cb", "i", .Updatable), ("pg_is_other_temp_schema", "o", "b", .OtherTemp), ("pg_my_temp_schema", "", "o", .OwnTemp), ("has_parameter_privilege", "a*", "b", .RightSetting),
     ("to_tsvector", "t", "W", .VectorOf), ("to_tsvector", "Kt", "W", .VectorOf), ("to_tsvector", "J", "W", .VectorOf), ("to_tsvector", "j", "W", .VectorOf), ("to_tsvector", "KJ", "W", .VectorOf), ("to_tsvector", "Kj", "W", .VectorOf),
     ("json_to_tsvector", "Jj", "W", .VectorOf), ("json_to_tsvector", "KJj", "W", .VectorOf), ("jsonb_to_tsvector", "jj", "W", .VectorOf), ("jsonb_to_tsvector", "Kjj", "W", .VectorOf),
     ("to_tsquery", "t", "Q", .QueryOf), ("to_tsquery", "Kt", "Q", .QueryOf), ("plainto_tsquery", "t", "Q", .QueryPlain), ("plainto_tsquery", "Kt", "Q", .QueryPlain), ("phraseto_tsquery", "t", "Q", .QueryPhrase), ("phraseto_tsquery", "Kt", "Q", .QueryPhrase),
@@ -77,7 +88,7 @@ const SIGS: [(str, str, str, Fun); 312] = [
     ("reverse", "t", "t", .Reverse), ("lpad", "ti", "t", .Lpad), ("lpad", "tit", "t", .Lpad), ("rpad", "ti", "t", .Rpad), ("rpad", "tit", "t", .Rpad), ("md5", "t", "t", .Md5),
     ("starts_with", "tt", "b", .StartsWith), ("initcap", "t", "t", .Initcap), ("chr", "i", "t", .Chr), ("ascii", "t", "i", .Ascii), ("quote_ident", "t", "t", .QuoteIdent), ("quote_literal", "t", "t", .QuoteLiteral),
     ("regexp_replace", "ttt", "t", .RegexpReplace), ("regexp_replace", "tttt", "t", .RegexpReplace), ("string_to_array", "tt", "T", .StringToArray),
-    ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round), ("round", "ni", "n", .RoundTo),
+    ("abs", "6", "6", .Abs), ("abs", "g", "g", .Abs), ("json_extract_path", "Jt*", "J", .JsonPath), ("json_extract_path_text", "Jt*", "t", .JsonPathText), ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round), ("round", "ni", "n", .RoundTo),
     ("ceil", "n", "n", .Ceil), ("ceil", "f", "f", .Ceil), ("ceiling", "n", "n", .Ceil), ("ceiling", "f", "f", .Ceil), ("floor", "n", "n", .Floor), ("floor", "f", "f", .Floor), ("trunc", "n", "n", .Trunc), ("trunc", "f", "f", .Trunc),
     ("sqrt", "f", "f", .Sqrt), ("sqrt", "n", "n", .Sqrt), ("power", "ff", "f", .Power), ("power", "nn", "n", .Power), ("pow", "ff", "f", .Power), ("pow", "nn", "n", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("ln", "n", "n", .Ln), ("exp", "n", "n", .Exp), ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
     ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Now), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),

@@ -61,8 +61,7 @@ priv fn Parser.granted_things(mut p: Parser, mut g: GrantSpec) fails { SqlError 
         while true { g.names.push(plain(p.name()?)); if !p.take(",") { break } }
         return
     }
-    // A setting with a point in its name is one of an extension, which everyone may set here.
-    if p.take("parameter") { g.sort = "P"; while true { let n = p.table_name()?; if n.schema == "" { fail unsupported("GRANT and REVOKE ON PARAMETER of a setting of Postgres", at) }; if !p.take(",") { break } }; return }
+    if p.take("parameter") { g.sort = "P"; while true { g.names.push(plain(p.setting_name()?)); if !p.take(",") { break } }; return }
     for (w, sort) in [("function", "f"), ("procedure", "f"), ("routine", "f")] {
         if !p.take(w) { continue }
         g.sort = sort.clone()

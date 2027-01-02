@@ -373,7 +373,7 @@ fn change_subscription(mut o: Object, how: str, names: Vec<str>, said: Vec<(str,
 
 /// The handlers of access methods, the only functions of Postgres itself that are known by number.
 fn handler_number(name: str) -> i64 { for m in METHODS { if m.3 == name { return m.2 } }; for w in WORD_FUNCTIONS { if w.1 == name { return w.0 } }; 0 }
-fn handler_name(oid: i64) -> Option<str> { for m in METHODS { if m.2 == oid { return .Some(m.3.clone()) } }; for w in WORD_FUNCTIONS { if w.0 == oid { return .Some(w.1.clone()) } }; .None }
+fn handler_name(oid: i64) -> Option<str> { for m in METHODS { if m.2 == oid { return .Some(m.3.clone()) } }; for w in WORD_FUNCTIONS { if w.0 == oid { return .Some(w.1.clone()) } }; for o in OPERS { if o.8 == oid { return .Some(o.9.clone()) } }; .None }
 /// What parsers and templates are made of: the number of a function, its name, and what it is for.
 const WORD_FUNCTIONS: [(i64, str, str); 13] = [(3717, "prsd_start", "start"), (3718, "prsd_nexttoken", "gettoken"), (3719, "prsd_end", "end"), (3720, "prsd_headline", "headline"), (3721, "prsd_lextype", "lextypes"), (3725, "dsimple_init", "init"), (3726, "dsimple_lexize", "lexize"),
     (3728, "dsynonym_init", "init"), (3729, "dsynonym_lexize", "lexize"), (3731, "dispell_init", "init"), (3732, "dispell_lexize", "lexize"), (3740, "thesaurus_init", "init"), (3741, "thesaurus_lexize", "lexize")]

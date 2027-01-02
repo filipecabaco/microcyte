@@ -116,7 +116,7 @@ fn walk_of(db: Db, q: Query) -> Option<InOrder> {
     let order: Vec<(u64, bool)> = []
     for o in q.order {
         let .Col(k) = p.targets[o.i] else { return .None }
-        if k >= t.columns.len() { return .None }
+        if k >= t.columns.len() || o.json { return .None }
         order.push((k, o.desc))
     }
     let which = [i for i in 0..p.where_.len()]

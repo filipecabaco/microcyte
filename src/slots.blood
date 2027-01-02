@@ -376,7 +376,38 @@ fn Ctx.slot_value(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -
 }
 
 /// Whether a text calls something that takes numbers, which only whoever writes may do.
-fn takes_numbers(w: str) -> bool { for x in ["nextval", "setval", "pg_current_xact_id", "txid_current", "pg_logical_emit_message"] { if w.contains(x) { return true } }; false }
+fn takes_numbers(w: str) -> bool {
+    let names = ["nextval", "setval", "pg_current_xact_id", "txid_current", "pg_logical_emit_message"]
+    if !names.any({ x => w.contains(x) }) { return false }
+    // Inside of a text or a comment a name calls nothing.
+    let out: Vec<u8> = []
+    let b: [u8] = w
+    let i: u64 = 0
+    while i < b.len() {
+        let two = i + 1 < b.len()
+        if b[i] == '$' && two && (b[i + 1] == '$' || b[i + 1] >= 'a' && b[i + 1] <= 'z') { return true }
+        if b[i] == '-' && two && b[i + 1] == '-' { while i < b.len() && b[i] != '\n' { i += 1 }; continue }
+        if b[i] == '/' && two && b[i + 1] == '*' {
+            let deep: u64 = 1
+            i += 2
+            while i < b.len() && deep > 0 { if i + 1 < b.len() && b[i] == '/' && b[i + 1] == '*' { deep += 1; i += 2 } else if i + 1 < b.len() && b[i] == '*' && b[i + 1] == '/' { deep -= 1; i += 2 } else { i += 1 } }
+            continue
+        }
+        if b[i] == '"' { out.push(b[i]); i += 1; while i < b.len() && b[i] != '"' { out.push(b[i]); i += 1 }; i += 1; continue }
+        if b[i] == '\'' {
+            let escapes = i > 0 && b[i - 1] == 'e' && (i == 1 || !(b[i - 2] >= 'a' && b[i - 2] <= 'z' || b[i - 2] >= '0' && b[i - 2] <= '9' || b[i - 2] == '_'))
+            i += 1
+            while i < b.len() && b[i] != '\'' { i += if escapes && b[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            out.push(' ')
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    let left = std.text.from_utf8_lossy(out)
+    names.any({ x => left.contains(x) })
+}
 /// What a function about slots is called with, each in its place, and what it gives.
 fn Binder.slot_args(mut b: Binder, db: Db, f: u8, args: Vec<Expr>, name: str, shown: str, own: bool, pos: Pos) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
     let (takes, least) = slot_takes(f)

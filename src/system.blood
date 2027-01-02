@@ -42,7 +42,7 @@ priv fn system_layout(name: str) -> str {
         "pg_sequence" => "seqrelid:o seqtypid:o seqstart:I seqincrement:I seqmax:I seqmin:I seqcache:I seqcycle:b",
         "pg_tables" => "schemaname:N tablename:N tableowner:N tablespace:N hasindexes:b hasrules:b hastriggers:b rowsecurity:b",
         "pg_indexes" => "schemaname:N tablename:N indexname:N tablespace:N indexdef:t",
-        "pg_settings" => "name:t setting:t unit:t",
+        "pg_settings" => "name:t setting:t unit:t context:t vartype:t min_val:t max_val:t enumvals:T",
         "pg_prepared_statements" => "name:t statement:t prepare_time:z parameter_types:R result_types:R from_sql:b generic_plans:I custom_plans:I",
         "pg_replication_slots" => "slot_name:N plugin:N slot_type:t datoid:o database:N temporary:b active:b active_pid:i xmin:u catalog_xmin:u restart_lsn:l confirmed_flush_lsn:l wal_status:t safe_wal_size:I two_phase:b two_phase_at:l inactive_since:z conflicting:b invalidation_reason:t failover:b synced:b",
         "pg_stat_activity" => "datid:o datname:N pid:i leader_pid:i usesysid:o usename:N application_name:t client_addr:a client_hostname:t client_port:i backend_start:z xact_start:z query_start:z state_change:z wait_event_type:t wait_event:t state:t backend_xid:u backend_xmin:u query_id:I query:t backend_type:t",
@@ -94,7 +94,7 @@ priv fn system_layout(name: str) -> str {
         "information_schema.routines" => "specific_catalog:N specific_schema:N specific_name:N routine_catalog:N routine_schema:N routine_name:N routine_type:t data_type:t type_udt_catalog:N type_udt_schema:N type_udt_name:N routine_body:t routine_definition:t external_language:t is_deterministic:t sql_data_access:t is_null_call:t security_type:t",
         "information_schema.parameters" => "specific_catalog:N specific_schema:N specific_name:N ordinal_position:i parameter_mode:t is_result:t as_locator:t parameter_name:N data_type:t udt_catalog:N udt_schema:N udt_name:N parameter_default:t",
         "information_schema.triggers" => "trigger_catalog:N trigger_schema:N trigger_name:N event_manipulation:t event_object_catalog:N event_object_schema:N event_object_table:N action_order:i action_condition:t action_statement:t action_orientation:t action_timing:t action_reference_old_table:N action_reference_new_table:N created:z",
-        "pg_rewrite" => "oid:o rulename:N ev_class:o ev_type:c ev_enabled:c is_instead:b",
+        "pg_rewrite" => "oid:o rulename:N ev_class:o ev_type:c ev_enabled:c is_instead:b ev_action:t",
         "pg_proc" => "oid:o proname:N pronamespace:o proowner:o prolang:o procost:f prorows:f provariadic:o prokind:c prosecdef:b proleakproof:b proisstrict:b proretset:b provolatile:c proparallel:c pronargs:s pronargdefaults:s prorettype:o proargtypes:X proallargtypes:O proargmodes:T proargnames:T proargdefaults:t prosrc:t probin:t prosqlbody:t proconfig:T proacl:T protrftypes:O prosupport:p",
         "pg_operator" => "oid:o oprname:N oprnamespace:o oprowner:o oprkind:c oprcanmerge:b oprcanhash:b oprleft:o oprright:o oprresult:o oprcom:o oprnegate:o oprcode:p oprrest:N oprjoin:N",
         "pg_cast" => "oid:o castsource:o casttarget:o castfunc:o castcontext:c castmethod:c",
@@ -418,7 +418,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "information_schema.applicable_roles" => if c.users is .Some(u) { for m in u.members { if !c.who.limited || c.who.roles.contains(m.member) { out.push([t(c.name_of(m.member)), t(c.name_of(m.role)), yes_no(m.admin)]) } } },
         "pg_sequences" => for q in c.sequences { if there(db, q, c.me) { out.push([.Text(db.schema_name(sequence_schema(db, q, c.me))), t(q.name), .Text(c.owner_name(db, q.oid)), t(ty(q.kind).name()), n(q.start), n(q.least), n(q.most), n(q.by), b(q.cycle), n(q.cache), if q.called { n(q.last) } else { NO }]) } },
         "pg_rewrite" => {
-            for i in mine { let x = db.tables[i]; if x.kind != "" { out.push([n(x.oid + 1), t("_RETURN"), n(x.oid), t("1"), t("O"), b(true)]) } }
+            for i in mine { let x = db.tables[i]; if x.kind != "" { out.push([n(x.oid + 1), t("_RETURN"), n(x.oid), t("1"), t("O"), b(true), if x.view == "" { NO } else { t(where_from(db, x, c.me)) }]) } }
             for row in c.thing_rows(db, name) { out.push(row.clone()) }
         }
         "pg_statistic_ext" | "pg_publication" | "pg_publication_rel" | "pg_publication_namespace" | "pg_publication_tables" | "pg_event_trigger" | "pg_rules" | "pg_available_extensions" | "pg_ts_config" | "pg_collation" | "pg_extension" => return c.thing_rows(db, name),
@@ -504,7 +504,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "pg_replication_slots" => return c.slot_rows(db),
         "pg_stat_activity" | "pg_stat_replication" | "pg_stat_ssl" => return c.busy_rows(name) catch { _ => [] },
         "pg_cursors" | "pg_prepared_statements" => for row in c.held_rows(name) { out.push(row.clone()) },
-        "pg_settings" => { for i in 0..c.settings.len() { if !(c.settings[i].0 is "role" | "session_authorization") && !quiet_setting(c.settings[i].0) { out.push([t(c.settings[i].0), t(c.settings[i].1), NO]) } }; for name in tuning_names() { let v = ""; for (k, w) in c.settings { if k == name { v = w.clone() } }; let (raw, unit) = bare_setting(name, v); out.push([t(name), .Text(raw), if unit == "" { NO } else { .Text(unit) }]) } },
+        "pg_settings" => { for i in 0..c.settings.len() { if !(c.settings[i].0 is "role" | "session_authorization") && !quiet_setting(c.settings[i].0) { out.push(setting_row(c.settings[i].0, c.settings[i].1, "")) } }; for name in tuning_names() { let v = ""; for (k, w) in c.settings { if k == name { v = w.clone() } }; let (raw, unit) = bare_setting(name, v); out.push(setting_row(name, raw, unit)) } },
 
         "information_schema.tables" => for i in mine { let x = db.tables[i]; if x.kind != "m" { out.push([t(c.database), .Text(db.schema_name(x.schema)), t(x.name), t(if x.kind == "v" { "VIEW" } else if x.is_far() { "FOREIGN" } else { "BASE TABLE" }), t(if updatable(x, db.own_sums(c.me)) { "YES" } else { "NO" })]) } },
         "information_schema.columns" => for i in mine { if db.tables[i].kind != "m" { c.standard_columns(db, db.tables[i], mut out) } },
@@ -720,6 +720,52 @@ priv fn notes_elsewhere(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
     if db.objects_on(.Note, PUBLIC, c.me).len() == 0 { out.push([n(PUBLIC), n(2615), n(0), t(other_note(db, PUBLIC, c.me))]) }
     for o in db.objects_on(.Extension, 0, c.me) { if other_note(db, o.oid, c.me) == "" { out.push([n(o.oid), n(IN_EXTENSION), n(0), t(extension_note(o.name))]) } }
     if other_note(db, language_extension().oid, c.me) == "" { out.push([n(language_extension().oid), n(IN_EXTENSION), n(0), t(extension_note("plpgsql"))]) }
+}
+priv fn setting_row(name: str, value: str, unit: str) -> Vec<Value> {
+    let (by, kind, least, most, words) = setting_facts(name, value)
+    [t(name), t(value), if unit == "" { NO } else { t(unit) }, t(by), t(kind), if least == "" { NO } else { t(least) }, if most == "" { NO } else { t(most) }, if words.len() == 0 { NO } else { .Array([t(w) for w in words]) }]
+}
+/// Which column of which table each column of a view is, in the form in which Postgres writes the tree of its query. Of that
+/// tree it has only this part, which is what programs look for to find the keys behind a view.
+priv fn where_from(db: Db, x: Table, me: u64) -> str {
+    let (q, _) = read_query(x.view) catch { _ => return "<>" }
+    let b = Binder { me, noting: true, stored: 1 }
+    let plan = b.select(db, q) catch { _ => return "<>" }
+    let out: Vec<str> = []
+    for i in 0..std.num.min(plan.columns.len(), x.columns.len()) { let name = x.columns[i].name.clone(); for l in ["\\", "(", ")", "{", "}", " "] { name = name.replace(l, "\\$l") }; out.push("{TARGETENTRY :resno ${i + 1} :resname $name :resorigtbl ${plan.columns[i].table} :resorigcol ${plan.columns[i].number} :resjunk false}") }
+    "({QUERY :commandType 1 :targetList (${std.text.join(out, " ")})})"
+}
+/// What `information_schema.columns` says of a type by its number and modifier: how many characters and bytes it holds, how
+/// many digits, in which base, how many of them after the point, and how many digits a second has.
+fn type_fact(what: u8, of: i64, m: i64) -> Value {
+    let longest: Option<i64> = if m == -1 { .None } else if of is 1042 | 1043 { .Some(m - 4) } else if of is 1560 | 1562 { .Some(m) } else { .None }
+    let out: Option<i64> = match what {
+        0 => longest,
+        1 => if !(of is 25 | 1042 | 1043) { .None } else if m == -1 { .Some(1073741824) } else if longest is .Some(n) { .Some(n * 4) } else { .None },
+        2 => match of { 21 => .Some(16), 23 => .Some(32), 20 => .Some(64), 1700 => if m == -1 { .None } else { .Some(((m - 4) >> 16) & 65535) }, 700 => .Some(24), 701 => .Some(53), _ => .None },
+        3 => if of is 21 | 23 | 20 | 700 | 701 { .Some(2) } else if of == 1700 { .Some(10) } else { .None },
+        4 => if of is 21 | 23 | 20 { .Some(0) } else if of == 1700 && m != -1 { .Some((m - 4) & 65535) } else { .None },
+        _ => if of == 1082 { .Some(0) } else if of is 1083 | 1114 | 1184 | 1266 { .Some(if m < 0 { 6 } else { m }) } else if of == 1186 { .Some(if m < 0 || m & 65535 == 65535 { 6 } else { m & 65535 }) } else { .None },
+    }
+    if out is .Some(n) { .Int(n) } else { .Null }
+}
+/// What can be done with the rows of a relation: 4 to change, 8 to add and 16 to take away. `triggers` counts those that
+/// do it instead.
+fn Ctx.changeable(c: Ctx, db: Db, at: u64, triggers: bool) -> i64 {
+    let x = db.tables[at]
+    if x.is_far() || x.kind == "m" { return 0 }
+    if x.kind == "" { return 28 }
+    let all: i64 = 0
+    if triggers { for (on, bit) in [(ON_UPDATE, 4i64), (ON_INSERT, 8), (ON_DELETE, 16)] { if c.watch(db, at, on, []).has(2, true) { all = all | bit } } }
+    let (q, _) = read_query(x.view) catch { _ => return all }
+    if fixed(q, db.own_sums(c.me)) != "" { return all }
+    let .Core(core) = q.body else { return all }
+    let .Table { name, .. } = core.from_[0] else { return all }
+    let .Some(under) = db.table_of(marked(name) ?? 0, c.me) else { return all }
+    let below = c.changeable(db, under, triggers)
+    // Without a column that is one of the table, rows can only go away.
+    if !core.items.any({ i => i.x is .Column { .. } }) { below = below & 16 }
+    all | below
 }
 /// Whether rows can be put into it.
 priv fn updatable(x: Table, own: Vec<str>) -> bool { if x.kind == "" { return true }; let (q, _) = read_query(x.view) catch { _ => return false }; x.kind == "v" && fixed(q, own) == "" }

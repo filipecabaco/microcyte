@@ -160,7 +160,7 @@ fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fa
             _ => fail SqlError { code: "0A000", msg: "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", detail: "Only result column names can be used, not expressions or functions.", pos: place(o.x).at },
         }
         let .Some(i) = at else { fail bad_at("42703", "column \"${show_name(o.x)}\" does not exist", place(o.x).at) }
-        q.order.push(Sort { i, desc: o.desc, nulls_first: o.nulls_first })
+        q.order.push(Sort { i, desc: o.desc, nulls_first: o.nulls_first, json: q.columns[i].ty.base().is(.Jsonb) })
     }
     q
 }
@@ -181,7 +181,7 @@ fn conjuncts(move n: Node, mut out: Vec<Node>) {
 }
 
 /// The name that a column gets when it is given none.
-fn name_of(e: Expr) -> str { named(e) ?? match e { .Cast { to, named, .. } => if to.kind is .Named { named.name.clone() } else { short_name(to) }, .Row { .. } => "row", .Case { .. } => "case", _ => "?column?" } }
+fn name_of(e: Expr) -> str { named(e) ?? match e { .Cast { x, .. } if x is .Row { .. } => "row", .Cast { to, named, .. } => if to.kind is .Named { named.name.clone() } else { short_name(to) }, .Row { .. } => "row", .Case { .. } => "case", _ => "?column?" } }
 /// A name that a type written around it does not take away.
 priv fn named(e: Expr) -> Option<str> {
     match e {
@@ -272,7 +272,11 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
         let x: Bound = match w { .Expr(e) => b.expr(db, e)?, .Column(c) => b.found(top, c, Pos {})? }
         if !(x.node is .Given(_)) { for k in before..b.scopes[top].sets.len() { b.scopes[top].sets[k].deep = true } }
         if x.is_row() { x = bound(as_record(x), ty(.Record)) }
-        columns.push(OutColumn { name: names[i].clone(), ty: x.whole(), modifier: x.modifier, coll: x.coll })
+        let (home, place): (i64, i64) = match w {
+            .Column(c) => (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place),
+            .Expr(e) => if e is .Column { parts, .. } && b.scopes[top].columns.find_index({ k => k.name == parts[parts.len() - 1] && (parts.len() == 1 || k.table == parts[parts.len() - 2]) }) is .Some(c) { (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place) } else { (0, 0) },
+        }
+        columns.push(OutColumn { name: names[i].clone(), ty: x.whole(), modifier: x.modifier, coll: x.coll, table: home, number: place })
         targets.push(move x.node)
         i += 1
     }
@@ -287,7 +291,7 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     for o in order {
         let at = b.target(db, o.x, wanted, names, mut targets, "ORDER BY")?
         if at >= visible && core.distinct && core.distinct_on.len() == 0 { fail bad_at("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list", place(o.x).at) }
-        sorts.push(Sort { i: at, desc: o.desc, nulls_first: o.nulls_first })
+        sorts.push(Sort { i: at, desc: o.desc, nulls_first: o.nulls_first, json: at < visible && columns[at].ty.base().is(.Jsonb) })
     }
     // `DISTINCT ON` keeps the first row for each key, so it sorts by the keys before anything else.
     let on: Vec<u64> = []
@@ -305,6 +309,8 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
     let plan = CorePlan { from_: move from, where_: move where_, group: move group, having: move having, targets: move targets, visible, distinct: core.distinct && on.len() == 0, distinct_on: on.len(), sets: done.sets.clone(), windows: move windows, keeps: move kept, names: move titles }
     Query { columns: move columns, body: .Core(move plan), order: move sorts, limit: .None, offset: .None }
 }
+/// What a value is sorted by.
+fn in_rank(x: Bound) -> Node { if x.ty.base().is(.Jsonb) { .Call { f: .JsonRank, args: [x.node.clone()], types: [ty(.Jsonb)] } } else { x.node.clone() } }
 /// The answer that `ORDER BY` means: one by its place or name, or another that is computed only for it.
 priv fn Binder.target(mut b: Binder, db: Db, e: Expr, wanted: Vec<Wanted>, names: Vec<str>, mut targets: Vec<Node>, what: str) -> u64 fails { SqlError } {
     if e is .Number(n) { if position(n, names.len(), what)? is .Some(i) { return i } }
@@ -314,7 +320,7 @@ priv fn Binder.target(mut b: Binder, db: Db, e: Expr, wanted: Vec<Wanted>, names
     if x.is_row() { fail unsupported("a row of values in $what", place(e).at) }
     if x.ty.is_words() { fail unsupported("putting values of type ${x.ty.name()} in order", place(e).at) }
     if !x.ty.sorts() { fail SqlError { code: "42883", msg: "could not identify an ordering operator for type ${x.ty.name()}", pos: place(e).at, hint: "Use an explicit ordering operator or modify the query." } }
-    targets.push(move x.node)
+    targets.push(in_rank(x))
     targets.len() - 1
 }
 priv fn Binder.group_key(mut b: Binder, db: Db, g: Expr, wanted: Vec<Wanted>, names: Vec<str>) -> Node fails { SqlError } {
@@ -438,7 +444,7 @@ priv fn scope_of(alias: str, names: Vec<str>, columns: Vec<OutColumn>, table: i6
     let s = Scope {}
     for i in 0..columns.len() {
         let c = columns[i]
-        s.columns.push(ScopeColumn { table: alias.clone(), name: if i < names.len() { names[i].clone() } else { c.name.clone() }, ty: c.ty, modifier: c.modifier, from_table: table, number: i.to_i64() + 1, coll: c.coll })
+        s.columns.push(ScopeColumn { table: alias.clone(), name: if i < names.len() { names[i].clone() } else { c.name.clone() }, ty: c.ty, modifier: c.modifier, from_table: table, number: i.to_i64() + 1, coll: c.coll, home: if table != 0 { table } else { c.table }, place: if table != 0 { i.to_i64() + 1 } else { c.number } })
         s.star.push(i)
     }
     s
@@ -499,6 +505,7 @@ fn Binder.source(mut b: Binder, db: Db, s: Source, base: u64) -> (Feed, Scope) f
             (.Query { query: move q, base, width }, move scope)
         }
         .Call { call: .Call { name, args, pos: at, .. }, ordinality: false, alias, columns, .. } if name == OBJECT_ADDRESS && args.len() == 3 => b.source(db, .Query { query: address_query(args, at)?, alias: alias.clone() ?? OBJECT_ADDRESS, columns: columns.clone(), lateral: true }, base)?,
+        .Call { ordinality: true, defs, .. } if defs.len() > 0 => fail SqlError { code: "42601", msg: "WITH ORDINALITY cannot be used with a column definition list", hint: "Put the column definition list inside ROWS FROM()." },
         .Call { call, ordinality, alias, columns, defs, pos, .. } => b.set_call(db, call, ordinality, alias, columns, defs, pos, base)?,
         .Rows { calls, ordinality, alias, columns, .. } => {
             let feed: Option<Feed> = .None
@@ -688,10 +695,35 @@ priv fn one(n: str, t: Ty) -> OutColumn { OutColumn { name: n.clone(), ty: t, mo
 fn set_function(name: str) -> Option<SetFun> {
     if name.starts_with("pg_") && slot_function(name) is .Some(f) { return .Some(.Slots(f)) }
     .Some(match name {
-        "jsonb_path_query" | "jsonb_path_query_tz" => SetFun.PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
+        "json_to_record" | "jsonb_to_record" | "json_populate_record" | "jsonb_populate_record" => SetFun.JsonRows(false, false), "json_to_recordset" | "jsonb_to_recordset" | "json_populate_recordset" | "jsonb_populate_recordset" => .JsonRows(true, false),
+        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces, "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series, "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts, "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems, "jsonb_array_elements_text" | "json_array_elements_text" => .JsonItemsText,
         "jsonb_each" | "json_each" => .JsonEach, "jsonb_each_text" | "json_each_text" => .JsonEachText, "jsonb_object_keys" | "json_object_keys" => .JsonKeys, "pg_partition_ancestors" => .Ancestors, "pg_partition_tree" => .Tree, "pg_available_extensions" => .Extensions, "pg_event_trigger_dropped_objects" => .Dropped, "pg_event_trigger_ddl_commands" => .Commands,
         _ => return .None,
     })
+}
+/// What makes rows of `json`: the text, what a row begins as, its columns, and the name of the function. Also what each row is of.
+fn Binder.record_args(mut b: Binder, db: Db, call: Expr, defs: Vec<TypeRef>, columns: Vec<str>) -> (Vec<Node>, Vec<OutColumn>, Ty) fails { SqlError } {
+    let .Call { name, args, pos, .. } = call else { fail bad("XX000", "not a call") }
+    let all: Vec<Bound> = []
+    for a in args { all.push(b.expr(db, a)?) }
+    let types = [a.ty for a in all]
+    let fills = name.contains("populate")
+    let at: u64 = if fills { 1 } else { 0 }
+    let j = if name.starts_with("jsonb") { ty(.Jsonb) } else { ty(.Json) }
+    // The last one that the older two take changes nothing.
+    let more = fills && all.len() == 3 && name.starts_with("json_") && turns_into(types[2], ty(.Bool))
+    if !(all.len() == at + 1 || more) || !turns_into(types[at], j) { fail SqlError { code: "42883", msg: "function $name(${std.text.join([t.name() for t in types], ", ")}) does not exist", pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." } }
+    let to = if fills { types[0].base() } else { ty(.Record) }
+    if to.is(.Unknown) { fail bad("42804", "could not determine polymorphic type because input has type unknown") }
+    if !to.is(.Record) || to.array { fail bad("42804", "first argument of $name must be a row type") }
+    let gives: Vec<OutColumn> = []
+    if to.id != 0 {
+        if defs.len() > 0 { fail bad_at("42601", "a column definition list is redundant for a function returning a named composite type", pos.at) }
+        for f in db.fields(to.id, b.me) { gives.push(OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 }) }
+    } else { for i in 0..defs.len() { gives.push(OutColumn { name: columns[i].clone(), ty: db.meant(defs[i].ty, defs[i].named, pos.at, b.me)?, modifier: defs[i].modifier }) } }
+    let first: Node = if fills { convert(db, all[0].clone(), to, -1, false, b.me)? } else { .Const(.Null) }
+    let shape: Vec<(Ty, Value)> = [(k.ty, Value.Array([.Text(k.name.clone()), .Int(k.modifier)])) for k in gives]
+    ([convert(db, all[at].clone(), j, -1, false, b.me)?, move first, .Const(.Loose(move shape)), .Const(.Text(name.clone()))], move gives, to)
 }
 /// What a function that gives rows takes and gives. `own`: its columns are called `shown`, whatever it calls them.
 fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own: bool) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
@@ -848,7 +880,12 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
     b.scopes.push(Scope {})
     let of: i64 = 0
     let f: SetFun = if db.has_routine(called_name(name), b.me) && set_function(name).is_none() { .One } else { set_function(name) ?? .One }
-    let (nodes, gives): (Vec<Node>, Vec<OutColumn>) = if f is .One {
+    let (nodes, gives): (Vec<Node>, Vec<OutColumn>) = if f is .JsonRows(_, _) {
+        let (nodes, gives, to) = b.record_args(db, call, defs, columns)?
+        if gives.len() == 0 { fail bad_at("42601", "a column definition list is required for functions returning \"record\"", pos.at) }
+        of = to.id
+        (move nodes, move gives)
+    } else if f is .One {
         let x = b.expr(db, call)?
         if x.node is .User { ty: gives, .. } {
             let fields: Vec<OutColumn> = if x.is_row() { [OutColumn { name: x.names[i].clone(), ty: x.row[i], modifier: -1 } for i in 0..x.row.len()] } else if gives.is(.Record) { [OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 } for f in db.fields(gives.id, b.me)] } else { [OutColumn { name: shown.clone(), ty: x.whole(), modifier: -1 }] }
@@ -867,6 +904,7 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
         } else { if defs.len() > 0 { fail bad_at("42601", "a column definition list is only allowed for functions returning \"record\"", pos.at) }; ([x.node.clone()], [OutColumn { name: shown.clone(), ty: x.ty, modifier: x.modifier }]) }
     } else {
         let (nodes, one_) = b.set_args(db, call, f, shown, alias.is_some())?
+        if defs.len() > 0 { fail bad_at("42601", if one_.len() > 1 { "a column definition list is redundant for a function with OUT parameters" } else { "a column definition list is only allowed for functions returning \"record\"" }, pos.at) }
         // Rows of a type that has fields come apart.
         if f is .Unnest && one_.len() == 1 && one_[0].ty.is(.Record) && !one_[0].ty.array && one_[0].ty.id != 0 {
             of = one_[0].ty.id

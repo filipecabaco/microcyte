@@ -572,6 +572,8 @@ fn push_value(mut out: Vec<u8>, v: Value) {
         .Bytes(b) => { out.push(8); push_number(mut out, b.len()); out.push_bytes(b) }
         .Cased(s) => { out.push(9); push_text(mut out, s) }
         .Padded(s) => { out.push(11); push_text(mut out, s) }
+        // No column can have one.
+        .Loose(_) => { out.push(6); push_text(mut out, show_value(v, ty(.Record))) }
         .Span(s) => { out.push(10); for n in [s.months, s.days, s.us] { push_value(mut out, .Int(n)) } }
     }
 }

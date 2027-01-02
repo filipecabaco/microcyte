@@ -468,13 +468,47 @@ priv fn Ctx.things(c: Ctx, db: Db, g: GrantSpec) -> Vec<Thing> fails { SqlError 
     }
     out
 }
+/// Everyone may `SET` what there is to set here, as none of it does anything to others, so a grant of that changes nothing.
+/// What would change something is refused: the limits of a database, and taking such a right away from someone.
+priv fn Ctx.grant_settings(c: Ctx, g: GrantSpec) fails { SqlError } {
+    for (w, _) in g.rights { if !(w is "set" | "alter" | "all") { fail bad("0LP01", "invalid privilege type ${upper(w)} for parameter") } }
+    for n in g.names {
+        // One with a point in its name is of an extension.
+        let own = n.name.contains(".") && !is_limit(n.name)
+        if own { continue }
+        if !c.settings.any({ s => lower(s.0) == lower(n.name) }) && !quiet_setting(n.name) { fail bad("42704", "unrecognized configuration parameter \"${n.name}\"") }
+        if c.who.limited { fail bad("42501", "permission denied for parameter ${n.name}") }
+        if is_limit(n.name) || !g.give || g.option || !(g.rights.len() == 1 && g.rights[0].0 == "set") { fail unsupported("GRANT and REVOKE ON PARAMETER ${n.name} of anything but GRANT SET", 0) }
+    }
+}
+/// `has_parameter_privilege`
+fn Ctx.may_set(c: Ctx, vs: Vec<Value>) -> Value fails { SqlError } {
+    let who = c.who.clone()
+    let rest = vs.clone()
+    if vs.len() > 2 {
+        let first = rest.remove(0) ?? return .Null
+        who = match first { .Int(n) => c.someone(n), .Text(s) | .Cased(s) => c.someone(c.role_number(s)?), _ => return .Null }
+    }
+    let (.Text(name) | .Cased(name), .Text(said) | .Cased(said)) = (rest[0].clone(), rest[1].clone()) else { return .Null }
+    let known = name.contains(".") || c.settings.any({ s => lower(s.0) == lower(name) }) || quiet_setting(name)
+    for part in said.split(",") {
+        let word = lower(part.trim())
+        let good = match word {
+            "set" => !who.limited || (known && !is_limit(name)),
+            "alter system" | "set with grant option" | "alter system with grant option" => !who.limited,
+            _ => fail bad("22023", "unrecognized privilege type: \"${part.trim()}\""),
+        }
+        if good { return .Bool(true) }
+    }
+    .Bool(false)
+}
 fn Ctx.grant(mut c: Ctx, mut db: Db, g: GrantSpec) -> Answer fails { SqlError } {
     let out = done(if g.give { "GRANT" } else { "REVOKE" })
     if g.by is .Some(b) && c.role_number(b)? != c.who.number { fail bad("0LP01", "grantor must be current user") }
     let to: Vec<i64> = []
     for n in g.to { to.push(if n == "public" { 0 } else { c.role_number(n)? }) }
     if g.give && g.option && to.contains(0) { fail bad("0LP01", "grant options can only be granted to roles") }
-    if g.sort == "P" { return out }
+    if g.sort == "P" { c.grant_settings(g)?; return out }
     for x in c.things(db, g)? {
         if x.sort != "S" || g.sort == "S" { let _ = g.bits(x.sort)? }
         // What can be granted on a table is more than what a sequence has, which Postgres lets pass.

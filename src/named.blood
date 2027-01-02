@@ -166,7 +166,7 @@ fn Db.range_of(db: Db, id: i64) -> Ty {
 }
 /// Reads a value of any type from text.
 fn read_typed(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
-    if t.array && !t.is_vector() && (t.id != 0 || t.item().is_oid()) { let (sides, words) = split_array(s)?; let out: Vec<Value> = []; for w in words { out.push(if w is .Some(x) { read_typed(db, x, t.item(), me)? } else { Value.Null }) }; return grid(move sides, move out) }
+    if t.array && !t.is_vector() && (t.id != 0 || t.item().is_oid() || t.kind is .Record) { let (sides, words) = split_array(s)?; let out: Vec<Value> = []; for w in words { out.push(if w is .Some(x) { read_typed(db, x, t.item(), me)? } else { Value.Null }) }; return grid(move sides, move out) }
     if t.is_oid() { return read_reg(db, s, t, me)? }
     match t.kind {
         .Date | .Timestamp | .Timestamptz if !t.array && depends_on_day(s) => read_moment(s, t, db.now)?.as_value(s, t)?,
@@ -188,6 +188,7 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
         if t.is_vector() { return show_value(v, t) }
         return "{${std.text.join([if x.is_null() { "NULL" } else { array_word(show_typed(db, x, t.item(), me)) } for x in vs], ",")}}"
     }
+    if v is .Loose(parts) { return "(${std.text.join([if x.1.is_null() { "" } else { field_word(show_typed(db, x.1, x.0, me)) } for x in parts], ",")})" }
     match (v, t.kind) {
         (.Int(oid), .Regclass) => relation_name(db, oid, me),
         (.Int(oid), .Regproc) => if db.routine(oid, me) is .Some(r) { let s = r.shown(db, me); let near = db.routines_named(plain(r.name), me); if near.len() == 1 && near[0].oid == oid { quote_name(r.name) } else { "${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}" } } else if oid == 0 { "-" } else if handler_name(oid) is .Some(n) { move n } else { "$oid" },

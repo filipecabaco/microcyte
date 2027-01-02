@@ -39,7 +39,7 @@ pub enum Node {
     Given(u64),
 }
 pub struct OutColumn { name: str, ty: Ty, modifier: i64, table: i64 = 0, number: i64 = 0, coll: i64 = 0 }
-pub struct Sort { i: u64, desc: bool, nulls_first: bool }
+pub struct Sort { i: u64, desc: bool, nulls_first: bool, json: bool = false }
 pub struct Query { columns: Vec<OutColumn>, body: Rows, order: Vec<Sort>, limit: Option<Node>, offset: Option<Node>, with_: Vec<(u64, Query)> = [],
     /// What `WITH` calls it.
     name: str = "" }

@@ -833,7 +833,7 @@ fn Ctx.thing_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             for (i, name) in config_names() { out.push([.Int(i), .Text(name.clone()), .Int(CATALOG), .Int(OWNER), .Int(3722)]) }
             for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), .Int(3722)]) }
         }
-        "pg_rewrite" => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.on), .Text(o.texts[0].clone()), .Text(rule_letter(o)), .Bool(o.texts[1] != "")]) },
+        "pg_rewrite" => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.on), .Text(o.texts[0].clone()), .Text(rule_letter(o)), .Bool(o.texts[1] != ""), .Null]) },
         "pg_rules" => for o in all { let at = db.table_of(o.on, c.me) ?? continue; out.push([.Text(db.schema_name(db.tables[at].schema)), .Text(db.tables[at].name.clone()), .Text(o.name.clone()), .Text(rule_text(c, db, o.oid, false) ?? "")]) },
         _ => for o in all { out.push([.Int(o.oid), .Text(o.name.clone()), .Text(o.texts[0].clone()), .Int(o.numbers[0]), .Int(o.numbers[1]), .Text(std.text.from_utf8_lossy([o.numbers[2].to_u8()])), if o.texts.len() == 1 { .Null } else { .Array([Value.Text(s.clone()) for s in o.texts.slice(1, o.texts.len())]) }]) },
     }

@@ -76,7 +76,7 @@ fn Session.prepare_named(mut s: Session, mut db: Db, mut g: Shared, name: str, o
     let types: Vec<Ty> = []
     for f in of { types.push(db.meant(f.ty, f.named, f.pos, s.me)?.base()) }
     let w = lower(text)
-    let made = s.plan_ahead(mut db, mut g, text, st, move types, Prepared { sql: s.text.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: w.contains("nextval") || w.contains("setval"), called: deeds_of(text).1, named: true })?
+    let made = s.plan_ahead(mut db, mut g, text, st, move types, Prepared { sql: s.text.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true })?
     if s.prepared.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
     made.since = s.clock
     s.prepared.insert(name.clone(), move made)
@@ -118,7 +118,7 @@ fn Ctx.prepare_within(mut c: Ctx, mut db: Db, name: str, of: Vec<FieldSpec>, st:
     let (answer, _) = c.only_planned(mut db, st, types, types.len())?
     if c.prepared is .Some(all) && all.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
     let w = lower(text)
-    let made = Prepared { sql: "prepare $name as $text", statement: .Some(st.clone()), types: move types, columns: answer.columns.clone(), has_rows: answer.has_rows, writes_all: w.contains("nextval") || w.contains("setval"), called: deeds_of(text).1, named: true, since: c.now }
+    let made = Prepared { sql: "prepare $name as $text", statement: .Some(st.clone()), types: move types, columns: answer.columns.clone(), has_rows: answer.has_rows, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true, since: c.now }
     let all = c.prepared.take() ?? Map.new()
     all.insert(name.clone(), move made)
     c.prepared = .Some(move all)

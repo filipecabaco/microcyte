@@ -317,6 +317,12 @@ fn Parser.set(mut p: Parser) -> Statement fails { SqlError } {
         if !p.take("to") { let _ = p.take("=") }
         return .Set { name: "role", value: if p.take("none") || p.take("default") { "none" } else if p.words[p.i].token is .Text(_) { p.literal()? } else { p.name()? }, local }
     }
+    // Another way to say `SET search_path`, of one schema.
+    if p.sees("schema") && !p.sees_at(1, "to") && !p.sees_at(1, "=") {
+        p.i += 1
+        let .Text(_) = p.words[p.i].token else { fail p.wrong() }
+        return .Set { name: "search_path", value: quote_name(p.literal()?), local }
+    }
     if p.take_all(["characteristics", "as", "transaction"]) {
         let m = p.modes()?
         if m.level == "" && m.read_only is .Some(on) { return .Set { name: "default_transaction_read_only", value: if on { "on" } else { "off" }, local: false } }

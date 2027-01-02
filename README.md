@@ -221,6 +221,8 @@ Something that is not supported is an error that says so, not another answer.
   replication slots, and physical replication.
 - Numbers with more than 28 digits.
 - MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
+- A PL/pgSQL function that gives back a `record` and has no `OUT` parameters. `RETURNS TABLE` works.
+- Operators of `money` and `inet` that compute, and the networks that hold an address (`<<`, `>>`, `&&`).
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
 
 - Statements nested more than 100 levels deep, and those that hold more than `microcyte.max_statement_memory`: with a
@@ -237,6 +239,10 @@ Something that is not supported is an error that says so, not another answer.
 - The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.
+- `pg_operator` lists the operators that work here, 516 of the 799 in Postgres 18. `pg_proc` lists only functions that somebody made.
+- `GRANT SET ON PARAMETER` is accepted, and changes nothing: everyone may set what it can name.
+- `pg_rewrite.ev_action` has the columns that a view gives and where they come from, and not the rest of the tree.
+- `jsonb` takes `1` and `1.0` as different in `=`, `DISTINCT` and unique indexes, though not when it sorts.
 - Literals in views, rules and checks are shown without their `::type`.
 - `CLUSTER` does not reorder a table. GIN and GiST indexes are accepted, and searches do not use them.
 - When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other

@@ -198,12 +198,12 @@ priv fn Binder.window(mut b: Binder, db: Db, spec: WindowSpec) -> u64 fails { Sq
         let (desc, nulls_first) = if w.order.find_index({ o => o.x == e }) is .Some(i) { (w.order[i].desc, w.order[i].nulls_first) } else { (false, false) }
         let x = b.window_key(db, e, "equality")?
         plan.sorts.push(Sort { i: plan.keys.len(), desc, nulls_first })
-        plan.keys.push(move x.node)
+        plan.keys.push(in_rank(x))
     }
     for o in w.order {
         last = b.window_key(db, o.x, "ordering")?
         plan.sorts.push(Sort { i: plan.keys.len(), desc: o.desc, nulls_first: o.nulls_first })
-        plan.keys.push(last.node.clone())
+        plan.keys.push(in_rank(last))
     }
     b.no_windows = ""
     if w.frame is .Some(f) { plan.frame = b.frame(db, f, w, last)? }
