@@ -285,6 +285,7 @@ Something that is not supported is an error that says so, not another answer.
 - `GRANT SET ON PARAMETER` is accepted, and changes nothing: everyone may set what it can name.
 - `pg_rewrite.ev_action` has the columns that a view gives and where they come from, and not the rest of the tree.
 - `jsonb` takes `1` and `1.0` as different in `=`, `DISTINCT` and unique indexes, though not when it sorts.
+- Full text search knows English, French and German words. The configurations of other languages are there, and using one is an error.
 - Literals in views, rules and checks are shown without their `::type`.
 - `CLUSTER` does not reorder a table. GIN and GiST indexes are accepted, and searches do not use them.
 - When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other
@@ -314,6 +315,7 @@ elixir compare/ddl.exs 5433 5432 USER all    # one statement of each kind
 elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees what
 elixir compare/ranges.exs 5433 5432 USER     # made-up questions, with and without indexes
 elixir compare/markup.exs 5433 5432 USER     # made-up XML, most of it broken, and XPath
+elixir compare/stems.exs 5433 5432 USER      # made-up words, and their stems in each language
 elixir compare/queue.exs 5433 USER           # workers that share a queue with SKIP LOCKED
 elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
 

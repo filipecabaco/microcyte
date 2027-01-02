@@ -1,0 +1,258 @@
+namespace microcyte
+// French and German words without their endings, after the descriptions of the algorithms at snowballstem.org, as the
+// rules are in Postgres 18: with some of version 3, and without others, such as those for -oux and -et.
+
+/// Words that say too little to be looked for.
+const FRENCH_DROPPED: [str; 155] = [
+    "ai", "aie", "aient", "aies", "ait", "as", "au", "aura", "aurai", "auraient", "aurais", "aurait", "auras", "aurez", "auriez", "aurions", "aurons", "auront",
+    "aux", "avaient", "avais", "avait", "avec", "avez", "aviez", "avions", "avons", "ayant", "ayante", "ayantes", "ayants", "ayez", "ayons", "c", "ce", "ces",
+    "d", "dans", "de", "des", "du", "elle", "en", "es", "est", "et", "eu", "eue", "eues", "eurent", "eus", "eusse", "eussent", "eusses", "eussiez", "eussions",
+    "eut", "eux", "eûmes", "eût", "eûtes", "furent", "fus", "fusse", "fussent", "fusses", "fussiez", "fussions", "fut", "fûmes", "fût", "fûtes", "il", "j",
+    "je", "l", "la", "le", "leur", "lui", "m", "ma", "mais", "me", "mes", "moi", "mon", "même", "n", "ne", "nos", "notre", "nous", "on", "ont", "ou", "par",
+    "pas", "pour", "qu", "que", "qui", "s", "sa", "se", "sera", "serai", "seraient", "serais", "serait", "seras", "serez", "seriez", "serions", "serons", "seront",
+    "ses", "soient", "sois", "soit", "sommes", "son", "sont", "soyez", "soyons", "suis", "sur", "t", "ta", "te", "tes", "toi", "ton", "tu", "un", "une", "vos",
+    "votre", "vous", "y", "à", "étaient", "étais", "était", "étant", "étante", "étantes", "étants", "étiez", "étions", "été", "étée", "étées", "étés", "êtes",
+]
+const GERMAN_DROPPED: [str; 231] = [
+    "aber", "alle", "allem", "allen", "aller", "alles", "als", "also", "am", "an", "ander", "andere", "anderem", "anderen", "anderer", "anderes", "anderm",
+    "andern", "anderr", "anders", "auch", "auf", "aus", "bei", "bin", "bis", "bist", "da", "damit", "dann", "das", "dasselbe", "dazu", "daß", "dein", "deine",
+    "deinem", "deinen", "deiner", "deines", "dem", "demselben", "den", "denn", "denselben", "der", "derer", "derselbe", "derselben", "des", "desselben", "dessen",
+    "dich", "die", "dies", "diese", "dieselbe", "dieselben", "diesem", "diesen", "dieser", "dieses", "dir", "doch", "dort", "du", "durch", "ein", "eine", "einem",
+    "einen", "einer", "eines", "einig", "einige", "einigem", "einigen", "einiger", "einiges", "einmal", "er", "es", "etwas", "euch", "euer", "eure", "eurem",
+    "euren", "eurer", "eures", "für", "gegen", "gewesen", "hab", "habe", "haben", "hat", "hatte", "hatten", "hier", "hin", "hinter", "ich", "ihm", "ihn", "ihnen",
+    "ihr", "ihre", "ihrem", "ihren", "ihrer", "ihres", "im", "in", "indem", "ins", "ist", "jede", "jedem", "jeden", "jeder", "jedes", "jene", "jenem", "jenen",
+    "jener", "jenes", "jetzt", "kann", "kein", "keine", "keinem", "keinen", "keiner", "keines", "können", "könnte", "machen", "man", "manche", "manchem", "manchen",
+    "mancher", "manches", "mein", "meine", "meinem", "meinen", "meiner", "meines", "mich", "mir", "mit", "muss", "musste", "nach", "nicht", "nichts", "noch",
+    "nun", "nur", "ob", "oder", "ohne", "sehr", "sein", "seine", "seinem", "seinen", "seiner", "seines", "selbst", "sich", "sie", "sind", "so", "solche", "solchem",
+    "solchen", "solcher", "solches", "soll", "sollte", "sondern", "sonst", "um", "und", "uns", "unse", "unsem", "unsen", "unser", "unses", "unter", "viel",
+    "vom", "von", "vor", "war", "waren", "warst", "was", "weg", "weil", "weiter", "welche", "welchem", "welchen", "welcher", "welches", "wenn", "werde", "werden",
+    "wie", "wieder", "will", "wir", "wird", "wirst", "wo", "wollen", "wollte", "während", "würde", "würden", "zu", "zum", "zur", "zwar", "zwischen", "über",
+]
+
+// -- letters that can take two bytes -------------------------------------------
+
+/// The letter that ends before a place, and where it begins. 0 at the beginning.
+priv fn letter_before(w: [u8], end: u64) -> (u32, u64) {
+    if end == 0 { return (0, 0) }
+    let at = end - 1
+    while at > 0 && w[at] >> 6 == 2 { at -= 1 }
+    (letter_from(w, at).0, at)
+}
+/// The letter at a place, and where the next one begins. Only those of two bytes have a number of their own.
+priv fn letter_from(w: [u8], at: u64) -> (u32, u64) {
+    if at >= w.len() { return (0, at) }
+    let to = at + 1
+    while to < w.len() && w[to] >> 6 == 2 { to += 1 }
+    (if to == at + 1 { w[at].to_u32() } else if to == at + 2 { (w[at] & 31).to_u32() << 6 | (w[at + 1] & 63).to_u32() } else { 1 }, to)
+}
+/// A vowel of French or German, where marked ones and those written large are none.
+priv fn is_wide_vowel(c: u32, german: bool) -> bool {
+    if c < 128 { return c == 97 || c == 101 || c == 105 || c == 111 || c == 117 || c == 121 }
+    if german { return c is 0xe4 | 0xf6 | 0xfc }
+    c is 0xe2 | 0xe0 | 0xeb | 0xe9 | 0xea | 0xe8 | 0xef | 0xee | 0xf4 | 0xfb | 0xf9
+}
+/// The place behind the first vowel, or the first that is none, from `at` on.
+priv fn behind(w: [u8], at: u64, vowel: bool, german: bool) -> u64 {
+    let i = at
+    while i < w.len() { let (c, to) = letter_from(w, i); i = to; if is_wide_vowel(c, german) == vowel { return i } }
+    w.len()
+}
+priv fn wide_region(w: [u8], at: u64, german: bool) -> u64 { behind(w, behind(w, at, true, german), false, german) }
+/// Whether the letter before the last `n` bytes is a vowel, and none when there is no letter.
+priv fn Stem.vowel_at(s: Stem, n: u64, german: bool) -> Option<bool> { if n >= s.w.len() { .None } else { .Some(is_wide_vowel(letter_before(s.w, s.w.len() - n).0, german)) } }
+/// The longest of these endings that begins at `from` or later.
+priv fn Stem.longest_from(s: Stem, from: u64, ends: [str]) -> str {
+    let found = ""
+    for e in ends { if e.len() > found.len() && s.w.len() >= from + e.len() && s.ends(e) { found = e.clone() } }
+    found
+}
+/// Takes an ending away if it is there and begins at `from` or later.
+priv fn Stem.drop(mut s: Stem, end: str, from: u64) -> bool { if s.ends(end) && s.w.len() >= from + end.len() { s.cut(end.len()); true } else { false } }
+
+// -- French --------------------------------------------------------------------
+
+/// The stem of a French word in lower case.
+fn french_stem(word: str) -> str {
+    let w: Vec<u8> = []
+    // `He` and `Hi` stand for ë and ï, so that endings can begin with the second half.
+    let parted = word.replace("ë", "He").replace("ï", "Hi")
+    let b = std.bytes.of_str(parted)
+    let at: u64 = 0
+    // `l'`, `qu'` and the like are words of their own.
+    let short: u64 = if b.len() > 2 && b[1] == '\'' && b[0] is 'c' | 'd' | 'j' | 'l' | 'm' | 'n' | 's' | 't' { 2 } else if b.len() > 3 && starts_bytes(b, "qu'") { 3 } else { 0 }
+    at = short
+    // A `u`, `i` or `y` that sounds like a consonant is written large.
+    while at < b.len() {
+        let (c, next) = letter_from(b, at)
+        let (d, then) = letter_from(b, next)
+        let (e, last) = letter_from(b, then)
+        if is_wide_vowel(c, false) && (d == 117 || d == 105) && (is_wide_vowel(e, false) || e == 72) {
+            w.push_bytes(b[at..next]); w.push(if d == 117 { 'U' } else { 'I' }); at = then
+        } else if is_wide_vowel(c, false) && d == 121 { w.push_bytes(b[at..next]); w.push('Y'); at = then
+        } else if c == 121 && (is_wide_vowel(d, false) || d == 72) { w.push('Y'); at = next
+        } else if c == 113 && d == 117 { w.push('q'); w.push('U'); at = then } else { w.push_bytes(b[at..next]); at = next }
+    }
+    let s = Stem { w: move w }
+    s.r1 = wide_region(s.w, 0, false)
+    s.r2 = wide_region(s.w, s.r1, false)
+    let (c, second) = letter_from(s.w, 0)
+    let (d, third) = letter_from(s.w, second)
+    let rv = if is_wide_vowel(c, false) && is_wide_vowel(d, false) && third < s.w.len() { letter_from(s.w, third).1 } else if starts_bytes(s.w, "par") || starts_bytes(s.w, "col") || starts_bytes(s.w, "tap") { 3 } else if starts_bytes(s.w, "ni") && is_wide_vowel(letter_from(s.w, 2).0, false) { 2 } else { behind(s.w, second, true, false) }
+
+    if s.french_noun(rv) || s.french_i_verb(rv) || s.french_verb(rv) {
+        if s.ends("Y") { s.turn(1, "i") } else if s.ends("ç") { s.turn(2, "c") }
+    } else {
+        if s.ends("s") && s.w.len() > 1 && (s.ends("His") || !(letter_before(s.w, s.w.len() - 1).0 is 97 | 105 | 111 | 117 | 0xe8 | 115)) { s.cut(1) }
+        match s.longest_from(rv, ["ion", "ier", "ière", "Ier", "Ière", "e"]) {
+            "" => {}
+            "e" => s.cut(1),
+            "ion" => if s.in_r2(3) && s.w.len() > rv + 3 && s.back(4) is 's' | 't' { s.cut(3) },
+            end => s.turn(end.len(), "i"),
+        }
+    }
+    for end in ["enn", "onn", "ett", "ell", "eill"] { if s.ends(end) { s.cut(1); break } }
+    // An accent goes when only consonants follow.
+    let i = s.w.len()
+    while i > 0 {
+        let (c, from) = letter_before(s.w, i)
+        if is_wide_vowel(c, false) {
+            if c is 0xe9 | 0xe8 && i < s.w.len() { let rest = s.w[i..s.w.len()].to_vec(); s.w.truncate(from); s.w.push('e'); s.w.push_bytes(rest) }
+            break
+        }
+        i = from
+    }
+    std.text.from_utf8_lossy(s.w).replace("He", "ë").replace("Hi", "ï").replace("I", "i").replace("U", "u").replace("Y", "y").replace("H", "")
+}
+priv const FRENCH_NOUNS: [str; 43] = ["ance", "iqUe", "isme", "able", "iste", "eux", "ances", "iqUes", "ismes", "ables", "istes", "atrice", "ateur", "ation", "atrices", "ateurs", "ations",
+    "logie", "logies", "usion", "ution", "usions", "utions", "ence", "ences", "ement", "ements", "ité", "ités", "if", "ive", "ifs", "ives", "eaux", "aux", "euse", "euses",
+    "issement", "issements", "amment", "emment", "ment", "ments"]
+/// Whether it was an ending of nouns and the like, and is settled with that.
+priv fn Stem.french_noun(mut s: Stem, rv: u64) -> bool {
+    let end = s.longest_from(0, FRENCH_NOUNS)
+    let n = end.len()
+    let (r1, r2) = (s.r1, s.r2)
+    match end {
+        "" => false,
+        "ance" | "iqUe" | "isme" | "able" | "iste" | "eux" | "ances" | "iqUes" | "ismes" | "ables" | "istes" => s.drop(end, r2),
+        "atrice" | "ateur" | "ation" | "atrices" | "ateurs" | "ations" => {
+            if !s.drop(end, r2) { return false }
+            if s.ends("ic") && !s.drop("ic", r2) { s.turn(2, "iqU") }
+            true
+        }
+        "logie" | "logies" => if s.in_r2(n) { s.turn(n, "log"); true } else { false },
+        "usion" | "ution" | "usions" | "utions" => if s.in_r2(n) { s.turn(n, "u"); true } else { false },
+        "ence" | "ences" => if s.in_r2(n) { s.turn(n, "ent"); true } else { false },
+        "ement" | "ements" => {
+            if !s.drop(end, rv) { return false }
+            if s.ends("iv") { if s.drop("iv", r2) { let _ = s.drop("at", r2) } } else if s.ends("eus") {
+                if !s.drop("eus", r2) && s.in_r1(3) { s.turn(3, "eux") }
+            } else if s.ends("abl") || s.ends("iqU") { if s.in_r2(3) { s.cut(3) } } else if s.ends("ièr") || s.ends("Ièr") { if s.w.len() >= rv + 4 { s.turn(4, "i") } }
+            true
+        }
+        "ité" | "ités" => {
+            if !s.drop(end, r2) { return false }
+            if s.ends("abil") { if !s.drop("abil", r2) { s.turn(4, "abl") } } else if s.ends("ic") { if !s.drop("ic", r2) { s.turn(2, "iqU") } } else { let _ = s.drop("iv", r2) }
+            true
+        }
+        "if" | "ive" | "ifs" | "ives" => {
+            if !s.drop(end, r2) { return false }
+            if s.drop("at", r2) && s.ends("ic") && !s.drop("ic", r2) { s.turn(2, "iqU") }
+            true
+        }
+        "eaux" => { s.turn(4, "eau"); true }
+        "aux" => if s.in_r1(3) { s.turn(3, "al"); true } else { false },
+        "euse" | "euses" => if s.drop(end, r2) { true } else if s.in_r1(n) { s.turn(n, "eux"); true } else { false },
+        "issement" | "issements" => if s.in_r1(n) && s.vowel_at(n, false) is .Some(false) { s.cut(n); true } else { false },
+        // Behind these there can still be the ending of a verb.
+        "amment" => { if s.w.len() >= rv + n { s.turn(n, "ant") }; false }
+        "emment" => { if s.w.len() >= rv + n { s.turn(n, "ent") }; false }
+        _ => { if s.w.len() > rv + n && s.vowel_at(n, false) is .Some(true) { s.cut(n) }; false }
+    }
+}
+priv const FRENCH_I_VERBS: [str; 35] = ["îmes", "ît", "îtes", "i", "ie", "ies", "ir", "ira", "irai", "iraIent", "irais", "irait", "iras", "irent", "irez", "iriez", "irions", "irons", "iront", "is",
+    "issaIent", "issais", "issait", "issant", "issante", "issantes", "issants", "isse", "issent", "isses", "issez", "issiez", "issions", "issons", "it"]
+priv fn Stem.french_i_verb(mut s: Stem, rv: u64) -> bool {
+    let n = s.longest_from(rv, FRENCH_I_VERBS).len()
+    if n == 0 || s.w.len() <= rv + n || s.back(n + 1) == 'H' || s.vowel_at(n, false) is .Some(true) { return false }
+    s.cut(n)
+    true
+}
+priv const FRENCH_VERBS: [str; 38] = ["ions", "é", "ée", "ées", "és", "èrent", "er", "era", "erai", "eraIent", "erais", "erait", "eras", "erez", "eriez", "erions", "erons", "eront", "ez", "iez",
+    "âmes", "ât", "âtes", "a", "ai", "aIent", "ais", "ait", "ant", "ante", "antes", "ants", "as", "asse", "assent", "asses", "assiez", "assions"]
+priv fn Stem.french_verb(mut s: Stem, rv: u64) -> bool {
+    let end = s.longest_from(rv, FRENCH_VERBS)
+    if end == "" || (end == "ions" && !s.in_r2(4)) { return false }
+    s.cut(end.len())
+    if end.starts_with("a") || end.starts_with("â") { let _ = s.drop("e", rv) }
+    true
+}
+
+// -- German --------------------------------------------------------------------
+
+/// Writes ae, oe and ue as the one letter that they stand for.
+priv fn unfolded(w: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let next: u8 = if i + 1 < w.len() { w[i + 1] } else { 0 }
+        if w[i] == 'q' && next == 'u' { out.push_bytes(w[i..i + 2]); i += 2 } else if next == 'e' && w[i] is 'a' | 'o' | 'u' {
+            out.push_bytes(std.bytes.of_str(match w[i] { 'a' => "ä", 'o' => "ö", _ => "ü" }))
+            i += 2
+        } else { out.push(w[i]); i += 1 }
+    }
+    out
+}
+/// The stem of a German word in lower case.
+fn german_stem(word: str) -> str {
+    let w: Vec<u8> = []
+    let plain = word.replace("ß", "ss")
+    let b = std.bytes.of_str(plain)
+    let at: u64 = 0
+    // A `u` or `y` between vowels is written large.
+    while at < b.len() {
+        let (c, next) = letter_from(b, at)
+        let (d, then) = letter_from(b, next)
+        let (e, last) = letter_from(b, then)
+        if is_wide_vowel(c, true) && (d == 117 || d == 121) && is_wide_vowel(e, true) { w.push_bytes(b[at..next]); w.push(if d == 117 { 'U' } else { 'Y' }); at = then } else { w.push_bytes(b[at..next]); at = next }
+    }
+    let s = Stem { w: unfolded(w) }
+    let third: u64 = 0
+    let many: u64 = 0
+    while many < 3 && third < s.w.len() { third = letter_from(s.w, third).1; many += 1 }
+    if many < 3 { s.r1 = s.w.len(); s.r2 = s.w.len() } else {
+        let first = wide_region(s.w, 0, true)
+        s.r2 = wide_region(s.w, first, true)
+        s.r1 = std.num.max(first, third)
+    }
+    // 1
+    match s.longest(["em", "ern", "er", "e", "en", "es", "s", "erin", "erinnen", "ln", "lns"]) {
+        .None => {}
+        .Some(0) => if s.in_r1(2) && !(s.w.len() >= 6 && s.back(3) == 't' && s.back(4) == 's' && s.back(5) == 'y' && s.back(6) == 's') { s.cut(2) },
+        .Some(7) => if s.in_r1(4) { s.cut(4) },
+        .Some(8) => if s.in_r1(7) { s.cut(7) },
+        .Some(i) if i >= 9 => if s.in_r1(i - 7) { s.turn(i - 7, "l") },
+        .Some(6) => if s.in_r1(1) && s.back(2) is 'b' | 'd' | 'f' | 'g' | 'h' | 'k' | 'l' | 'm' | 'n' | 'r' | 't' { s.cut(1) },
+        .Some(i) => { let n: u64 = if i == 1 { 3 } else if i == 3 { 1 } else { 2 }; if s.in_r1(n) { s.cut(n); if i >= 3 && s.ends("niss") { s.cut(1) } } }
+    }
+    // 2
+    match s.longest(["en", "er", "est", "st"]) {
+        .None => {}
+        .Some(3) => if s.in_r1(2) && s.back(3) is 'b' | 'd' | 'f' | 'g' | 'h' | 'k' | 'l' | 'm' | 'n' | 't' {
+            let (i, before): (u64, u64) = (0, 0)
+            while i < s.w.len() - 3 { i = letter_from(s.w, i).1; before += 1 }
+            if before >= 3 { s.cut(2) }
+        },
+        .Some(i) => { let n: u64 = if i == 2 { 3 } else { 2 }; if s.in_r1(n) { s.cut(n) } }
+    }
+    // 3
+    let (r1, r2) = (s.r1, s.r2)
+    match s.longest(["end", "ung", "ig", "ik", "isch", "lich", "heit", "keit"]) {
+        .None => {}
+        .Some(0 | 1) => if s.in_r2(3) { s.cut(3); if s.ends("ig") && s.in_r2(2) && s.back(3) != 'e' { s.cut(2) } },
+        .Some(2 | 3) => if s.in_r2(2) && s.back(3) != 'e' { s.cut(2) },
+        .Some(4) => if s.in_r2(4) && s.back(5) != 'e' { s.cut(4) },
+        .Some(7) => if s.in_r2(4) { s.cut(4); if !s.drop("lich", r2) { let _ = s.drop("ig", r2) } },
+        _ => if s.in_r2(4) { s.cut(4); if !s.drop("er", r1) { let _ = s.drop("en", r1) } },
+    }
+    std.text.from_utf8_lossy(s.w).replace("U", "u").replace("Y", "y").replace("ä", "a").replace("ö", "o").replace("ü", "u")
+}

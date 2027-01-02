@@ -198,42 +198,48 @@ fn config_words(db: Db, oid: i64, me: u64) -> Vec<(i64, Vec<i64>)> fails { SqlEr
     }
     out
 }
+/// The languages whose words are known here.
+@derive(Copy, Eq) pub enum Tongue { None, English, French, German }
+priv fn tongue_named(name: str, what: str) -> Tongue fails { SqlError } { match name { "english" => .English, "french" => .French, "german" => .German, _ => fail unsupported(what, 0) } }
+priv fn Tongue.drops(t: Tongue, w: str) -> bool {
+    if w.len() > 12 { return false }
+    match t { .None => false, .English => is_dropped(w), .French => FRENCH_DROPPED.any({ x => x == w }), .German => GERMAN_DROPPED.any({ x => x == w }) }
+}
+priv fn Tongue.stem(t: Tongue, w: str) -> str { match t { .English => english_stem(w), .French => french_stem(w), .German => german_stem(w), .None => w.clone() } }
 /// What a dictionary makes of words.
 @derive(Copy, Eq) priv enum Craft {
-    /// Small letters. `english`: without the words that say too little. `strict`: leaves the rest to the next dictionary.
-    Plain { english: bool, strict: bool },
-    Stems { english: bool },
+    /// Small letters. `without`: the language whose words that say too little are left out. `strict`: leaves the rest to the next dictionary.
+    Plain { without: Tongue, strict: bool },
+    Stems { of: Tongue, without: Tongue },
     /// Changes what the next one is asked.
     Accents }
 priv fn craft_of(db: Db, oid: i64, me: u64) -> Craft fails { SqlError } {
-    if oid == SIMPLE_DICTIONARY { return .Plain { english: false, strict: false } }
+    if oid == SIMPLE_DICTIONARY { return .Plain { without: .None, strict: false } }
     if oid == ACCENT_DICTIONARY { return .Accents }
     let name = dictionary_shown(db, oid, me)
     if db.thing_by(oid, me) is .Some(o) && o.class is .Dictionary {
-        let (english, strict, language) = (false, false, "")
+        let (without, strict, language): (Tongue, bool, str) = (.None, false, "")
         for i in 1..o.texts.len() {
             let x = o.texts[i].split_once("=") catch { _ => continue }
             match x.before {
-                "stopwords" => { if lower(x.after) != "english" { fail unsupported("a list of ${x.after} stop words", 0) }; english = true }
+                "stopwords" => without = tongue_named(lower(x.after), "a list of ${x.after} stop words")?,
                 "accept" => strict = lower(x.after) is "false" | "off" | "0",
                 "language" => language = lower(x.after),
                 _ => fail unsupported("the option ${x.before} of a dictionary", 0),
             }
         }
-        if o.texts[0] == "simple" { return .Plain { english, strict } }
-        if language != "english" { fail unsupported("finding the stems of $language words", 0) }
-        return .Stems { english }
+        if o.texts[0] == "simple" { return .Plain { without, strict } }
+        return .Stems { of: tongue_named(language, "finding the stems of $language words")?, without }
     }
-    if name == "english_stem" { return .Stems { english: true } }
-    if name.ends_with("_stem") { fail unsupported("finding the stems of ${name[0..name.len() - 5]} words", 0) }
+    if name.ends_with("_stem") { let of = name[0..name.len() - 5]; let t = tongue_named(of, "finding the stems of $of words")?; return .Stems { of: t, without: t } }
     fail bad("XX000", "cache lookup failed for text search dictionary $oid")
 }
 /// `.None` if the dictionary does not know the word, and nothing if it says too little.
 priv fn Craft.apply(d: Craft, word: str) -> Option<str> {
     match d {
         .Accents => unaccented(word),
-        .Plain { english, strict } => { let w = std.text.lower(word); if english && is_dropped(w) || w == "" { .Some("") } else if strict { .None } else { .Some(move w) } }
-        .Stems { english } => { let w = std.text.lower(word); if english && is_dropped(w) || w == "" { .Some("") } else { .Some(english_stem(w)) } }
+        .Plain { without, strict } => { let w = std.text.lower(word); if without.drops(w) || w == "" { .Some("") } else if strict { .None } else { .Some(move w) } }
+        .Stems { of, without } => { let w = std.text.lower(word); if without.drops(w) || w == "" { .Some("") } else { .Some(of.stem(w)) } }
     }
 }
 fn lexize(db: Db, oid: i64, word: str, me: u64) -> Option<str> fails { SqlError } { craft_of(db, oid, me)?.apply(word) }

@@ -18,7 +18,7 @@ fn xml_value(db: Db, v: Value, t: Ty, marked: bool, me: u64) -> str fails { SqlE
         return out
     }
     let shown = match (v, of.kind) {
-        (.Text(s), .Xml) => return s.clone(),
+        (.Text(s), .Xml) => return show_xml(s),
         (.Bool(b), _) => if b { "true" } else { "false" },
         (.Int(n), .Date) => if is_endless(n) { fail no_endless("date") } else { show_date(n) },
         (.Int(n), .Timestamp) => if is_endless(n) { fail no_endless("timestamp") } else { show_when(n, "T", "") },

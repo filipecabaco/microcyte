@@ -185,7 +185,7 @@ fn Binder.step(mut b: Binder, db: Db, how: str, all: Vec<Bound>) -> (Bound, bool
         let r = db.routine(std.num.parse_i64(how[1..how.len()]) ?? 0, b.me) ?? fail bad("42883", "a function of the aggregate does not exist")
         let .Some((m, _)) = suits_call(r, types, [], []) else { fail move wrong }
         let nodes = b.call_nodes(db, m, all)?
-        return (bound(.User { oid: r.oid, args: move nodes, types: m.given(), ty: m.gives, strict: r.strict, writes: false, many: false, shape: [] }, m.gives.base()), r.strict)
+        return (bound(.User { oid: r.oid, args: move nodes, types: m.given(), ty: m.gives, strict: r.strict, writes: false, wavers: r.volatile == 2, many: false, shape: [] }, m.gives.base()), r.strict)
     }
     for i in 0..STEPS.len() {
         let (name, takes, op) = STEPS[i]

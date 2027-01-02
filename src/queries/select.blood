@@ -106,7 +106,8 @@ fn Binder.named_query(mut b: Binder, db: Db, c: Cte) -> (Named, Query) fails { S
     if height > MAX_HEIGHT { fail bad("54001", "the statement has more than $MAX_HEIGHT operations inside each other") }
     b.reach = reach
     q.name = c.name.clone()
-    if c.how == 1 { q.apart = true }
+    // What can be something else each time is worked out once, whoever reads it.
+    if c.how == 1 || query_holds(q, .Wavering) { q.apart = true }
     b.ids += 1
     (Named { name: c.name.clone(), id: b.ids, columns: q.columns.clone(), height }, move q)
 }

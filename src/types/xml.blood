@@ -320,11 +320,12 @@ fn Declaration.shown(d: Declaration) -> str {
     if d.alone == "" && d.version is "" | "1.0" { return "" }
     "<?xml version=\"${if d.version == "" { "1.0" } else { d.version }}\"${if d.alone == "" { "" } else { " standalone=\"${d.alone}\"" }}?>"
 }
-/// The text as a client gets it: with no more of a declaration than it needs.
+/// The text as a client gets it: with no more of a declaration than it needs, and without the line break behind that.
 fn show_xml(s: str) -> str {
-    if !s.starts_with("<?xml") { return s.clone() }
     let d = declaration_of(s) catch { _ => return s.clone() }
-    if d.len == 0 { s.clone() } else { "${d.shown()}${s[d.len..s.len()]}" }
+    let said = if d.len == 0 { "" } else { d.shown() }
+    let from = if said == "" && d.len < s.len() && s.byte(d.len) == '\n' { d.len + 1 } else { d.len }
+    "$said${s[from..s.len()]}"
 }
 fn check_xml(s: str, whole: bool) fails { SqlError } {
     if !whole && !s.contains("<") && !s.contains("&") && !s.contains("]]>") && !std.bytes.of_str(s).any({ b => b < 32 && !xml_gap(b) }) { return }

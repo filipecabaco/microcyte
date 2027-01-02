@@ -82,6 +82,8 @@ priv fn folds(q: Query) -> bool {
     let .Core(p) = q.body else { return false }
     !(q.order.len() > 0 || q.limit.is_some() || q.offset.is_some() || q.with_.len() > 0 || p.group.is_some() || p.having.is_some() || p.distinct || p.distinct_on > 0 || p.sets.len() > 0 || p.windows.len() > 0)
 }
+/// Whether something it gives can be something else each time, which Postgres works out apart from the rest.
+priv fn gives_wavering(q: Query) -> bool { if q.body is .Core(p) { p.targets.any({ n => node_holds(n, .Wavering) }) } else { false } }
 /// Whether a query ends with its groups, which the step around it reads just so.
 priv fn sums_up(q: Query) -> bool {
     let .Core(p) = q.body else { return false }
@@ -128,7 +130,7 @@ fn Drawer.feed(mut d: Drawer, c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut fil
         }
         .Query { query, .. } => {
             let x = d.alone(c, db, query, key)
-            if mine.len() == 0 && folds(query) {
+            if mine.len() == 0 && folds(query) && !gives_wavering(query) {
                 let given = std.mem.take(mut d.given)
                 for i in 0..std.num.min(width, given.len()) { if base + i < d.rows.len() { d.rows[base + i] = given[i].clone() } }
                 return x
@@ -147,6 +149,7 @@ fn Drawer.feed(mut d: Drawer, c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut fil
             d.rename(base, width, own)
             x.parent = "Subquery"
             let y = over("Subquery Scan", move x)
+            y.total = y.kids[0].total + y.rows * ROW_TAKES
             y.alias = move own
             y
         }

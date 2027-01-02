@@ -626,7 +626,7 @@ priv fn Drawer.core(mut d: Drawer, c: Ctx, db: Db, p: CorePlan, key: str) -> (Pl
         let out = over("Aggregate", move step)
         out.title = if keys.len() > 0 { "HashAggregate" } else { "Aggregate" }
         out.strategy = if keys.len() > 0 { "Hashed" } else { "Plain" }
-        out.start = out.kids[0].total + out.kids[0].rows * 0.01
+        out.start = out.kids[0].total + out.kids[0].rows * WORK_TAKES * (g.sums.len() + g.keys.len()).to_f64()
         out.rows = if keys.len() > 0 { groups } else { 1.0 }
         out.total = out.start + out.rows * 0.01
         out.key = "$key#g"

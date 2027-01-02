@@ -53,3 +53,8 @@ test "keys are in the order of the values" {
     assert key_of(values_of(.Numeric, ["1.50"])) == key_of(values_of(.Numeric, ["1.5"]))
     assert key_of(values_of(.Numeric, ["0.00"])) == key_of(values_of(.Numeric, ["0"]))
 }
+test "words lose their endings in each language" {
+    for (word, want) in [("continuellement", "continuel"), ("chevaux", "cheval"), ("l'œil", "œil"), ("impossible", "impossibl"), ("naïveté", "naïvet"), ("niais", "ni"), ("", "")] { std.test.assert_eq(word, french_stem(word), want) }
+    for (word, want) in [("häuser", "haus"), ("straßen", "strass"), ("unmögliche", "unmog"), ("ergebnissen", "ergebnis"), ("aktuell", "aktull"), ("é", "é")] { std.test.assert_eq(word, german_stem(word), want) }
+    for (word, want) in [("running", "run"), ("national", "nation")] { std.test.assert_eq(word, english_stem(word), want) }
+}

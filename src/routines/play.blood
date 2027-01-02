@@ -71,7 +71,7 @@ fn Ctx.settled(mut c: Ctx, db: Db, f: Frame, x: Phrase, e: Expr, to: Ty, modifie
     let made: Result<(Node, Ty), SqlError> = try {
         let v = b.expr(db, e)?
         let t = v.whole()
-        if b.unfit || node_writes(v.node) || (b.ids != from && node_holds(v.node, true)) || b.scopes[0].sets.len() > 0 || (v.ty.is(.Record) && (v.ty.id == 0 || !to.is(.Unknown))) {
+        if b.unfit || node_writes(v.node) || (b.ids != from && node_holds(v.node, .Reads)) || b.scopes[0].sets.len() > 0 || (v.ty.is(.Record) && (v.ty.id == 0 || !to.is(.Unknown))) {
             fail bad("XX000", "")
         }
         if to.is(.Unknown) { (move v.node, if t.is(.Unknown) { ty(.Text) } else { t }) } else {
@@ -455,48 +455,50 @@ fn Ctx.told(c: Ctx, mut f: Frame, e: SqlError) -> SqlError {
 
 // -- what changes something ---------------------------------------------------
 
-fn node_writes(n: Node) -> bool { node_holds(n, false) }
-fn query_writes(q: Query) -> bool { query_holds(q, false) }
-fn feed_writes(f: Feed) -> bool { feed_holds(f, false) }
-/// Whether anything in an expression changes the database, or with `reads` looks into a table or what `WITH` has.
-fn node_holds(n: Node, reads: bool) -> bool {
+fn node_writes(n: Node) -> bool { node_holds(n, .Writes) }
+fn query_writes(q: Query) -> bool { query_holds(q, .Writes) }
+fn feed_writes(f: Feed) -> bool { feed_holds(f, .Writes) }
+/// `Reads`: a table, or what `WITH` has. `Wavering`: a function that can give something else each time, as `volatile` ones may.
+@derive(Copy, Eq) pub enum Seeks { Writes, Reads, Wavering }
+/// Whether there is such a thing anywhere in an expression.
+fn node_holds(n: Node, seeks: Seeks) -> bool {
     match n {
-        .User { args, writes: w, .. } => (!reads && w) || args.any({ x => node_holds(x, reads) }),
+        .User { args, writes: w, wavers, .. } => (seeks is .Writes && w) || (seeks is .Wavering && wavers) || args.any({ x => node_holds(x, seeks) }),
         .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) | .Given(_) | .Col(_) => false,
-        .And(a, b) | .Or(a, b) => node_holds(a, reads) || node_holds(b, reads),
-        .Not(x) => node_holds(x, reads),
-        .Compare { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
-        .Math { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
-        .IsDistinct { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
-        .Cast { x, .. } => node_holds(x, reads),
-        .Case { arms, other } => arms.any({ a => node_holds(a.0, reads) || node_holds(a.1, reads) }) || node_holds(other, reads),
-        .Coalesce(xs) | .List(xs) => xs.any({ x => node_holds(x, reads) }),
-        .In { x, list, .. } => node_holds(x, reads) || list.any({ y => node_holds(y, reads) }),
-        .Sub { x, query, .. } => query_holds(query, reads) || (if x is .Some(y) { node_holds(y, reads) } else { false }),
-        .Quantified { x, array, .. } => node_holds(x, reads) || node_holds(array, reads),
-        .Each { x, array, test_, .. } => node_holds(x, reads) || node_holds(array, reads) || node_holds(test_, reads),
-        .IsNull { x, .. } => node_holds(x, reads),
-        .IsBool { x, .. } => node_holds(x, reads),
-        .Item { x, i } => node_holds(x, reads) || node_holds(i, reads),
-        .Call { args, .. } => args.any({ x => node_holds(x, reads) }),
+        .And(a, b) | .Or(a, b) => node_holds(a, seeks) || node_holds(b, seeks),
+        .Not(x) => node_holds(x, seeks),
+        .Compare { l, r, .. } => node_holds(l, seeks) || node_holds(r, seeks),
+        .Math { l, r, .. } => node_holds(l, seeks) || node_holds(r, seeks),
+        .IsDistinct { l, r, .. } => node_holds(l, seeks) || node_holds(r, seeks),
+        .Cast { x, .. } => node_holds(x, seeks),
+        .Case { arms, other } => arms.any({ a => node_holds(a.0, seeks) || node_holds(a.1, seeks) }) || node_holds(other, seeks),
+        .Coalesce(xs) | .List(xs) => xs.any({ x => node_holds(x, seeks) }),
+        .In { x, list, .. } => node_holds(x, seeks) || list.any({ y => node_holds(y, seeks) }),
+        .Sub { x, query, .. } => query_holds(query, seeks) || (if x is .Some(y) { node_holds(y, seeks) } else { false }),
+        .Quantified { x, array, .. } => node_holds(x, seeks) || node_holds(array, seeks),
+        .Each { x, array, test_, .. } => node_holds(x, seeks) || node_holds(array, seeks) || node_holds(test_, seeks),
+        .IsNull { x, .. } => node_holds(x, seeks),
+        .IsBool { x, .. } => node_holds(x, seeks),
+        .Item { x, i } => node_holds(x, seeks) || node_holds(i, seeks),
+        .Call { f, args, .. } => (seeks is .Wavering && f is .Random | .RandomBytes | .Clock | .NewUuid | .TimeUuid | .Plus(.RandomIn | .RandomNormal | .UuidNew | .TimeOfDay | .Sleep)) || args.any({ x => node_holds(x, seeks) }),
     }
 }
-fn query_holds(q: Query, reads: bool) -> bool {
-    if reads && q.with_.len() > 0 { return true }
-    if q.with_.any({ w => query_holds(w.1, reads) }) { return true }
+fn query_holds(q: Query, seeks: Seeks) -> bool {
+    if seeks is .Reads && q.with_.len() > 0 { return true }
+    if q.with_.any({ w => query_holds(w.1, seeks) }) { return true }
     match q.body {
-        .Core(p) => (if p.from_ is .Some(f) { feed_holds(f, reads) } else { false }) || p.where_.any({ x => node_holds(x, reads) }) || p.targets.any({ x => node_holds(x, reads) }) || p.sets.any({ s => s.args.any({ x => node_holds(x, reads) }) })
-            || (if p.group is .Some(g) { g.keys.any({ x => node_holds(x, reads) }) || g.sums.any({ s => s.args.any({ x => node_holds(x, reads) }) }) } else { false }) || (if p.having is .Some(h) { node_holds(h, reads) } else { false }),
-        .Values(rows) => rows.any({ r => r.any({ x => node_holds(x, reads) }) }),
-        .Nested(inner) => query_holds(inner, reads),
-        .Set { l, r, .. } => query_holds(l, reads) || query_holds(r, reads),
-        .Loop { first, step, .. } => query_holds(first, reads) || query_holds(step, reads),
+        .Core(p) => (if p.from_ is .Some(f) { feed_holds(f, seeks) } else { false }) || p.where_.any({ x => node_holds(x, seeks) }) || p.targets.any({ x => node_holds(x, seeks) }) || p.sets.any({ s => s.args.any({ x => node_holds(x, seeks) }) })
+            || (if p.group is .Some(g) { g.keys.any({ x => node_holds(x, seeks) }) || g.sums.any({ s => s.args.any({ x => node_holds(x, seeks) }) }) } else { false }) || (if p.having is .Some(h) { node_holds(h, seeks) } else { false }),
+        .Values(rows) => rows.any({ r => r.any({ x => node_holds(x, seeks) }) }),
+        .Nested(inner) => query_holds(inner, seeks),
+        .Set { l, r, .. } => query_holds(l, seeks) || query_holds(r, seeks),
+        .Loop { first, step, .. } => query_holds(first, seeks) || query_holds(step, seeks),
     }
 }
-fn feed_holds(f: Feed, reads: bool) -> bool {
+fn feed_holds(f: Feed, seeks: Seeks) -> bool {
     match f {
-        .Query { query, .. } => query_holds(query, reads), .Table { .. } | .Family { .. } | .System { .. } | .With { .. } => reads, .Beside { feed } => feed_holds(feed, reads), .Call { args, .. } => args.any({ x => node_holds(x, reads) }),
-        .Join { l, r, on, .. } => feed_holds(l, reads) || feed_holds(r, reads) || on.any({ x => node_holds(x, reads) }),
+        .Query { query, .. } => query_holds(query, seeks), .Table { .. } | .Family { .. } | .System { .. } | .With { .. } => seeks is .Reads, .Beside { feed } => feed_holds(feed, seeks), .Call { args, .. } => args.any({ x => node_holds(x, seeks) }),
+        .Join { l, r, on, .. } => feed_holds(l, seeks) || feed_holds(r, seeks) || on.any({ x => node_holds(x, seeks) }),
     }
 }
 /// The value of an expression that may change the database.

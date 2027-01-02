@@ -16,21 +16,21 @@ priv const DROPPED: [str; 127] = [
 fn is_dropped(word: str) -> bool { if word.len() > 10 { return false }; for i in 0..DROPPED.len() { if DROPPED[i] == word { return true } }; false }
 
 /// A word while it is worked on. `r1` and `r2` are where the two regions begin, which most endings have to be in.
-priv struct Stem { w: Vec<u8>, r1: u64 = 0, r2: u64 = 0 }
+struct Stem { w: Vec<u8>, r1: u64 = 0, r2: u64 = 0 }
 priv fn is_vowel(c: u8) -> bool { c is 'a' | 'e' | 'i' | 'o' | 'u' | 'y' }
-priv fn Stem.ends(s: Stem, end: str) -> bool {
+fn Stem.ends(s: Stem, end: str) -> bool {
     if end.len() > s.w.len() { return false }
     let from = s.w.len() - end.len()
     for i in 0..end.len() { if s.w[from + i] != end.byte(i) { return false } }
     true
 }
 /// The character so many places before the end, counted from 1, or 0.
-priv fn Stem.back(s: Stem, n: u64) -> u8 { if n <= s.w.len() { s.w[s.w.len() - n] } else { 0 } }
-priv fn Stem.cut(mut s: Stem, n: u64) { s.w.truncate(s.w.len() - std.num.min(n, s.w.len())) }
+fn Stem.back(s: Stem, n: u64) -> u8 { if n <= s.w.len() { s.w[s.w.len() - n] } else { 0 } }
+fn Stem.cut(mut s: Stem, n: u64) { s.w.truncate(s.w.len() - std.num.min(n, s.w.len())) }
 /// Puts another ending in place of one of so many characters.
-priv fn Stem.turn(mut s: Stem, n: u64, to: str) { s.cut(n); for b in std.bytes.of_str(to) { s.w.push(b) } }
-priv fn Stem.in_r1(s: Stem, n: u64) -> bool { s.w.len() >= s.r1 + n }
-priv fn Stem.in_r2(s: Stem, n: u64) -> bool { s.w.len() >= s.r2 + n }
+fn Stem.turn(mut s: Stem, n: u64, to: str) { s.cut(n); for b in std.bytes.of_str(to) { s.w.push(b) } }
+fn Stem.in_r1(s: Stem, n: u64) -> bool { s.w.len() >= s.r1 + n }
+fn Stem.in_r2(s: Stem, n: u64) -> bool { s.w.len() >= s.r2 + n }
 priv fn Stem.vowel_before(s: Stem, n: u64) -> bool { if n > s.w.len() { return false }; for i in 0..s.w.len() - n { if is_vowel(s.w[i]) { return true } }; false }
 /// The place behind the first consonant that follows a vowel.
 priv fn region_after(w: [u8], from: u64) -> u64 { let i = from + 1; while i < w.len() { if !is_vowel(w[i]) && is_vowel(w[i - 1]) { return i + 1 }; i += 1 }; w.len() }
@@ -44,7 +44,7 @@ priv fn Stem.short_end(s: Stem, n: u64) -> bool {
     c == 3 && s.w[0] == 'p' && s.w[1] == 'a' && s.w[2] == 's' && s.w[3] == 't'
 }
 /// The longest of these endings that the word has, as its place in the list.
-priv fn Stem.longest(s: Stem, ends: [str]) -> Option<u64> {
+fn Stem.longest(s: Stem, ends: [str]) -> Option<u64> {
     let found: Option<u64> = .None
     let size: u64 = 0
     for i in 0..ends.len() { if ends[i].len() > size && s.ends(ends[i]) { found = .Some(i); size = ends[i].len() } }
@@ -89,7 +89,7 @@ priv fn Stem.verbs(mut s: Stem) {
     }
     if s.r1 >= s.w.len() && s.short_end(0) { s.turn(0, "e") }
 }
-priv fn starts_bytes(w: [u8], x: str) -> bool { if x.len() > w.len() { return false }; for i in 0..x.len() { if w[i] != x.byte(i) { return false } }; true }
+fn starts_bytes(w: [u8], x: str) -> bool { if x.len() > w.len() { return false }; for i in 0..x.len() { if w[i] != x.byte(i) { return false } }; true }
 
 priv const SECOND: [(str, str); 24] = [("tional", "tion"), ("enci", "ence"), ("anci", "ance"), ("abli", "able"), ("entli", "ent"), ("izer", "ize"), ("ization", "ize"), ("ational", "ate"), ("ation", "ate"), ("ator", "ate"), ("alism", "al"), ("aliti", "al"), ("alli", "al"),
     ("fulness", "ful"), ("ousli", "ous"), ("ousness", "ous"), ("iveness", "ive"), ("iviti", "ive"), ("biliti", "ble"), ("bli", "ble"), ("ogi", "og"), ("fulli", "ful"), ("lessli", "less"), ("li", "")]

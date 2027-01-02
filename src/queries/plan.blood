@@ -30,7 +30,7 @@ pub enum Node {
     List(Vec<Node>),
     Call { f: Fun, args: Vec<Node>, types: Vec<Ty> },
     /// A routine. `writes`: it can change the database. `many`: it gives any number of rows.
-    User { oid: i64, args: Vec<Node>, types: Vec<Ty>, ty: Ty, strict: bool, writes: bool, many: bool,
+    User { oid: i64, args: Vec<Node>, types: Vec<Ty>, ty: Ty, strict: bool, writes: bool, wavers: bool, many: bool,
         /// What a row that it gives looks like, where only the call says that.
         shape: Vec<(str, Ty, i64)> },
     /// The value of a window function, counted from the end of the row.

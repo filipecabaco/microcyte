@@ -188,7 +188,7 @@ fn Binder.user_call(mut b: Binder, db: Db, n: Name, all: Vec<Bound>, names: Vec<
     if m.r.many && b.no_sums != "" && b.no_sums != "GROUP BY" { fail bad_at("0A000", "set-returning functions are not allowed in ${b.no_sums}", pos.at) }
     let nodes = b.call_nodes(db, m, all)?
     let gives = m.gives
-    let out = bound(.User { oid: m.r.oid, args: move nodes, types: m.given(), ty: gives, strict: m.r.strict, writes: db.writes(m.r, b.me), many: m.r.many, shape: [] }, gives.base())
+    let out = bound(.User { oid: m.r.oid, args: move nodes, types: m.given(), ty: gives, strict: m.r.strict, writes: db.writes(m.r, b.me), wavers: m.r.volatile == 2, many: m.r.many, shape: [] }, gives.base())
     if gives.is(.Record) && gives.id == 0 {
         // What is in it is known from its arguments.
         let node = move out.node

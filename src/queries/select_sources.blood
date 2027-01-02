@@ -676,8 +676,8 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
                 }
                 for i in 0..defs.len() { fields.push(OutColumn { name: columns[i].clone(), ty: db.meant(defs[i].ty, defs[i].named, pos.at, b.me)?, modifier: defs[i].modifier }) }
                 let node = x.node.clone()
-                if node is .User { oid, args, types, strict, writes, many, .. } {
-                    x.node = .User { oid, args: args.clone(), types: types.clone(), ty: gives, strict, writes, many,
+                if node is .User { oid, args, types, strict, writes, wavers, many, .. } {
+                    x.node = .User { oid, args: args.clone(), types: types.clone(), ty: gives, strict, writes, wavers, many,
                         shape: [(k.name.clone(), k.ty, k.modifier) for k in fields] }
                 }
             }
