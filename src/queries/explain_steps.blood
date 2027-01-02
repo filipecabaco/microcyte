@@ -694,7 +694,7 @@ priv fn Drawer.core(mut d: Drawer, c: Ctx, db: Db, p: CorePlan, key: str) -> (Pl
 priv fn Drawer.sum(mut d: Drawer, c: Ctx, db: Db, s: Aggregate) -> str {
     let name = match s.f {
         .CountAll => return if s.filter is .Some(f) { "count(*) FILTER (WHERE ${d.text(c, db, f, ty(.Bool))})" } else { "count(*)" },
-        .Count => "count", .SumInt | .SumNumeric | .SumFloat => "sum", .AvgNumeric | .AvgFloat => "avg", .Min => "min", .Max => "max", .StringAgg => "string_agg", .ArrayAgg | .ArraysAgg => "array_agg",
+        .XmlAgg => "xmlagg", .Count => "count", .SumInt | .SumNumeric | .SumFloat => "sum", .AvgNumeric | .AvgFloat => "avg", .Min => "min", .Max => "max", .StringAgg => "string_agg", .ArrayAgg | .ArraysAgg => "array_agg",
         .JsonAgg => if s.ty.is(.Json) { "json_agg" } else { "jsonb_agg" }, .JsonObjectAgg => if s.ty.is(.Json) { "json_object_agg" } else { "jsonb_object_agg" },
         .Every => "bool_and", .Some => "bool_or", .Any => "any_value", .BitAnd => "bit_and", .BitOr => "bit_or", .BitXor => "bit_xor", .SumSpan => "sum",
         .AvgSpan => "avg", .Stats(k) => k.name(), .Own => "aggregate", .Ordered(k) => k.name(),
@@ -753,7 +753,7 @@ priv fn rows_title(db: Db, f: SetFun, args: Vec<Node>, me: u64) -> str {
         .Slots(k) => slot_function_name(k), .Series => "generate_series", .Unnest | .Members(_) => "unnest", .Subscripts => "generate_subscripts",
         .JsonItems => "jsonb_array_elements", .JsonItemsText => "jsonb_array_elements_text", .JsonEach => "jsonb_each", .JsonEachText => "jsonb_each_text",
         .JsonRows(_, _) => if args.len() > 3 && args[3] is .Const(.Text(n)) { n.clone() } else { "" },
-        .JsonKeys => "jsonb_object_keys", .Pieces => "string_to_table", .PathRows => "jsonb_path_query", .Grants => "aclexplode", .Backends => "pg_stat_get_backend_idset", .Savepoints => "pg_stat_get_backend_subxact", .Caughts => "regexp_matches",
+        .JsonKeys => "jsonb_object_keys", .Pieces => "string_to_table", .XmlRows => "xmltable", .PathRows => "jsonb_path_query", .Grants => "aclexplode", .Backends => "pg_stat_get_backend_idset", .Savepoints => "pg_stat_get_backend_subxact", .Caughts => "regexp_matches",
         .Splits => "regexp_split_to_table", .Split => "ts_parse", .Debugged => "ts_debug", .Tokens => "ts_token_type", .Options => "pg_options_to_table",
         .Extensions => "pg_available_extensions", .Tree => "pg_partition_tree", .Ancestors => "pg_partition_ancestors",
         .Channels => "pg_listening_channels", .InputError => "pg_input_error_info", .SequenceData => "pg_get_sequence_data",

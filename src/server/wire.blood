@@ -122,7 +122,7 @@ fn Parts.number(mut p: Parts, bytes: u64) -> u64 fails { SqlError } {
 fn Parts.name(mut p: Parts) -> str fails { SqlError } {
     let end = std.bytes.find_byte(p.data, p.at, p.data.len(), 0)
     if end == p.data.len() { fail bad("08P01", "invalid string in message") }
-    let s = std.bytes.to_str(p.data[p.at..end]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    let s = text_of_bytes(p.data[p.at..end])?
     p.at = end + 1
     s
 }

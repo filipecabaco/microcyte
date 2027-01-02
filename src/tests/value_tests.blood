@@ -19,6 +19,16 @@ test "text goes in and out as in Postgres" {
     let words = array_of(.Text)
     assert show_value(parse_value("{a,\"b c\",NULL,\"q\\\"\"}", words)?, words) == "{a,\"b c\",NULL,\"q\\\"\"}"
 }
+test "XML is checked, shown and searched" {
+    for (s, want) in [("a<b/>", "a<b/>"), ("<?xml version=\"1.0\"?><a/>", "<a/>"), ("<?xml version='1.1'?><a/>", "<?xml version=\"1.1\"?><a/>")] { let got = trip(s, .Xml)?; std.test.assert_eq(s, got, want) }
+    for s in ["<", "<a>", "<a></b>", "<a b='1' b='2'/>", "&nope;", "<a b='<'/>", "]]>"] { std.test.assert_eq(s, code(s, .Xml), "2200N") }
+    let doc = "<r><a x='1'>one</a><a>two</a><b/></r>"
+    for (path, want) in [("/r/a/text()", "one two"), ("//a[@x]", "<a x=\"1\">one</a>"), ("count(//a) + 1", "3"), ("//b/preceding-sibling::a[1]", "<a>two</a>"), ("/a", "")] {
+        let found = [if v is .Text(s) { s.clone() } else { "?" } for v in xpath_all(path, doc, [])?]
+        std.test.assert_eq(path, std.text.join(found, " "), want)
+    }
+    for path in ["/a[", "foo()", "//x:a"] { let got = try { let _ = xpath_all(path, doc, [])?; "" } catch { e => e.code.clone() }; assert got != "" }
+}
 test "what is no value is refused with Postgres's code" {
     for (s, k, want) in [("x", Kind.Int4, "22P02"), ("2147483648", .Int4, "22003"), ("2023-02-29", .Date, "22008"), ("{\"a\":}", .Jsonb, "22P02"),
         ("25:00", .Time, "22008"), ("1 moon", .Interval, "22007"), ("9999999999 days", .Interval, "22015"), ("\\xabc", .Bytea, "22023"), ("\\9", .Bytea, "22P02"),

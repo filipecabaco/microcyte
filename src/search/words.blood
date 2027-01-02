@@ -157,7 +157,7 @@ fn pull_vector(d: [u8]) -> Value fails { SqlError } {
         while at < d.len() && d[at] != 0 { at += 1 }
         if at + 3 > d.len() || at == from { fail wrong.clone() }
         if at - from > LONGEST_WORD { fail bad("54000", "word is too long (${at - from} bytes, max $LONGEST_WORD bytes)") }
-        let word = std.bytes.to_str(d[from..at]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+        let word = text_of_bytes(d[from..at])?
         let many = d[at + 1].to_u64() << 8 | d[at + 2].to_u64()
         at += 3
         if many > PLACES_WRITTEN || at + many * 2 > d.len() { fail wrong.clone() }

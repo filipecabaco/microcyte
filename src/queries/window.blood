@@ -237,10 +237,7 @@ priv fn Binder.window(mut b: Binder, db: Db, spec: WindowSpec) -> u64 fails { Sq
 }
 priv fn Binder.window_key(mut b: Binder, db: Db, e: Expr, what: str) -> Bound fails { SqlError } {
     let x = b.expr(db, e)?
-    if !x.ty.sorts() {
-        fail SqlError { code: "42883", msg: "could not identify an $what operator for type ${x.ty.name()}", pos: place(e).at,
-            hint: if what == "ordering" { "Use an explicit ordering operator or modify the query." } else { "" } }
-    }
+    if what == "ordering" { need_order(x.ty, place(e).at)? } else { need_equality(x.ty, place(e).at)? }
     if x.ty.is(.Unknown) { return bound(b.turn(db, move x, ty(.Text))?, ty(.Text)) }
     x
 }
@@ -574,7 +571,7 @@ priv fn Ctx.window_sum(mut c: Ctx, db: Db, t: Tally, s: Aggregate) -> Value need
 }
 priv fn Tally.put(mut t: Tally, f: Sum, args: Vec<Value>) fails { SqlError } {
     if !f.keeps() { return t.add(f, args)? }
-    if f is .StringAgg && args[0].is_null() { return }
+    if f is .StringAgg | .XmlAgg && args[0].is_null() { return }
     t.items.push(args.clone())
 }
 /// Takes back a value that was added first.

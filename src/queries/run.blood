@@ -409,7 +409,7 @@ priv fn Ctx.group(mut c: Ctx, db: Db, g: GroupPlan, move rows: Vec<Vec<Value>>) 
             }
             // What is put in order later keeps what it is ordered by behind it.
             if s.f.keeps() {
-                if s.f is .StringAgg && args[0].is_null() { continue }
+                if s.f is .StringAgg | .XmlAgg && args[0].is_null() { continue }
                 for i in 0..s.order.len() { args.push(c.eval(db, s.order[i].0, r)?) }
                 c.hold(args.len())?
                 tallies[at][i].items.push(move args)
@@ -463,7 +463,7 @@ fn Tally.sorted(t: Tally, s: Aggregate) -> Vec<Vec<Value>> {
 fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
     if s.f is .CountAll | .Count { return .Int(t.count) }
     if s.f is .Ordered(kind) { return t.ranked(kind, s)? }
-    if s.f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg {
+    if s.f is .StringAgg | .XmlAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg {
         if t.items.len() == 0 { return .Null }
         let items = t.sorted(s)
         return match s.f {
@@ -476,6 +476,7 @@ fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
                 }
                 .Text(std.text.from_utf8_lossy(out.view_of()))
             }
+            .XmlAgg => .Text(join_xml([if x[0] is .Text(w) { w.clone() } else { "" } for x in items])),
             .ArrayAgg => .Array([x[0].clone() for x in items]),
             .ArraysAgg => stacked([x[0].clone() for x in items], true)?,
             .JsonAgg => .Text("[${std.text.join([if x[0] is .Text(j) { j.clone() } else { "null" } for x in items], if on_lines(s) { ", \n " } else { ", " })}]"),

@@ -199,6 +199,8 @@ priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { Sql
         let .Text(s) = v else { return v.clone() }
         return read_typed(db, s, to, me)?
     }
+    // All of it, though a client sees less of a declaration.
+    if from.is(.Xml) && to.is_text() { return v.clone() }
     // Vectors count from 0, and go on doing so as an array.
     if from.is_vector() && to.array && v is .Array(xs) { return grid([(0, xs.len().to_i64())], [recast(db, x, from.item(), to.item(), me)? for x in xs]) }
     // As text has the spaces at its end, and as anything else it does not.

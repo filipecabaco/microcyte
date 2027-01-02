@@ -1,0 +1,177 @@
+namespace microcyte
+// What SQL writes about XML in a way of its own. Each becomes a call whose arguments say how it was written, and those that
+// only do so are never worked out by themselves:
+//
+//   xmlelement   name, then the attributes with their names, then what is in it
+//   xmlforest    values with their names
+//   xmlpi        name, then the text if there is one
+//   xmlparse     CONTENT or DOCUMENT, the text, whether spaces are preserved
+//   xmlserialize CONTENT or DOCUMENT, the XML, null as the type to make
+//   xmlroot      the XML, the version or null, what STANDALONE says
+//   xmltable     the path of rows, the document, the namespaces with their names, and a call `xmltable column` for each column
+
+/// `x IS DOCUMENT`
+const IS_DOCUMENT: str = "xml document"
+const XML_COLUMN: str = "xmltable column"
+fn is_xml_form(name: str) -> bool { name is "xmlelement" | "xmlforest" | "xmlconcat" | "xmlpi" | "xmlparse" | "xmlserialize" | "xmlroot" || name == IS_DOCUMENT }
+
+/// Values with names: `x AS a, b`. Without a name it is that of the column.
+priv fn Parser.named_values(mut p: Parser, what: str) -> Vec<Expr> fails { SqlError } {
+    let out: Vec<Expr> = []
+    while true {
+        let pos = p.pos()
+        let x = p.expr()?
+        let name = if p.take("as") { p.label()? } else if x is .Column { parts, .. } { parts[parts.len() - 1].clone() } else { fail bad_at("42601", "unnamed XML $what value must be a column reference", place(x).at) }
+        if what == "attribute" && out.any({ o => o is .Named { name: n, .. } && n == name }) { fail bad_at("42601", "XML attribute name \"$name\" appears more than once", pos.at) }
+        out.push(.Named { name: move name, x: move x, pos })
+        if !p.take(",") { break }
+    }
+    out
+}
+priv fn Parser.content_or_document(mut p: Parser) -> Expr fails { SqlError } { if p.take("document") { .Text("DOCUMENT") } else { p.need("content")?; .Text("CONTENT") } }
+/// `PASSING BY VALUE x`
+priv fn Parser.passing(mut p: Parser) -> Expr fails { SqlError } {
+    p.need("passing")?
+    if p.take("by") { if !p.take("ref") { p.need("value")? } }
+    let x = p.expr()?
+    if p.take("by") { if !p.take("ref") { p.need("value")? } }
+    x
+}
+/// A call that begins with one of these words and a bracket.
+fn Parser.xml_form(mut p: Parser, word: str, pos: Pos) -> Expr fails { SqlError } {
+    p.i += 2
+    let args: Vec<Expr> = []
+    match word {
+        "xmlelement" => {
+            p.need("name")?
+            args.push(.Text(p.label()?))
+            if p.sees(",") && p.sees_at(1, "xmlattributes") && p.sees_at(2, "(") { p.i += 3; for x in p.named_values("attribute")? { args.push(x.clone()) }; p.need(")")? }
+            while p.take(",") { args.push(p.expr()?) }
+        }
+        "xmlforest" => args = p.named_values("element")?,
+        "xmlconcat" => args = p.exprs()?,
+        "xmlpi" => { p.need("name")?; args.push(.Text(p.label()?)); if p.take(",") { args.push(p.expr()?) } }
+        "xmlparse" => {
+            args.push(p.content_or_document()?)
+            args.push(p.expr()?)
+            let keeps = p.take("preserve")
+            if keeps || p.take("strip") { p.need("whitespace")? }
+            args.push(.Bool(keeps))
+        }
+        "xmlserialize" => {
+            args.push(p.content_or_document()?)
+            args.push(p.expr()?)
+            p.need("as")?
+            let at = p.pos()
+            let (to, modifier, named) = p.type_name()?
+            args.push(.Cast { x: .Null, to, modifier, named: move named, pos: at })
+            if p.sees("indent") { fail unsupported("INDENT", p.pos().at) }
+            if p.take("no") { p.need("indent")? }
+        }
+        "xmlroot" => {
+            args.push(p.expr()?)
+            p.need(",")?
+            p.need("version")?
+            args.push(if p.take_all(["no", "value"]) { .Null } else { p.expr()? })
+            args.push(.Text(if p.take(",") {
+                p.need("standalone")?
+                if p.take("yes") { "YES" } else { p.need("no")?; if p.take("value") { "NO VALUE" } else { "NO" } }
+            } else { "" }))
+        }
+        _ => { args.push(p.expr()?); args.push(p.passing()?) }
+    }
+    p.need(")")?
+    call(word, move args, pos)
+}
+/// `XMLTABLE (...)`, of which the types of the columns stay apart.
+fn Parser.xml_table(mut p: Parser) -> (Expr, Vec<TypeRef>) fails { SqlError } {
+    let pos = p.pos()
+    p.i += 2
+    let spaces: Vec<Expr> = []
+    if p.sees("xmlnamespaces") && p.sees_at(1, "(") {
+        p.i += 2
+        while true {
+            if p.sees("default") { fail unsupported("DEFAULT namespace", p.pos().at) }
+            let at = p.pos()
+            let x = p.expr()?
+            p.need("as")?
+            spaces.push(.Named { name: p.label()?, x: move x, pos: at })
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+        p.need(",")?
+    }
+    let args: Vec<Expr> = [p.expr()?]
+    args.push(p.passing()?)
+    for s in spaces { args.push(s.clone()) }
+    p.need("columns")?
+    let types: Vec<TypeRef> = []
+    while true {
+        let at = p.pos()
+        let name = p.name()?
+        if p.take("for") {
+            p.need("ordinality")?
+            types.push(TypeRef { ty: ty(.Int4), modifier: -1, named: plain("") })
+            args.push(call(XML_COLUMN, [.Text(move name), .Null, .Null, .Bool(false), .Bool(true)], at))
+        } else {
+            let (to, modifier, named) = p.type_name()?
+            types.push(TypeRef { ty: to, modifier, named: move named })
+            let (path, other): (Option<Expr>, Option<Expr>) = (.None, .None)
+            let full: Option<bool> = .None
+            while true {
+                let here = p.pos().at
+                if p.take("path") { if path.is_some() { fail bad_at("42601", "only one PATH value per column is allowed", here) }; path = .Some(p.expr()?) }
+                else if p.take("default") { if other.is_some() { fail bad_at("42601", "only one DEFAULT value is allowed", here) }; other = .Some(p.expr()?) }
+                else if p.sees("null") || (p.sees("not") && p.sees_at(1, "null")) {
+                    let not = p.take("not")
+                    p.i += 1
+                    if full.is_some() { fail bad_at("42601", "conflicting or redundant NULL / NOT NULL declarations for column \"$name\"", here) }
+                    full = .Some(not)
+                } else { break }
+            }
+            args.push(call(XML_COLUMN, [.Text(move name), path ?? .Null, other ?? .Null, .Bool(full ?? false), .Bool(false)], at))
+        }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    (call("xmltable", move args, pos), move types)
+}
+
+/// A part of one of these, with the type that a bare literal has there.
+priv fn show_in_xml(x: Expr, as_xml: bool, s: Style) -> str { let shown = show_expr(x, 0, s); if x is .Text(_) && !(s is .Stored) { "$shown::${if as_xml { "xml" } else { "text" }}" } else { shown } }
+/// Writes one of these calls again.
+fn show_xml_form(name: str, args: Vec<Expr>, s: Style) -> str {
+    let each = [show_in_xml(if args[i] is .Named { x, .. } { x } else { args[i] }, name is "xmlconcat" || name == IS_DOCUMENT || (name == "xmlroot" && i == 0) || (name is "xmlserialize" | "xmlexists" && i == 1), s) for i in 0..args.len()]
+    let named = [if args[i] is .Named { name: n, x, .. } { "${each[i]} AS ${quote_name(n)}" } else { each[i].clone() } for i in 0..args.len()]
+    let word = fn_word(args)
+    match name {
+        "xmlelement" => {
+            let own = [named[i].clone() for i in 1..args.len() if args[i] is .Named { .. }]
+            let rest = [named[i].clone() for i in 1..args.len() if !(args[i] is .Named { .. })]
+            "XMLELEMENT(NAME ${quote_name(word)}${if own.len() == 0 { "" } else { ", XMLATTRIBUTES(${std.text.join(own, ", ")})" }}${std.text.join([", $x" for x in rest], "")})"
+        }
+        "xmlforest" => "XMLFOREST(${std.text.join(named, ", ")})",
+        "xmlconcat" => "XMLCONCAT(${std.text.join(each, ", ")})",
+        "xmlpi" => "XMLPI(NAME ${quote_name(word)}${if each.len() > 1 { ", ${each[1]}" } else { "" }})",
+        "xmlparse" => "XMLPARSE($word ${each[1]} ${if args[2] is .Bool(true) { "PRESERVE" } else { "STRIP" }} WHITESPACE)",
+        "xmlserialize" => "XMLSERIALIZE($word ${each[1]} AS ${each[2][6..each[2].len()]} NO INDENT)",
+        "xmlroot" => "XMLROOT(${each[0]}, VERSION ${if args[1] is .Null { "NO VALUE" } else { each[1] }}${if args[2] is .Text(a) && a != "" { ", STANDALONE $a" } else { "" }})",
+        "xmlexists" => "XMLEXISTS((${each[0]}) PASSING (${each[1]}))",
+        _ => "(${each[0]}) IS DOCUMENT",
+    }
+}
+priv fn fn_word(args: Vec<Expr>) -> str { if args.len() > 0 && args[0] is .Text(w) { w.clone() } else { "" } }
+fn show_xml_table(args: Vec<Expr>, types: Vec<TypeRef>, s: Style) -> str {
+    let spaces = ["${show_in_xml(x, false, s)} AS ${quote_name(name)}" for a in args if a is .Named { name, x, .. }]
+    let columns: Vec<str> = []
+    for a in args {
+        let .Call { name: kind, args: c, .. } = a else { continue }
+        if kind != XML_COLUMN { continue }
+        let t = types[columns.len()]
+        let name = quote_name(fn_word(c))
+        if c[4] is .Bool(true) { columns.push("$name FOR ORDINALITY"); continue }
+        let shown = show_expr(.Cast { x: .Null, to: t.ty, modifier: t.modifier, named: t.named.clone(), pos: Pos {} }, 0, s)
+        columns.push("$name ${shown[6..shown.len()]}${if c[2] is .Null { "" } else { " DEFAULT (${show_in_xml(c[2], false, s)})" }}${if c[1] is .Null { "" } else { " PATH (${show_in_xml(c[1], false, s)})" }}${if c[3] is .Bool(true) { " NOT NULL" } else { "" }}")
+    }
+    "XMLTABLE(${if spaces.len() == 0 { "" } else { "XMLNAMESPACES(${std.text.join(spaces, ", ")}), " }}(${show_in_xml(args[0], false, s)}) PASSING (${show_in_xml(args[1], true, s)}) COLUMNS ${std.text.join(columns, ", ")})"
+}

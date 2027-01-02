@@ -155,6 +155,7 @@ fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fa
                 let (a, c) = (x.columns[i].ty, y.columns[i].ty)
                 types.push(common_type([a, c]) ?? fail bad_at("42804", "$word types ${a.name()} and ${c.name()} cannot be matched", pos.at))
             }
+            if !(all && op is .Union) { for t in types { need_equality(t, first_of(l))? } }
             retype(db, mut x, types, b.me)?
             retype(db, mut y, types, b.me)?
             Query { columns: x.columns.clone(), body: .Set { op, all, l: move x, r: move y } }
@@ -168,6 +169,7 @@ fn Binder.body(mut b: Binder, db: Db, body: Body, order: Vec<Order>) -> Query fa
             _ => fail SqlError { code: "0A000", msg: "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", detail: "Only result column names can be used, not expressions or functions.", pos: place(o.x).at },
         }
         let .Some(i) = at else { fail bad_at("42703", "column \"${show_name(o.x)}\" does not exist", place(o.x).at) }
+        need_order(q.columns[i].ty, place(o.x).at)?
         q.order.push(Sort { i, desc: o.desc, nulls_first: o.nulls_first, json: q.columns[i].ty.base().is(.Jsonb) })
     }
     q
@@ -197,6 +199,7 @@ fn name_of(e: Expr) -> str { named(e) ?? match e {
 priv fn named(e: Expr) -> Option<str> {
     match e {
         .Column { parts, .. } => .Some(parts[parts.len() - 1].clone()),
+        .Call { name, .. } if name == IS_DOCUMENT => .None,
         .Call { name, .. } => .Some(called_name(name_within(name) ?? name).name),
         .Over { call, .. } => named(call),
         .Cast { x, .. } => named(x),
@@ -331,9 +334,11 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
         if at >= visible && core.distinct && core.distinct_on.len() == 0 {
             fail bad_at("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list", place(o.x).at)
         }
+        if at < visible { need_order(columns[at].ty, place(o.x).at)? }
         sorts.push(Sort { i: at, desc: o.desc, nulls_first: o.nulls_first, json: at < visible && columns[at].ty.base().is(.Jsonb) })
     }
     // `DISTINCT ON` keeps the first row for each key, so it sorts by the keys before anything else.
+    if core.distinct { for k in 0..visible { need_equality(columns[k].ty, if wanted[k] is .Expr(e) { place(e).at } else { 0 })? } }
     let on: Vec<u64> = []
     for e in core.distinct_on { on.push(if order.find_index({ o => o.x == e }) is .Some(j) { sorts[j].i } else { b.target(db, e, wanted, names, mut targets, "DISTINCT ON")? }) }
     for i in 0..on.len() {
@@ -363,6 +368,14 @@ priv fn Binder.sum_of_row(b: Binder, x: Expr, own: Vec<str>) -> Expr {
     if !all.any({ c => c.table == parts[n - 2] }) || all.any({ c => c.table == parts[n - 2] && c.name == parts[n - 1] }) { return x.clone() }
     call(parts[n - 1].replace(".", DOT), [.Column { parts: [parts[n - 2].clone()], pos }], pos)
 }
+priv fn first_of(b: Body) -> u64 { if b is .Core(c) && c.items.len() > 0 { place(c.items[0].x).at } else { 0 } }
+fn need_order(t: Ty, at: u64) fails { SqlError } {
+    if !t.sorts() && !t.is(.Record) { fail SqlError { code: "42883", msg: "could not identify an ordering operator for type ${t.name()}", pos: at, hint: "Use an explicit ordering operator or modify the query." } }
+}
+/// For what tells values apart without putting them in order.
+fn need_equality(t: Ty, at: u64) fails { SqlError } {
+    if !t.sorts() && !t.is_words() && !t.is(.Xid) && !t.is(.Record) { fail SqlError { code: "42883", msg: "could not identify an equality operator for type ${t.name()}", pos: at } }
+}
 /// What a value is sorted by.
 fn in_rank(x: Bound) -> Node { if x.ty.base().is(.Jsonb) { .Call { f: .JsonRank, args: [x.node.clone()], types: [ty(.Jsonb)] } } else { x.node.clone() } }
 /// The answer that `ORDER BY` means: one by its place or name, or another that is computed only for it.
@@ -373,9 +386,7 @@ priv fn Binder.target(mut b: Binder, db: Db, e: Expr, wanted: Vec<Wanted>, names
     let x = b.expr(db, e)?
     if x.is_row() { fail unsupported("a row of values in $what", place(e).at) }
     if x.ty.is_words() { fail unsupported("putting values of type ${x.ty.name()} in order", place(e).at) }
-    if !x.ty.sorts() {
-        fail SqlError { code: "42883", msg: "could not identify an ordering operator for type ${x.ty.name()}", pos: place(e).at, hint: "Use an explicit ordering operator or modify the query." }
-    }
+    if what == "ORDER BY" { need_order(x.ty, place(e).at)? } else { need_equality(x.ty, place(e).at)? }
     targets.push(in_rank(x))
     targets.len() - 1
 }
@@ -390,9 +401,7 @@ priv fn Binder.group_key(mut b: Binder, db: Db, g: Expr, wanted: Vec<Wanted>, na
         match wanted[i] { .Expr(w) => b.expr(db, w)?, .Column(c) => b.found(top, c, Pos {})? }
     } else { b.expr(db, g)? }
     if x.is_row() { fail unsupported("a row of values in GROUP BY", place(g).at) }
-    if !x.ty.sorts() && !x.ty.is_words() && !x.ty.is(.Xid) {
-        fail SqlError { code: "42883", msg: "could not identify an equality operator for type ${x.ty.name()}", pos: place(g).at }
-    }
+    need_equality(x.ty, place(g).at)?
     b.add_key(move e, x)
     move x.node
 }

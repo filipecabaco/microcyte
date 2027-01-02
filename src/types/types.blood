@@ -21,7 +21,7 @@ fn unsupported(what: str, pos: u64) -> SqlError {
 @derive(Copy, Eq)
 pub enum Kind {
     Unknown, Bool, Int2, Int4, Int8, Float8, Numeric, Text, Varchar, Char, Name, Date, Timestamp, Timestamptz,
-    Uuid, Json, Jsonb, Oid, Regclass, Regtype, Regnamespace, Regrole, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
+    Uuid, Json, Jsonb, Xml, Oid, Regclass, Regtype, Regnamespace, Regrole, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
     Float4, Bpchar, Bit, Varbit, Timetz, Money, Inet, Cidr, Macaddr, Point, Xid, Xid8, Lsn, Snapshot,
     /// Those of the extensions ltree and isn.
     Ltree, Lquery, Ltxtquery, Isbn, Isbn13,
@@ -54,11 +54,11 @@ fn no_function(name: str, types: Vec<Ty>, pos: Pos) -> SqlError {
         hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
 }
 fn type_names(types: Vec<Ty>) -> str { std.text.join([t.name() for t in types], ", ") }
-fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point) }
+fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point | .Xml) }
 
 /// Types of Postgres that share a kind: name, oid, oid of the array, size and category.
-const BUILT: [(str, i64, i64, i64, str); 40] = [
-    ("tsvector", 3614, 3643, -1, "U"), ("tsquery", 3615, 3645, -1, "U"), ("xml", 142, 143, -1, "U"), ("jsonpath", 4072, 4073, -1, "U"), ("box", 603, 1020, 32, "G"), ("line", 628, 629, 24, "G"),
+const BUILT: [(str, i64, i64, i64, str); 39] = [
+    ("tsvector", 3614, 3643, -1, "U"), ("tsquery", 3615, 3645, -1, "U"), ("jsonpath", 4072, 4073, -1, "U"), ("box", 603, 1020, 32, "G"), ("line", 628, 629, 24, "G"),
     ("lseg", 601, 1018, 32, "G"), ("path", 602, 1019, -1, "G"), ("polygon", 604, 1027, -1, "G"), ("circle", 718, 719, 24, "G"), ("macaddr8", 774, 775, 8, "U"),
     ("txid_snapshot", 2970, 2949, -1, "U"), ("regoper", 2203, 2208, 4, "N"),
     ("regoperator", 2204, 2209, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("cid", 29, 1012, 4, "U"),
@@ -97,6 +97,7 @@ fn info(k: Kind) -> Info {
         .Refcursor => ("refcursor", 1790, 2201, -1, "U"),
         .Json => ("json", 114, 199, -1, "U"),
         .Jsonb => ("jsonb", 3802, 3807, -1, "U"),
+        .Xml => ("xml", 142, 143, -1, "U"),
         .Oid => ("oid", 26, 1028, 4, "N"),
         .Regclass => ("regclass", 2205, 2210, 4, "N"),
         .Regtype => ("regtype", 2206, 2211, 4, "N"),
@@ -159,7 +160,7 @@ fn Ty.oid(t: Ty) -> i64 {
 }
 fn Ty.size(t: Ty) -> i64 { if t.array { -1 } else if built(t.id) is .Some(i) { BUILT[i].3 } else { info(t.kind).size } }
 /// Whether values of a type can be put in an order, and be told apart.
-fn Ty.sorts(t: Ty) -> bool { !(t.kind is .Lquery | .Ltxtquery | .Json | .Point | .Opaque | .Refcursor | .Xid | .Snapshot) && !(t.kind is .Record && t.id == 0) }
+fn Ty.sorts(t: Ty) -> bool { !(t.kind is .Lquery | .Ltxtquery | .Json | .Xml | .Point | .Opaque | .Refcursor | .Xid | .Snapshot) && !(t.kind is .Record && t.id == 0) }
 fn Ty.is(t: Ty, kind: Kind) -> bool { !t.array && t.kind == kind }
 fn Ty.is_int(t: Ty) -> bool { !t.array && t.kind is .Int2 | .Int4 | .Int8 }
 fn Ty.is_number(t: Ty) -> bool { t.is_int() || t.is(.Float8) || t.is(.Numeric) || t.is(.Float4) }
@@ -169,14 +170,14 @@ fn Ty.is_oid(t: Ty) -> bool { !t.array && t.kind is .Oid | .Regclass | .Regtype 
 fn Ty.is_time(t: Ty) -> bool { !t.array && t.kind is .Date | .Timestamp | .Timestamptz }
 fn Ty.is_json(t: Ty) -> bool { !t.array && t.kind is .Json | .Jsonb }
 
-const KINDS: [Kind; 51] = [
+const KINDS: [Kind; 52] = [
     .Ltree, .Lquery, .Ltxtquery, .Isbn, .Isbn13,
     .Refcursor, .Xid, .Xid8, .Lsn, .Snapshot,
     .Regproc, .Regprocedure, .Regconfig, .Regdictionary,
     .Float4, .Bpchar, .Bit, .Varbit, .Timetz, .Money, .Inet, .Cidr, .Macaddr, .Point,
     .Bytea, .Time, .Interval, .Citext,
     .Bool, .Int2, .Int4, .Int8, .Float8, .Numeric, .Text, .Varchar, .Char, .Name, .Date, .Timestamp, .Timestamptz,
-    .Uuid, .Json, .Jsonb, .Oid, .Regclass, .Regtype, .Regnamespace, .Regrole, .Unknown, .Void,
+    .Uuid, .Json, .Jsonb, .Xml, .Oid, .Regclass, .Regtype, .Regnamespace, .Regrole, .Unknown, .Void,
 ]
 fn type_of_oid(oid: i64) -> Option<Ty> {
     for k in KINDS {
@@ -226,6 +227,7 @@ priv fn kind_named(name: str) -> Option<Kind> {
         "uuid" => .Uuid,
         "json" => .Json,
         "jsonb" => .Jsonb,
+        "xml" => .Xml,
         "oid" => .Oid,
         "regclass" => .Regclass,
         "regtype" => .Regtype,

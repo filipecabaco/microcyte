@@ -95,13 +95,13 @@ Use Postgres 18, and `--locale=C`, since microcyte sorts by bytes. Then run what
 | SQL of any kind | `run.exs` with your file, then with all |
 | DDL | `ddl.exs` |
 | Indexes, `seek`, `sink`, `ORDER BY` | `ranges.exs`: made-up questions, with and without indexes |
+| XML, XPath | `markup.exs`: made-up documents, most of them broken |
 | Rights, policies, views | `policies.exs`: made-up policies. A seed repeats a round |
 | Locks, transactions | `together.exs`, `queue.exs` |
 | Sleeping and waking, threads | `rest.exs BINARY PORT` |
 | Types on the wire | `driver.exs` |
 | The catalog, `RETURNING`, errors | `orms.exs`: an application of each ORM. Needs node, uv and ruby |
 | Login and accepting connections | `passwords.exs`, and `guessing.exs PROGRAM NEW_DIR PORT`, which attacks a server of its own |
-| Logins | `passwords.exs` |
 | Replication | `run.exs` with `compare/logical/*.sql`, `stream.exs` |
 
 `run.exs` prints `N lines, M differ` and then the lines. Some differences are expected, such as the version number and the

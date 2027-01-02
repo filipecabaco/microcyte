@@ -1,0 +1,456 @@
+namespace microcyte
+// The type `xml`: reads it into a tree, with the complaints of libxml, and writes parts of it again. What a column keeps
+// is the text as it came.
+
+@derive(Copy, Eq) pub enum TwigKind { Document, Element, Attribute, Words, Raw, Comment, Instruction }
+/// A node. They are in the order of the document, and the attributes of an element stand right behind it.
+/// `name` is that of an element, an attribute or an instruction, with its prefix.
+pub struct Twig { what: TwigKind, name: str = "", text: str = "", up: u64 = 0, kids: Vec<u64> = [], attributes: Vec<u64> = [],
+    /// The namespaces that it declares: prefix and name.
+    spaces: Vec<(str, str)> = [] }
+/// The first one is the document.
+pub struct Markup { twigs: Vec<Twig> }
+/// What `<?xml ...?>` says. `len` is how long it is, and 0 without one.
+pub struct Declaration { len: u64 = 0, version: str = "", alone: str = "" }
+
+/// How deep elements may be in each other.
+const DEEPEST: u64 = 256
+
+priv struct MarkupReader { s: str, at: u64, tree: Markup, open: Vec<u64> = [], began: Vec<u64> = [], wrong: str = "", done: bool = false, rooted: bool = false,
+    /// For XPath, which needs to know every prefix.
+    strict: bool = false }
+
+fn both_lists<T: std.Clone>(a: [T], b: [T]) -> Vec<T> { let out: Vec<T> = []; for x in a { out.push(x.clone()) }; for x in b { out.push(x.clone()) }; out }
+priv fn xml_gap(b: u8) -> bool { b is ' ' | '\t' | '\n' | '\r' }
+fn starts_xml_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' || b >= 128 }
+fn goes_on_xml_name(b: u8) -> bool { starts_xml_name(b) || is_digit(b) || b == '-' || b == '.' }
+
+/// Notes an error as libxml shows it: the line, and a mark below the place.
+priv fn MarkupReader.wrong_at(mut r: MarkupReader, at: u64, msg: str) {
+    let s = r.s.clone()
+    let n = s.len()
+    let line: u64 = 1
+    for i in 0..at { if s.byte(i) == '\n' { line += 1 } }
+    let from = at
+    while from > 0 && from < n && s.byte(from) is '\n' | '\r' { from -= 1 }
+    for _ in 0..79 { if from == 0 || (from < n && s.byte(from) is '\n' | '\r') { break }; from -= 1 }
+    if from < n && from < at && s.byte(from) is '\n' | '\r' { from += 1 }
+    while from < at && s.byte(from) & 0xc0 == 0x80 { from += 1 }
+    let to = from
+    while to < n && to < from + 80 && !(s.byte(to) is '\n' | '\r') { to += 1 }
+    while to < n && to > from && s.byte(to) & 0xc0 == 0x80 { to -= 1 }
+    let gap = ""
+    for i in from..at { gap.push(if i < n && s.byte(i) == '\t' { "\t" } else { " " }) }
+    r.wrong.push("${if r.wrong == "" { "" } else { "\n" }}line $line: $msg\n${s[from..to]}\n$gap^")
+}
+priv fn MarkupReader.peek(r: MarkupReader, ahead: u64) -> u8 { if r.at + ahead < r.s.len() { r.s.byte(r.at + ahead) } else { 0 } }
+priv fn MarkupReader.meets(r: MarkupReader, w: str) -> bool { r.at + w.len() <= r.s.len() && std.bytes.of_str(r.s)[r.at..r.at + w.len()] == std.bytes.of_str(w) }
+priv fn MarkupReader.skip_gaps(mut r: MarkupReader) { while r.at < r.s.len() && xml_gap(r.s.byte(r.at)) { r.at += 1 } }
+priv fn MarkupReader.name(mut r: MarkupReader) -> str {
+    let from = r.at
+    if !starts_xml_name(r.peek(0)) { return "" }
+    while r.at < r.s.len() && goes_on_xml_name(r.s.byte(r.at)) { r.at += 1 }
+    r.s[from..r.at].clone()
+}
+/// Where a text comes next, or the end.
+priv fn MarkupReader.find(r: MarkupReader, w: str) -> Option<u64> {
+    let b = std.bytes.of_str(w)
+    let n = r.s.len()
+    let at = r.at
+    while at + b.len() <= n {
+        at = std.bytes.find_byte(r.s, at, n, b[0])
+        if at + b.len() > n { break }
+        if std.bytes.of_str(r.s)[at..at + b.len()] == b { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+priv fn MarkupReader.line_of(r: MarkupReader, at: u64) -> u64 { let n: u64 = 1; for i in 0..at { if r.s.byte(i) == '\n' { n += 1 } }; n }
+priv fn MarkupReader.add(mut r: MarkupReader, move t: Twig) -> u64 {
+    let (i, up) = (r.tree.twigs.len(), r.open[r.open.len() - 1])
+    t.up = up
+    let own = t.what is .Attribute
+    r.tree.twigs.push(move t)
+    if !own { r.tree.twigs[up].kids.push(i) }
+    i
+}
+/// `&...;`, which adds what it stands for.
+priv fn MarkupReader.entity(mut r: MarkupReader, mut out: std.bytes.Bytes) {
+    r.at += 1
+    if r.peek(0) == '#' {
+        let hex = r.peek(1) == 'x'
+        r.at += if hex { 2 } else { 1 }
+        let code: u64 = 0
+        let good = true
+        while r.peek(0) != ';' {
+            let b = r.peek(0)
+            let d: u64 = if is_digit(b) { (b - 48).to_u64() } else if hex && b >= 'a' && b <= 'f' { (b - 87).to_u64() } else if hex && b >= 'A' && b <= 'F' { (b - 55).to_u64() } else { good = false; break }
+            if code < 0x110000 { code = code * (if hex { 16 } else { 10 }) + d }
+            r.at += 1
+        }
+        if good { r.at += 1 } else { r.wrong_at(r.at, if hex { "CharRef: invalid hexadecimal value" } else { "CharRef: invalid decimal value" }); code = 0 }
+        let fine = code is 9 | 10 | 13 || (code >= 32 && code < 0xd800) || (code >= 0xe000 && code < 0x110000 && code != 0xfffe && code != 0xffff)
+        if fine { push_utf8(mut out, code.to_u32()) } else { r.wrong_at(r.at, "xmlParseCharRef: invalid xmlChar value ${if good { code } else { 0 }}") }
+        return
+    }
+    let name = r.name()
+    if name == "" { r.wrong_at(r.at, "xmlParseEntityRef: no name"); return }
+    if r.peek(0) != ';' { r.wrong_at(r.at, "EntityRef: expecting ';'"); return }
+    r.at += 1
+    match name { "lt" => out.push_byte('<'), "gt" => out.push_byte('>'), "amp" => out.push_byte('&'), "quot" => out.push_byte('"'), "apos" => out.push_byte(39), _ => r.wrong_at(r.at, "Entity '$name' not defined") }
+}
+/// A character that is no part of XML. True if there is one, which is left out.
+priv fn MarkupReader.odd(mut r: MarkupReader, where_: str) -> bool {
+    let b = r.peek(0)
+    if b >= 32 || xml_gap(b) { return false }
+    r.wrong_at(r.at, "$where_ invalid Char value $b")
+    r.done = true
+    true
+}
+priv fn MarkupReader.words(mut r: MarkupReader) {
+    let out = std.bytes.Bytes.new()
+    while r.at < r.s.len() && r.peek(0) != '<' && !r.done {
+        let b = r.peek(0)
+        if b == '&' { r.entity(mut out); continue }
+        if b == ']' && r.meets("]]>") { r.wrong_at(r.at, "Sequence ']]>' not allowed in content"); r.at += 3; continue }
+        if r.odd("PCDATA") { break }
+        if b == '\r' { r.at += 1; if r.peek(0) != '\n' { out.push_byte('\n') }; continue }
+        out.push_byte(b)
+        r.at += 1
+    }
+    let _ = r.add(Twig { what: .Words, text: std.text.from_utf8_lossy(out.view_of()) })
+}
+priv fn MarkupReader.comment(mut r: MarkupReader) {
+    r.at += 4
+    let from = r.at
+    while true {
+        let .Some(at) = r.find("--") else { r.at = r.s.len(); r.wrong_at(r.at, "Comment not terminated"); return }
+        r.at = at
+        if r.peek(2) == '>' { break }
+        r.wrong_at(at, "Double hyphen within comment: <!--${r.s[from..at]}")
+        r.at += 1
+    }
+    let text = r.s[from..r.at].clone()
+    r.at += 3
+    let _ = r.add(Twig { what: .Comment, text: move text })
+}
+priv fn MarkupReader.instruction(mut r: MarkupReader) {
+    r.at += 2
+    let name = r.name()
+    if name == "" { r.wrong_at(r.at, "xmlParsePI : no target name"); r.done = true; return }
+    if lower(name) == "xml" { r.wrong_at(r.at, if name == "xml" { "XML declaration allowed only at the start of the document" } else { "xmlParsePITarget: invalid name prefix 'xml'" }) }
+    if !r.meets("?>") && !xml_gap(r.peek(0)) { r.wrong_at(r.at, "ParsePI: PI $name space expected") }
+    r.skip_gaps()
+    let from = r.at
+    let .Some(to) = r.find("?>") else { r.at = r.s.len(); r.wrong_at(r.at, "ParsePI: PI $name never end ..."); return }
+    r.at = to + 2
+    let text = r.s[from..to].clone()
+    let _ = r.add(Twig { what: .Instruction, name, text: move text })
+}
+/// The value of an attribute, or nothing when it is none.
+priv fn MarkupReader.quoted(mut r: MarkupReader) -> Option<str> {
+    let q = r.peek(0)
+    if !(q is '"' | '\'') { r.wrong_at(r.at, "AttValue: \" or ' expected"); return .None }
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    while r.at < r.s.len() {
+        let b = r.peek(0)
+        if b == q { r.at += 1; return .Some(std.text.from_utf8_lossy(out.view_of())) }
+        if b == '<' { r.wrong_at(r.at, "Unescaped '<' not allowed in attributes values"); return .None }
+        if b == '&' { r.entity(mut out); continue }
+        if b < 32 && !xml_gap(b) { r.wrong_at(r.at, "invalid character in attribute value"); return .None }
+        if xml_gap(b) { out.push_byte(' '); if b == '\r' && r.peek(1) == '\n' { r.at += 1 } } else { out.push_byte(b) }
+        r.at += 1
+    }
+    r.wrong_at(r.at, "AttValue: ' expected")
+    .None
+}
+priv fn MarkupReader.start_tag(mut r: MarkupReader) {
+    let from = r.at
+    r.at += 1
+    if r.open.len() > DEEPEST { r.wrong_at(r.at, "Excessive depth in document: $DEEPEST use XML_PARSE_HUGE option"); r.done = true; return }
+    let name = r.name()
+    if name == "" { r.wrong_at(r.at, "StartTag: invalid element name"); r.done = true; return }
+    let after = r.at
+    let given: Vec<(str, str)> = []
+    while true {
+        let gap = xml_gap(r.peek(0))
+        r.skip_gaps()
+        if r.at >= r.s.len() || r.peek(0) == '>' || r.meets("/>") { break }
+        if !gap { r.wrong_at(r.at, "attributes construct error"); break }
+        let key = r.name()
+        if key == "" { r.wrong_at(r.at, "xmlParseStartTag: problem parsing attributes"); break }
+        let end = r.at
+        r.skip_gaps()
+        if r.peek(0) != '=' { r.wrong_at(end, "Specification mandates value for attribute $key"); continue }
+        r.at += 1
+        r.skip_gaps()
+        let .Some(value) = r.quoted() else { r.wrong_at(r.at, "attributes construct error"); break }
+        if given.any({ x => x.0 == key }) { r.wrong_at(r.at, "Attribute $key redefined"); continue }
+        given.push((move key, move value))
+    }
+    let closed = r.meets("/>")
+    if !closed && r.peek(0) != '>' { r.wrong_at(r.at, "Couldn't find end of Start Tag $name line ${r.line_of(from)}"); return }
+    let spaces = [(if x.0 == "xmlns" { "" } else { x.0[6..x.0.len()].clone() }, x.1.clone()) for x in given if x.0 == "xmlns" || x.0.starts_with("xmlns:")]
+    let i = r.add(Twig { what: .Element, name: name.clone(), spaces: move spaces })
+    r.open.push(i)
+    r.began.push(from)
+    for (k, v) in given { if !(k == "xmlns" || k.starts_with("xmlns:")) { let n = r.add(Twig { what: .Attribute, name: k.clone(), text: v.clone() }); r.tree.twigs[i].attributes.push(n) } }
+    if r.strict {
+        let (p, own) = name_halves(name)
+        if p != "" && r.tree.space_at(i, p).is_none() { r.wrong_at(after, "Namespace prefix $p on $own is not defined") }
+        for (k, _) in given {
+            let (q, at) = name_halves(k)
+            if q != "" && q != "xmlns" && r.tree.space_at(i, q).is_none() { r.wrong_at(r.at, "Namespace prefix $q for $at on $own is not defined") }
+        }
+    }
+    r.at += if closed { 2 } else { 1 }
+    if closed { r.close() }
+}
+priv fn MarkupReader.close(mut r: MarkupReader) { r.open.truncate(r.open.len() - 1); r.began.truncate(r.began.len() - 1) }
+priv fn MarkupReader.end_tag(mut r: MarkupReader) {
+    if r.open.len() == 1 { r.wrong_at(r.at, "chunk is not well balanced"); r.done = true; return }
+    r.at += 2
+    let name = r.name()
+    r.skip_gaps()
+    if r.peek(0) == '>' { r.at += 1 } else { r.wrong_at(r.at, "expected '>'") }
+    let own = r.tree.twigs[r.open[r.open.len() - 1]].name.clone()
+    if own != name { r.wrong_at(r.at, "Opening and ending tag mismatch: $own line ${r.line_of(r.began[r.began.len() - 1])} and ${if name == "" { "unparsable" } else { name }}") }
+    r.close()
+}
+/// `<!DOCTYPE a>`. What it can say between brackets changes what the document means.
+priv fn MarkupReader.doctype(mut r: MarkupReader) fails { SqlError } {
+    let end = r.find(">") ?? r.s.len()
+    if r.find("[") is .Some(at) && at < end { fail unsupported("a DOCTYPE with declarations", 0) }
+    if end == r.s.len() { r.at = end; r.wrong_at(end, "DOCTYPE improperly terminated"); r.done = true; return }
+    r.at = end + 1
+}
+/// Reads the part that may stand around the one element of a document. False at its end.
+priv fn MarkupReader.around(mut r: MarkupReader) -> bool fails { SqlError } {
+    r.skip_gaps()
+    if r.meets("<!--") { r.comment(); return true }
+    if r.meets("<?") { r.instruction(); return true }
+    if r.rooted {
+        if r.at < r.s.len() { r.wrong_at(r.at, "Extra content at the end of the document") }
+        return false
+    }
+    if r.meets("<!DOCTYPE") { r.doctype()?; return true }
+    if r.s.len() == 0 { r.wrong_at(0, "Document is empty"); return false }
+    if r.peek(0) != '<' { r.wrong_at(r.at, "Start tag expected, '<' not found"); return false }
+    r.rooted = true
+    r.start_tag()
+    true
+}
+/// Whether a `<!DOCTYPE` comes before all but comments and instructions.
+priv fn has_doctype(s: str, from: u64) -> bool {
+    if !s.contains("<!DOCTYPE") { return false }
+    let r = MarkupReader { s: s.clone(), at: from, tree: Markup { twigs: [Twig { what: .Document }] }, open: [0] }
+    while !r.done && r.wrong == "" {
+        r.skip_gaps()
+        if r.meets("<!DOCTYPE") { return true }
+        if r.meets("<!--") { r.comment() } else if r.meets("<?") { r.instruction() } else { return false }
+    }
+    false
+}
+/// Reads XML and says what is wrong with it, which is nothing or the lines of libxml. `whole`: it has to be a document.
+fn read_markup(s: str, whole: bool, strict: bool) -> (Markup, str) fails { SqlError } {
+    let d = declaration_of(s)?
+    let whole = whole || has_doctype(s, d.len)
+    // Only what follows a declaration is looked at as content.
+    let r = MarkupReader { s: if whole || d.len == 0 { s.clone() } else { s[d.len..s.len()].clone() }, at: if whole { d.len } else { 0 }, tree: Markup { twigs: [Twig { what: .Document }] }, open: [0], strict }
+    while !r.done {
+        if whole && r.open.len() == 1 { if r.around()? { continue }; break }
+        if r.at >= r.s.len() { break }
+        if r.peek(0) != '<' { r.words(); continue }
+        if r.meets("</") { r.end_tag() } else if r.meets("<!--") { r.comment() } else if r.meets("<?") { r.instruction() } else if r.meets("<![CDATA[") {
+            r.at += 9
+            let from = r.at
+            let to = r.find("]]>") ?? { r.at = r.s.len(); r.wrong_at(r.at, "CData section not finished\n${r.s[from..r.at]}"); break }
+            let text = r.s[from..to].clone()
+            r.at = to + 3
+            let _ = r.add(Twig { what: .Raw, text: move text })
+        } else { r.start_tag() }
+    }
+    if !r.done && r.open.len() > 1 { let k = r.open.len() - 1; let name = r.tree.twigs[r.open[k]].name.clone(); let line = r.line_of(r.began[k - 1]); r.wrong_at(r.at, "Premature end of data in tag $name line $line") }
+    let MarkupReader { tree, wrong, .. } = move r
+    (move tree, move wrong)
+}
+
+priv fn no_declaration(why: str) -> SqlError { SqlError { code: "2200N", msg: "invalid XML content: invalid XML declaration", detail: why.clone() } }
+/// What stands at the beginning in `<?xml ...?>`.
+fn declaration_of(s: str) -> Declaration fails { SqlError } {
+    if !s.starts_with("<?xml") || (s.len() > 5 && goes_on_xml_name(s.byte(5))) { return Declaration {} }
+    let r = MarkupReader { s: s.clone(), at: 5, tree: Markup { twigs: [] } }
+    let d = Declaration {}
+    if !xml_gap(r.peek(0)) { fail no_declaration("Space required.") }
+    r.skip_gaps()
+    if !r.meets("version") { fail no_declaration("Malformed declaration: missing version.") }
+    r.at += 7
+    d.version = r.setting() ?? fail no_declaration("Malformed declaration: missing version.")
+    for (what, why) in [("encoding", "Missing encoding in text declaration."), ("standalone", "standalone accepts only 'yes' or 'no'.")] {
+        let gap = xml_gap(r.s.byte(r.at - 1)) || xml_gap(r.peek(0))
+        r.skip_gaps()
+        if !r.meets(what) { continue }
+        if !gap { fail no_declaration("Space required.") }
+        r.at += what.len()
+        let v = r.setting() ?? fail no_declaration(why)
+        if what == "standalone" { if !(v is "yes" | "no") { fail no_declaration(why) }; d.alone = move v }
+    }
+    r.skip_gaps()
+    if !r.meets("?>") { fail no_declaration("Parsing XML declaration: '?>' expected.") }
+    d.len = r.at + 2
+    d
+}
+/// `= "value"`
+priv fn MarkupReader.setting(mut r: MarkupReader) -> Option<str> {
+    r.skip_gaps()
+    if r.peek(0) != '=' { return .None }
+    r.at += 1
+    r.skip_gaps()
+    let q = r.peek(0)
+    if !(q is '"' | '\'') { return .None }
+    let from = r.at + 1
+    let to = std.bytes.find_byte(r.s, from, r.s.len(), q)
+    if to >= r.s.len() { return .None }
+    r.at = to + 1
+    .Some(r.s[from..to].clone())
+}
+/// What a declaration is written as. Without need there is none.
+fn Declaration.shown(d: Declaration) -> str {
+    if d.alone == "" && d.version is "" | "1.0" { return "" }
+    "<?xml version=\"${if d.version == "" { "1.0" } else { d.version }}\"${if d.alone == "" { "" } else { " standalone=\"${d.alone}\"" }}?>"
+}
+/// The text as a client gets it: with no more of a declaration than it needs.
+fn show_xml(s: str) -> str {
+    if !s.starts_with("<?xml") { return s.clone() }
+    let d = declaration_of(s) catch { _ => return s.clone() }
+    if d.len == 0 { s.clone() } else { "${d.shown()}${s[d.len..s.len()]}" }
+}
+fn check_xml(s: str, whole: bool) fails { SqlError } {
+    if !whole && !s.contains("<") && !s.contains("&") && !s.contains("]]>") && !std.bytes.of_str(s).any({ b => b < 32 && !xml_gap(b) }) { return }
+    let (_, wrong) = read_markup(s, whole, false)?
+    if wrong != "" { fail SqlError { code: if whole { "2200M" } else { "2200N" }, msg: if whole { "invalid XML document" } else { "invalid XML content" }, detail: move wrong } }
+}
+/// Whether it is XML, and a document if it has to be one.
+fn is_xml(s: str, whole: bool) -> bool fails { SqlError } {
+    try { let (_, wrong) = read_markup(s, whole, false)?; wrong == "" } catch { e => if e.code == "0A000" { fail move e } else { false } }
+}
+/// All of them behind each other, with one declaration if they agree on what it says.
+fn join_xml(all: Vec<str>) -> str {
+    let (version, alone): (Option<str>, Option<str>) = (.None, .None)
+    let rest = ""
+    for s in all {
+        let d = declaration_of(s) catch { _ => Declaration {} }
+        rest.push(s[d.len..s.len()])
+        version = .Some(if version is .Some(v) && v != d.version { "" } else { d.version.clone() })
+        // One that says no, or nothing, goes before those that say yes.
+        alone = .Some(match alone { .None => d.alone.clone(), .Some(a) => if a == "" || d.alone == "" { "" } else if a == "no" || d.alone == "no" { "no" } else { "yes" } })
+    }
+    let d = Declaration { version: version ?? "", alone: alone ?? "" }
+    "${d.shown()}$rest"
+}
+
+/// The prefix of a name, and the rest.
+fn name_halves(name: str) -> (str, str) {
+    let at = std.bytes.find_byte(name, 0, name.len(), ':')
+    if at == 0 || at + 1 >= name.len() { ("", name.clone()) } else { (name[0..at].clone(), name[at + 1..name.len()].clone()) }
+}
+/// What a prefix stands for at a node.
+fn Markup.space_at(m: Markup, at: u64, prefix: str) -> Option<str> {
+    if prefix == "xml" { return .Some("http://www.w3.org/XML/1998/namespace") }
+    let i = at
+    while i != 0 {
+        for (p, uri) in m.twigs[i].spaces { if p == prefix { return .Some(uri.clone()) } }
+        i = m.twigs[i].up
+    }
+    .None
+}
+/// The namespace of an element or attribute, or nothing.
+fn Markup.space_of(m: Markup, i: u64) -> str {
+    let (prefix, _) = name_halves(m.twigs[i].name)
+    if prefix == "" && m.twigs[i].what is .Attribute { return "" }
+    m.space_at(i, prefix) ?? ""
+}
+/// An attribute that did not come out of a document, and text for anywhere.
+fn xml_attribute(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("\n", "&#10;").replace("\t", "&#9;").replace("\r", "&#13;") }
+fn xml_words_quoted(s: str) -> str { xml_words(s).replace("\"", "&quot;") }
+/// Text between tags.
+fn xml_words(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#x0d;") }
+/// A number in base 16, with as many digits at least.
+priv fn xml_hex(n: u64, least: u64) -> str { let out: Vec<u8> = []; out.push_hex(n, least, .Upper); std.text.from_utf8_lossy(out) }
+priv fn attribute_text(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        match c { '&' => out.push("&amp;"), '<' => out.push("&lt;"), '>' => out.push("&gt;"), '"' => out.push("&quot;"), '\n' => out.push("&#10;"), '\t' => out.push("&#9;"), '\r' => out.push("&#13;"),
+            _ => { let n: u32 = c; if n < 128 { out.push_char(c) } else { out.push("&#x${xml_hex(n.to_u64(), 1)};") } } }
+    }
+    out
+}
+/// The prefixes that are used in an element and come from around it.
+priv fn Markup.borrowed(m: Markup, i: u64, mut out: Vec<(str, str)>, known: Vec<str>) {
+    let t = m.twigs[i]
+    if !(t.what is .Element) { return }
+    let known = known.clone()
+    for (p, _) in t.spaces { known.push(p.clone()) }
+    for k in both_lists([i], t.attributes) {
+        let (p, _) = name_halves(m.twigs[k].name)
+        if p == "xml" || (p == "" && k != i) || known.contains(p) || out.any({ x => x.0 == p }) { continue }
+        if m.space_at(i, p) is .Some(uri) { if !(p == "" && uri == "") { out.push((move p, uri.clone())) } }
+    }
+    for k in t.kids { m.borrowed(k, mut out, known) }
+}
+priv fn Markup.write(m: Markup, i: u64, more: Vec<(str, str)>, mut out: str) {
+    let t = m.twigs[i]
+    match t.what {
+        .Document => { for k in t.kids { m.write(k, [], mut out) }; out.push("\n") }
+        .Words => out.push(t.text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;")),
+        .Raw => out.push("<![CDATA[${t.text}]]>"),
+        .Comment => out.push("<!--${t.text}-->"),
+        .Instruction => out.push("<?${t.name}${if t.text == "" { "" } else { " ${t.text}" }}?>"),
+        .Attribute => out.push(xml_words(t.text)),
+        .Element => {
+            out.push("<${t.name}")
+            for (p, uri) in both_lists(t.spaces, more) { out.push(" xmlns${if p == "" { "" } else { ":$p" }}=\"${attribute_text(uri)}\"") }
+            for k in t.attributes { out.push(" ${m.twigs[k].name}=\"${attribute_text(m.twigs[k].text)}\"") }
+            if t.kids.len() == 0 { out.push("/>"); return }
+            out.push(">")
+            for k in t.kids { m.write(k, [], mut out) }
+            out.push("</${t.name}>")
+        }
+    }
+}
+/// A part of it as XML of its own.
+fn Markup.shown(m: Markup, i: u64) -> str {
+    let more: Vec<(str, str)> = []
+    m.borrowed(i, mut more, [])
+    let out = ""
+    m.write(i, more, mut out)
+    out
+}
+/// All text in a node.
+fn Markup.words_in(m: Markup, i: u64) -> str {
+    let t = m.twigs[i]
+    if !(t.what is .Element | .Document) { return t.text.clone() }
+    let out = ""
+    for k in t.kids { if m.twigs[k].what is .Element | .Words | .Raw { out.push(m.words_in(k)) } }
+    out
+}
+
+/// A name of SQL as one of XML: what may not be in it becomes its number.
+fn xml_name(s: str) -> str {
+    let out = ""
+    let first = true
+    let b: [u8] = s
+    let at: u64 = 0
+    for c in std.text.chars(s) {
+        let code: u32 = c
+        let n = code.to_u64()
+        let fine = if n >= 128 { true } else if first { starts_xml_name(n.to_u8()) && n != 58 } else { goes_on_xml_name(n.to_u8()) }
+        // What looks like such a number already.
+        let looks = c == '_' && at + 1 < b.len() && b[at + 1] == 'x'
+        if (c == ':' && first) || !fine || looks { out.push("_x${xml_hex(n, 4)}_") } else { out.push_char(c) }
+        first = false
+        at += if n < 128 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 }
+    }
+    out
+}

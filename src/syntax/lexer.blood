@@ -40,6 +40,12 @@ fn lex(sql: str) -> Vec<Placed> fails { SqlError } {
             let digits = quoted(sql, b, mut at, '\'', from)?
             out.push(Placed { token: .Name("bit"), from_: from, to: from + 1 })
             .Text("${if c is 'b' | 'B' { "B" } else { "X" }}$digits")
+        } else if c is 'u' | 'U' && at + 2 < n && b[at + 1] == '&' && b[at + 2] is '\'' | '"' {
+            let mark = b[at + 2]
+            at += 3
+            let inside = quoted(sql, b, mut at, mark, from)?
+            let s = unicoded(sql, inside, mut at, from)?
+            if mark == '"' { Token.Name(cut_name(s)) } else { .Text(move s) }
         } else if (c == 'e' || c == 'E') && at + 1 < n && b[at + 1] == '\'' { at += 2; .Text(escaped(sql, b, mut at, from)?) } else if starts_name(c) {
             while at < n && (starts_name(b[at]) || is_digit(b[at]) || b[at] == '$') { at += 1 }
             let piece = sql[from..at].clone()
@@ -112,25 +118,6 @@ priv fn quoted(sql: str, b: [u8], mut at: u64, mark: u8, from: u64) -> str fails
         if at < b.len() && b[at] == mark { out.push_byte(mark); at += 1 } else { break }
     }
     out
-}
-/// The inside of `E'..'`.
-priv fn escaped(sql: str, b: [u8], mut at: u64, from: u64) -> str fails { SqlError } {
-    let out = std.bytes.Bytes.new()
-    while true {
-        if at >= b.len() { fail bad_at("42601", "unterminated quoted string at or near \"${sql[from..b.len()]}\"", from + 1) }
-        let c = b[at]
-        at += 1
-        if c == '\'' { if at < b.len() && b[at] == '\'' { out.push_byte(c); at += 1; continue } else { break } }
-        if c != '\\' || at >= b.len() { out.push_byte(c); continue }
-        let e = b[at]
-        at += 1
-        match e {
-            'n' => out.push_byte(10), 't' => out.push_byte(9), 'r' => out.push_byte(13), 'b' => out.push_byte(8), 'f' => out.push_byte(12), 'v' => out.push_byte(11),
-            'x' | 'u' | 'U' => fail unsupported("a \\${std.text.from_utf8_lossy([e])} escape", from + 1),
-            _ => if is_digit(e) { fail unsupported("an octal escape", from + 1) } else { out.push_byte(e) },
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
 }
 /// As much of a name as is kept: 63 bytes, or fewer when a letter would be cut in two.
 fn cut_name(s: str) -> str {

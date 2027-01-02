@@ -240,6 +240,13 @@ fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
         }
         return .Rows { calls: move calls, ordinality, alias: move alias, columns: move columns, lateral }
     }
+    if p.sees("xmltable") && p.sees_at(1, "(") {
+        let (called, defs) = p.xml_table()?
+        let ordinality = p.take_all(["with", "ordinality"])
+        if ordinality { fail unsupported("WITH ORDINALITY after XMLTABLE", pos.at) }
+        let (alias, columns) = p.alias()?
+        return .Call { call: move called, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
+    }
     let first = p.i
     let name: Vec<str> = [p.name()?]
     while p.take(".") { name.push(p.label()?) }

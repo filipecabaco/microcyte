@@ -88,6 +88,7 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
         .Uuid => parse_uuid(s)?,
         .Json => { let _ = Json.parse(s)?; text(s) }
         .Jsonb => .Text(Json.parse(s)?.show()),
+        .Xml => { check_xml(s, false)?; text(s) }
         .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => fail malformed(t, s),
         .Float4 => .Float(parse_real(s)?),
         .Bpchar => .Padded(s.clone()),
@@ -159,6 +160,7 @@ fn show_value(v: Value, t: Ty) -> str {
         },
         .Float(f) => if t.kind is .Float4 { show_real(f) } else { show_float(f) },
         .Num(d) => d.to_str(),
+        .Text(s) if t.kind is .Xml => show_xml(s),
         .Text(s) | .Cased(s) | .Padded(s) => s.clone(),
         .Bytes(b) => match t.kind { .Inet | .Cidr => show_address(b, t), .Macaddr => show_mac(b), .Ltree => show_tree(b), _ => show_bytes(b) },
         .Grid { sides, items } => grid_text(sides, [if x.is_null() { "NULL" } else { array_word(show_value(x, t.item())) } for x in items], "{", "}", true),

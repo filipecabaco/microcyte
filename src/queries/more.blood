@@ -20,7 +20,7 @@ namespace microcyte
     ClientEncoding, SizeBytes, ValueSize,
     // By a pattern.
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
-    PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
+    PathExists, PathMatch, PathArray, PathFirst, Xml(XmlTask), Reload, Hashed(u8),
     // Replication.
     /// A column of `pg_stat_activity`, and nothing at all.
     Backend(u8), Forget,
@@ -31,7 +31,11 @@ namespace microcyte
     Sent,
 }
 
-priv const MORE: [(str, str, str, Fun); 331] = [
+priv const MORE: [(str, str, str, Fun); 343] = [
+    ("xmlconcat2", "MM", "M", .Plus(.Xml(.Join))), ("xmlcomment", "t", "M", .Plus(.Xml(.Comment))), ("xmltext", "t", "M", .Plus(.Xml(.Words))), ("xml_send", "M", "y", .Plus(.Sent)),
+    ("xml_is_well_formed", "t", "b", .Plus(.Xml(.Good))), ("xml_is_well_formed_content", "t", "b", .Plus(.Xml(.Good))), ("xml_is_well_formed_document", "t", "b", .Plus(.Xml(.GoodDocument))),
+    ("xpath", "tM", "Y", .Plus(.Xml(.Find))), ("xpath", "tMT", "Y", .Plus(.Xml(.Find))), ("xpath_exists", "tM", "b", .Plus(.Xml(.Exists))), ("xpath_exists", "tMT", "b", .Plus(.Xml(.Exists))),
+    ("xmlexists", "tM", "b", .Plus(.Xml(.Exists))),
     ("pg_stat_get_backend_dbid", "i", "o", .Plus(.Backend(0))), ("pg_stat_get_backend_pid", "i", "i", .Plus(.Backend(2))), ("pg_stat_get_backend_userid", "i", "o", .Plus(.Backend(4))),
     ("pg_stat_get_backend_client_addr", "i", "4", .Plus(.Backend(7))), ("pg_stat_get_backend_client_port", "i", "i", .Plus(.Backend(9))),
     ("pg_stat_get_backend_start", "i", "z", .Plus(.Backend(10))), ("pg_stat_get_backend_xact_start", "i", "z", .Plus(.Backend(11))),
@@ -269,6 +273,7 @@ priv fn size_bytes(s: str) -> i64 fails { SqlError } {
 
 fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
     match f {
+        .Xml(task) => xml_call(db, task, vs, types, c.me)?,
         .Pi => .Float(PI),
         .Reload => .Bool(true),
         .Sent => { let o = std.bytes.Bytes.new(); push_binary(mut o, db, vs[0], types[0].base(), c.me)?; .Bytes(o.view_of().to_vec()) }

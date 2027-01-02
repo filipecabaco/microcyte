@@ -307,7 +307,7 @@ priv fn Server.query(mut s: Server, mut c: Conn, body: Vec<u8>) needs { Machine 
     let got: Result<(), SqlError> = try {
         let end = body.view_of().find_byte(0, body.len(), 0)
         if end + 1 != body.len() { fail bad("08P01", "invalid string in message") }
-        c.sql = std.bytes.to_str(body[0..end]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+        c.sql = text_of_bytes(body[0..end])?
         if c.wal.len() > 0 {
             c.wal[0].tag = ""
             c.wal[0].mute = false

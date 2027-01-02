@@ -429,7 +429,7 @@ fn set_function(name: str) -> Option<SetFun> {
     .Some(match name {
         "json_to_record" | "jsonb_to_record" | "json_populate_record" | "jsonb_populate_record" => SetFun.JsonRows(false, false),
         "json_to_recordset" | "jsonb_to_recordset" | "json_populate_recordset" | "jsonb_populate_recordset" => .JsonRows(true, false),
-        "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "pg_stat_get_backend_idset" => .Backends, "pg_stat_get_backend_subxact" => .Savepoints, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces,
+        "xmltable" => .XmlRows, "jsonb_path_query" | "jsonb_path_query_tz" => .PathRows, "aclexplode" => .Grants, "pg_stat_get_backend_idset" => .Backends, "pg_stat_get_backend_subxact" => .Savepoints, "ts_parse" => .Split, "ts_debug" => .Debugged, "string_to_table" => .Pieces,
         "regexp_matches" => .Caughts, "regexp_split_to_table" => .Splits, "pg_input_error_info" => .InputError, "generate_series" => .Series,
         "pg_listening_channels" => .Channels, "unnest" => .Unnest, "ts_token_type" => .Tokens, "generate_subscripts" => .Subscripts,
         "pg_get_sequence_data" => .SequenceData, "pg_options_to_table" => .Options, "jsonb_array_elements" | "json_array_elements" => .JsonItems,
@@ -648,6 +648,9 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
         of = to.id
         lone = false
         (move nodes, move gives)
+    } else if f is .XmlRows {
+        lone = false
+        b.xml_table(db, call, defs, pos)?
     } else if f is .One {
         let x = b.expr(db, call)?
         if x.node is .User { ty: gives, .. } {

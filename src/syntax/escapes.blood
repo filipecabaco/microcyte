@@ -1,0 +1,107 @@
+namespace microcyte
+// What stands for other characters inside of `E'..'` and `U&'..'`, and bytes that have to be text.
+
+/// Bytes as text, unless they are not UTF-8.
+fn text_of_bytes(b: [u8]) -> str fails { SqlError } {
+    if !b.any({ x => x == 0 }) { try { return std.bytes.to_str(b)? } catch { _ => {} } }
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let wide: u64 = if c < 0x80 { 1 } else if c & 0xe0 == 0xc0 { 2 } else if c & 0xf0 == 0xe0 { 3 } else if c & 0xf8 == 0xf0 { 4 } else { 1 }
+        let to = std.num.min(at + wide, b.len())
+        let whole = c != 0 && to == at + wide
+        if whole { try { let _ = std.bytes.to_str(b[at..to])? } catch { _ => whole = false } }
+        if !whole {
+            let shown: Vec<u8> = []
+            for x in b[at..to] { for y in std.bytes.of_str(if shown.len() == 0 { "0x" } else { " 0x" }) { shown.push(y) }; shown.push_hex(x.to_u64(), 2, .Lower) }
+            fail bad("22021", "invalid byte sequence for encoding \"UTF8\": ${std.text.from_utf8_lossy(shown)}")
+        }
+        at = to
+    }
+    ""
+}
+/// A character that is written by its number. One above U+FFFF can be written as a pair.
+priv struct Numbered { out: std.bytes.Bytes, high: u32 = 0 }
+/// Adds one, `near` being how it was written.
+priv fn Numbered.add(mut t: Numbered, n: u32, near: str, at: u64) fails { SqlError } {
+    let wrong = if n == 0 || n > 0x10ffff { "invalid Unicode escape value" } else if (t.high != 0) != (n >= 0xdc00 && n < 0xe000) { "invalid Unicode surrogate pair" } else { "" }
+    if wrong != "" { fail bad_at("42601", "$wrong${if near == "" { "" } else { " at or near \"$near\"" }}", at + 1) }
+    if n >= 0xd800 && n < 0xdc00 { t.high = n; return }
+    push_utf8(mut t.out, if t.high != 0 { 0x10000 + ((t.high - 0xd800) << 10) + (n - 0xdc00) } else { n })
+    t.high = 0
+}
+priv fn Numbered.alone(t: Numbered, near: str, at: u64) fails { SqlError } {
+    if t.high != 0 { fail bad_at("42601", "invalid Unicode surrogate pair${if near == "" { "" } else { " at or near \"$near\"" }}", at + 1) }
+}
+/// So many digits, or none when there are fewer.
+priv fn sixteens_at(b: [u8], at: u64, many: u64) -> Option<u32> {
+    if at + many > b.len() { return .None }
+    let n: u32 = 0
+    for i in at..at + many { let d = hex_of(b[i]) ?? { return .None }; n = (n & 0x0fffffff) * 16 + d.to_u32() }
+    .Some(n)
+}
+/// The inside of `E'..'`.
+fn escaped(sql: str, b: [u8], mut at: u64, from: u64) -> str fails { SqlError } {
+    let t = Numbered { out: std.bytes.Bytes.new() }
+    let raw = false
+    while true {
+        if at >= b.len() { fail bad_at("42601", "unterminated quoted string at or near \"${sql[from..b.len()]}\"", from + 1) }
+        let (c, here) = (b[at], at)
+        let e: u8 = if c == '\\' && at + 1 < b.len() { b[at + 1] } else { 0 }
+        if !(e is 'u' | 'U') { t.alone(std.text.from_utf8_lossy([c]), here)? }
+        at += 1
+        if c == '\'' { if at < b.len() && b[at] == '\'' { t.out.push_byte(c); at += 1; continue } else { break } }
+        if c != '\\' || at >= b.len() { t.out.push_byte(c); continue }
+        at += 1
+        match e {
+            'n' => t.out.push_byte(10), 't' => t.out.push_byte(9), 'r' => t.out.push_byte(13), 'b' => t.out.push_byte(8), 'f' => t.out.push_byte(12), 'v' => t.out.push_byte(11),
+            'u' | 'U' => {
+                let many: u64 = if e == 'u' { 4 } else { 8 }
+                let n = sixteens_at(b, at, many) ?? fail SqlError { code: "22025", msg: "invalid Unicode escape", hint: "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.", pos: here + 1 }
+                at += many
+                t.add(n, sql[here..at], here)?
+            }
+            'x' if at < b.len() && hex_of(b[at]).is_some() => {
+                let n: u32 = 0
+                for _ in 0..2 { if at < b.len() && hex_of(b[at]) is .Some(d) { n = n * 16 + d.to_u32(); at += 1 } }
+                t.out.push_byte(n.to_u8())
+                raw = true
+            }
+            _ => if e >= '0' && e <= '7' {
+                let n = (e - '0').to_u32()
+                for _ in 0..2 { if at < b.len() && b[at] >= '0' && b[at] <= '7' { n = n * 8 + (b[at] - '0').to_u32(); at += 1 } }
+                t.out.push_byte((n & 255).to_u8())
+                raw = true
+            } else { t.out.push_byte(e) },
+        }
+    }
+    if raw { text_of_bytes(t.out.view_of())? } else { std.text.from_utf8_lossy(t.out.view_of()) }
+}
+/// What `U&'..'` and `U&".."` mean, with `UESCAPE` if it follows.
+fn unicoded(sql: str, s: str, mut at: u64, from: u64) -> str fails { SqlError } {
+    let all = std.bytes.of_str(sql)
+    let next = at
+    while next < all.len() && all[next] is ' ' | '\t' | '\n' | '\r' { next += 1 }
+    let mark: u8 = '\\'
+    if next + 7 <= all.len() && lower(std.text.from_utf8_lossy(all[next..next + 7])) == "uescape" {
+        next += 7
+        while next < all.len() && all[next] is ' ' | '\t' | '\n' | '\r' { next += 1 }
+        if next >= all.len() || all[next] != '\'' { fail bad_at("42601", "UESCAPE must be followed by a simple string literal at or near \"${if next < all.len() { std.text.from_utf8_lossy([all[next]]) } else { "" }}\"", next + 1) }
+        if next + 2 >= all.len() || all[next + 2] != '\'' || hex_of(all[next + 1]).is_some() || all[next + 1] is '+' | '\'' | '"' | ' ' | '\t' | '\n' | '\r' { fail bad_at("42601", "invalid Unicode escape character at or near \"${sql[next..std.bytes.find_byte(all, next + 1, all.len(), '\'')]}'\"", next + 1) }
+        mark = all[next + 1]
+        at = next + 3
+    }
+    let b = std.bytes.of_str(s)
+    let t = Numbered { out: std.bytes.Bytes.new() }
+    let i: u64 = 0
+    while i < b.len() {
+        let is_mark = b[i] == mark
+        if !is_mark || (i + 1 < b.len() && b[i + 1] == mark) { t.alone("", from)?; t.out.push_byte(b[i]); i += if is_mark { 2 } else { 1 }; continue }
+        let (skip, many): (u64, u64) = if i + 1 < b.len() && b[i + 1] == '+' { (2, 6) } else { (1, 4) }
+        let n = sixteens_at(b, i + skip, many) ?? fail SqlError { code: "42601", msg: "invalid Unicode escape", hint: "Unicode escapes must be \\XXXX or \\+XXXXXX.", pos: from + 1 }
+        t.add(n, "", from)?
+        i += skip + many
+    }
+    t.alone("", from)?
+    std.text.from_utf8_lossy(t.out.view_of())
+}

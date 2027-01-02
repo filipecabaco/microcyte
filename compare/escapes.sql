@@ -1,0 +1,23 @@
+\set VERBOSITY verbose
+select e'\x41\x6', e'\u00e9\U0001F600', e'\101\60\7x' = 'A0' || chr(7) || 'x', e'\xg', e'a\qb', e'\xc3\xa9', e'\303\251';
+select e'\u00';
+select e'\uzzzz';
+select e'\U0011FFFF';
+select e'\ud83d\ude00';
+select e'\ud83d';
+select e'\ude00';
+select e'\ud83dx';
+select e'\u0000';
+select e'\x00';
+select e'\0';
+select e'\xff';
+select e'\xc3';
+select e'\377';
+select e'\400';
+select e'\0101';
+select U&'\0041\+01F600';
+select U&'d!0061t' uescape '!';
+select U&'\D83D\DE00', U&'a\\b', U&"\0061" from (select 1 as a) x;
+select U&'\00';
+select U&'\D83D';
+select U&'\0000';

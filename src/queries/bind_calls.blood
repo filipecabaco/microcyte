@@ -225,6 +225,7 @@ fn Binder.no_sets(mut b: Binder, what: str) -> str {
 fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     let .Call { name, args, star, distinct, order, filter, pos } = e else { fail bad("XX000", "not a call") }
     if name == AT_ZONE { return b.call(db, call("timezone", args.clone(), pos))? }
+    if is_xml_form(name) { return b.xml_form(db, name, args, pos)? }
     if is_sum(name) || db.is_own_sum(name, b.me) { return b.sum(db, e)? }
     if window_function(name).is_some() { fail bad_at("42809", "window function $name requires an OVER clause", pos.at) }
     if b.json_row(db, name, args)? is .Some(row) { return row }
@@ -373,11 +374,12 @@ fn Binder.aggregate(mut b: Binder, db: Db, e: Expr) -> Aggregate fails { SqlErro
     if b.json_row(db, name, args)? is .Some(row) { all.push(move row); lines = name == "json_agg" } else { for a in args { all.push(b.expr(db, a)?) } }
     let sorts: Vec<(Node, bool, bool)> = []
     let by: Vec<Bound> = []
-    for o in order { let x = b.expr(db, o.x)?; sorts.push((in_rank(x), o.desc, o.nulls_first)); by.push(move x) }
+    for o in order { let x = b.expr(db, o.x)?; need_order(x.ty, place(o.x).at)?; sorts.push((in_rank(x), o.desc, o.nulls_first)); by.push(move x) }
     b.no_windows = "FILTER"
     let only: Option<Node> = if filter is .Some(f) { .Some(b.condition(db, f, "FILTER")?) } else { .None }
     b.no_windows = ""
     if name_within(name) is .Some(n) { return b.ordered_sum(db, n, args, all, by, move sorts, move only, pos)? }
+    if distinct { for i in 0..all.len() { need_equality(all[i].ty, place(args[std.num.min(i, args.len() - 1)]).at)? } }
     let types = [a.ty for a in all]
     if db.is_own_sum(name, b.me) && all.any({ a => a.is_row() }) {
         if b.own_sum(db, name, all, star, pos)? is .Some((nodes, own, gives)) {

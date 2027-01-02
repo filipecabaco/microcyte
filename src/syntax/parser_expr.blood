@@ -83,6 +83,7 @@ priv fn Parser.infix(mut p: Parser, move x: Expr, s: u64) -> Expr fails { SqlErr
         if p.take("null") || p.take("unknown") { return .IsNull { x: move x, negated } }
         if p.take("true") { return .IsBool { x: move x, want: true, negated } }
         if p.take("false") { return .IsBool { x: move x, want: false, negated } }
+        if p.take("document") { let is_ = call(IS_DOCUMENT, [move x], pos); return if negated { .Unary { op: "not", x: move is_, pos } } else { move is_ } }
         if p.take("distinct") { p.need("from")?; return .IsDistinct { l: move x, r: (p.level(4)?), negated: !negated, pos } }
         fail p.wrong()
     }
@@ -366,6 +367,7 @@ priv fn Parser.word_expr(mut p: Parser, w: str, pos: Pos) -> Expr fails { SqlErr
             p.need(")")?
             call("extract", [.Text(move field), move x], pos)
         }
+        "xmlelement" | "xmlforest" | "xmlconcat" | "xmlpi" | "xmlparse" | "xmlserialize" | "xmlroot" | "xmlexists" if p.sees_at(1, "(") => p.xml_form(w, pos)?,
         "position" if p.sees_at(1, "(") => {
             p.i += 2
             let what = p.level(6)?

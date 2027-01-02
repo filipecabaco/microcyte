@@ -95,7 +95,9 @@ priv fn Binder.dressing(mut b: Binder, db: Db, e: Expr) -> Expr {
         }
         .Call { name, args, star, distinct, order, filter, pos } => {
             let out: Vec<Expr> = []
-            if name is "coalesce" | "greatest" | "least" {
+            if is_xml_form(name) || name is "xmltable" || name == XML_COLUMN {
+                for a in args { out.push(match a { .Named { name: n, x, pos: at } => .Named { name: n.clone(), x: b.dressing(db, x), pos: at }, .Text(_) | .Null | .Bool(_) => a.clone(), _ => b.dressing(db, a) }) }
+            } else if name is "coalesce" | "greatest" | "least" {
                 let of = b.kind_of(db, e)
                 for a in args { out.push(b.dressed_as(db, a, of, true)) }
             } else if name == "nullif" && args.len() == 2 {

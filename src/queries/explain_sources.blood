@@ -166,7 +166,7 @@ fn Drawer.feed(mut d: Drawer, c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut fil
             d.rename(base, width, own)
             let rows = rows_of_call(db, fun, args, c.me)
             let begins = if fun is .User(_) { 100.0 * WORK_TAKES } else { 0.0 }
-            let x = PlanStep { kind: "Function Scan", call: move name, alias: move own, rows, start: begins, total: begins + rows * ROW_TAKES, width: widths([d.rows[i].ty for i in base..std.num.min(base + width, d.rows.len())]) }
+            let x = PlanStep { kind: if fun is .XmlRows { "Table Function Scan" } else { "Function Scan" }, call: move name, alias: move own, rows, start: begins, total: begins + rows * ROW_TAKES, width: widths([d.rows[i].ty for i in base..std.num.min(base + width, d.rows.len())]) }
             let text = d.rows_call(c, db, fun, args)
             if d.verbose { x.notes.push(StepNote { label: "Function Call", texts: [move text] }) }
             d.settle(mut x)

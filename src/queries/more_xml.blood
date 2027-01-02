@@ -1,0 +1,221 @@
+namespace microcyte
+// The functions around `xml`, and what becomes of the calls of xml_forms.blood.
+
+@derive(Copy, Eq) pub enum XmlTask { Element, Forest, Join, Instruction, Parse, Serialize, Root, Document, Comment, Words, Good, GoodDocument, Find, Exists }
+/// Whether nulls among its arguments do not make it null.
+fn XmlTask.bears_nulls(t: XmlTask) -> bool { t is .Element | .Forest | .Join | .Root }
+
+fn xml_column() -> Ty { ty(.Xml) }
+priv fn no_endless(what: str) -> SqlError { SqlError { code: "22008", msg: "$what out of range", detail: "XML does not support infinite $what values." } }
+/// A value as XML writes it. `marked`: what is not XML is written so that it can stand between tags.
+fn xml_value(db: Db, v: Value, t: Ty, marked: bool, me: u64) -> str fails { SqlError } {
+    let of = t.base()
+    if v.is_null() { return "" }
+    if of.array && !of.is_vector() {
+        let out = ""
+        let items: Vec<Value> = match v { .Array(xs) => xs.clone(), .Grid { items, .. } => items.clone(), _ => [] }
+        for x in items { if !x.is_null() { out.push("<element>${xml_value(db, x, of.item(), true, me)?}</element>") } }
+        return out
+    }
+    let shown = match (v, of.kind) {
+        (.Text(s), .Xml) => return s.clone(),
+        (.Bool(b), _) => if b { "true" } else { "false" },
+        (.Int(n), .Date) => if is_endless(n) { fail no_endless("date") } else { show_date(n) },
+        (.Int(n), .Timestamp) => if is_endless(n) { fail no_endless("timestamp") } else { show_when(n, "T", "") },
+        (.Int(n), .Timestamptz) => {
+            if is_endless(n) { fail no_endless("timestamp") }
+            let s = db.zone.get().show(n, false).replace(" ", "T")
+            // The zone has minutes too.
+            if s.len() > 3 && s.byte(s.len() - 3) is '+' | '-' { "$s:00" } else { s }
+        }
+        (.Bytes(b), .Bytea) => std.enc.base64_str(b, .Standard),
+        _ => show_typed(db, v, of, me),
+    }
+    if marked { xml_words(shown) } else { shown }
+}
+/// The prefixes of `array[array['p', 'uri'], ...]`.
+priv fn prefixes_in(v: Value) -> Vec<(str, str)> fails { SqlError } {
+    let wrong = SqlError { code: "22000", msg: "invalid array for XML namespace mapping", detail: "The array must be two-dimensional with length of the second axis equal to 2." }
+    match v {
+        .Array(xs) => if xs.len() == 0 { [] } else if xs[0] is .Array(_) {
+            let out: Vec<(str, str)> = []
+            for x in xs { let .Array(both) = x else { fail move wrong }; if both.len() != 2 { fail move wrong }; out.push(prefix_pair(both[0], both[1])?) }
+            out
+        } else { fail move wrong },
+        .Grid { sides, items } => {
+            if sides.len() != 2 || sides[1].1 != 2 { fail move wrong }
+            let out: Vec<(str, str)> = []
+            for i in 0..items.len() / 2 { out.push(prefix_pair(items[i * 2], items[i * 2 + 1])?) }
+            out
+        }
+        _ => [],
+    }
+}
+priv fn prefix_pair(a: Value, b: Value) -> (str, str) fails { SqlError } {
+    let .Text(p) = a else { fail bad("22004", "neither namespace name nor URI may be null") }
+    let .Text(u) = b else { fail bad("22004", "neither namespace name nor URI may be null") }
+    (p.clone(), u.clone())
+}
+fn xml_call(db: Db, task: XmlTask, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails { SqlError } {
+    let word = fn_text(vs, 0)
+    match task {
+        .Element => {
+            let out = "<$word"
+            let .Int(many) = vs[1] else { return .Null }
+            let at: u64 = 2
+            for _ in 0..many { if !vs[at + 1].is_null() { out.push(" ${fn_text(vs, at)}=\"${xml_attribute(xml_value(db, vs[at + 1], types[at + 1], false, me)?)}\"") }; at += 2 }
+            let inside = ""
+            for i in at..vs.len() { inside.push(xml_value(db, vs[i], types[i], true, me)?) }
+            .Text(if inside == "" { "$out/>" } else { "$out>$inside</$word>" })
+        }
+        .Forest => {
+            let out = ""
+            for i in 0..vs.len() / 2 { if !vs[i * 2 + 1].is_null() { let n = fn_text(vs, i * 2); out.push("<$n>${xml_value(db, vs[i * 2 + 1], types[i * 2 + 1], true, me)?}</$n>") } }
+            if out == "" { .Null } else { .Text(move out) }
+        }
+        .Join => { let all = [fn_text(vs, i) for i in 0..vs.len() if !vs[i].is_null()]; if all.len() == 0 { .Null } else { .Text(join_xml(all)) } }
+        .Instruction => {
+            let wrong = fn_detail("2200T", "invalid XML processing instruction", if lower(word) == "xml" { "XML processing instruction target name cannot be \"$word\"." } else { "XML processing instruction cannot contain \"?>\"." })
+            let said = fn_text(vs, 1)
+            while said != "" && said.byte(0) is ' ' | '\t' | '\n' | '\r' { said = said[1..said.len()].clone() }
+            if lower(word) == "xml" || said.contains("?>") { fail move wrong }
+            .Text("<?$word${if said == "" { "" } else { " $said" }}?>")
+        }
+        .Parse => { let s = fn_text(vs, 1); check_xml(s, word == "DOCUMENT")?; .Text(s) }
+        .Serialize => { let s = fn_text(vs, 1); if word == "DOCUMENT" && !is_xml(s, true)? { fail bad("2200L", "not an XML document") }; .Text(s) }
+        .Root => {
+            if vs[0].is_null() { return .Null }
+            let d = declaration_of(word)?
+            let alone = match fn_text(vs, 2) { "YES" => "yes", "NO" => "no", "NO VALUE" => "", _ => d.alone.clone() }
+            .Text("${Declaration { version: fn_text(vs, 1), alone }.shown()}${word[d.len..word.len()]}")
+        }
+        .Document => .Bool(is_xml(word, true)?),
+        .Comment => { if word.contains("--") || word.ends_with("-") { fail bad("2200S", "invalid XML comment") }; .Text("<!--$word-->") }
+        .Words => .Text(xml_words_quoted(word)),
+        .Good => .Bool(is_xml(word, false)?), .GoodDocument => .Bool(is_xml(word, true)?),
+        .Find | .Exists => {
+            let names: Vec<(str, str)> = if vs.len() > 2 { prefixes_in(vs[2])? } else { [] }
+            let found: Result<Vec<Value>, SqlError> = try xpath_all(word, fn_text(vs, 1), names)
+            match found {
+                .Ok(all) => if task is .Exists { .Bool(all.len() > 0) } else { .Array(move all) },
+                // Those with fewer arguments are made of the others in Postgres, which shows.
+                .Err(e) => fail if vs.len() > 2 || types[0].is(.Unknown) { move e } else { SqlError { context: "SQL function \"${if task is .Exists { "xpath_exists" } else { "xpath" }}\" statement 1", ..move e } },
+            }
+        }
+    }
+}
+priv fn fn_text(vs: Vec<Value>, i: u64) -> str { if i < vs.len() && vs[i] is .Text(s) { s.clone() } else { "" } }
+priv fn fn_detail(code: str, msg: str, detail: str) -> SqlError { SqlError { code: code.clone(), msg: msg.clone(), detail: detail.clone() } }
+
+/// Binds one of the calls of xml_forms.blood.
+fn Binder.xml_form(mut b: Binder, db: Db, name: str, args: Vec<Expr>, pos: Pos) -> Bound fails { SqlError } {
+    let (nodes, types): (Vec<Node>, Vec<Ty>) = ([], [])
+    let word = if args.len() > 0 && args[0] is .Text(w) { w.clone() } else { "" }
+    let gives = xml_column()
+    let task: XmlTask = match name { "xmlelement" => .Element, "xmlforest" => .Forest, "xmlconcat" => .Join, "xmlpi" => .Instruction, "xmlparse" => .Parse, "xmlserialize" => .Serialize, "xmlroot" => .Root, _ => .Document }
+    match task {
+        .Element | .Forest => {
+            if task is .Element {
+                let many: i64 = 0
+                for a in args { if a is .Named { .. } { many += 1 } }
+                nodes = [.Const(.Text(xml_name(word))), .Const(.Int(many))]
+                types = [ty(.Text), ty(.Int4)]
+            }
+            let first: u64 = if task is .Element { 1 } else { 0 }
+            for i in first..args.len() {
+                let x = if args[i] is .Named { name: n, x, .. } { nodes.push(.Const(.Text(xml_name(n)))); types.push(ty(.Text)); b.expr(db, x)? } else { b.expr(db, args[i])? }
+                if x.is_row() { x = bound(as_loose(x), ty(.Record)) }
+                let t = if x.ty.is(.Unknown) { ty(.Text) } else { x.ty }
+                nodes.push(b.turn(db, move x, t)?)
+                types.push(t)
+            }
+        }
+        _ => {
+            let to: Vec<Ty> = match task { .Instruction | .Parse => [ty(.Text), ty(.Text)], .Serialize => [ty(.Text), gives], .Root => [gives, ty(.Text), ty(.Text)], _ => Vec.filled<Ty>(args.len(), gives) }
+            for i in 0..std.num.min(args.len(), to.len()) {
+                let x = b.expr(db, args[i])?
+                if !turns_into(x.ty, to[i]) { fail SqlError { code: "42804", msg: "argument of ${if name == IS_DOCUMENT { "IS DOCUMENT" } else { upper(name) }} must be type ${to[i].name()}, not type ${x.ty.name()}", pos: place(args[i]).at } }
+                nodes.push(b.turn(db, move x, to[i])?)
+            }
+            types = move to
+            if task is .Instruction { nodes[0] = .Const(.Text(xml_name(word))) }
+        }
+    }
+    let made = bound(.Call { f: .Plus(.Xml(task)), args: move nodes, types: move types }, match task { .Document => ty(.Bool), .Serialize => ty(.Text), _ => gives })
+    if !(task is .Serialize) { return made }
+    let want = b.expr(db, args[2])?
+    if !(want.ty.is_text() || want.ty.is(.Bpchar)) { fail bad_at("42846", "cannot cast XMLSERIALIZE result to ${want.ty.name()}", pos.at) }
+    let (to, modifier) = (want.ty, want.modifier)
+    Bound { modifier, ..bound(convert(db, move made, to, modifier, true, b.me)?, to) }
+}
+
+// -- XMLTABLE ------------------------------------------------------------------
+
+/// The path of rows, the document, what the columns are, the prefixes, then the name of each namespace, and the path and the
+/// other value of each column.
+fn Binder.xml_table(mut b: Binder, db: Db, call: Expr, defs: Vec<TypeRef>, pos: Pos) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
+    let .Call { args, .. } = call else { fail bad("XX000", "not a call") }
+    let text = ty(.Text)
+    let path = b.expr(db, args[0])?
+    let doc = b.expr(db, args[1])?
+    if !turns_into(doc.ty, xml_column()) { fail SqlError { code: "42804", msg: "argument of XMLTABLE must be type xml, not type ${doc.ty.name()}", pos: place(args[1]).at } }
+    let (nodes, gives): (Vec<Node>, Vec<OutColumn>) = ([b.turn(db, move path, text)?, b.turn(db, move doc, xml_column())?], [])
+    let (names, shape): (Vec<Value>, Vec<(Ty, Value, str)>) = ([], [])
+    let (spaces, columns): (Vec<Node>, Vec<Node>) = ([], [])
+    for a in args {
+        if a is .Named { name, x, .. } { names.push(.Text(name.clone())); let u = b.expr(db, x)?; spaces.push(b.turn(db, move u, text)?) }
+        let .Call { name: kind, args: c, pos: at, .. } = a else { continue }
+        if kind != XML_COLUMN { continue }
+        let .Text(name) = c[0] else { continue }
+        let d = defs[gives.len()]
+        let t = db.meant(d.ty, d.named, pos.at, b.me)?
+        if gives.any({ g => g.name == name }) { fail bad_at("42601", "column name \"$name\" is not unique", at.at) }
+        if c[4] is .Bool(true) && shape.any({ s => s.1 is .Array(f) && f[2] is .Bool(true) }) { fail bad_at("42601", "only one FOR ORDINALITY column is allowed", at.at) }
+        gives.push(OutColumn { name: name.clone(), ty: t, modifier: d.modifier })
+        shape.push((t, .Array([.Int(d.modifier), .Bool(c[3] is .Bool(true)), .Bool(c[4] is .Bool(true))]), name.clone()))
+        let own = if c[1] is .Null { bound(.Const(.Text(name.clone())), text) } else { b.expr(db, c[1])? }
+        columns.push(b.turn(db, move own, text)?)
+        let other = b.expr(db, c[2])?
+        columns.push(convert(db, move other, t, d.modifier, false, b.me)?)
+    }
+    nodes.push(.Const(.Loose(move shape)))
+    nodes.push(.Const(.Array(move names)))
+    for n in spaces { nodes.push(n.clone()) }
+    for n in columns { nodes.push(n.clone()) }
+    (move nodes, move gives)
+}
+fn Ctx.xml_rows(mut c: Ctx, db: Db, vs: Vec<Value>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let out: Vec<Vec<Value>> = []
+    if vs[1].is_null() { return out }
+    if vs[0].is_null() { fail bad("22004", "row filter expression must not be null") }
+    let .Loose(shape) = vs[2] else { return out }
+    let .Array(prefixes) = vs[3] else { return out }
+    let names: Vec<(str, str)> = []
+    for i in 0..prefixes.len() { if vs[4 + i].is_null() { fail bad("22004", "namespace URI must not be null") }; names.push((fn_text(prefixes, i), fn_text(vs, 4 + i))) }
+    let first = 4 + prefixes.len()
+    let m = markup_of(fn_text(vs, 1))?
+    if fn_text(vs, 0) == "" { fail bad("10608", "row path filter must not be empty string") }
+    let .Nodes(rows) = find_in(m, 0, fn_text(vs, 0), names)? else { return out }
+    for node in rows {
+        c.step(1 + shape.len())?
+        let row: Vec<Value> = []
+        for i in 0..shape.len() {
+            let (t, .Array(look), name) = shape[i] else { continue }
+            if look[2] is .Bool(true) { row.push(.Int(out.len().to_i64() + 1)); continue }
+            let path = fn_text(vs, first + i * 2)
+            if vs[first + i * 2].is_null() { fail bad("22004", "column filter expression must not be null") }
+            if path == "" { fail bad("10608", "column path filter must not be empty string") }
+            let marked = t.base().is(.Xml)
+            let found: Option<str> = match find_in(m, node, path, names)? {
+                .Nodes(ns) => if ns.len() == 0 { .None } else if marked { .Some(std.text.join([m.shown(x) for x in ns], "")) } else if ns.len() > 1 { fail bad("21000", "more than one value returned by column XPath expression") } else { .Some(m.words_in(ns[0])) },
+                f => .Some(if marked { xml_words(f.words(m)) } else { f.words(m) }),
+            }
+            let v = if found is .Some(s) { let n = if look[0] is .Int(k) { k } else { -1 }; let read = read_typed(db, s, t.base(), c.me)?; if n >= 0 { cast(db, read, t.base(), t.base(), n, false, c.me)? } else { read } } else { vs[first + i * 2 + 1].clone() }
+            if v.is_null() && look[1] is .Bool(true) { fail bad("22004", "null is not allowed in column \"$name\"") }
+            row.push(move v)
+        }
+        c.hold(row.len() + ROW_COST)?
+        out.push(move row)
+    }
+    out
+}

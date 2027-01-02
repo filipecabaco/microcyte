@@ -169,6 +169,7 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
         }
         (.Int(_), .Isbn | .Isbn13) => fail bad("42883", "no binary output function available for type ${t.name()}"),
         // These begin with the number of how they are written.
+        (.Text(s), .Xml) => { out.push_str(show_xml(s)); return }
         (.Bytes(b), .Ltree) => { out.push_byte(1); out.push_str(show_tree(b)); return }
         (.Text(s), .Lquery | .Ltxtquery) => { out.push_byte(1); out.push_str(s); return }
         (.Bytes(b), .Inet | .Cidr) => {
@@ -273,8 +274,7 @@ priv fn push_numeric(mut out: std.bytes.Bytes, s: str) {
 
 priv fn wrong_format() -> SqlError { bad("22P03", "incorrect binary data format in bind parameter") }
 priv fn text_of(d: [u8]) -> str fails { SqlError } {
-    if d.any({ b => b == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"UTF8\": 0x00") }
-    std.bytes.to_str(d) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    text_of_bytes(d)?
 }
 /// Reads a parameter that was sent as text.
 fn read_text(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {

@@ -441,8 +441,7 @@ priv fn Lines.next(mut l: Lines, d: Vec<u8>, f: CopyForm) -> Option<(u64, u64)> 
 /// A field as it was meant. `.None` in `text` is a null.
 priv struct Part2 { text: Option<str>, default: bool = false }
 priv fn whole_text(move b: Vec<u8>) -> str fails { SqlError } {
-    if b.any({ x => x == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"UTF8\": 0x00") }
-    std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    text_of_bytes(b)?
 }
 priv fn octal(b: u8) -> bool { b >= '0' && b <= '7' }
 fn hex_of(b: u8) -> Option<u8> {

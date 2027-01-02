@@ -186,6 +186,7 @@ fn json_asked(f: Fun, v: Value, key: Value, t: Ty) -> Value fails { SqlError } {
 }
 fn is_strict(f: Fun) -> bool {
     match f {
+        .Plus(.Xml(t)) => !t.bears_nulls(),
         .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps),
         .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .RowCalled | .JsonRecord => false,
         _ => true,
@@ -213,10 +214,19 @@ priv fn trimmed(s: str, set: str, front: bool, back: bool) -> str {
     while back && to > from { let last = to - 1; while last > from && s.byte(last) & 0xc0 == 0x80 { last -= 1 }; if !set.contains(s[last..to]) { break }; to = last }
     s[from..to].clone()
 }
+/// Words that stand for something only in some places, which Postgres puts in quotes all the same.
+priv fn has_syntax(w: str) -> bool {
+    w is "between" | "bigint" | "bit" | "boolean" | "char" | "character" | "coalesce" | "dec" | "decimal" | "exists" | "extract" | "float" | "greatest" | "grouping"
+        | "inout" | "int" | "integer" | "interval" | "json" | "json_array" | "json_arrayagg" | "json_exists" | "json_object" | "json_objectagg" | "json_query" | "json_scalar" | "json_serialize" | "json_table"
+        | "json_value" | "least" | "merge_action" | "national" | "nchar" | "none" | "normalize" | "nullif" | "numeric" | "out" | "overlay" | "position" | "precision" | "real"
+        | "row" | "setof" | "smallint" | "substring" | "time" | "timestamp" | "treat" | "trim" | "values" | "varchar" | "xmlattributes" | "xmlconcat" | "xmlelement" | "xmlexists"
+        | "xmlforest" | "xmlnamespaces" | "xmlparse" | "xmlpi" | "xmlroot" | "xmlserialize" | "xmltable" | "authorization" | "binary" | "collation" | "concurrently" | "current_schema" | "fetch" | "freeze"
+        | "overlaps" | "system_user" | "tablesample" | "verbose"
+}
 fn quote_name(s: str) -> str {
     let plain = s.len() > 0 && !std.text.is_ascii_digit(s.byte(0))
     for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') { plain = false } }
-    if plain && !is_reserved(s) { s.clone() } else { "\"${s.replace("\"", "\"\"")}\"" }
+    if plain && !is_reserved(s) && !has_syntax(s) { s.clone() } else { "\"${s.replace("\"", "\"\"")}\"" }
 }
 
 fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {

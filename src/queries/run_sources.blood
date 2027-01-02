@@ -315,6 +315,7 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         let width = if vs[2] is .Loose(shape) { shape.len() } else { 0u64 }
         return [if whole { [v.clone()] } else if v is .Array(xs) { xs.clone() } else { Vec.filled<Value>(width, .Null) } for v in got]
     }
+    if f is .XmlRows { return c.xml_rows(db, vs)? }
     for v in vs { if v.is_null() { return [] } }
     let out: Vec<Vec<Value>> = []
     match f {

@@ -210,7 +210,7 @@ types, collations, extended statistics, publications, text search configurations
 tables: those of `file_fdw` can be read, of others there is only the definition.
 
 **Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, `WITHIN GROUP`, window functions
-with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb` and arrays.
+with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb`, `xml` and arrays.
 
 **Time zones.** All of the IANA, out of its release 2026f, which is in the public domain (`tools/zones.exs` puts them in). A
 connection that does not say which one it wants has UTC.
@@ -239,7 +239,9 @@ Something that is not supported is an error that says so, not another answer.
 
 - `MERGE` into a view. A `WITH` that changes data in a rule, a cursor, `CREATE TABLE AS` or `SELECT INTO`. `SEARCH` and `CYCLE`.
 - `TABLESAMPLE`. Large objects. `PREPARE TRANSACTION`.
-- Values of the types `xml`, multiranges, and the geometric ones except `point`. Such a column can be made, and
+- Of `xml`: `table_to_xml` and its like, `INDENT`, a `DOCTYPE` with declarations in it, and `xmloption = document`.
+  Everything else works: the type, `XMLTABLE`, `xpath`, `xmlelement` and the other functions. Errors about broken XML can say it in other words.
+- Values of multiranges, and of the geometric types except `point`. Such a column can be made, and
   holds only null.
 - The extensions `hstore`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
   not in the list above.
@@ -278,7 +280,7 @@ Something that is not supported is an error that says so, not another answer.
 - The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.
-- `pg_operator` lists the operators that work here, 516 of the 799 in Postgres 18. `pg_proc` has 1,015 built-in functions
+- `pg_operator` lists the operators that work here, 516 of the 799 in Postgres 18. `pg_proc` has 1,028 built-in functions
   of 3,402, and `pg_cast` 176 casts of 235: those that work here. The names of their arguments are not shown.
 - `GRANT SET ON PARAMETER` is accepted, and changes nothing: everyone may set what it can name.
 - `pg_rewrite.ev_action` has the columns that a view gives and where they come from, and not the rest of the tree.
@@ -311,6 +313,7 @@ elixir compare/together.exs 5433 5432 USER   # connections that wait for each ot
 elixir compare/ddl.exs 5433 5432 USER all    # one statement of each kind
 elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees what
 elixir compare/ranges.exs 5433 5432 USER     # made-up questions, with and without indexes
+elixir compare/markup.exs 5433 5432 USER     # made-up XML, most of it broken, and XPath
 elixir compare/queue.exs 5433 USER           # workers that share a queue with SKIP LOCKED
 elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
 

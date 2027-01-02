@@ -256,7 +256,8 @@ priv fn Binder.in_list(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError
     }
     let (left, right) = (all[0].ty, all[1].ty)
     if common_type([a.ty for a in all]).is_none() { fail no_operator("=", left, right, pos) }
-    let (nodes, _) = b.alike(db, move all, "IN", pos)?
+    let (nodes, t) = b.alike(db, move all, "IN", pos)?
+    if !t.sorts() && !t.is(.Xid) { fail no_operator("=", left, right, pos) }
     let first = nodes[0].clone()
     nodes = nodes.slice(1, nodes.len())
     bound(.In { x: move first, list: move nodes, negated }, ty(.Bool))

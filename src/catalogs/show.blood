@@ -61,6 +61,7 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
             if name == AT_ZONE && args.len() is 1 | 2 {
                 return "(${show_expr(args[args.len() - 1], 14, s)} AT ${if args.len() == 1 { "LOCAL" } else { "TIME ZONE ${show_expr(args[0], 14, s)}" }})"
             }
+            if is_xml_form(name) || (name == "xmlexists" && args.len() == 2) { return show_xml_form(name, args, s) }
             if name is "coalesce" | "greatest" | "least" | "nullif" { return "${upper(name)}(${show_exprs(args, s)})" }
             let called = if name is "position" | "substring" | "trim" | "row" | "interval" | "extract" {
                 "\"$name\""
@@ -206,6 +207,7 @@ fn show_source(f: Source, s: Style, depth: u64) -> str {
         .Table { name, alias, columns, how, .. } => "${if how & 1 == 1 { "ONLY " } else { "" }}${std.text.join([quote_name(n) for n in name], ".")}${also_called(alias, columns)}",
         .Query { query, alias, columns, lateral } => "${if lateral { "LATERAL " } else { "" }}(${show_query(query, s, depth + 1)})${also_called(.Some(alias.clone()), columns)}",
         .Call { lateral: true, call, ordinality, alias, columns, defs, pos } => "LATERAL ${show_source(.Call { lateral: false, call: call.clone(), ordinality, alias: alias.clone(), columns: columns.clone(), defs: [TypeRef { ty: d.ty, modifier: d.modifier, named: d.named.clone() } for d in defs], pos }, s, depth)}",
+        .Call { call: .Call { name: "xmltable", args, .. }, alias, columns, defs, .. } => "${show_xml_table(args, defs, s)}${also_called(alias, columns)}",
         .Call { call, ordinality, alias, columns, defs, .. } => if defs.len() > 0 {
             "${show_expr(call, 0, s)} ${quote_name(alias ?? name_of(call))}(${std.text.join(["${quote_name(columns[i])} ${format_type(defs[i].ty, defs[i].modifier)}" for i in 0..defs.len()], ", ")})"
         } else {

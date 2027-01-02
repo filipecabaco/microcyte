@@ -13,7 +13,7 @@ fn Ranked.name(r: Ranked) -> str {
     }
 }
 /// Aggregates whose values are kept until all are there.
-fn Sum.keeps(f: Sum) -> bool { f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own | .Ordered(_) }
+fn Sum.keeps(f: Sum) -> bool { f is .StringAgg | .XmlAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own | .Ordered(_) }
 
 /// Reads `WITHIN GROUP (ORDER BY ..)`, when it is there.
 fn Parser.within_group(mut p: Parser, mut name: str, distinct: bool, mut order: Vec<Order>) fails { SqlError } {

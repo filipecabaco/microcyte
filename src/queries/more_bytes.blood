@@ -29,7 +29,7 @@ priv fn text_from(b: Vec<u8>, how: str) -> str fails { SqlError } {
     let kind = encoding(how)?
     if b.any({ x => x == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"${if kind == 2 { "LATIN1" } else { "UTF8" }}\": 0x00") }
     if kind == 2 { let out = std.bytes.Bytes.new(); for x in b { push_utf8(mut out, x.to_u32()) }; return std.text.from_utf8_lossy(out.view_of()) }
-    std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    text_of_bytes(b)?
 }
 priv fn bytes_from(s: str, how: str) -> Vec<u8> fails { SqlError } {
     let out: Vec<u8> = []

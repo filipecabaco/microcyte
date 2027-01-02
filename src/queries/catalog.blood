@@ -37,10 +37,10 @@ namespace microcyte
     RowOf, RowCalled, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
     Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
-@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat), Ordered(Ranked),
+@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, XmlAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat), Ordered(Ranked),
     /// One that the database defines.
     Own }
-@derive(Copy, Eq) pub enum SetFun { Members(u64), Backends, Savepoints, Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys,
+@derive(Copy, Eq) pub enum SetFun { Members(u64), Backends, Savepoints, Slots(u8), XmlRows, PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys,
     /// Makes rows of `json`. Whether it gives many, and whether each stays one value.
     JsonRows(bool, bool), One, None,
     /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
@@ -167,14 +167,14 @@ fn letter(t: Ty) -> str {
     if t.array { return "r" }
     match t.kind {
         .Text | .Varchar => "t", .Name => "N", .Char => "t", .Int2 | .Int4 => "i", .Int8 => "I", .Numeric => "n", .Float8 => "f", .Bool => "b", .Jsonb => "j",
-        .Json => "J", .Date => "d", .Timestamp => "p", .Timestamptz => "z", .Timetz => "Z",
+        .Json => "J", .Xml => "M", .Date => "d", .Timestamp => "p", .Timestamptz => "z", .Timetz => "Z",
         .Bpchar => "t", .Float4 => "f",
         .Oid => "o", .Regclass => "c", .Regtype => "R", .Uuid => "u", .Bytea => "y", .Time => "m", .Interval => "S", .Citext => "C", _ => "?",
     }
 }
 fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
     match l {
-        't' => ty(.Text), 'N' => ty(.Name), 'i' => ty(.Int4), 'I' => ty(.Int8), 'n' => ty(.Numeric), 'f' => ty(.Float8), 'b' => ty(.Bool), 'j' => ty(.Jsonb), 'J' => ty(.Json), 'd' => ty(.Date),
+        't' => ty(.Text), 'N' => ty(.Name), 'i' => ty(.Int4), 'I' => ty(.Int8), 'n' => ty(.Numeric), 'f' => ty(.Float8), 'b' => ty(.Bool), 'j' => ty(.Jsonb), 'J' => ty(.Json), 'M' => ty(.Xml), 'Y' => array_of(.Xml), 'd' => ty(.Date),
         'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
         'Z' => ty(.Timetz), 'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
         'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
@@ -379,6 +379,7 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
         },
         "avg" => if t.is(.Float8) { .Some((.AvgFloat, [t], t)) } else if t.is_number() { .Some((.AvgNumeric, [ty(.Numeric)], ty(.Numeric))) } else { .None },
         "array_agg" => .Some((if t.array { .ArraysAgg } else { .ArrayAgg }, [t], t.item().list())),
+        "xmlagg" => if turns_into(given[0], ty(.Xml)) { .Some((.XmlAgg, [ty(.Xml)], ty(.Xml))) } else { .None },
         "json_agg" => .Some((.JsonAgg, [t], ty(.Json))),
         "jsonb_agg" => .Some((.JsonAgg, [t], ty(.Jsonb))),
         "bool_and" | "every" => if t.is(.Bool) { .Some((.Every, [t], t)) } else { .None },
@@ -399,7 +400,7 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
 fn is_sum(name: str) -> bool {
     if name_within(name).is_some() { return true }
     match name {
-        "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => true,
+        "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "xmlagg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => true,
         _ => stat_named(name).is_some(),
     }
 }
