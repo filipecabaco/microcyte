@@ -1,0 +1,210 @@
+namespace microcyte
+// `CREATE`, `ALTER` and `DROP ROLE`, and who belongs to whom.
+
+fn Ctx.account(mut c: Ctx, mut db: Db, deed: AccountDeed, names: Vec<str>, change: AccountChange, if_exists: bool) -> Answer fails { SqlError } {
+    let out = done(match deed { .Create => "CREATE ROLE", .Alter => "ALTER ROLE", .Drop => "DROP ROLE" })
+    let .Some(u) = c.users else { fail unsupported("a role here", 0) }
+    let by = c.who.clone()
+    if deed is .Drop {
+        c.far("DROP ROLE", true)?
+        let lines = ""
+        for n in names {
+            let name = c.role_name(n)
+            if u.number_of(name).is_none() { if !if_exists { fail no_role(name) }; out.notices.push("role \"$name\" does not exist, skipping"); continue }
+            if name == c.who.name { fail bad("55006", "current user cannot be dropped") }
+            if name == c.login { fail bad("55006", "session user cannot be dropped") }
+            u.may_drop(by, name)?
+            c.unused(db, u, name)?
+            lines.push("gone ${file_name(name)}\n")
+        }
+        if lines != "" { c.stage(lines) }
+        return out
+    }
+    let name = c.role_name(names[0])
+    let first = u.open()
+    let own = deed is .Alter && name == c.entered && change.all.is_none() && change.creates.is_none() && change.enters.is_none() && change.makes.is_none()
+    if !own { c.far("${match deed { .Create => "CREATE ROLE", _ => "ALTER ROLE" }}", change.password.is_none())? }
+    let salt = c.random()
+    // It is kept as a moment of UTC.
+    let change = change.clone()
+    if change.until is .Some(s) && s != "infinity" {
+        let at = ty(.Timestamptz)
+        let when = show_value(read_when(s, at, c.now, db.zone.get())?, at)
+        change.until = .Some(move when)
+    }
+    let lines = if c.users is .Some(v) { v.changed(by, name, deed is .Create, change, salt[0..16].to_vec())? } else { "" }
+    c.stage(lines)
+    if change.password is .Some(.None) { out.notices.push("role \"$name\" has no password and cannot log in") }
+    if first && c.users is .Some(v) && !v.open() { out.notices.push("every connection needs a user and a password from now on, and this one goes on as \"${v.eldest()}\"") }
+    let _ = db.next_oid
+    out
+}
+/// Roles are those of all databases, and whoever came in through the port of one changes nothing outside of it. While nobody
+/// needs a password, they may, unless that is what would change.
+priv fn Ctx.far(c: Ctx, what: str, harmless: bool) fails { SqlError } {
+    if !c.confined || (harmless && (if c.pristine is .Some(p) { p.open() } else if c.users is .Some(u) { u.open() } else { true })) { return }
+    fail SqlError { code: "42501", msg: "$what is not allowed on the port of a database", hint: "Connect to the port that all databases share." }
+}
+/// Fails when something of this database, or a whole database, still belongs to a role or lets it do something.
+priv fn Ctx.unused(c: Ctx, db: Db, u: Users, name: str) fails { SqlError } {
+    let number = u.number_of(name) ?? return
+    let why: Vec<str> = [("owner of database $d") for (d, o) in u.owner.entries() if o == name]
+    for (d, g) in u.acls.entries() { if g.any({ x => x.to == number }) { why.push("privileges for database $d") } }
+    why.sort()
+    for o in db.objects {
+        if !o.there(c.me) { continue }
+        if o.class is .Rights {
+            let what = c.titled(db, o.on)
+            if o.name == "" && o.numbers[1] == number && db.thing_by(o.on, c.me).is_none() { why.push("owner of $what") }
+            if grants_of(o.numbers).any({ x => x.to == number && o.numbers[1] != number }) {
+                why.push("privileges for ${if o.name == "" { "" } else { "column ${o.name} of " }}$what")
+            }
+        }
+        if o.class is .Default && (o.numbers[0] == number || grants_of(o.numbers).any({ x => x.to == number })) {
+            why.push("${if o.numbers[0] == number { "owner of" } else { "privileges for" }} default privileges on new ${default_word(o.texts[0])} belonging to role ${c.name_of(o.numbers[0])}${if o.schema == 0 { "" } else { " in schema ${db.schema_name(o.schema)}" }}")
+        }
+        if is_thing(o.class) && o.class != .Rule && o.numbers[0] == number { why.push("owner of ${c.far_title(db, o)}") }
+        if o.class is .Policy { let p = o.policy(); if p.roles.contains(number) { why.push("target of policy ${p.name} on table ${relation_name(db, p.table, c.me)}") } }
+    }
+    if why.len() > 0 { fail SqlError { code: "2BP01", msg: "role \"$name\" cannot be dropped because some objects depend on it", detail: std.text.join(why, "\n") } }
+}
+/// How something is called in a list of what depends on a role.
+priv fn Ctx.titled(c: Ctx, db: Db, oid: i64) -> str {
+    if db.table_of(oid, c.me) is .Some(i) { return "${db.tables[i].word()} ${relation_name(db, oid, c.me)}" }
+    if db.routine(oid, c.me) is .Some(r) { return "${if r.procedure { "procedure" } else { "function" }} ${r.shown(db, c.me)}" }
+    if db.type_object(oid, c.me).is_some() { return "type ${type_mark(oid)}" }
+    for s in db.schemas { if s.oid == oid && s.there(c.me) { return "schema ${s.name}" } }
+    if db.thing_by(oid, c.me) is .Some(o) { return if o.class is .Server { "foreign server ${o.name}" } else { db.thing_title(o, c.me) } }
+    "sequence ${relation_name(db, oid, c.me)}"
+}
+priv fn default_word(sort: str) -> str { match sort { "r" => "relations", "S" => "sequences", "f" => "functions", "T" => "types", _ => "schemas" } }
+
+/// `ALTER ROLE ... RENAME` and `SET`, and `ALTER DATABASE ... SET`.
+/// `System` is `ALTER SYSTEM`, and `Shape` what `ALTER DATABASE` says besides settings, as `Users.look_of` has it.
+pub enum RoleDeed { Rename(str), Setting { database: str, name: str, value: str }, Note(str), System { name: str, value: str }, Shape { database: str, options: Vec<(str, str)> } }
+fn Ctx.alter_role(mut c: Ctx, name: str, deed: RoleDeed) -> Answer fails { SqlError } {
+    let .Some(u) = c.users else { fail unsupported("a role here", 0) }
+    c.far(if deed is .System { .. } { "ALTER SYSTEM" } else if name == "*" { "ALTER DATABASE" } else { "ALTER ROLE" }, true)?
+    match deed {
+        .System { name: setting, value } => {
+            if c.who.limited {
+                fail if setting == "all" { bad("42501", "permission denied to perform ALTER SYSTEM RESET ALL") } else { bad("42501", "permission denied to set parameter \"$setting\"") }
+            }
+            if setting is "role" | "session_authorization" { fail bad("55P02", "parameter \"$setting\" cannot be changed") }
+            if setting != "all" { may_set(setting, value)? }
+            c.stage(setting_line("*", "*", "!$setting", value))
+            done("ALTER SYSTEM")
+        }
+        .Shape { database, options } => {
+            if !c.databases.any({ d => d.0 == database }) { fail bad("3D000", "database \"$database\" does not exist") }
+            if c.who.limited && !(database == c.database && c.who.roles.contains(DATABASE_OWNER)) { fail not_owner("database $database") }
+            for (k, v) in options {
+                if k == "@open" && v != "" && database == c.database { fail bad("22023", "cannot disallow connections for current database") }
+                c.stage(setting_line(database, "*", k, v))
+            }
+            done("ALTER DATABASE")
+        }
+        .Rename(to) => {
+            let real = c.role_name(name)
+            if real == c.login { fail bad("0A000", "session user cannot be renamed") }
+            if real == c.who.name { fail bad("0A000", "current user cannot be renamed") }
+            let lines = u.renamed(c.who, real, to)?
+            c.stage(lines)
+            done("ALTER ROLE")
+        }
+        .Setting { database, name: setting, value } => {
+            if !(database == "*" || database == c.database) && !c.databases.any({ d => d.0 == database }) { fail bad("3D000", "database \"$database\" does not exist") }
+            let real = if name == "*" { "*" } else { c.role_name(name) }
+            let number = if real == "*" { 0 } else { u.number_of(real) ?? { if c.role_number(name)? == OWNER { OWNER } else { fail no_role(real) } } }
+            if c.who.limited && real != c.who.name {
+                if real == "*" && database != "*" { if !(database == c.database && c.who.roles.contains(DATABASE_OWNER)) { fail not_owner("database $database") } }
+                else if !u.leads(c.who, number) {
+                    fail denied(if real == "*" { "permission denied to alter setting" } else { "permission denied to alter role" },
+                        if real == "*" {
+                            "Only roles with the SUPERUSER attribute may alter settings globally."
+                        } else {
+                            "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$real\" may alter this role."
+                        })
+                }
+            }
+            if c.who.limited { may_limit(setting, "on", false)? }
+            if value != "" && setting != "all" { may_set(setting, value)? }
+            c.stage(setting_line(database, real, setting, value))
+            done(if real == "*" && database != "*" { "ALTER DATABASE" } else { "ALTER ROLE" })
+        }
+        .Note(said) => {
+            let real = c.role_name(name)
+            let number = u.number_of(real) ?? { if c.role_number(name)? == OWNER { fail unsupported("COMMENT ON ROLE for whoever has no role", 0) }; 0 }
+            if c.who.limited && !u.leads(c.who, number) { fail denied("permission denied", "The current user must have the ADMIN option on role \"$real\".") }
+            c.stage("note ${file_name(real)} ${if said == "" { "-" } else { file_name(said) }}\n")
+            done("COMMENT")
+        }
+    }
+}
+/// Whether a connection could begin with this setting.
+priv fn may_set(name: str, value: str) fails { SqlError } {
+    may_limit(name, value, true)?
+    let s = Session.new("", "", 0)
+    if name is "role" | "session_authorization" { fail unsupported("setting $name for later connections", 0) }
+    s.assign(name, value)?
+}
+
+/// `GRANT a TO b` and `REVOKE a FROM b`. `only` is the option that is taken back alone.
+pub struct RoleGrant { give: bool, roles: Vec<str>, to: Vec<str>, admin: Option<bool> = .None, inherit: Option<bool> = .None, set: Option<bool> = .None, only: str = "",
+    by: Option<str> = .None, cascade: bool = false, group: bool = false }
+fn Ctx.grant_role(mut c: Ctx, g: RoleGrant) -> Answer fails { SqlError } {
+    let out = done(if g.group { "ALTER ROLE" } else if g.give { "GRANT ROLE" } else { "REVOKE ROLE" })
+    c.far(out.tag, true)?
+    for r in g.roles { for m in g.to {
+        let role = c.role_number(r)?
+        let member = c.role_number(m)?
+        let (role_name, member_name) = (c.role_name(r), c.role_name(m))
+        let .Some(u) = c.users else { return out }
+        if role == DATABASE_OWNER { fail bad("0A000", "role \"$role_name\" cannot have explicit members") }
+        if !u.leads(c.who, role) {
+            fail denied("permission denied to ${if g.give { "grant" } else { "revoke" }} role \"$role_name\"",
+                "Only roles with the ADMIN option on role \"$role_name\" may ${if g.give { "grant" } else { "revoke" }} this role.")
+        }
+        if g.give && role == member { fail bad("0LP01", "role \"$role_name\" is a member of role \"$member_name\"") }
+        let giver = if g.by is .Some(b) { c.role_number(b)? } else if !c.who.limited { OWNER } else { c.who.number }
+        // Someone who has no role is in no other one either: they may do everything as it is.
+        if !u.of.contains(member_name) { if member == OWNER && !c.who.limited { continue } }
+        if g.give && u.reached(role, member) { fail bad("0LP01", "role \"$role_name\" is a member of role \"$member_name\"") }
+        let had: Option<Member> = if u.members.find_index({ x => x.role == role && x.member == member && x.by == giver }) is .Some(i) { .Some(u.members[i]) } else { .None }
+        let inherits = if u.of.get_cloned(member_name) is .Some(x) { x.inherits } else { true }
+        if g.give {
+            let old = had ?? Member { role, member, by: giver, admin: false, inherit: inherits, set: true }
+            let new = Member { role, member, by: giver, admin: g.admin ?? old.admin, inherit: g.inherit ?? old.inherit, set: g.set ?? old.set }
+            if had == Option.Some(new) {
+                out.notices.push("role \"$member_name\" has already been granted membership in role \"$role_name\" by role \"${c.name_of(giver)}\"")
+                continue
+            }
+            c.stage(member_line(new))
+        } else {
+            let .Some(old) = had else {
+                out.notices.push(warning("01000", "role \"$member_name\" has not been granted membership in role \"$role_name\" by role \"${c.name_of(giver)}\""))
+                continue
+            }
+            if g.only == "" || g.only == "admin" {
+                let also = [x for x in u.members if x.role == role && x.by == member]
+                if also.len() > 0 && old.admin && !u.members.any({ x => x.role == role && x.member == member && x.by != giver && x.admin }) {
+                    if !g.cascade { fail SqlError { code: "2BP01", msg: "dependent privileges exist", hint: "Use CASCADE to revoke them too." } }
+                    for x in also { c.stage("out ${x.role} ${x.member} ${x.by}\n") }
+                }
+            }
+            if g.only == "" { c.stage("out $role $member $giver\n") } else {
+                if g.only == "admin" { old.admin = false } else if g.only == "inherit" { old.inherit = false } else { old.set = false }
+                c.stage(member_line(old))
+            }
+        }
+    } }
+    out
+}
+/// Whether the first role is in the second one already, at any distance.
+fn Users.reached(u: Users, from: i64, to: i64) -> bool {
+    let all: Vec<i64> = [from]
+    let i: u64 = 0
+    while i < all.len() { for m in u.members { if m.member == all[i] && !all.contains(m.role) { all.push(m.role) } }; i += 1 }
+    all.contains(to)
+}
+fn warning(code: str, msg: str) -> str { "WARNING$SAID$code$SAID$msg$SAID$SAID$SAID" }

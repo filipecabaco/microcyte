@@ -1,0 +1,409 @@
+namespace microcyte
+// One database: its tables in memory, and the log on disk that they are read from.
+//
+// A log is `MICROCY1` and then one record per transaction: its length, its CRC-32C, and its changes.
+// Waking a database replays the log. A record that was cut short by a crash is at the end, was never
+// confirmed to anyone, and is dropped. No file stays open between transactions.
+//
+// Rows carry the transaction that made them and the one that removed them, so that other connections
+// go on reading the last committed state. How several can write at a time is in `turns.blood`.
+
+const MAGIC: str = "MICROCY1"
+/// Marks a row or table that a committed transaction removed.
+const REMOVED: u64 = std.u64.MAX
+const FIRST_OID: i64 = 16384
+/// Logs smaller than this are never rewritten.
+const SMALL_LOG: u64 = 65_536
+
+/// `made_of` is the expression of a generated column, and `virtual` says that it was not to be stored. It is stored here either way.
+pub struct Column { name: str, ty: Ty, modifier: i64, not_null: bool, default: str, identity: str, note: str = "", made_of: str = "", virtual: bool = false,
+    /// Of its NOT NULL constraint: the name, the number, and letters like those of `Check`. `l` says that it was asked for in this table
+    /// and not only in one that it comes from. Without a name it gets one when the table is stored.
+    rule: str = "", rule_oid: i64 = 0, mode: str = "",
+    /// What was said about how its values are kept and counted, each as `name=value`: `storage` and `compression` with the
+    /// letter of Postgres, `statistics`, and the options `n_distinct` and `n_distinct_inherited`.
+    looks: Vec<str> = [] }
+pub struct Index {
+    name: str, oid: i64, columns: Vec<u64>, unique: bool, primary: bool, constraint: bool, constraint_oid: i64, note: str = "",
+    /// Where the rows are, as `heap.blood` has it. One over expressions has the key of each of them too, in `keys`.
+    tree: Vec<Vec<u32>> = [], keys: Vec<Vec<Vec<u8>>> = [],
+    /// The texts of its parts when some are expressions, and those have `EXPRESSION` as their column. `filter` is its `WHERE`.
+    texts: Vec<str> = [], filter: str = "",
+    /// For those two kinds: what the texts mean, and how many rows of the table were added.
+    plan: Option<IndexPlan> = .None, filled: u64 = 0,
+    /// Columns that `INCLUDE` names. The method, when it is one that only Postgres makes use of: such an index stays empty.
+    /// What was said about each part, such as `DESC`. Letters: `n` for `NULLS NOT DISTINCT`, those of `Foreign`, `I` for the
+    /// replica identity of the table and `C` for the one that it is clustered on.
+    include: Vec<u64> = [], how: str = "", marks: Vec<str> = [], state: str = "",
+    /// What `WITH` said, each as `name=value`.
+    options: Vec<str> = [],
+    /// `SET STATISTICS` of its parts, each as `place=value`.
+    aims: Vec<str> = [],
+}
+const EXPRESSION: u64 = std.u64.MAX
+/// Letters say what is special about a constraint: `v` not valid yet, `e` not enforced, `i` not inherited, `d` deferrable,
+/// `D` deferred from the start, `f` for `MATCH FULL`.
+pub struct Check { name: str, oid: i64, text: str, state: str = "" }
+pub struct Foreign { name: str, oid: i64, columns: Vec<u64>, target: i64, target_columns: Vec<u64>, on_delete: Action, on_update: Action, only: Vec<u64> = [], state: str = "" }
+
+pub struct Schema { oid: i64, name: str, made: u64 = 0, gone: u64 = 0 }
+pub struct Table {
+    schema: i64 = PUBLIC, oid: i64, name: str, columns: Vec<Column>, indexes: Vec<Index>, checks: Vec<Check>, foreign: Vec<Foreign>,
+    /// `blocks` has the bytes of the rows, and `by` are the transactions that changed any, or 0 where one was. While a log is read,
+    /// `mixed` is how many rows come before the first one that is not in the order of their numbers, or 0.
+    rows: RowSpots = RowSpots {}, blocks: Vec<Vec<u8>> = [], by: Vec<u64> = [], mixed: u64 = 0, next_row: u64 = 1, dead: u64 = 0, made: u64 = 0, gone: u64 = 0,
+    /// What `COMMENT ON` said about it.
+    note: str = "",
+    /// The connection that a temporary table belongs to, or 0, and what the end of a transaction does: `drop`, `delete` or nothing.
+    /// It is never written to the log.
+    temp: i64 = 0, ends: str = "", taken: u64 = 0,
+    /// `u` when it was made `UNLOGGED`, and for its replica identity `A` all, `N` nothing or `X` an index. What `WITH` said, each as `name=value`.
+    state: str = "", options: Vec<str> = [],
+    /// `v` for a view and `m` for a materialized one, with the query as `show_query` stores it. The state `p` says that
+    /// it has no rows yet that anyone could read.
+    kind: str = "", view: str = "",
+    /// The composite type of a typed table.
+    of: i64 = 0,
+}
+/// One that belongs to a column is where its table is, and goes with it.
+pub struct Sequence {
+    oid: i64, name: str, table: i64 = 0, column: str = "", schema: i64 = PUBLIC, temp: i64 = 0, kind: Kind = .Int8,
+    start: i64 = 1, by: i64 = 1, least: i64 = 1, most: i64 = std.i64.MAX, cache: i64 = 1, cycle: bool = false,
+    /// The last number, or the first one when none was taken yet.
+    last: i64 = 1, called: bool = false, note: str = "", changed: bool = false,
+    /// `version` counts changes that end with their transaction, unlike the taking of numbers.
+    version: u64 = 0, made: u64 = 0, gone: u64 = 0,
+}
+
+pub struct Db {
+    name: str, path: str,
+    /// About how many bytes of the log are about what is gone.
+    wasted: u64 = 0,
+    tables: Vec<Table> = [], sequences: Vec<Sequence> = [], next_oid: i64 = FIRST_OID,
+    /// The transaction that writes at the moment, or 0, and what it did. The others that go on, the one that changes what tables are,
+    /// and one that nobody may write next to.
+    others: Vec<Work> = [], line: Vec<Place> = [], backs: u64 = 0, shaper: u64 = 0, alone: u64 = 0,
+    /// How many transactions took rows away. Each table knows the last one that did so to it, as twice that and 1 when it put none there.
+    takings: u64 = 0,
+    writer: u64 = 0, writer_pid: i64 = 0, locks: Vec<Lock> = [], claims: Option<Claims> = .None, touched: Vec<(u64, u64)> = [], undone: u64 = 0, pending: Vec<u8> = [], last_tx: u64 = 0,
+    schemas: Vec<Schema> = [Schema { oid: PUBLIC, name: "public" }], objects: Vec<Object> = [],
+    /// Something here has an owner, rights or policies.
+    guarded: bool = false,
+    /// Whether any table comes from another, or could.
+    family: bool = false,
+    /// Whether there may be aggregates.
+    sums: bool = false,
+    /// Whether there may be operators and casts.
+    opers: bool = false,
+    casts: bool = false,
+    /// Whether there may be rules.
+    ruled: bool = false,
+    /// The time zone of whoever it works for at the moment, and the text of a statement in another one than UTC that stores expressions.
+    zone: std.cell.Cell<Zone> = std.cell.Cell.new(Zone {}), making: Option<str> = .None,
+    /// Where the statement at hand looks for names without a schema. Set before each, from its connection.
+    search: Vec<i64> = [PUBLIC],
+    /// The schema of the temporary tables of that connection.
+    temp: i64 = 0,
+    /// The roles by number, lent to it for as long as a statement runs.
+    roles: Vec<(i64, str)> = [],
+    /// When its transaction began, for the words `now` and `today`.
+    now: i64 = 0,
+    /// The sequences as they were before the `shaper`.
+    was: Vec<Sequence> = [],
+    /// The length of the log.
+    size: u64 = 0,
+    /// How much longer the log was before it was written anew, and both numbers as the log has them.
+    base: i64 = 0, told: u64 = 0, told_base: i64 = 0,
+    /// The replication slots with what they have not read, if there are any. `pairs` says which rows of `touched` took the place of which,
+    /// and `cut` which tables were emptied in between.
+    news: Vec<News> = [], watched: bool = false, pairs: Vec<(u64, u64, u64)> = [], cut: Vec<(u64, Vec<u64>, i64)> = [],
+}
+
+fn seen(made: u64, gone: u64, me: u64) -> bool { (made == 0 || made == me) && (gone == 0 || (gone != me && gone != REMOVED)) }
+
+/// The table whose identity column counts with that sequence.
+fn Db.identity_table(db: Db, q: Sequence, me: u64) -> Option<u64> {
+    if q.table == 0 { return .None }
+    if db.table_of(q.table, me) is .Some(i) && db.tables[i].columns.any({ k => k.name == q.column && k.identity != "" }) { return .Some(i) }
+    .None
+}
+/// Whether the transaction `me` finds it.
+fn Table.there(t: Table, me: u64) -> bool { seen(t.made, t.gone, me) }
+fn Sequence.there(q: Sequence, me: u64) -> bool { seen(q.made, q.gone, me) }
+fn Schema.there(s: Schema, me: u64) -> bool { seen(s.made, s.gone, me) }
+fn Object.there(o: Object, me: u64) -> bool { seen(o.made, o.gone, me) }
+fn Row.there(r: Row, me: u64) -> bool { seen(r.made, r.gone, me) }
+
+fn Db.table_of(db: Db, oid: i64, me: u64) -> Option<u64> { db.tables.find_index({ t => t.oid == oid && t.there(me) }) }
+fn Db.new_oid(mut db: Db) -> i64 { db.next_oid += 1; db.next_oid - 1 }
+fn Table.column(t: Table, name: str) -> Option<u64> { t.columns.find_index({ c => c.name == name }) }
+fn Table.primary(t: Table) -> Option<u64> { t.indexes.find_index({ i => i.primary }) }
+
+fn Index.new(name: str, oid: i64, move columns: Vec<u64>, unique: bool, primary: bool, constraint_oid: i64) -> Index {
+    Index { name: name.clone(), oid, columns: move columns, unique, primary, constraint: constraint_oid != 0, constraint_oid }
+}
+/// The key that no other row may have in a unique index. With a null in it others may, unless it says `NULLS NOT DISTINCT`.
+fn Index.key(i: Index, values: [Value]) -> Option<Vec<u8>> {
+    if !i.whole() || i.idle() { return .None }
+    let out: Vec<u8> = []
+    let nulls = i.state.contains("n")
+    for c in i.columns {
+        if values[c].is_null() && !nulls { return .None }
+        push_index_key(mut out, values[c])
+    }
+    .Some(move out)
+}
+
+fn Index.emptied(mut i: Index) {
+    i.tree = []
+    i.keys = []
+    i.plan = .None
+    i.filled = 0
+}
+/// The place of a row in a table whose rows are in the order of their ids.
+fn Table.place(t: Table, id: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = t.rows.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.id_of(mid) < id { low = mid + 1 } else { high = mid }
+    }
+    if low < t.rows.len() && t.id_of(low) == id { .Some(low) } else { .None }
+}
+
+// -- transactions ------------------------------------------------------------
+
+fn Db.insert(mut db: Db, table: u64, move values: Vec<Value>, me: u64) -> u64 {
+    let id = db.tables[table].next_row
+    let oid = db.tables[table].oid
+    let at = db.tables[table].put(id, move values, me)
+    if db.tables[table].temp == 0 { push_insert(mut db.pending, oid, id, db.tables[table].raw(at)) }
+    db.touched.push((table, at))
+    at
+}
+priv fn Table.put(mut t: Table, id: u64, move values: Vec<Value>, made: u64) -> u64 {
+    let at = t.add_row(id, values, made)
+    t.index_row(at)
+    t.next_row = id + 1
+    at
+}
+fn Db.remove(mut db: Db, table: u64, at: u64, me: u64) {
+    if db.tables[table].row_gone(at) == me { return }
+    db.tables[table].take_away(at, me)
+    let oid = db.tables[table].oid
+    let id = db.tables[table].id_of(at)
+    db.touched.push((table, at))
+    if db.tables[table].temp != 0 { return }
+    db.pending.push(4)
+    push_number(mut db.pending, oid.to_u64())
+    push_number(mut db.pending, id)
+}
+/// Gives each NOT NULL constraint of a table its name and number, and takes them from columns that have none any more.
+/// Such a name is new among the constraints of the whole schema.
+fn Db.settle(mut db: Db, mut t: Table, me: u64) {
+    for i in 0..t.columns.len() {
+        if !t.columns[i].not_null { t.columns[i].rule = ""; t.columns[i].rule_oid = 0; t.columns[i].mode = ""; continue }
+        if t.columns[i].rule == "" {
+            let base = "${t.name}_${t.columns[i].name}_not_null"
+            let name = base.clone()
+            let n: u64 = 0
+            while t.has_constraint(name) || db.tables.any({ x => x.schema == t.schema && x.oid != t.oid && x.there(me) && x.has_constraint(name) }) { n += 1; name = "$base$n" }
+            t.columns[i].rule = move name
+        }
+        if t.columns[i].rule_oid == 0 { t.columns[i].rule_oid = db.new_oid() }
+    }
+}
+fn Db.add_table(mut db: Db, move t: Table, me: u64) {
+    db.settle(mut t, me)
+    t.made = me
+    if t.temp == 0 { push_table(mut db.pending, t) }
+    db.tables.push(move t)
+}
+fn Db.drop_table(mut db: Db, table: u64, me: u64) {
+    db.tables[table].gone = me
+    let whole = db.tables[table].oid
+    db.drop_objects_on(whole, me)
+    if db.guarded { for q in db.sequences.clone() { if q.table == whole { db.drop_objects_on(q.oid, me) } } }
+    if db.tables[table].temp != 0 { return }
+    db.pending.push(2)
+    let oid = db.tables[table].oid
+    push_number(mut db.pending, oid.to_u64())
+}
+/// Puts another version of a table in its place. The old one stays for those who still read it.
+/// `rewritten` says that the rows changed too.
+fn Db.replace_table(mut db: Db, table: u64, move t: Table, rewritten: bool, me: u64) {
+    db.settle(mut t, me)
+    t.made = me
+    t.gone = 0
+    t.dead = 0
+    db.tables[table].gone = me
+    if t.temp != 0 { db.tables.push(move t); return }
+    if rewritten {
+        db.pending.push(6)
+        push_number(mut db.pending, t.oid.to_u64())
+    }
+    push_table(mut db.pending, t)
+    if rewritten { for p in 0..t.rows.len() { push_insert(mut db.pending, t.oid, t.id_of(p), t.raw(p)) } }
+    db.tables.push(move t)
+}
+/// A copy of a table with the rows that `me` sees, to be changed and then put in its place.
+fn Table.version(t: Table, me: u64) -> Table {
+    let next: Table = Table { schema: t.schema, oid: t.oid, name: t.name.clone(), columns: t.columns.clone(), indexes: t.indexes.clone(), checks: t.checks.clone(),
+        foreign: t.foreign.clone(), next_row: t.next_row, note: t.note.clone(), temp: t.temp, ends: t.ends.clone(), state: t.state.clone(), options: t.options.clone(),
+        kind: t.kind.clone(), view: t.view.clone(), of: t.of }
+    for p in 0..t.rows.len() { if t.sees(p, me) { let _ = next.add_raw(t.id_of(p), t.raw(p), 0) } }
+    next.reindex()
+    next
+}
+
+/// Whether the transaction that writes at the moment has changed nothing so far.
+fn Db.idle_turn(db: Db) -> bool { db.touched.len() == 0 && db.pending.len() == 0 && db.cut.len() == 0 && !db.sequences.any({ q => q.changed }) }
+fn Db.rollback(mut db: Db, me: u64) {
+    db.bring(me)
+    if db.writer != me { return }
+    for i in 0..db.touched.len() {
+        let (table, at) = db.touched[i]
+        if table >= db.tables.len() { continue }
+        if db.tables[table].row_made(at) == me { db.tables[table].remove_row(at) } else if db.tables[table].row_gone(at) == me { db.tables[table].bring_back(at) }
+    }
+    db.unshape(me)
+    db.finish(me)
+}
+/// Undoes all that a transaction did to what tables and other things are.
+fn Db.unshape(mut db: Db, me: u64) {
+    db.schemas.retain({ s => s.made != me })
+    for i in 0..db.schemas.len() { if db.schemas[i].gone == me { db.schemas[i].gone = 0 } }
+    db.objects.retain({ o => o.made != me })
+    for i in 0..db.objects.len() { if db.objects[i].gone == me { db.objects[i].gone = 0 } }
+    db.keep_tables([t.made != me for t in db.tables])
+    for i in 0..db.tables.len() { if db.tables[i].gone == me { db.tables[i].gone = 0 } }
+    if db.shaper != me { return }
+    let was = std.mem.take(mut db.was)
+    db.restore_sequences(was)
+    db.shaper = 0
+}
+/// Puts sequences back as they were defined. The numbers that were taken since stay taken.
+fn Db.restore_sequences(mut db: Db, was: Vec<Sequence>) {
+    db.sequences.retain({ q => was.any({ o => o.oid == q.oid }) })
+    for o in was {
+        if db.sequences.find_index({ q => q.oid == o.oid }) is .Some(i) {
+            if db.sequences[i].version != o.version { db.sequences[i] = o.clone() }
+        } else {
+            db.sequences.push(o.clone())
+        }
+    }
+}
+/// Sequences go with their tables.
+fn Db.drop_sequences(mut db: Db) {
+    let owners = [t.oid for t in db.tables]
+    db.sequences.retain({ q => q.table == 0 || owners.contains(q.table) })
+}
+/// A connection ends, and its temporary tables with it. What another one is about to write goes on.
+fn Db.end_temporary(mut db: Db, pid: i64) {
+    for i in 0..db.tables.len() { if db.tables[i].temp == pid { db.tables[i].gone = REMOVED; db.tables[i].no_rows(); db.tables[i].indexes = [] } }
+    db.forget_removed()
+    db.sequences.retain({ q => q.temp != pid })
+    db.drop_sequences()
+}
+/// Whoever changes what tables are remembers some by their places, so that this has to wait until then.
+priv fn Db.forget_removed(mut db: Db) { if db.shaper == 0 && db.tables.any({ t => t.gone == REMOVED }) { db.keep_tables([t.gone != REMOVED for t in db.tables]) } }
+priv fn Db.finish(mut db: Db, me: u64) {
+    db.touched.clear()
+    db.pairs = []
+    db.cut = []
+    db.pending.clear()
+    db.writer = 0
+    db.writer_pid = 0
+    if db.shaper == me { db.shaper = 0; db.was = [] }
+    if db.alone == me { db.alone = 0 }
+    for i in 0..db.tables.len() { db.tables[i].without(me) }
+    db.forget_removed()
+    db.drop_sequences()
+    for i in 0..db.tables.len() { db.sweep(i) }
+}
+/// Writes the transaction to the log, and only then shows it to others.
+fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails { SqlError } {
+    db.bring(me)
+    if db.writer != me { return }
+    let pid = db.writer_pid
+    for i in 0..db.tables.len() { if db.tables[i].ends == "drop" && db.tables[i].temp == pid && db.tables[i].gone == 0 { db.tables[i].gone = me } }
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].temp != 0 { db.sequences[i].changed = false; continue }
+        if db.sequences[i].gone == me {
+            db.pending.push(12)
+            let oid = db.sequences[i].oid
+            push_number(mut db.pending, oid.to_u64())
+        } else if db.sequences[i].changed && db.may_tell(db.sequences[i], me) {
+            push_sequence(mut db.pending, db.sequences[i])
+            db.sequences[i].changed = false
+        }
+    }
+    db.takings += 1
+    for i in 0..db.touched.len() { let (t, p) = db.touched[i]; if t < db.tables.len() && db.tables[t].row_gone(p) == me { db.tables[t].taken = db.takings << 1 | 1 } }
+    for i in 0..db.touched.len() {
+        let (t, p) = db.touched[i]
+        if t < db.tables.len() && db.tables[t].taken >> 1 == db.takings && db.tables[t].row_made(p) == me { db.tables[t].taken = db.takings << 1 }
+    }
+    for i in 0..db.cut.len() { for t in db.cut[i].1 { if t < db.tables.len() { db.tables[t].taken = db.takings << 1 | 1 } } }
+    let from_ = db.lsn()
+    if db.pending.len() > 0 {
+        db.count(me)
+        try { db.append(sync)? } catch { e => {
+            db.rollback(me)
+            fail bad("58030", "could not write database \"${db.name}\": ${e.kind}")
+        } }
+    }
+    if db.news.len() > 0 && (db.lsn() != from_ || db.news[0].said.len() > 0) { if db.lsn() == from_ { db.base += 8 }; db.note_down(me, from_, Machine.now()) }
+    for i in 0..db.touched.len() {
+        let (table, at) = db.touched[i]
+        if table >= db.tables.len() { continue }
+        if db.tables[table].row_gone(at) == me { if db.tables[table].temp == 0 { db.wasted += db.tables[table].raw(at).len() }; db.tables[table].remove_row(at) }
+        if db.tables[table].row_made(at) == me { db.tables[table].settle_row(at) }
+    }
+    db.schemas.retain({ s => s.gone != me })
+    for i in 0..db.schemas.len() { if db.schemas[i].made == me { db.schemas[i].made = 0 } }
+    db.objects.retain({ o => o.gone != me })
+    for i in 0..db.objects.len() { if db.objects[i].made == me { db.objects[i].made = 0 } }
+    for t in db.tables { if t.gone == me && t.temp == 0 { db.wasted += t.size() } }
+    db.keep_tables([t.gone != me for t in db.tables])
+    for i in 0..db.tables.len() {
+        if db.tables[i].made == me { db.tables[i].made = 0 }
+        if db.tables[i].ends == "delete" && db.tables[i].temp == pid { db.tables[i].no_rows(); db.tables[i].reindex() }
+    }
+    db.sequences.retain({ q => q.gone != me })
+    for i in 0..db.sequences.len() { if db.sequences[i].made == me { db.sequences[i].made = 0 } }
+    db.finish(me)
+}
+/// Notes the number of the transaction, and the place in the log, when they are not what whoever reads the log would think.
+priv fn Db.count(mut db: Db, me: u64) {
+    if db.told + 1 != me || db.told_base != db.base { push_count(mut db.pending, me, db.base) }
+    db.told = me
+    db.told_base = db.base
+}
+priv fn push_count(mut out: Vec<u8>, last: u64, base: i64) { out.push(15); push_number(mut out, last); push_number(mut out, base.to_u64()) }
+priv fn Db.append(mut db: Db, sync: std.os.SyncMode) needs { Machine } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    if db.size == 0 { out.push_bytes(MAGIC) }
+    push_record(mut out, db.pending)
+    Machine.append(db.path, db.size, out, sync)?
+    db.size += out.len()
+}
+/// A record is its length, the CRC-32C of its body, the CRC-32C of those two, and the body.
+priv const HEAD: u64 = 12
+priv fn push_record(mut out: Vec<u8>, body: [u8]) {
+    let at = out.len()
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(body))
+    let check = std.hash.crc32c(out[at..at + 8])
+    out.push_u32_le(check)
+    out.push_bytes(body)
+}
+/// The length of the body of the record at `at`, when all of it is there and nothing in it changed.
+priv fn record_at(data: [u8], at: u64) -> Option<u64> {
+    if at + HEAD > data.len() { return .None }
+    let r = std.bytes.Reader.new(data[at..at + HEAD])
+    let len = (r.u32_le() ?? 0).to_u64()
+    let crc = r.u32_le() ?? 0
+    if std.hash.crc32c(data[at..at + 8]) != (r.u32_le() ?? 0) || at + HEAD + len > data.len() || std.hash.crc32c(data[at + HEAD..at + HEAD + len]) != crc { return .None }
+    .Some(len)
+}

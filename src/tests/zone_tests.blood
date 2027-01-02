@@ -1,0 +1,35 @@
+namespace microcyte
+// Times in the zones of the world, with summer and winter.
+
+priv fn shown_in(name: str, at: str) -> str {
+    let z = zone_named(name) ?? return "?"
+    let .Int(us) = read_when(at, ty(.Timestamptz), 0, Zone {}) ?? return "?" else { return "?" }
+    "${z.show(us, false)} ${z.clock(us).2}"
+}
+priv fn moment_in(name: str, at: str) -> str {
+    let z = zone_named(name) ?? return "?"
+    let .Int(us) = read_when(at, ty(.Timestamptz), 0, z) ?? return "?" else { return "?" }
+    (Zone {}).show(us, false)
+}
+test "clocks of places" {
+    assert shown_in("Europe/Lisbon", "2024-07-01 12:00+00") == "2024-07-01 13:00:00+01 WEST"
+    assert shown_in("asia/kolkata", "2024-07-01 12:00+00") == "2024-07-01 17:30:00+05:30 IST"
+    // In Dublin the clocks of the winter are those that are put back.
+    assert shown_in("Europe/Dublin", "2150-07-01 12:00+00") == "2150-07-01 13:00:00+01 IST"
+    assert shown_in("Europe/Dublin", "2150-12-01 12:00+00") == "2150-12-01 12:00:00+00 GMT"
+    // South of the equator the summer goes over the turn of the year, and here by half an hour.
+    assert shown_in("Australia/Lord_Howe", "2150-01-01 00:00+00") == "2150-01-01 11:00:00+11 +11"
+    assert shown_in("Australia/Lord_Howe", "2150-07-01 00:00+00") == "2150-07-01 10:30:00+10:30 +1030"
+}
+test "what clocks show twice, and never" {
+    assert moment_in("America/New_York", "2024-11-03 01:30") == "2024-11-03 06:30:00+00"
+    assert moment_in("America/New_York", "2024-03-10 02:30") == "2024-03-10 07:30:00+00"
+    assert moment_in("Europe/Lisbon", "2024-07-01 12:00 PST") == "2024-07-01 20:00:00+00"
+}
+test "values of the setting" {
+    for (value, shown) in [("europe/LISBON", "Europe/Lisbon"), ("utc", "UTC"), ("3", "<+03>-03"), ("-3.5", "<-03:30>+03:30"), ("INTERVAL '+05:30'", "<+05:30>-05:30"), ("utc+3", "UTC+3")] {
+        assert (zone_setting(value) ?? "?") == shown
+    }
+    for value in ["foo", "PST", "168", "INTERVAL '1 month'", ""] { assert (zone_setting(value) ?? "?") == "?" }
+    assert zone_in([("TimeZone", "UTC+3")]).ahead_at(0) == -10_800_000_000
+}

@@ -1,0 +1,296 @@
+namespace microcyte
+// `WITH` before a statement that changes data, and with such statements in it. All parts see the rows as they were before
+// the whole of it: they know of each other only what RETURNING gives.
+
+/// One query of the `WITH`. `st` is there when it changes data. `reads` are those before it that it names.
+pub struct Part { cte: Cte, st: Option<Statement> = .None, reads: Vec<str> = [] }
+
+/// The rows as they were when a statement began: how many each table had, and which of these went away since.
+pub struct Still { sizes: Vec<u64>, mark: u64, upto: u64, undone: u64, taken: std.Set<u64> }
+fn spot_number(at: u64, p: u64) -> u64 { at << 40 | p }
+fn Db.still(db: Db) -> Still { Still { sizes: [t.rows.len() for t in db.tables], mark: db.touched.len(), upto: db.touched.len(), undone: db.undone, taken: std.Set.new() } }
+/// Looks at what changed since the last time. To be called before `Ctx.shows`.
+fn Ctx.look_back(mut c: Ctx, db: Db) {
+    let up = if c.still is .Some(s) { s.upto == db.touched.len() && s.undone == db.undone } else { true }
+    if up { return }
+    let .Some(was) = c.still.take() else { return }
+    let s = was
+    if s.undone != db.undone { s.upto = std.num.min(s.mark, db.touched.len()); s.undone = db.undone; s.taken = std.Set.new() }
+    for i in s.upto..db.touched.len() {
+        let (at, p) = db.touched[i]
+        if at < s.sizes.len() && p < s.sizes[at] { s.taken.insert(spot_number(at, p)) }
+    }
+    s.upto = db.touched.len()
+    c.still = .Some(move s)
+}
+/// Whether the statement sees this row.
+fn Ctx.shows(c: Ctx, db: Db, at: u64, p: u64) -> bool {
+    let now = db.tables[at].sees(p, c.me)
+    let .Some(s) = c.still else { return now }
+    if at >= s.sizes.len() { return now }
+    if p >= s.sizes[at] { return false }
+    now || s.taken.contains(spot_number(at, p))
+}
+/// Runs INSERT, UPDATE or DELETE, which see the rows as they were before it.
+fn Ctx.as_before(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let own = c.still.is_none() && !c.planning
+    if own { c.still = .Some(db.still()) }
+    let got: Result<Answer, SqlError> = try c.itself(mut db, st)
+    if own { c.still = .None; c.joint = .None }
+    got?
+}
+
+/// What the parts leave for the end of the statement, which is when Postgres looks at keys and runs triggers.
+pub struct Joint { part: u64 = 0, begun: Vec<(i64, i64)> = [], sets: Vec<LateSet> = [], calls: Vec<LateCall> = [], shifts: Vec<LateShift> = [] }
+/// The rows that triggers read by name: those of all parts that do the same to a table.
+pub struct LateSet { at: i64, op: i64, parts: Vec<u64>, olds: Vec<Vec<Value>>, news: Vec<Vec<Value>> }
+pub struct LateCall { w: Watch, at: u64, set: u64, each: bool, old: Option<Vec<Value>>, new: Option<Vec<Value>> }
+/// Rows that others may point at, as they were and as they are.
+pub struct LateShift { at: u64, old: Vec<Vec<Value>>, new: Option<Vec<Vec<Value>>> }
+
+/// Whether the triggers before a statement ran for an earlier part that does the same to the table.
+fn Ctx.begun(mut c: Ctx, at: i64, op: i64) -> bool {
+    let .Some(was) = c.joint.take() else { return false }
+    let j = was
+    let old = j.begun.any({ b => b.0 == at && b.1 == op })
+    if !old { j.begun.push((at, op)) }
+    c.joint = .Some(move j)
+    old
+}
+/// Keeps a call of the triggers after a change. Those for a whole statement run once, for all that was done.
+fn Ctx.put_off(mut c: Ctx, db: Db, w: Watch, at: u64, each: bool, old: Option<Vec<Value>>, new: Option<Vec<Value>>, olds: Vec<Vec<Value>>, news: Vec<Vec<Value>>) {
+    let .Some(was) = c.joint.take() else { return }
+    let j = was
+    let oid = db.tables[at].oid
+    let part = j.part
+    let set = j.sets.find_index({ s => s.at == oid && s.op == w.op }) ?? { j.sets.push(LateSet { at: oid, op: w.op, parts: [], olds: [], news: [] }); j.sets.len() - 1 }
+    if !j.sets[set].parts.contains(part) {
+        j.sets[set].parts.push(part)
+        for r in olds { j.sets[set].olds.push(r.clone()) }
+        for r in news { j.sets[set].news.push(r.clone()) }
+    }
+    if !each { j.calls.retain({ x => x.each || x.set != set }) }
+    j.calls.push(LateCall { w: w.clone(), at, set, each, old: old.clone(), new: new.clone() })
+    c.joint = .Some(move j)
+}
+fn Ctx.put_off_shift(mut c: Ctx, at: u64, move old: Vec<Vec<Value>>, move new: Option<Vec<Vec<Value>>>) {
+    let .Some(was) = c.joint.take() else { return }
+    let j = was
+    j.shifts.push(LateShift { at, old: move old, new: move new })
+    c.joint = .Some(move j)
+}
+fn Ctx.next_part(mut c: Ctx) {
+    let .Some(was) = c.joint.take() else { return }
+    let j = was
+    j.part += 1
+    c.joint = .Some(move j)
+}
+fn Ctx.finish(mut c: Ctx, mut db: Db, j: Joint) needs { Machine } fails { SqlError } {
+    let wakes: Vec<Wake> = []
+    for s in j.shifts { for x in c.left_behind(mut db, s.at, s.old.clone(), s.new.clone())? { wakes.push(x.clone()) } }
+    if c.later.len() > 0 { c.settle(mut db, false)? }
+    for x in j.calls {
+        if x.each {
+            c.after_row(mut db, x.w, x.at, x.old, x.new, j.sets[x.set].olds, j.sets[x.set].news)?
+        } else {
+            c.for_statement(mut db, x.w, x.at, 1, j.sets[x.set].olds, j.sets[x.set].news)?
+        }
+    }
+    c.wake(mut db, wakes)?
+}
+
+// -- reading -----------------------------------------------------------------
+
+/// What comes after `WITH`, if it is there.
+fn Parser.with_parts(mut p: Parser) -> Vec<Part> fails { SqlError } {
+    let out: Vec<Part> = []
+    if !p.take("with") { return out }
+    let recursive = p.take("recursive")
+    while true {
+        let pos = p.pos()
+        let name = p.name()?
+        let columns = if p.sees("(") { p.names()? } else { Vec.new<str>() }
+        p.need("as")?
+        let how: u64 = if p.take("not") { p.need("materialized")?; 2 } else if p.take("materialized") { 1 } else { 0 }
+        p.need("(")?
+        let from = p.i
+        let others = p.height
+        p.height = 0
+        let query = Select { body: .Values([]) }
+        let st: Option<Statement> = .None
+        if p.sees("insert") || p.sees("update") || p.sees("delete") || p.sees("merge") { st = .Some(p.statement()?) } else {
+            if !p.starts_query(0) { fail p.wrong() }
+            query = p.select()?
+        }
+        let named: Vec<str> = [x.cte.name.clone() for x in out]
+        if st.is_some() { named.push(name.clone()) }
+        let reads = p.names_since(from, named)
+        p.need(")")?
+        if p.sees("search") || p.sees("cycle") { fail unsupported("SEARCH and CYCLE", p.pos().at) }
+        out.push(Part { cte: Cte { name: move name, columns: move columns, query: move query, height: p.height, pos, recursive, how }, st: move st, reads: move reads })
+        p.height = std.num.max(p.height, others)
+        if !p.take(",") { break }
+    }
+    out
+}
+/// Which of these names were read since a place.
+fn Parser.names_since(p: Parser, from: u64, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..p.i { if p.words[i].token is .Word(w) | .Name(w) { if names.contains(w) && !out.contains(w) { out.push(w.clone()) } } }
+    out
+}
+/// The queries of a `WITH` that is not at the top, where nothing may change data.
+fn Parser.only_queries(p: Parser, move parts: Vec<Part>, at: u64) -> Vec<Cte> fails { SqlError } {
+    let out: Vec<Cte> = []
+    for x in move parts {
+        if x.st.is_some() {
+            fail if p.no_changes != "" { bad("0A000", p.no_changes) } else { bad_at("0A000", "WITH clause containing a data-modifying statement must be at the top level", at) }
+        }
+        out.push(x.cte.clone())
+    }
+    out
+}
+/// A whole statement that starts with `WITH`.
+fn Parser.with_statement(mut p: Parser) -> Statement fails { SqlError } {
+    let first = p.pos().at
+    let parts = p.with_parts()?
+    let from = p.i
+    let names: Vec<str> = [x.cte.name.clone() for x in parts]
+    let st: Statement = if p.sees("insert") || p.sees("update") || p.sees("delete") || p.sees("merge") { p.statement()? } else {
+        let changes = parts.any({ x => x.st.is_some() })
+        let ctes: Vec<Cte> = if changes { [] } else { p.only_queries(std.mem.take(mut parts), first)? }
+        let whole = p.whole_query(move ctes, first)?
+        if !changes { return whole }
+        if whole is .CreateTableAs { .. } { fail unsupported("SELECT ... INTO with a WITH that changes data", first) }
+        whole
+    }
+    let reads = p.names_since(from, names)
+    .With { parts: move parts, st: move st, reads: move reads }
+}
+/// The statement that a `WITH` belongs to, or the statement itself.
+fn beyond_with(st: Statement) -> Statement { if st is .With { st: inner, .. } { inner.clone() } else { st.clone() } }
+
+// -- running -----------------------------------------------------------------
+
+fn Ctx.with_changes(mut c: Ctx, mut db: Db, parts: Vec<Part>, st: Statement, reads: Vec<str>) -> Answer needs { Machine } fails { SqlError } {
+    let named = c.named.clone()
+    let got: Result<Answer, SqlError> = try c.all_parts(mut db, parts, st, reads)
+    c.still = .None
+    c.joint = .None
+    c.named = move named
+    got?
+}
+/// Plans a statement without running it, for the columns that it gives.
+priv fn Ctx.foresee(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let was = c.planning
+    c.planning = true
+    let got: Result<Answer, SqlError> = try c.carry_out(mut db, st)
+    c.planning = was
+    got?
+}
+/// Statements become others through rules. One that is a part of another can only become a single one.
+priv fn Ctx.unruled(c: Ctx, db: Db, st: Statement, inner: bool) fails { SqlError } {
+    c.careful(st)?
+    let (table, event): (Name, str) = match st { .Insert { table, .. } => (table.clone(), "3"), .Update { table, .. } => (table.clone(), "2"), .Delete { table, .. } => (table.clone(), "4"), _ => return }
+    let .Some(at) = c.has_rules(db, table) else { return }
+    let all = [o.clone() for o in db.rules_of(db.tables[at].oid, c.me) if is_on(o) && o.texts[0] == event]
+    if all.len() == 0 { return }
+    if all.len() == 1 && all[0].texts[1] != "" && all[0].texts[2] == "" && all[0].texts.len() < 5 && (!inner || all[0].texts.len() == 4) { return }
+    if !inner { fail bad("0A000", "WITH cannot be used in a query that is rewritten by rules into multiple queries") }
+    let what = if all.any({ o => o.texts[1] == "" }) {
+        "DO ALSO rules"
+    } else if all.any({ o => o.texts[2] != "" }) {
+        "conditional DO INSTEAD rules"
+    } else if all.any({ o => o.texts.len() > 4 }) || all.len() > 1 {
+        "multi-statement DO INSTEAD rules"
+    } else {
+        // That it gives nothing back is said first.
+        if (match st { .Insert { returning, .. } => returning.len(), .Update { returning, .. } => returning.len(), .Delete { returning, .. } => returning.len(), _ => 0 }) > 0 {
+            return
+        }
+        "DO INSTEAD NOTHING rules"
+    }
+    fail bad("0A000", "$what are not supported for data-modifying statements in WITH")
+}
+/// Puts into `order` what a part reads, and what that reads.
+priv fn place_reads(parts: Vec<Part>, upto: u64, reads: Vec<str>, mut order: Vec<u64>) {
+    for j in 0..upto {
+        if !reads.contains(parts[j].cte.name) || order.contains(j) { continue }
+        place_reads(parts, j, parts[j].reads, mut order)
+        order.push(j)
+    }
+}
+priv fn Ctx.all_parts(mut c: Ctx, mut db: Db, parts: Vec<Part>, st: Statement, reads: Vec<str>) -> Answer needs { Machine } fails { SqlError } {
+    let n = parts.len()
+    let ids: Vec<u64> = []
+    let plans: Vec<Option<Query>> = []
+    for i in 0..n {
+        for j in 0..i {
+            if parts[i].cte.name == parts[j].cte.name { fail bad_at("42712", "WITH query name \"${parts[i].cte.name}\" specified more than once", parts[i].cte.pos.at) }
+        }
+    }
+    for p in parts {
+        let .Some(inner) = p.st else {
+            let b = c.binder()
+            let (name, q) = b.named_query(db, p.cte)?
+            if c.planning { c.learn_query(q) }
+            ids.push(name.id)
+            c.named.push(move name)
+            c.with_plans.insert(ids[ids.len() - 1], q.clone())
+            plans.push(.Some(move q))
+            continue
+        }
+        if p.cte.recursive && p.reads.contains(p.cte.name) { fail bad_at("42P19", "recursive query \"${p.cte.name}\" must not contain data-modifying statements", p.cte.pos.at) }
+        c.unruled(db, inner, true)?
+        let a = c.foresee(mut db, inner)?
+        if p.cte.columns.len() > a.columns.len() {
+            fail bad_at("42P10", "WITH query \"${p.cte.name}\" has ${a.columns.len()} columns available but ${p.cte.columns.len()} columns specified", p.cte.pos.at)
+        }
+        for i in 0..p.cte.columns.len() { a.columns[i].name = p.cte.columns[i].clone() }
+        c.numbers += 1 << 32
+        let id = c.numbers + (1 << 31)
+        ids.push(id)
+        c.named.push(Named { name: p.cte.name.clone(), id, columns: a.columns.clone(), height: 0, mute: !a.has_rows })
+        plans.push(.None)
+    }
+    c.unruled(db, st, false)?
+    if c.planning { return c.carry_out(mut db, st)? }
+    let changes = parts.any({ p => p.st.is_some() })
+    if changes {
+        // What is wrong with the last part is said before anything happens.
+        let _ = c.foresee(mut db, st)?
+        c.still = .Some(db.still())
+        c.joint = .Some(Joint {})
+    }
+    // First what the statement itself needs, then that, and then what nobody asked for.
+    let order: Vec<u64> = []
+    place_reads(parts, n, reads, mut order)
+    order.push(n)
+    for back in 1..=n {
+        let i = n - back
+        if order.contains(i) || parts[i].st.is_none() { continue }
+        place_reads(parts, i, parts[i].reads, mut order)
+        order.push(i)
+    }
+    let out = done("")
+    for i in order {
+        c.base = 0
+        c.next_part()
+        if i == n { out = c.carry_out(mut db, st)?; if c.sketch.is_some() { c.draw_gave(out.rows.len()) }; continue }
+        if parts[i].st is .Some(inner) {
+            let a = c.carry_out(mut db, inner)?
+            c.draw_part(db, parts[i].cte.name, ids[i], .None, a.rows.len())
+            c.with_rows.insert(ids[i], std.mem.take(mut a.rows))
+            continue
+        }
+        if plans[i] is .Some(q) && query_writes(q) { let rows = c.query_writing(mut db, q)?; c.with_rows.insert(ids[i], move rows) }
+    }
+    c.still = .None
+    if c.sketch.is_some() {
+        for i in 0..n { if plans[i] is .Some(q) { c.draw_part(db, parts[i].cte.name, ids[i], .Some(q.clone()), 0) } }
+        c.draw_whole([p.cte.name.clone() for p in parts])
+    }
+    let late = c.joint.take()
+    if late is .Some(j) { c.finish(mut db, j)? }
+    out
+}

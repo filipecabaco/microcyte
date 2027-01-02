@@ -1,0 +1,247 @@
+namespace microcyte
+// A session: its transaction and its settings.
+
+fn Session.start(mut s: Session, now: i64) {
+    s.state = .Open
+    s.began = now
+    s.ran = false
+    s.read_only = s.value("default_transaction_read_only") == "on"
+    s.level(s.value("default_transaction_isolation"))
+}
+fn Session.level(mut s: Session, level: str) {
+    if s.setting("transaction_isolation") is .Some(i) { s.settings[i].1 = level.clone() }
+    s.strict = level is "repeatable read" | "serializable"
+}
+fn Session.apply(mut s: Session, m: Modes) fails { SqlError } {
+    if m.level != "" {
+        if s.ran { fail bad("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+        s.level(m.level)
+    }
+    if m.read_only is .Some(b) { s.read_only = b }
+}
+fn Session.inside(s: Session, what: str) fails { SqlError } { if s.state is .Idle || s.implicit { fail bad("25P01", "$what can only be used in transaction blocks") } }
+fn Session.save_of(s: Session, name: str) -> u64 fails { SqlError } {
+    let at = s.saves.len()
+    while at > 0 { at -= 1; if s.saves[at].name == name { return at } }
+    fail bad("3B001", "savepoint \"$name\" does not exist")
+}
+/// Goes back to settings of before. Those that a program made up since then stay, and are empty, as in Postgres.
+priv fn merged(before: Vec<(str, str)>, now: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = before.clone()
+    // What was loaded stays.
+    for i in before.len()..now.len() { out.push((now[i].0.clone(), if now[i].0 == CAREFUL { now[i].1.clone() } else { "" })) }
+    out
+}
+fn Session.reset_all(mut s: Session) {
+    if !(s.state is .Idle) && s.undone.is_none() { s.undone = .Some(s.settings.clone()) }
+    for i in 0..s.settings.len() { if !(s.settings[i].0 is "port" | "transaction_isolation" | "is_superuser" | "role" | "session_authorization") { s.settings[i].1 = s.first(i) } }
+    if s.kept.is_some() { s.kept = .Some(s.settings.clone()) }
+}
+/// What a setting goes back to.
+fn Session.first(s: Session, i: u64) -> str {
+    let name = lower(s.settings[i].0)
+    if name == "application_name" { return s.began_as.clone() }
+    if name == "session_authorization" { return s.user.clone() }
+    if name == CAREFUL { return "on" }
+    for (k, v) in s.start { if k == name { return if k == "timezone" { zone_setting(v) ?? "UTC" } else { v.clone() } } }
+    if i < SETTINGS.len() { SETTINGS[i].1.clone() } else { "" }
+}
+/// What roles say about the settings of those who connect. One that cannot be is left out, as in Postgres.
+fn Session.begin_with(mut s: Session, all: Vec<(str, str)>) {
+    for (name, value) in all {
+        let ok: Result<(), SqlError> = try s.assign(name, value)
+        if ok is .Ok(_) { s.start.push((lower(name), value.clone())) }
+        // That it cannot be loaded would keep everyone out of a Postgres, so others are left out here.
+        if lower(name) is "session_preload_libraries" | "local_preload_libraries" && value.split(",").any({ w => w.trim() == "safeupdate" }) {
+            s.settings.push((CAREFUL, "on"))
+        }
+    }
+}
+/// Changes a setting, until the end of the transaction when `local`.
+fn Session.set(mut s: Session, name: str, value: str, local: bool) fails { SqlError } {
+    let open = !(s.state is .Idle)
+    if open && s.undone.is_none() { s.undone = .Some(s.settings.clone()) }
+    if open && local && s.kept.is_none() { s.kept = .Some(s.settings.clone()) }
+    s.assign(name, value)?
+    // What is set for longer has to outlast what was set for this transaction.
+    if !local && s.kept is .Some(k) {
+        let i = s.setting(name) ?? return
+        let next = merged(k, s.settings)
+        next[i].1 = s.settings[i].1.clone()
+        if lower(name) == "session_authorization" && s.setting("role") is .Some(r) { next[r].1 = "none" }
+        s.kept = .Some(move next)
+    }
+}
+fn Session.assign(mut s: Session, name: str, value: str) fails { SqlError } {
+    if quiet_setting(name) {
+        let shown = fitted(name, value)?
+        if shown == "" { for (k, v) in s.start { if k == lower(name) { shown = fitted(name, v)? } } }
+        if s.setting(name) is .Some(i) { s.settings[i].1 = move shown } else { s.settings.push((lower(name), move shown)) }
+        return
+    }
+    let .Some(i) = s.setting(name) else {
+        if name.contains(".") { s.settings.push((lower(name), value.clone())); return }
+
+        fail bad("42704", "unrecognized configuration parameter \"$name\"")
+    }
+    if lower(name) == "is_superuser" { fail bad("55P02", "parameter \"is_superuser\" cannot be changed") }
+    let word = lower(name)
+    if word == "role" { s.settings[i].1 = if value == "" { "none" } else { value.clone() }; return }
+    if word == "session_authorization" {
+        s.settings[i].1 = if value == "" { s.user.clone() } else { value.clone() }
+        if s.setting("role") is .Some(r) { s.settings[r].1 = "none" }
+        return
+    }
+    if value == "" && s.start.len() > 0 { let first = s.first(i); if first != "" { s.assign(name, first)?; return } }
+    if word == "timezone" { s.settings[i].1 = if value == "" { "UTC" } else { zone_setting(value)? }; return }
+    let given = lower(value)
+    let same = value == "" || given == lower(SETTINGS[std.num.min(i, SETTINGS.len() - 1)].1)
+    let free = i >= SETTINGS.len() || s.settings[i].0 == "application_name"
+    if word == "default_transaction_read_only" {
+        if !(given is "" | "on" | "off" | "true" | "false" | "yes" | "no" | "1" | "0") { fail bad("22023", "parameter \"default_transaction_read_only\" requires a Boolean value") }
+        let on = given is "on" | "true" | "yes" | "1"
+        s.settings[i].1 = if on { "on" } else { "off" }
+        if s.state is .Idle { s.read_only = on }
+        return
+    }
+    if word == "default_transaction_isolation" {
+        let level = if given == "" { "read committed" } else { given }
+        if !(level is "read committed" | "read uncommitted" | "repeatable read" | "serializable") {
+            fail bad("22023", "invalid value for parameter \"default_transaction_isolation\": \"$value\"")
+        }
+        s.settings[i].1 = level.clone()
+        if s.state is .Idle { s.level(level) }
+        return
+    }
+    if word == "search_path" {
+        if value != "" && value.trim() != "" && names_in(value, ',').is_none() {
+            fail SqlError { code: "22023", msg: "invalid value for parameter \"search_path\": \"$value\"", detail: "List syntax is invalid." }
+        }
+        s.settings[i].1 = if value == "" { SETTINGS[i].1.clone() } else { value.clone() }
+        return
+    }
+    if word == "default_text_search_config" {
+        let n = read_name(if value == "" { "pg_catalog.english" } else { value })?
+        // One of the database is looked for when it is needed.
+        if n.schema is "" | "pg_catalog" && is_config(n.name) { s.settings[i].1 = "pg_catalog.${n.name}" } else { s.settings[i].1 = value.clone() }
+        return
+    }
+    if word == "application_name" && value == "" { s.settings[i].1 = s.began_as.clone(); return }
+    if !free && !same && !(word == "client_encoding" && given is "utf8" | "utf-8" | "unicode") && !(word == "datestyle" && given.starts_with("iso")) {
+        fail unsupported("setting $name to \"$value\"", 0)
+    }
+    if free { s.settings[i].1 = value.clone() }
+}
+/// The transaction is over, one way or the other.
+priv fn Session.over(mut s: Session, mut db: Db, back: Option<Vec<(str, str)>>, done_: bool) {
+    if done_ { s.heed() } else { s.signals = []; s.hearings = [] }
+    s.cursors.retain({ k => if done_ { k.hold } else { !k.fresh } })
+    for i in 0..s.cursors.len() { s.cursors[i].fresh = false }
+    if back is .Some(b) { s.settings = merged(b, s.settings) }
+    s.undone = .None
+    s.kept = .None
+    s.saves = []
+    s.staged = ""
+    s.me = 0
+    s.state = .Idle
+    s.implicit = false
+    s.lone = false
+    s.strict = false
+    s.since = 0
+    s.read_only = s.value("default_transaction_read_only") == "on"
+    s.wants = .None
+    s.patience = .None
+    s.later = []
+    s.put_off = []
+    s.deferral = []
+    s.level(s.value("default_transaction_isolation"))
+    if db.locks.len() > 0 { let me = s.pid; db.locks.retain({ l => l.pid != me || !l.xact }) }
+    db.unclaim(s.pid, 0)
+}
+
+/// Puts a statement back, to start over when what it waits for is there.
+fn Session.again(mut s: Session, st: Statement) {
+    let all: Vec<Statement> = [st.clone()]
+    for x in s.waiting { all.push(x.clone()) }
+    s.waiting = move all
+}
+/// Fails with `WAIT` when a constraint that was put off has to wait for another transaction. Then it can be called again.
+fn Session.commit(mut s: Session, mut db: Db, mut g: Shared) needs { Machine } fails { SqlError } {
+    let me = s.me
+    db.bring(me)
+    if s.later.len() + s.put_off.len() > 0 {
+        // What was put off has to hold now.
+        let mark = db.mark(me)
+        let owed = s.put_off.clone()
+        let c = s.context(mut db, mut g)
+        c.locks = db.locks.clone()
+        c.claims = std.mem.take(mut db.claims)
+        c.brief = true
+        c.later = s.later.clone()
+        c.waiting = std.mem.take(mut s.put_off)
+        c.deferral = s.deferral.clone()
+        c.drawn_from = s.drawn_from.clone()
+        c.signals = []
+        let held: Result<(), SqlError> = try c.settle(mut db, true)
+        c.leave(mut db, mut g)
+        db.claims = std.mem.take(mut c.claims)
+        if held is .Err(e) && e.code == WAIT {
+            db.keep_numbers(c.sequences, me)
+            db.remember(me, mark.touched, s.pid, false)
+            db.undo(mark)
+            s.put_off = move owed
+            s.wants = c.wants
+            s.shares = c.shares
+            fail e.clone()
+        }
+        s.staged = c.staged.clone()
+        for h in c.hearings { s.hearings.push(h.clone()) }
+        for x in c.signals { if !s.signals.contains(x) { s.signals.push(x.clone()) } }
+        s.drawn_from = c.drawn_from.clone()
+        if me != 0 { db.keep_numbers(c.sequences, me) }
+        s.said = c.heard(db, c.said)
+        if held is .Err(e) {
+            let named = db.spoken(e, me)
+            s.rollback(mut db)
+            fail move named
+        }
+    }
+    let told: Vec<Signal> = [x.clone() for x in s.signals if x.told]
+    if me != 0 && db.news.len() > 0 { db.news[0].said = told.clone() }
+    let written: Result<(), SqlError> = try {
+        if s.staged != "" { let open = g.users.open(); g.users.write(s.staged)?; if open && !g.users.open() { s.founder = true } }
+        if me != 0 { db.commit(me, g.sync)? }
+    }
+    if written is .Err(_) && me != 0 && db.writer == me { db.rollback(me) }
+    if me == 0 && told.len() > 0 && written is .Ok(_) { db.tell(told, false, Machine.now()) }
+    if me != 0 { db.slim() }
+    s.over(mut db, if written is .Ok(_) { s.kept.clone() } else { s.undone.clone() }, written is .Ok(_))
+    written?
+}
+fn Session.rollback(mut s: Session, mut db: Db) {
+    db.leave_line(s.pid)
+    if s.me != 0 { db.rollback(s.me) }
+    s.over(mut db, s.undone.clone(), false)
+}
+/// Ends a message: what the server began for it is committed.
+fn Session.finish(mut s: Session, mut db: Db, mut g: Shared) needs { Machine } fails { SqlError } { if s.implicit { s.commit(mut db, mut g)? } }
+/// A statement failed. The rest of its message is dropped.
+fn Session.failed(mut s: Session, mut db: Db) {
+    s.waiting = []
+    s.parked = []
+    s.chained = .None
+    s.copied = []
+    s.wants = .None
+    s.patience = .None
+    db.drop_slots(s.pid)
+    db.leave_line(s.pid)
+    if s.implicit || s.state is .Idle { s.rollback(mut db); return }
+    s.state = .Failed
+    // Without a savepoint nothing of it can come back, and nobody has to wait for it to say so.
+    if s.saves.len() == 0 {
+        if s.me != 0 { db.rollback(s.me); s.me = 0 }
+        let me = s.pid
+        db.locks.retain({ l => l.pid != me || !l.xact })
+        db.unclaim(me, 0)
+    } else { db.unclaim(s.pid, s.saves[s.saves.len() - 1].claims) }
+}

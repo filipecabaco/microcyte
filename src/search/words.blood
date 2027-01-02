@@ -1,0 +1,568 @@
+namespace microcyte
+// Full text search: the two types, how texts become words, and the functions, operators and triggers.
+
+const VECTOR: i64 = 3614
+const SOUGHT: i64 = 3615
+fn vector_type() -> Ty { Ty { kind: .Opaque, id: VECTOR } }
+fn sought_type() -> Ty { Ty { kind: .Opaque, id: SOUGHT } }
+fn Ty.is_words(t: Ty) -> bool { !t.array && t.kind is .Opaque && (t.id == VECTOR || t.id == SOUGHT) }
+
+/// The last place that a word can have. Those behind it are there too.
+const LAST_PLACE: i64 = 16383
+/// The longest word, and how much all words of a text may take with their places.
+const LONGEST_WORD: u64 = 2046
+priv const LARGEST_VECTOR: u64 = 1_048_575
+/// How many places of a word are kept: of one that is written down, and of one in a text.
+priv const PLACES_WRITTEN: u64 = 256
+priv const PLACES_FOUND: u64 = 255
+
+/// A word and where it stands: each place with its weight, which is 3 for A and 0 for D.
+pub struct Lexeme { word: str, places: Vec<(i64, i64)> }
+
+// -- tsvector as text ---------------------------------------------------------
+
+/// Reads one word, in quotes or not, from `at` on. It ends at a blank or at one of `stops`, with which it may begin. Fails with `wrong` if it is not complete.
+fn read_word(b: [u8], mut at: u64, stops: str, wrong: SqlError) -> str fails { SqlError } {
+    let out: Vec<u8> = []
+    let first = at
+    let ends: [u8] = stops
+    let quoted = b[at] == '\''
+    if quoted { at += 1 }
+    let closed = !quoted
+    while at < b.len() {
+        let c = b[at]
+        if c == '\\' {
+            if at + 1 >= b.len() { fail bad("42601", "there is no escaped character: \"${std.text.from_utf8_lossy(b)}\"") }
+            out.push(b[at + 1])
+            at += 2
+            continue
+        }
+        if quoted {
+            at += 1
+            if c != '\'' { out.push(c); continue }
+            if at < b.len() && b[at] == '\'' { out.push(c); at += 1; continue }
+            closed = true
+            break
+        }
+        if std.text.is_ascii_space(c) || at > first && ends.any({ x => x == c }) { break }
+        out.push(c)
+        at += 1
+    }
+    if !closed || out.len() == 0 { fail wrong.clone() }
+    std.text.from_utf8_lossy(out)
+}
+priv fn weight_of(c: u8) -> i64 { match c { 'a' | 'A' => 3, 'b' | 'B' => 2, 'c' | 'C' => 1, 'd' | 'D' => 0, _ => -1 } }
+priv fn skip_blanks(b: [u8], mut at: u64) { while at < b.len() && std.text.is_ascii_space(b[at]) { at += 1 } }
+
+/// Puts words in order, each once, with all of its places. Of a place with two weights the heavier counts.
+fn ordered_words(move all: Vec<Lexeme>, most: u64) -> Vec<Lexeme> {
+    all.sort_by({ (a: Lexeme, b: Lexeme) -> std.Ordering => std.bytes.cmp(a.word, b.word) })
+    let out: Vec<Lexeme> = []
+    for x in move all {
+        let last = out.len()
+        if last > 0 && out[last - 1].word == x.word { for p in x.places { out[last - 1].places.push(p) } } else { out.push(move x) }
+    }
+    for i in 0..out.len() {
+        if out[i].places.len() < 2 { continue }
+        out[i].places.sort_by({ (a: (i64, i64), b: (i64, i64)) -> std.Ordering => if a.0 == b.0 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } })
+        let kept: Vec<(i64, i64)> = []
+        for p in out[i].places { if kept.len() < most && (kept.len() == 0 || kept[kept.len() - 1].0 != p.0) { kept.push(p) } }
+        out[i].places = move kept
+    }
+    out
+}
+fn read_vector(s: str) -> Vec<Lexeme> fails { SqlError } {
+    let b: [u8] = s
+    let wrong = bad("42601", "syntax error in tsvector: \"$s\"")
+    let out: Vec<Lexeme> = []
+    let at: u64 = 0
+    let size: u64 = 0
+    let sorted = true
+    while true {
+        skip_blanks(b, mut at)
+        if at >= b.len() { break }
+        let word = read_word(b, mut at, ":", wrong)?
+        if word.len() > LONGEST_WORD { fail bad("54000", "word is too long (${word.len()} bytes, max $LONGEST_WORD bytes)") }
+        let places: Vec<(i64, i64)> = []
+        if at < b.len() && b[at] == ':' {
+            at += 1
+            while true {
+                let n: i64 = 0
+                let from = at
+                while at < b.len() && std.text.is_ascii_digit(b[at]) { n = std.num.min(n * 10 + (b[at] - '0').to_i64(), LAST_PLACE); at += 1 }
+                if at == from { fail wrong.clone() }
+                if n == 0 { fail bad("42601", "wrong position info in tsvector: \"$s\"") }
+                let weight: i64 = 0
+                if at < b.len() && b[at] == '*' { weight = 3; at += 1 } else if at < b.len() && weight_of(b[at]) >= 0 { weight = weight_of(b[at]); at += 1 }
+                places.push((n, weight))
+                if at < b.len() && b[at] == ',' { at += 1; continue }
+                // Digits behind a weight say nothing.
+                while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+                if at < b.len() && !std.text.is_ascii_space(b[at]) { fail wrong.clone() }
+                break
+            }
+        }
+        size += word.len() + places.len() * 2
+        if sorted && out.len() > 0 && std.bytes.cmp(out[out.len() - 1].word, word) != .Less { sorted = false }
+        // One that this server wrote is in order already.
+        for i in 1..std.num.max(places.len(), 1) { if places[i].0 <= places[i - 1].0 { sorted = false } }
+        if places.len() > PLACES_WRITTEN { sorted = false }
+        out.push(Lexeme { word: move word, places: move places })
+    }
+    fits_vector(size)?
+    if sorted { out } else { ordered_words(move out, PLACES_WRITTEN) }
+}
+fn push_quoted_word(mut out: str, word: str) {
+    out.push("'")
+    if word.contains("'") || word.contains("\\") { out.push(word.replace("\\", "\\\\").replace("'", "''")) } else { out.push(word) }
+    out.push("'")
+}
+fn vector_text(all: Vec<Lexeme>) -> str {
+    let out = ""
+    for x in all {
+        if out.len() > 0 { out.push(" ") }
+        push_quoted_word(mut out, x.word)
+        for i in 0..x.places.len() {
+            out.push(if i == 0 { ":" } else { "," })
+            std.text.push_i64(mut out, x.places[i].0)
+            out.push(match x.places[i].1 { 3 => "A", 2 => "B", 1 => "C", _ => "" })
+        }
+    }
+    out
+}
+fn read_words(s: str, t: Ty) -> Value fails { SqlError } { .Text(if t.id == VECTOR { vector_text(read_vector(s)?) } else { query_text(read_sought(s)?) }) }
+
+// -- both types as bytes ------------------------------------------------------
+
+fn push_words(mut out: std.bytes.Bytes, s: str, t: Ty) fails { SqlError } {
+    if t.id != VECTOR { push_query(mut out, read_sought(s)?); return }
+    let all = read_vector(s)?
+    push_i32(mut out, all.len().to_i64())
+    for x in all {
+        out.push_str(x.word)
+        out.push_byte(0)
+        push_i16(mut out, x.places.len().to_i64())
+        for p in x.places { push_i16(mut out, p.1 * 16384 + p.0) }
+    }
+}
+fn pull_vector(d: [u8]) -> Value fails { SqlError } {
+    let wrong = bad("22P03", "incorrect binary data format in bind parameter")
+    if d.len() < 4 { fail move wrong }
+    let count = d[0].to_u64() << 24 | d[1].to_u64() << 16 | d[2].to_u64() << 8 | d[3].to_u64()
+    let at: u64 = 4
+    let size: u64 = 0
+    let all: Vec<Lexeme> = []
+    for _ in 0..count {
+        let from = at
+        while at < d.len() && d[at] != 0 { at += 1 }
+        if at + 3 > d.len() || at == from { fail wrong.clone() }
+        if at - from > LONGEST_WORD { fail bad("54000", "word is too long (${at - from} bytes, max $LONGEST_WORD bytes)") }
+        let word = std.bytes.to_str(d[from..at]) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+        let many = d[at + 1].to_u64() << 8 | d[at + 2].to_u64()
+        at += 3
+        if many > PLACES_WRITTEN || at + many * 2 > d.len() { fail wrong.clone() }
+        let places: Vec<(i64, i64)> = []
+        for _ in 0..many {
+            let n = d[at].to_i64() * 256 + d[at + 1].to_i64()
+            at += 2
+            if n % 16384 == 0 { fail wrong.clone() }
+            places.push((n % 16384, n / 16384))
+        }
+        size += word.len() + many * 2
+        all.push(Lexeme { word: move word, places: move places })
+    }
+    if at != d.len() { fail move wrong }
+    fits_vector(size)?
+    .Text(vector_text(ordered_words(move all, PLACES_WRITTEN)))
+}
+
+// -- configurations and dictionaries ------------------------------------------
+
+/// What a configuration does: the dictionaries for each kind of word, in the order that they are asked in.
+fn config_words(db: Db, oid: i64, me: u64) -> Vec<(i64, Vec<i64>)> fails { SqlError } {
+    let lines: Vec<str> = []
+    let known = false
+    for (i, name) in config_names() { if i == oid { lines = mapping_built(name); known = true } }
+    if !known {
+        let o = db.thing_by(oid, me) ?? fail bad("XX000", "cache lookup failed for text search configuration $oid")
+        if !(o.class is .Config) { fail bad("XX000", "cache lookup failed for text search configuration $oid") }
+        lines = o.texts.clone()
+    }
+    let out: Vec<(i64, Vec<i64>)> = []
+    for line in lines {
+        let x = line.split_once(":") catch { _ => continue }
+        let kind = std.num.parse_i64(x.before) catch { _ => continue }
+        let to: Vec<i64> = []
+        for w in x.after.split(",") { to.push(std.num.parse_i64(w) catch { _ => continue }) }
+        out.push((kind, move to))
+    }
+    out
+}
+/// What a dictionary makes of words.
+@derive(Copy, Eq) priv enum Craft {
+    /// Small letters. `english`: without the words that say too little. `strict`: leaves the rest to the next dictionary.
+    Plain { english: bool, strict: bool },
+    Stems { english: bool },
+    /// Changes what the next one is asked.
+    Accents }
+priv fn craft_of(db: Db, oid: i64, me: u64) -> Craft fails { SqlError } {
+    if oid == SIMPLE_DICTIONARY { return .Plain { english: false, strict: false } }
+    if oid == ACCENT_DICTIONARY { return .Accents }
+    let name = dictionary_shown(db, oid, me)
+    if db.thing_by(oid, me) is .Some(o) && o.class is .Dictionary {
+        let (english, strict, language) = (false, false, "")
+        for i in 1..o.texts.len() {
+            let x = o.texts[i].split_once("=") catch { _ => continue }
+            match x.before {
+                "stopwords" => { if lower(x.after) != "english" { fail unsupported("a list of ${x.after} stop words", 0) }; english = true }
+                "accept" => strict = lower(x.after) is "false" | "off" | "0",
+                "language" => language = lower(x.after),
+                _ => fail unsupported("the option ${x.before} of a dictionary", 0),
+            }
+        }
+        if o.texts[0] == "simple" { return .Plain { english, strict } }
+        if language != "english" { fail unsupported("finding the stems of $language words", 0) }
+        return .Stems { english }
+    }
+    if name == "english_stem" { return .Stems { english: true } }
+    if name.ends_with("_stem") { fail unsupported("finding the stems of ${name[0..name.len() - 5]} words", 0) }
+    fail bad("XX000", "cache lookup failed for text search dictionary $oid")
+}
+/// `.None` if the dictionary does not know the word, and nothing if it says too little.
+priv fn Craft.apply(d: Craft, word: str) -> Option<str> {
+    match d {
+        .Accents => unaccented(word),
+        .Plain { english, strict } => { let w = std.text.lower(word); if english && is_dropped(w) || w == "" { .Some("") } else if strict { .None } else { .Some(move w) } }
+        .Stems { english } => { let w = std.text.lower(word); if english && is_dropped(w) || w == "" { .Some("") } else { .Some(english_stem(w)) } }
+    }
+}
+fn lexize(db: Db, oid: i64, word: str, me: u64) -> Option<str> fails { SqlError } { craft_of(db, oid, me)?.apply(word) }
+
+/// A configuration that is ready to be used. The dictionaries of a kind are looked at when the first word of it comes,
+/// so that one which is not there does no harm where it is not needed.
+struct Reader { config: i64, map: Vec<(i64, Vec<i64>)>, known: Vec<(i64, Craft)> = [] }
+fn open_reader(db: Db, config: i64, me: u64) -> Reader fails { SqlError } { Reader { config, map: config_words(db, config, me)? } }
+/// The word that is looked for. `.None` if no dictionary knows it, and nothing for one that says too little.
+fn Reader.look_up(mut r: Reader, db: Db, kind: i64, piece: str, me: u64) -> Option<str> fails { SqlError } {
+    let i = r.map.find_index({ m => m.0 == kind }) ?? return .None
+    let word = piece.clone()
+    for j in 0..r.map[i].1.len() {
+        let oid = r.map[i].1[j]
+        if !r.known.any({ k => k.0 == oid }) { r.known.push((oid, craft_of(db, oid, me)?)) }
+        let at = r.known.find_index({ k => k.0 == oid }) ?? return .None
+        let craft = r.known[at].1
+        if craft is .Accents { if craft.apply(word) is .Some(w) { word = w }; continue }
+        if craft.apply(word) is .Some(w) { return .Some(w) }
+    }
+    .None
+}
+/// The words of a text, each with its place behind `place`, which ends up at the last one.
+fn Ctx.words_in(mut c: Ctx, db: Db, mut r: Reader, text: str, mut place: i64) -> Vec<(str, i64)> needs { Machine } fails { SqlError } {
+    let out: Vec<(str, i64)> = []
+    c.step(text.len() / 16)?
+    for (kind, piece) in split_text(text) {
+        c.step(1)?
+        if kind == BLANK { continue }
+        if piece.len() > LONGEST_WORD { if r.map.any({ m => m.0 == kind }) { c.said.push("word is too long to be indexed") }; continue }
+        let word = r.look_up(db, kind, piece, c.me)? ?? continue
+        place += 1
+        if word != "" { out.push((word, std.num.min(place, LAST_PLACE))) }
+    }
+    out
+}
+priv fn vector_made(found: Vec<(str, i64)>) -> str fails { SqlError } {
+    let all = ordered_words([Lexeme { word: w.clone(), places: [(p, 0i64)] } for (w, p) in found], PLACES_FOUND)
+    let size: u64 = 0
+    for x in all { size += x.word.len() + x.places.len() * 2 }
+    fits_vector(size)?
+    vector_text(all)
+}
+fn Ctx.default_config(c: Ctx, db: Db) -> i64 fails { SqlError } {
+    let name = "pg_catalog.english"
+    for (k, v) in c.settings { if k == "default_text_search_config" && v != "" { name = v.clone() } }
+    config_number(db, read_name(name)?, c.me)?
+}
+
+// -- words of JSON ------------------------------------------------------------
+
+/// Which parts of a document are wanted.
+priv struct JsonParts { strings: bool = false, numbers: bool = false, bools: bool = false, keys: bool = false }
+priv fn parts_wanted(s: str) -> JsonParts fails { SqlError } {
+    let hint = "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\"."
+    let all: Vec<Json> = match Json.parse(s)? { .List(xs) => xs.clone(), .Object(_) => fail bad("22023", "wrong flag type, only arrays and scalars are allowed"), x => [x.clone()] }
+    let w = JsonParts {}
+    for x in all {
+        let .Str(flag) = x else { fail SqlError { code: "22023", msg: "flag array element is not a string", hint: move hint } }
+        match lower(flag) {
+            "string" => w.strings = true, "numeric" => w.numbers = true, "boolean" => w.bools = true, "key" => w.keys = true,
+            "all" => w = JsonParts { strings: true, numbers: true, bools: true, keys: true },
+            _ => fail SqlError { code: "22023", msg: "wrong flag in flag array: \"$flag\"", hint: move hint },
+        }
+    }
+    w
+}
+/// The wanted texts in a document, which is known to be a right one, in the order that they are written in.
+priv fn texts_in_json(s: str, w: JsonParts) -> Vec<str> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let from = at
+        if c == '"' {
+            at += 1
+            while at < b.len() && b[at] != '"' { at += if b[at] == '\\' { 2 } else { 1 } }
+            at = std.num.min(at + 1, b.len())
+            let next = at
+            skip_blanks(b, mut next)
+            let key = next < b.len() && b[next] == ':'
+            if if key { w.keys } else { w.strings } { if Json.parse(s[from..at])? is .Str(x) { out.push(x.clone()) } }
+            continue
+        }
+        if std.text.is_ascii_alnum(c) || c == '-' {
+            while at < b.len() && (std.text.is_ascii_alnum(b[at]) || b[at] is '-' | '+' | '.') { at += 1 }
+            if c is 't' | 'f' { if w.bools { out.push(s[from..at].clone()) } } else if c != 'n' && w.numbers { out.push(s[from..at].clone()) }
+            continue
+        }
+        at += 1
+    }
+    out
+}
+
+// -- functions ----------------------------------------------------------------
+
+priv fn texts_of(v: Value, what: str) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    for x in cells(v) { if x.is_null() { fail bad("22004", "$what array may not contain nulls") }; out.push(str_of(x)) }
+    out
+}
+priv fn weight_named(s: str) -> i64 fails { SqlError } {
+    let w = if s.len() == 1 { weight_of(s.byte(0)) } else { -1i64 }
+    if w < 0 { fail bad("22023", "unrecognized weight: \"${if s == "" { "\\000" } else { s.clone() }}\"") }
+    w
+}
+/// The second behind the first, whose last place the places of the second are counted from.
+priv fn joined_vectors(a: str, b: str) -> str fails { SqlError } {
+    let all = read_vector(a)?
+    let last: i64 = 0
+    for x in all { for p in x.places { last = std.num.max(last, p.0) } }
+    for x in read_vector(b)? { all.push(Lexeme { word: x.word.clone(), places: [(std.num.min(p.0 + last, LAST_PLACE), p.1) for p in x.places] }) }
+    let out = ordered_words(move all, PLACES_WRITTEN)
+    let size: u64 = 0
+    for x in out { size += x.word.len() + x.places.len() * 2 }
+    fits_vector(size)?
+    vector_text(out)
+}
+fn Ctx.word_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    c.step(1)?
+    // Several functions take a configuration first, or else the one that is set.
+    let chosen = types.len() > 0 && types[0].is(.Regconfig)
+    let first: u64 = if chosen { 1 } else { 0 }
+    let s = if vs.len() > first { str_of(vs[first]) } else { "" }
+    let more = if vs.len() > first + 1 { str_of(vs[first + 1]) } else { "" }
+    match f {
+        .VectorOf | .QueryOf | .QueryPlain | .QueryPhrase | .QueryWeb | .Highlight => {
+            let r = open_reader(db, if chosen { int_of(vs[0]) } else { c.default_config(db)? }, c.me)?
+            match f {
+                .VectorOf => {
+                    let texts: Vec<str> = if !types[first].is_json() {
+                        [s]
+                    } else {
+                        texts_in_json(s, if vs.len() > first + 1 { parts_wanted(more)? } else { JsonParts { strings: true } })?
+                    }
+                    let all: Vec<(str, i64)> = []
+                    let place: i64 = 0
+                    for x in texts {
+                        let found = c.words_in(db, mut r, x, mut place)?
+                        for w in found { all.push(w.clone()) }
+                        // No phrase goes from one of them into the next.
+                        if found.len() > 0 { place += 1 }
+                    }
+                    .Text(vector_made(all)?)
+                }
+                .Highlight => .Text(c.highlight(db, mut r, s, read_sought(more)?, if vs.len() > first + 2 { str_of(vs[first + 2]) } else { "" })?),
+                .QueryOf => .Text(c.query_of(db, mut r, s)?),
+                .QueryWeb => .Text(c.query_web(db, mut r, s)?),
+                _ => .Text(c.query_plain(db, mut r, s, f is .QueryPhrase)?),
+            }
+        }
+        .WordConfig => .Int(c.default_config(db)?),
+        .Lexize => match lexize(db, int_of(vs[0]), str_of(vs[1]), c.me)? { .Some(w) => .Array(if w == "" { [] } else { [Value.Text(w.clone())] }), .None => .Null },
+        .VectorJoin => .Text(joined_vectors(s, more)?),
+        .VectorWeigh => {
+            let w = weight_named(more)?
+            let all = read_vector(s)?
+            let only: Vec<str> = []
+            if vs.len() > 2 { for x in cells(vs[2]) { if !x.is_null() { only.push(str_of(x)) } } }
+            for i in 0..all.len() { if vs.len() < 3 || only.contains(all[i].word) { c.step(only.len() + 1)?; all[i].places = [(p.0, w) for p in all[i].places] } }
+            .Text(vector_text(all))
+        }
+        .VectorStrip => .Text(vector_text([Lexeme { word: x.word.clone(), places: [] } for x in read_vector(s)?])),
+        .VectorLength => .Int(read_vector(s)?.len().to_i64()),
+        .VectorWords => .Array([Value.Text(x.word.clone()) for x in read_vector(s)?]),
+        .VectorMake => {
+            let words = texts_of(vs[0], "lexeme")?
+            for w in words {
+                if w == "" { fail bad("2200F", "lexeme array may not contain empty strings") }
+                if w.len() > LONGEST_WORD { fail bad("54000", "word is too long (${w.len()} bytes, max $LONGEST_WORD bytes)") }
+            }
+            .Text(vector_text(ordered_words([Lexeme { word: w.clone(), places: [] } for w in words], PLACES_WRITTEN)))
+        }
+        .VectorDrop => {
+            let gone: Vec<str> = []
+            if types[1].array { for x in cells(vs[1]) { if !x.is_null() { gone.push(str_of(x)) } } } else { gone.push(more) }
+            let all = read_vector(s)?
+            c.step(all.len() * (gone.len() / 8 + 1))?
+            .Text(vector_text([Lexeme { word: x.word.clone(), places: x.places.clone() } for x in all if !gone.contains(x.word)]))
+        }
+        .VectorKeep => {
+            let weights: Vec<i64> = []
+            for w in texts_of(vs[1], "weight")? { weights.push(weight_named(w)?) }
+            let out: Vec<Lexeme> = []
+            for x in read_vector(s)? {
+                let places: Vec<(i64, i64)> = [p for p in x.places if weights.contains(p.1)]
+                if places.len() > 0 { out.push(Lexeme { word: x.word.clone(), places: move places }) }
+            }
+            .Text(vector_text(out))
+        }
+        .WordsMatch => {
+            // A text on either side is made what it has to be with the configuration that is set.
+            let vector: Vec<Lexeme> = if types[0] == vector_type() { read_vector(s)? } else {
+                let r = open_reader(db, c.default_config(db)?, c.me)?
+                let place: i64 = 0
+                read_vector(vector_made(c.words_in(db, mut r, s, mut place)?)?)?
+            }
+            let query: Vec<Sought> = if types[1] == sought_type() { read_sought(more)? } else {
+                let r = open_reader(db, c.default_config(db)?, c.me)?
+                read_sought(c.query_plain(db, mut r, more, false)?)?
+            }
+            .Bool(c.matches(query, vector)?)
+        }
+        .Rank | .RankCovers => {
+            let from: u64 = if types[0].array { 1 } else { 0 }
+            let weights: Vec<f64> = if from == 1 { weights_given(vs[0])? } else { [0.1, 0.2, 0.4, 1.0] }
+            let how = if vs.len() > from + 2 { int_of(vs[from + 2]) } else { 0 }
+            let (vector, query) = (read_vector(str_of(vs[from]))?, read_sought(str_of(vs[from + 1]))?)
+            let rank = if f is .Rank { c.rank(vector, query, weights)? } else { c.rank_covers(vector, query, weights, how)? }
+            .Float(rank_shared(rank, vector, how, f is .RankCovers).to_f32().to_f64())
+        }
+        .QueryBoth => .Text(query_text(both_queries(read_sought(s)?, read_sought(more)?, SEEK_AND, 0))),
+        .QueryEither => .Text(query_text(both_queries(read_sought(s)?, read_sought(more)?, SEEK_OR, 0))),
+        .QueryNext => {
+            let gap = if vs.len() > 2 { int_of(vs[2]) } else { 1 }
+            if gap < 0 || gap > FARTHEST { fail bad("22023", WRONG_DISTANCE) }
+            .Text(query_text(both_queries(read_sought(s)?, read_sought(more)?, SEEK_PHRASE, gap)))
+        }
+        .QueryNot => { let q = read_sought(s)?; if q.len() > 0 { let last = q.len() - 1; q.push(Sought { op: SEEK_NOT, l: last, r: last }) }; .Text(query_text(q)) }
+        .QueryHolds => {
+            let all = read_sought(s)?
+            .Bool(read_sought(more)?.all({ x => x.op != SEEK_WORD || all.any({ y => y.op == SEEK_WORD && y.word == x.word }) }))
+        }
+        .QuerySize => .Int(read_sought(s)?.len().to_i64()),
+        .QueryTree => { let q = read_sought(s)?; if q.len() == 0 { .Text("") } else { let kept = without_nots(q); .Text(if kept.len() == 0 { "T" } else { query_text(kept) }) } }
+        _ => fail unsupported("this function for text search", 0),
+    }
+}
+
+// -- operators ----------------------------------------------------------------
+
+priv fn Binder.word_fun(mut b: Binder, db: Db, f: Fun, x: Bound, y: Bound, takes: (Ty, Ty), gives: Ty) -> Option<Bound> fails { SqlError } {
+    .Some(bound(.Call { f, args: [b.turn(db, x.clone(), takes.0)?, b.turn(db, y.clone(), takes.1)?], types: [takes.0, takes.1] }, gives))
+}
+/// The operators of both types, or `.None` if it is none of them.
+fn Binder.words(mut b: Binder, db: Db, op: str, x: Bound, y: Bound, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let (l, r, v, q, text_) = (x.ty.base(), y.ty.base(), vector_type(), sought_type(), ty(.Text))
+    let open = ty(.Unknown)
+    let yes = ty(.Bool)
+    if op is "@@" | "@@@" {
+        // Without another type beside it, a literal is a text.
+        let left = if l == v || l == q { l } else if l == open && r == v { q } else if l == open || l.is_text() || l.is(.Bpchar) { text_ } else { return .None }
+        let right = if r == v || r == q {
+            r
+        } else if r == open && left == q {
+            v
+        } else if r == open && left == v {
+            q
+        } else if r == open || r.is_text() || r.is(.Bpchar) {
+            text_
+        } else {
+            return .None
+        }
+        if left == q && right == v || left == v && right == q || left == text_ && right == q || left == text_ && right == text_ {
+            return if left == q { b.word_fun(db, .WordsMatch, y, x, (right, left), yes)? } else { b.word_fun(db, .WordsMatch, x, y, (left, right), yes)? }
+        }
+        fail SqlError { code: "42883", msg: "operator does not exist: ${l.name()} $op ${r.name()}", pos: pos.at, hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
+    }
+    // The other side is of the same type, or a literal.
+    let t = if l.is_words() { l } else { r }
+    if !((l == t || l == open) && (r == t || r == open)) { return .None }
+    if op is "=" | "<>" {
+        return .Some(bound(.Compare { op: if op == "=" { .Eq } else { .Ne }, l: b.turn(db, x.clone(), t)?, r: b.turn(db, y.clone(), t)? }, yes))
+    }
+    if t == v { return if op == "||" { b.word_fun(db, .VectorJoin, x, y, (v, v), v)? } else { .None } }
+    match op {
+        "&&" => b.word_fun(db, .QueryBoth, x, y, (q, q), q)?,
+        "||" => b.word_fun(db, .QueryEither, x, y, (q, q), q)?,
+        "<->" => b.word_fun(db, .QueryNext, x, y, (q, q), q)?,
+        "@>" => b.word_fun(db, .QueryHolds, x, y, (q, q), yes)?,
+        "<@" => b.word_fun(db, .QueryHolds, y, x, (q, q), yes)?,
+        _ => .None,
+    }
+}
+
+// -- triggers -----------------------------------------------------------------
+
+/// The trigger functions that come with Postgres and keep a column of words up to date: with a configuration by its name, and by a column.
+const WORDS_BY_NAME: i64 = 3752
+const WORDS_BY_COLUMN: i64 = 3753
+fn given_trigger(name: str) -> i64 {
+    match name { "tsvector_update_trigger" => WORDS_BY_NAME, "tsvector_update_trigger_column" => WORDS_BY_COLUMN, _ => if name == NO_NEWS_NAME { NO_NEWS } else { 0 } }
+}
+fn given_trigger_name(oid: i64) -> str {
+    match oid { WORDS_BY_NAME => "tsvector_update_trigger", WORDS_BY_COLUMN => "tsvector_update_trigger_column", NO_NEWS => NO_NEWS_NAME, _ => "" }
+}
+
+priv fn column_called(columns: Vec<OutColumn>, name: str) -> Option<u64> { columns.find_index({ x => x.name == name }) }
+fn Ctx.update_words(mut c: Ctx, db: Db, t: Trigger, at: u64, op: i64, new: Option<Vec<Value>>) -> Value needs { Machine } fails { SqlError } {
+    let wrong = if !t.each {
+        "must be fired for row"
+    } else if t.timing != 0 {
+        "must be fired BEFORE event"
+    } else if !(op == ON_INSERT || op == ON_UPDATE) {
+        "must be fired for INSERT or UPDATE"
+    }
+        else if t.args.len() < 3 { "arguments must be tsvector_field, ts_config, text_field1, ...)" } else { "" }
+    if wrong != "" { fail bad("XX000", "tsvector_update_trigger: $wrong") }
+    let row = (new ?? fail bad("XX000", "tsvector_update_trigger: must be fired for row")).clone()
+    let columns = table_columns(db.tables[at])
+    let to = column_called(columns, t.args[0]) ?? fail bad("42703", "tsvector column \"${t.args[0]}\" does not exist")
+    if columns[to].ty.base() != vector_type() { fail bad("42804", "column \"${t.args[0]}\" is not of tsvector type") }
+    let config: i64 = 0
+    if t.function == WORDS_BY_COLUMN {
+        let i = column_called(columns, t.args[1]) ?? fail bad("42703", "configuration column \"${t.args[1]}\" does not exist")
+        if row[i].is_null() { fail bad("22004", "configuration column \"${t.args[1]}\" must not be null") }
+        config = int_of(row[i])
+    } else {
+        let name = read_name(t.args[1])?
+        if name.schema == "" { fail bad("22023", "text search configuration name \"${t.args[1]}\" must be schema-qualified") }
+        config = config_number(db, name, c.me)?
+    }
+    // An update that names none of the texts leaves the words as they are.
+    let changed = op == ON_INSERT
+    let r = open_reader(db, config, c.me)?
+    let all: Vec<(str, i64)> = []
+    let place: i64 = 0
+    for k in 2..t.args.len() {
+        let i = column_called(columns, t.args[k]) ?? fail bad("42703", "column \"${t.args[k]}\" does not exist")
+        if !(columns[i].ty.is(.Text) || columns[i].ty.is(.Varchar)) { fail bad("42804", "column \"${t.args[k]}\" is not of a character type") }
+        if t.touched.contains(columns[i].name) { changed = true }
+        if row[i].is_null() { continue }
+        let text = match row[i] { .Text(s) | .Padded(s) | .Cased(s) => s.clone(), _ => "" }
+        for w in c.words_in(db, mut r, text, mut place)? { all.push(w.clone()) }
+    }
+    if changed { row[to] = .Text(vector_made(all)?) }
+    .Array(row)
+}
+priv fn fits_vector(size: u64) fails { SqlError } {
+    if size > LARGEST_VECTOR { fail bad("54000", "string is too long for tsvector ($size bytes, max $LARGEST_VECTOR bytes)") }
+}

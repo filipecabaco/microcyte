@@ -1,0 +1,178 @@
+namespace microcyte
+// `CREATE INDEX` and `DROP INDEX`, and which types and operator classes an index can have.
+
+fn Ctx.create_index(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let .CreateIndex { name, table, parts, where_, filter, unique, if_missing, look } = s else { return done("") }
+    let i = db.need_target(table, 0, c.me)?
+    if db.tables[i].kind == "v" { fail SqlError { code: "42809", msg: "cannot create index on relation \"${table.name}\"", detail: "This operation is not supported for views." } }
+    if db.tables[i].is_far() {
+        fail SqlError { code: "42809", msg: "cannot create index on relation \"${table.name}\"", detail: "This operation is not supported for foreign tables." }
+    }
+    let next = db.tables[i].version(c.me)
+    let special = where_.is_some() || parts.any({ p => p.x.is_some() })
+    let places: Vec<u64> = []
+    let texts: Vec<str> = []
+    // Read with the whole statement at hand, an error can say where it is.
+    for p in parts {
+        if p.x is .Some(e) {
+            let _ = index_part(db, next, e, c.me)?
+            places.push(EXPRESSION)
+            texts.push(db.fixed_text(p.text, c.me)?)
+        } else {
+            places.push(next.column(p.column) ?? fail bad("42703", "column \"${p.column}\" does not exist"))
+            if special { texts.push("") }
+        }
+    }
+    if where_ is .Some(e) { let _ = index_filter(db, next, e, c.me)? }
+    let index = Index.new("", 0, places.clone(), unique, false, 0)
+    if special { index.texts = move texts; index.filter = if filter == "" { "" } else { db.fixed_text(filter, c.me)? } }
+    index.include = included(next, look.include)?
+    index.state = look.state.clone()
+    index.how = look.how.clone()
+    index.options = look.options.clone()
+    if parts.any({ p => p.mark != "" }) { index.marks = [p.mark.clone() for p in parts] }
+    suits(db, next, mut index, c.me)?
+    let shown = if name != "" {
+        name.clone()
+    } else {
+        free_name(db, next, "${table.name}_${std.text.join(part_names(next, index), "_")}${std.text.join(["_$n" for n in look.include], "")}_idx", c.me)
+    }
+    if relation_in(db, next.schema, shown, c.me).is_some() {
+        if if_missing { return Answer { tag: "CREATE INDEX", notices: ["relation \"$shown\" already exists, skipping"] } }
+        fail bad("42P07", "relation \"$shown\" already exists")
+    }
+    index.name = shown.clone()
+    index.oid = db.new_oid()
+    need_key(db, next, index, c.me)?
+    let before = db.tables[i].clone()
+    let apart = table.only && db.kin_of(before.oid, c.me).len() > 0 && db.split_of(before.oid, c.me).is_some()
+    if apart { index.state.push("o") }
+    if special {
+        for k in places {
+            if k != EXPRESSION && !next.columns[k].ty.sorts() && !index.idle() {
+                fail bad("42704", "data type ${next.columns[k].ty.name()} has no default operator class for access method \"btree\"")
+            }
+        }
+        next.indexes.push(move index)
+        c.fill_new(db, mut next)?
+    } else { add_index(db, mut next, move index, c.me)? }
+    db.replace_table(i, move next, false, c.me)
+    if !apart { c.pass_down(mut db, before, before.oid)? }
+    done("CREATE INDEX")
+}
+/// The operator class in what is said about a part of an index, if there is one.
+fn class_said(mark: str) -> str {
+    let words = mark.split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] is "COLLATE" | "WITH" { i += 1 } else if !(words[i] is "" | "DESC" | "NULLS" | "FIRST" | "LAST") { return words[i].clone() }
+        i += 1
+    }
+    ""
+}
+/// Fails when a method cannot index a type, or does not know what was said about a column. Leaves out what is said for nothing.
+fn suits(db: Db, t: Table, mut i: Index, me: u64) fails { SqlError } {
+    let how = if i.how == "" { "btree" } else { i.how.clone() }
+    if i.unique && how != "btree" { fail bad("0A000", "access method \"$how\" does not support unique indexes") }
+    if i.columns.len() > 1 && how is "hash" | "spgist" { fail bad("0A000", "access method \"$how\" does not support multicolumn indexes") }
+    if i.include.len() > 0 && how is "hash" | "gin" | "brin" { fail bad("0A000", "access method \"$how\" does not support included columns") }
+    let types: Vec<Ty> = if i.whole() { [t.columns[k].ty for k in i.columns] } else { index_plan(db, t, i, me)?.types }
+    for k in 0..types.len() {
+        let of = types[k]
+        let mark = if k < i.marks.len() { i.marks[k].clone() } else { "" }
+        // That of the column is not said again.
+        let sort = collation_said(mark)
+        if sort != "" {
+            if kind_collation(of.kind) == 0 { fail bad("42804", "collations are not supported by type ${of.name()}") }
+            let usual = db.collation_named(if i.columns[k] == EXPRESSION { db.type_collation(of, me) } else { db.collation_of(t.columns[i.columns[k]], me) }, me).1
+            if quote_name(usual) == sort { mark = mark[9 + sort.len()..mark.len()].clone(); i.marks[k] = mark.clone() }
+        }
+        let class = class_said(mark)
+        if class != "" {
+            if method_number(db, how, me) is .Some(m) && db.thing(.OpClass, plain(class), m.0, me) is .Some(o) {
+                if o.numbers[2] != of.oid() { fail bad("42804", "operator class \"$class\" does not accept data type ${of.name()}") }
+                // Without being unique, such an index changes no answer: it stands for what equals what, as any other here.
+                if i.unique { fail unsupported("a unique index with an operator class that somebody made", 0) }
+                continue
+            }
+            let fine = match class {
+                "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops" => how is "btree" | "hash" && (of.is_text() || of.is(.Bpchar)),
+                "jsonb_path_ops" => how == "gin" && of.is(.Jsonb),
+                "gist_ltree_ops" => how == "gist" && of.is(.Ltree), "gist__ltree_ops" => how == "gist" && of.array && of.kind is .Ltree, "hash_ltree_ops" => how == "hash" && of.is(.Ltree),
+                "gin_trgm_ops" | "gist_trgm_ops" => class.starts_with("${how}_") && of.is_text() && db.extension("pg_trgm", me).is_some(),
+                "array_ops" => of.array,
+                "text_ops" => of.is_text() || of.is(.Citext), "varchar_ops" => of.is_text(), "bpchar_ops" => of.is(.Bpchar),
+                "enum_ops" => of.is(.Enum), "record_ops" => of.is(.Record), "range_ops" => of.is(.Range), "tsvector_ops" => of.name() == "tsvector",
+                "timestamptz_ops" => of.is(.Timestamptz), "numeric_ops" => of.is(.Numeric), "citext_ops" => of.is(.Citext),
+                _ => !of.array && class == "${short_name(of)}_ops",
+            }
+            if !fine { fail bad("42704", "operator class \"$class\" does not exist for access method \"$how\"") }
+            if !(class.ends_with("_pattern_ops") || class.ends_with("_trgm_ops") || class == "jsonb_path_ops") { i.marks[k] = mark.replace(" $class", "") }
+            continue
+        }
+        if of.is_words() && how is "btree" | "hash" | "brin" { fail unsupported("an index of sort $how on ${of.name()}", 0) }
+        let fits = (how == "gist" && of.kind is .Ltree) || plain_fits(how, of) || (how is "gin" | "gist" && scalar(of) && !(how == "gist" && of.is(.Name)) && db.extension("btree_$how", me).is_some())
+        if !fits {
+            fail SqlError { code: "42704", msg: "data type ${of.name()} has no default operator class for access method \"$how\"",
+                hint: "You must specify an operator class for the index or define a default operator class for the data type." }
+        }
+    }
+}
+priv fn scalar(of: Ty) -> bool { of.sorts() && !of.array && !of.is_json() && !of.is(.Record) && !of.is(.Range) && !of.is(.Citext) }
+/// Whether a type can be in an index of a sort without an extension.
+fn plain_fits(how: str, of: Ty) -> bool {
+        match how {
+            "gin" => of.array || of.is(.Jsonb) || (of.is(.Opaque) && of.name() == "tsvector"),
+            "gist" => of.is(.Range) || of.is(.Point) || (of.is(.Opaque) && of.name() is "box" | "polygon" | "circle" | "tsvector" | "tsquery"),
+            "spgist" => of.is_text() || of.is(.Range) || of.is(.Point) || of.is(.Inet) || of.is(.Cidr),
+            "brin" => !of.array && !of.is_json() && !of.is(.Bool) && !of.is(.Enum) && !of.is(.Record) && of.sorts(),
+            "hash" => of.sorts() && !of.is(.Money) && !of.is(.Bit) && !of.is(.Varbit), _ => of.sorts(),
+        }
+}
+fn Ctx.drop_indexes(mut c: Ctx, mut db: Db, names: Vec<Name>, if_exists: bool, cascade: bool) -> Answer needs { Machine } fails { SqlError } {
+    let out = done("DROP INDEX")
+    for full in names {
+        let n = full.name.clone()
+        let .Some((i, _)) = db.index(full, c.me) else {
+            let lost = full.schema != "" && db.schema(full.schema, c.me).is_none()
+            let what = if lost { "schema \"${full.schema}\"" } else { "index \"$n\"" }
+            if if_exists { out.notices.push("$what does not exist, skipping"); continue }
+            fail bad(if lost { "3F000" } else { "42704" }, "$what does not exist")
+        }
+        if db.tables[i].indexes.any({ k => k.name == n && k.constraint }) {
+            fail SqlError { code: "2BP01", msg: "cannot drop index $n because constraint $n on table ${db.tables[i].name} requires it",
+                hint: "You can drop constraint $n on table ${db.tables[i].name} instead." }
+        }
+        let oid = db.tables[i].oid
+        let before = db.tables[i].clone()
+        for x in before.indexes {
+            if x.name == n && db.twin_of(x.oid, c.me) is .Some(whole) {
+                let above = index_name(db, whole, c.me)
+                fail SqlError { code: "2BP01", msg: "cannot drop index $n because index $above requires it", hint: "You can drop index $above instead." }
+            }
+        }
+        for x in db.tables[i].indexes.clone() {
+            if x.name == n && x.unique {
+                for l in c.let_go(mut db, oid, 0, x.columns, "index ${quote_name(n)}", "index ${quote_name(n)}", cascade)? { out.notices.push(l.clone()) }
+            }
+        }
+        let .Some(i) = db.table_of(oid, c.me) else { continue }
+        let next = db.tables[i].version(c.me)
+        next.indexes.retain({ k => k.name != n })
+        db.replace_table(i, move next, false, c.me)
+        c.pass_down(mut db, before, oid)?
+    }
+    out
+}
+
+fn Ctx.rename_index(mut c: Ctx, mut db: Db, name: Name, to: str, if_exists: bool) -> Answer fails { SqlError } {
+    let .Some((i, k)) = db.index(name, c.me) else {
+        if if_exists { return Answer { tag: "ALTER INDEX", notices: ["relation \"${name.name}\" does not exist, skipping"] } }
+        fail bad("42P01", "relation \"${name.shown()}\" does not exist")
+    }
+    need_free(db, db.tables[i].schema, to, c.me)?
+    let next = db.tables[i].version(c.me)
+    next.indexes[k].name = to.clone()
+    db.replace_table(i, move next, false, c.me)
+    done("ALTER INDEX")
+}

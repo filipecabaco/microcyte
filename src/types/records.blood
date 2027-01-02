@@ -1,0 +1,83 @@
+namespace microcyte
+// Rows out of JSON: `json_to_record`, `json_populate_recordset` and the like.
+
+/// Each row is a list of values, or a null where nothing was given. `vs` is what `Binder.record_args` makes.
+fn Ctx.json_rows(mut c: Ctx, db: Db, vs: Vec<Value>, many: bool) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let .Loose(shape) = vs[2] else { return [] }
+    let name = words_of(vs[3])
+    let start: Vec<Value> = match vs[1] { .Array(xs) => xs.clone(), .Loose(ps) => [p.1.clone() for p in ps], _ => [] }
+    let .Text(s) = vs[0] else { return if many { [] } else { [vs[1].clone()] } }
+    if !many { return [.Array(c.json_row(db, json_parts(s)?, shape, start)?)] }
+    let .List(items) = json_parts(s)? else {
+        let on = if name.starts_with("jsonb") { "a non-array" } else if json_parts(s)? is .Object(_) { "an object" } else { "a scalar" }
+        fail bad("22023", "cannot call $name on $on")
+    }
+    let out: Vec<Value> = []
+    for x in items {
+        c.step(1)?
+        c.hold(shape.len() + ROW_COST)?
+        let p = json_parts(x)?
+        if !(p is .Object(_)) { fail bad("22023", "argument of $name must be an array of objects") }
+        out.push(.Array(c.json_row(db, p, shape, start)?))
+    }
+    out
+}
+/// The fields that are not there are as in `start`, or null.
+priv fn Ctx.json_row(mut c: Ctx, db: Db, p: JsonPieces, shape: Vec<(Ty, Value, str)>, start: Vec<Value>) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let .Object(fs) = p else { fail bad("22023", "cannot call populate_composite on ${if p is .List(_) { "an array" } else { "a scalar" }}") }
+    let out: Vec<Value> = []
+    for i in 0..shape.len() {
+        let (t, .Array(about), _) = shape[i] else { continue }
+        let (key, size) = (words_of(about[0]), if about[1] is .Int(m) { m } else { -1i64 })
+        let found = part_called(fs, key)
+        if found.is_none() && i < start.len() { out.push(start[i].clone()); continue }
+        let v: Value = if found is .Some(x) { c.json_value(db, x, t, size, key)? } else { Value.Null }
+        c.vet(db, v, t)?
+        out.push(move v)
+    }
+    out
+}
+/// A part of JSON as a value of a type. `key` is what it was called.
+priv fn Ctx.json_value(mut c: Ctx, db: Db, s: str, given: Ty, given_size: i64, key: str) -> Value needs { Machine } fails { SqlError } {
+    let t = given.base()
+    let size = if given.domain == 0 { given_size } else if db.type_object(given.code(), c.me) is .Some(i) { db.objects[i].numbers[3] } else { -1 }
+    let p = json_parts(s)?
+    if p is .Null { return .Null }
+    if !(p is .Str(_)) && t.array && !t.is_vector() {
+        let .List(xs) = p else { fail not_a_list(key, []) }
+        let deep: u64 = 1
+        let inside = xs.clone()
+        while inside.len() > 0 { let .List(more) = json_parts(inside[0])? else { break }; deep += 1; inside = more.clone() }
+        let sides: Vec<i64> = Vec.filled<i64>(deep, -1)
+        let out: Vec<Value> = []
+        c.json_items(db, xs, t.item(), size, key, [], mut sides, mut out)?
+        return grid([(1i64, n) for n in sides], move out)
+    }
+    if !(p is .Str(_)) && t.is(.Record) && !t.array {
+        if t.id == 0 { fail bad("0A000", "input of anonymous composite types is not implemented") }
+        return .Array(c.json_row(db, p, [(f.1, Value.Array([.Text(f.0.clone()), .Int(f.2)]), "") for f in db.fields(t.id, c.me)], [])?)
+    }
+    if !t.array && t.is(.Json) { return .Text(s.clone()) }
+    if !t.array && t.is(.Jsonb) { return .Text(Json.parse(s)?.show()) }
+    let v = read_typed(db, if p is .Str(w) { w } else { s }, t, c.me)?
+    if size < 0 { v } else { fit(v, t, size, false)? }
+}
+/// The items of a list, and of those in it. `way` is where it is.
+priv fn Ctx.json_items(mut c: Ctx, db: Db, xs: Vec<str>, t: Ty, size: i64, key: str, way: Vec<u64>, mut sides: Vec<i64>, mut out: Vec<Value>) needs { Machine } fails { SqlError } {
+    let level = way.len()
+    if sides[level] < 0 { sides[level] = xs.len().to_i64() }
+    if sides[level] != xs.len().to_i64() {
+        fail SqlError { code: "22P02", msg: "malformed JSON array", detail: "Multidimensional arrays must have sub-arrays with matching dimensions." }
+    }
+    for i in 0..xs.len() {
+        c.step(1)?
+        if level + 1 == sides.len() { out.push(c.json_value(db, xs[i], t, size, key)?); continue }
+        let here = way.clone()
+        here.push(i)
+        let .List(more) = json_parts(xs[i])? else { fail not_a_list(key, here) }
+        c.json_items(db, more, t, size, key, here, mut sides, mut out)?
+    }
+}
+priv fn not_a_list(key: str, way: Vec<u64>) -> SqlError {
+    SqlError { code: "22P02", msg: "expected JSON array", hint: if way.len() == 0 { "See the value of key \"$key\"." } else { "See the array element ${std.text.join(["[$i]" for i in way], "")} of key \"$key\"." } }
+}

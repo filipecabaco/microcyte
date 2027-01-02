@@ -1,0 +1,351 @@
+namespace microcyte
+// EXPLAIN: what a statement is going to do, or did. It is drawn from the very plans that `run.blood` runs, and the places where
+// that decides something (which condition is tested where, which index is used) are decided here in the same way.
+// The names of the steps and how they are laid out are those of Postgres, so that programs can read them. What a step
+// costs is a rough guess of its own.
+
+pub struct ExplainSpec { st: Statement, analyze: bool = false, verbose: bool = false, costs: bool = true, timing: bool = true, summary: bool = false, generic: bool = false,
+    /// A prepared statement whose plan is the same for all values.
+    kept: bool = false,
+    /// 0 is text, 1 is JSON, 2 is YAML and 3 is XML.
+    format: u64 = 0,
+    buffers: bool = false, settings: bool = false, wal: bool = false,
+    /// The same for statements that differ only in their values.
+    id: i64 = 0 }
+
+/// A column of the rows at hand: the table that it is from, or none for something that was computed, whose text is the name.
+/// `of` and `nth` say which column of which table it is, where it is one.
+pub struct Called { table: str, name: str, ty: Ty, of: i64 = 0, nth: i64 = 0 }
+fn called_columns(s: Scope) -> Vec<Called> { [Called { table: k.table.clone(), name: k.name.clone(), ty: k.ty, of: k.from_table, nth: k.number } for k in s.columns] }
+
+/// What is drawn while a statement is planned. With `runs` it then runs too.
+pub struct Sketch { runs: bool, verbose: bool, steps: Vec<PlanStep> = [], turn: u64 = 0, ctes: Vec<(u64, str)> = [], source: Option<PlanStep> = .None }
+/// What is counted while it runs, by the place in the plan.
+pub struct Trace { trail: str = "", ran: std.Map<str, Ran> }
+@derive(Copy) pub struct Ran { loops: u64 = 0, rows: u64 = 0, tried: u64 = 0 }
+
+pub struct PlanStep {
+    kind: str, title: str = "", strategy: str = "", operation: str = "", join: str = "", relation: str = "", schema: str = "", alias: str = "", index: str = "",
+    back: bool = false, cte: str = "", call: str = "", command: str = "",
+    parent: str = "Outer", called: str = "", key: str = "", gave: Option<u64> = .None, rows: f64 = 1.0, width: u64 = 0, start: f64 = 0.0, total: f64 = 0.0,
+    out: Vec<str> = [], notes: Vec<StepNote> = [], kids: Vec<PlanStep> = [],
+}
+pub struct StepNote { label: str, texts: Vec<str>, list: bool = false }
+
+// -- reading it --------------------------------------------------------------
+
+priv fn Parser.flag(mut p: Parser, name: str) -> bool fails { SqlError } {
+    if p.sees(",") || p.sees(")") { return true }
+    let given = match p.words[p.i].token { .Name(n) => lower(n), .Word(w) => w.clone(), .Text(t) => lower(t), .Number(n) => n.clone(), _ => fail p.wrong() }
+    p.i += 1
+    if given is "true" | "on" | "1" { return true }
+    if given is "false" | "off" | "0" { return false }
+    fail bad("42601", "$name requires a Boolean value")
+}
+fn Parser.explain(mut p: Parser) -> Statement fails { SqlError } {
+    let out = ExplainSpec { st: .Commit }
+    let said: Option<bool> = .None
+    let (timed, summed): (Option<bool>, Option<bool>) = (.None, .None)
+    let serial = false
+    if p.sees("(") && !["select", "with", "values", "table", "("].any({ w => p.sees_at(1, w) }) {
+        p.i += 1
+        while true {
+            let at = p.pos().at
+            let name = lower(p.label()?)
+            match name {
+                "analyze" | "analyse" => out.analyze = p.flag("analyze")?,
+                "verbose" => out.verbose = p.flag(name)?,
+                "costs" => out.costs = p.flag(name)?,
+                "timing" => timed = .Some(p.flag(name)?),
+                "summary" => summed = .Some(p.flag(name)?),
+                "generic_plan" => out.generic = p.flag(name)?,
+                "buffers" => out.buffers = p.flag(name)?,
+                "settings" => out.settings = p.flag(name)?,
+                "wal" => out.wal = p.flag(name)?,
+                // It is not counted.
+                "memory" => { let _ = p.flag(name)? }
+                "serialize" => {
+                    let w = if p.sees(",") || p.sees(")") {
+                        "text"
+                    } else {
+                        let t = match p.words[p.i].token { .Text(t) => lower(t), _ => lower(p.label()?) }
+                        if p.words[p.i].token is .Text(_) { p.i += 1 }
+                        t
+                    }
+                    if !(w is "none" | "off" | "text" | "binary") { fail bad_at("22023", "unrecognized value for EXPLAIN option \"serialize\": \"$w\"", at) }
+                    serial = w is "text" | "binary"
+                }
+                "format" => {
+                    let w = match p.words[p.i].token { .Text(t) => { let t = lower(t); p.i += 1; t }, _ => lower(p.label()?) }
+                    out.format = match w { "text" => 0, "json" => 1, "yaml" => 2, "xml" => 3, _ => fail bad_at("22023", "unrecognized value for EXPLAIN option \"format\": \"$w\"", at) }
+                }
+                _ => fail bad_at("42601", "unrecognized EXPLAIN option \"$name\"", at),
+            }
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+    } else {
+        out.analyze = p.take("analyze") || p.take("analyse")
+        out.verbose = p.take("verbose")
+    }
+    if out.wal && !out.analyze { fail bad("22023", "EXPLAIN option WAL requires ANALYZE") }
+    if timed == .Some(true) && !out.analyze { fail bad("22023", "EXPLAIN option TIMING requires ANALYZE") }
+    if serial && !out.analyze { fail bad("22023", "EXPLAIN option SERIALIZE requires ANALYZE") }
+    if out.generic && out.analyze { fail bad("22023", "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together") }
+    out.timing = timed ?? out.analyze
+    out.summary = summed ?? out.analyze
+    if !["select", "with", "values", "table", "(", "insert", "update", "delete", "merge", "declare", "execute", "create"].any({ w => p.sees(w) }) { fail p.wrong() }
+    let wrong = p.wrong()
+    let from = p.i
+    let st = p.statement()?
+    for i in from..p.i {
+        let word = match p.words[i].token { .Word(w) | .Name(w) | .Op(w) => w.clone(), .Text(_) | .Number(_) | .Param(_) => "?", .End => "" }
+        for at in 0..word.len() { out.id = (out.id ^ word.byte(at).to_i64()).wrapping_mul(1099511628211) }
+        out.id = (out.id ^ 32).wrapping_mul(1099511628211)
+    }
+    let good = match st {
+        .CreateTableAs { .. } | .CreateView { materialized: true, .. } | .Execute { .. } | .Declare(_) | .Select(_) | .Locking { .. } | .With { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } => true,
+        _ => false,
+    }
+    if !good { fail move wrong }
+    out.st = move st
+    .Explain(move out)
+}
+fn ExplainSpec.columns(x: ExplainSpec) -> Vec<OutColumn> { [OutColumn { name: "QUERY PLAN", ty: match x.format { 1 => ty(.Json), _ => ty(.Text) }, modifier: -1 }] }
+
+// -- counting ----------------------------------------------------------------
+
+/// Goes one step down while a statement is counted, and gives where it was.
+fn Ctx.tread(mut c: Ctx, step: str, anew: bool) -> str {
+    let .Some(was) = c.trace.take() else { return "" }
+    let t = was
+    let back = t.trail.clone()
+    t.trail = if anew { step.clone() } else { "$back$step" }
+    c.trace = .Some(move t)
+    back
+}
+fn Ctx.tread_back(mut c: Ctx, trail: str) { if c.trace.take() is .Some(was) { let t = was; t.trail = trail.clone(); c.trace = .Some(move t) } }
+/// Notes that the place at hand gave so many rows, out of those that it `tried`.
+fn Ctx.note(mut c: Ctx, step: str, rows: u64, tried: u64) {
+    let .Some(was) = c.trace.take() else { return }
+    let t = was
+    let key = "${t.trail}$step"
+    let r = t.ran.get(key) ?? Ran {}
+    r.loops += 1
+    r.rows += rows
+    r.tried += tried
+    t.ran.insert(move key, r)
+    c.trace = .Some(move t)
+}
+
+// -- showing it --------------------------------------------------------------
+
+/// Something with a name in the formats for programs.
+priv enum Said { Word(str), Bare(str), List(Vec<str>), Group(Vec<(str, Said)>), Steps(Vec<Said>) }
+priv fn padded(n: i64, size: u64) -> str { let s = "$n"; while s.len() < size { s = "0$s" }; s }
+priv fn two(x: f64) -> str { let n = (x * 100.0f64 + 0.5f64).to_i64(); "${n / 100}.${padded(n % 100, 2)}" }
+/// Microseconds as milliseconds.
+priv fn millis(us: i64) -> str { "${us / 1000}.${padded(us % 1000, 3)}" }
+
+/// How it is told. `took` and `planned` are microseconds, and less than 0 where there is no clock.
+struct Telling { x: ExplainSpec, ran: Option<std.Map<str, Ran>>, took: i64, planned: i64, settings: Vec<(str, str)> = [], id: bool = false }
+/// What EXPLAIN tells of blocks. Nothing here is kept in any.
+priv const BLOCKS: [str; 10] = ["Shared Hit", "Shared Read", "Shared Dirtied", "Shared Written", "Local Hit", "Local Read", "Local Dirtied", "Local Written", "Temp Read", "Temp Written"]
+/// Settings that say how queries are to be planned.
+priv fn for_plans(name: str) -> bool {
+    name.starts_with("enable_") || name.starts_with("cpu_") || name.starts_with("geqo") || name.starts_with("jit") || name.starts_with("parallel_") || name.starts_with("min_parallel_")
+        || name.ends_with("_collapse_limit") || name.ends_with("_io_concurrency") || name.ends_with("_page_cost")
+        || name is "search_path" | "work_mem" | "temp_buffers" | "hash_mem_multiplier" | "effective_cache_size" | "constraint_exclusion" | "cursor_tuple_fraction" | "plan_cache_mode" | "recursive_worktable_factor"
+            | "max_parallel_workers" | "max_parallel_workers_per_gather" | "debug_parallel_query"
+}
+fn Telling.answer(t: Telling, db: Db, steps: Vec<PlanStep>, me: u64) -> Answer {
+    let rows: Vec<Vec<Value>> = []
+    if t.x.format == 0 {
+        for i in 0..steps.len() {
+            if i > 0 { rows.push([.Text("")]) }
+            let out = ""
+            t.lines(steps[i], 0, true, mut out)
+            if t.settings.len() > 0 { out.push("Settings: ${std.text.join(["${s.0} = '${s.1.replace("'", "''")}'" for s in t.settings], ", ")}\n") }
+            if t.id { out.push("Query Identifier: ${t.x.id}\n") }
+            if t.x.summary && t.planned >= 0 { out.push("Planning Time: ${millis(t.planned)} ms\n") }
+            if t.x.summary && t.x.analyze && t.took >= 0 { out.push("Execution Time: ${millis(t.took)} ms\n") }
+            for l in db.spelled(out, me).split("\n") { if l != "" { rows.push([.Text(l.clone())]) } }
+        }
+    } else {
+        let all: Vec<Said> = []
+        for s in steps {
+            let one: Vec<(str, Said)> = [("Plan", t.shown(s, true))]
+            if t.x.settings { one.push(("Settings", .Group([(s.0.clone(), Said.Word(s.1.clone())) for s in t.settings]))) }
+            if t.id { one.push(("Query Identifier", .Bare("${t.x.id}"))) }
+            if t.x.summary && t.planned >= 0 { one.push(("Planning Time", .Bare(millis(t.planned)))) }
+            if t.x.analyze { one.push(("Triggers", .Steps([]))) }
+            if t.x.summary && t.x.analyze && t.took >= 0 { one.push(("Execution Time", .Bare(millis(t.took)))) }
+            all.push(.Group(move one))
+        }
+        let out = ""
+        match t.x.format {
+            1 => { out.push("[\n"); for i in 0..all.len() { out.push("  "); as_json(all[i], 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }; out.push("]") }
+            2 => { for i in 0..all.len() { if i > 0 { out.push("\n") }; out.push("- "); as_yaml(all[i], 1, mut out) } }
+            _ => {
+                out.push("<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n")
+                for s in all { out.push("  <Query>\n"); as_xml(s, 2, mut out); out.push("  </Query>\n") }
+                out.push("</explain>")
+            }
+        }
+        rows.push([.Text(db.spelled(out, me))])
+    }
+    Answer { tag: "EXPLAIN", columns: t.x.columns(), rows: move rows, has_rows: true }
+}
+priv fn PlanStep.titled(s: PlanStep, verbose: bool) -> str {
+    let _ = verbose
+    let out = if s.operation != "" { "${s.operation} on" } else if s.title != "" { s.title.clone() } else { s.kind.clone() }
+    if s.join != "" && s.join != "Inner" { out = if s.kind == "Nested Loop" { "Nested Loop ${s.join} Join" } else { "Hash ${s.join} Join" } }
+    if s.index != "" { out.push("${if s.back { " Backward" } else { "" }} using ${quote_name(s.index)}") }
+    let of = if s.relation != "" { s.relation.clone() } else if s.cte != "" { s.cte.clone() } else { s.call.clone() }
+    if of != "" {
+        if s.operation == "" { out.push(" on") }
+        out.push(" ${if s.schema != "" { "${quote_name(s.schema)}." } else { "" }}${quote_name(of)}")
+        if s.alias != "" && s.alias != of { out.push(" ${quote_name(s.alias)}") }
+    } else if s.alias != "" { out.push(" on ${quote_name(s.alias)}") }
+    out
+}
+/// How often a step ran and what it gave, when that was counted. Nothing is said of what was not.
+priv fn Telling.of(t: Telling, s: PlanStep) -> Option<Ran> {
+    let .Some(ran) = t.ran else { return .None }
+    if s.gave is .Some(n) { return .Some(Ran { loops: 1, rows: n }) }
+    ran.get_cloned(s.key)
+}
+priv fn Telling.lines(t: Telling, s: PlanStep, indent: u64, top: bool, mut out: str) {
+    let gap = " ".repeat(indent)
+    let under = if top { "  " } else { " ".repeat(indent + 6) }
+    out.push(if top { "" } else { "$gap->  " })
+    out.push(s.titled(t.x.verbose))
+    if t.x.costs { out.push("  (cost=${two(s.start)}..${two(s.total)} rows=${s.rows.to_i64()} width=${s.width})") }
+    let seen_ = t.of(s)
+    if t.ran.is_some() {
+        if seen_ is .Some(r) {
+            // Only the whole was timed.
+            let time = if top && t.x.timing && t.took >= 0 { "time=${millis(t.took)}..${millis(t.took)} " } else { "" }
+            out.push(" (actual ${time}rows=${two(r.rows.to_f64() / r.loops.to_f64())} loops=${r.loops})")
+        } else if t.silent(s) { out.push(" (never executed)") }
+    }
+    out.push("\n")
+    if t.x.verbose && s.out.len() > 0 { out.push("${under}Output: ${std.text.join(s.out, ", ")}\n") }
+    for n in s.notes {
+        out.push("$under${n.label}: ${std.text.join(n.texts, ", ")}\n")
+        if n.label is "Filter" && seen_ is .Some(r) { if r.tried > r.rows { out.push("${under}Rows Removed by Filter: ${(r.tried - r.rows) / r.loops}\n") } }
+    }
+    let in_ = if top { 2u64 } else { indent + 6 }
+    for k in s.kids { if k.called != "" { out.push("$under${k.called}\n"); t.lines(k, in_ + 2, false, mut out) } }
+    for k in s.kids { if k.called == "" { t.lines(k, in_, false, mut out) } }
+}
+/// Whether nothing below was counted either, so that it is sure that it did not run.
+priv fn Telling.silent(t: Telling, s: PlanStep) -> bool { s.key != "" && t.of(s).is_none() && s.kids.all({ k => t.silent(k) }) }
+priv fn Telling.shown(t: Telling, s: PlanStep, top: bool) -> Said {
+    let out: Vec<(str, Said)> = [("Node Type", .Word(s.kind.clone()))]
+    if s.strategy != "" { out.push(("Strategy", .Word(s.strategy.clone()))) }
+    if s.kind == "Aggregate" { out.push(("Partial Mode", .Word("Simple"))) }
+    if s.operation != "" { out.push(("Operation", .Word(s.operation.clone()))) }
+    if !top { out.push(("Parent Relationship", .Word(s.parent.clone()))); if s.called != "" { out.push(("Subplan Name", .Word(s.called.clone()))) } }
+    out.push(("Parallel Aware", .Bare("false")))
+    out.push(("Async Capable", .Bare("false")))
+    if s.index != "" { out.push(("Scan Direction", .Word(if s.back { "Backward" } else { "Forward" }))); out.push(("Index Name", .Word(s.index.clone()))) }
+    if s.join != "" { out.push(("Join Type", .Word(s.join.clone()))) }
+    if s.command != "" { out.push(("Command", .Word(s.command.clone()))) }
+    for (label, v) in [("Relation Name", s.relation.clone()), ("Function Name", s.call.clone()), ("CTE Name", s.cte.clone()), ("Schema", s.schema.clone()), ("Alias", s.alias.clone())] {
+        if v != "" { out.push((label.clone(), .Word(v.clone()))) }
+    }
+    if t.x.costs {
+        out.push(("Startup Cost", .Bare(two(s.start))))
+        out.push(("Total Cost", .Bare(two(s.total))))
+        out.push(("Plan Rows", .Bare("${s.rows.to_i64()}")))
+        out.push(("Plan Width", .Bare("${s.width}")))
+    }
+    let seen_ = t.of(s)
+    if t.ran.is_some() && (seen_.is_some() || t.silent(s)) {
+        let r = seen_ ?? Ran {}
+        if top && t.x.timing && t.took >= 0 { out.push(("Actual Startup Time", .Bare(millis(t.took)))); out.push(("Actual Total Time", .Bare(millis(t.took)))) }
+        out.push(("Actual Rows", .Bare(if r.loops == 0 { "0.00" } else { two(r.rows.to_f64() / r.loops.to_f64()) })))
+        out.push(("Actual Loops", .Bare("${r.loops}")))
+    }
+    out.push(("Disabled", .Bare("false")))
+    if t.x.verbose && s.out.len() > 0 { out.push(("Output", .List(s.out.clone()))) }
+    for n in s.notes {
+        out.push((n.label.clone(), if n.list { .List(n.texts.clone()) } else { .Word(std.text.join(n.texts, ", ")) }))
+        if n.label is "Filter" && seen_ is .Some(r) { out.push(("Rows Removed by Filter", .Bare("${if r.tried > r.rows { (r.tried - r.rows) / r.loops } else { 0 }}"))) }
+    }
+    if t.x.buffers { for b in BLOCKS { out.push(("$b Blocks", .Bare("0"))) } }
+    // What a change adds to the log is not counted, and nothing else adds to it.
+    if t.x.wal && s.operation == "" { for w in ["WAL Records", "WAL FPI", "WAL Bytes", "WAL Buffers Full"] { out.push((w.clone(), .Bare("0"))) } }
+    if s.kids.len() > 0 {
+        let kids: Vec<Said> = []
+        for k in s.kids { if k.called != "" { kids.push(t.shown(k, false)) } }
+        for k in s.kids { if k.called == "" { kids.push(t.shown(k, false)) } }
+        out.push(("Plans", .Steps(move kids)))
+    }
+    .Group(move out)
+}
+priv fn as_json(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    match s {
+        .Word(w) => out.push(json_quote(w)),
+        .Bare(w) => out.push(w),
+        .List(ws) => out.push("[${std.text.join([json_quote(w) for w in ws], ", ")}]"),
+        .Group(all) => {
+            out.push("{\n")
+            for i in 0..all.len() { out.push("$gap  ${json_quote(all[i].0)}: "); as_json(all[i].1, deep + 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }
+            out.push("$gap}")
+        }
+        .Steps(all) => {
+            out.push("[\n")
+            for i in 0..all.len() { out.push("$gap  "); as_json(all[i], deep + 1, mut out); out.push(if i + 1 < all.len() { ",\n" } else { "\n" }) }
+            out.push("$gap]")
+        }
+    }
+}
+/// The first thing of a group goes behind what stands on the line already.
+priv fn as_yaml(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    let .Group(all) = s else { return }
+    for i in 0..all.len() {
+        if i > 0 { out.push("\n$gap") }
+        out.push("${all[i].0}: ")
+        match all[i].1 {
+            .Word(w) => out.push(json_quote(w)),
+            .Bare(w) => out.push(w),
+            .List(ws) => for w in ws { out.push("\n$gap  - ${json_quote(w)}") },
+            .Group(_) => { out.push("\n$gap  "); as_yaml(all[i].1, deep + 1, mut out) }
+            .Steps(xs) => for x in xs { out.push("\n$gap  - "); as_yaml(x, deep + 2, mut out) },
+        }
+    }
+}
+priv fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn as_xml(s: Said, deep: u64, mut out: str) {
+    let gap = "  ".repeat(deep)
+    let .Group(all) = s else { return }
+    for (label, v) in all {
+        let tag = label.replace(" ", "-")
+        match v {
+            .Word(w) | .Bare(w) => out.push("$gap<$tag>${xml_text(w)}</$tag>\n"),
+            .List(ws) => { out.push("$gap<$tag>\n"); for w in ws { out.push("$gap  <Item>${xml_text(w)}</Item>\n") }; out.push("$gap</$tag>\n") }
+            .Group(_) => { out.push("$gap<$tag>\n"); as_xml(v, deep + 1, mut out); out.push("$gap</$tag>\n") }
+            .Steps(xs) => {
+                out.push("$gap<$tag>\n")
+                for x in xs { out.push("$gap  <Plan>\n"); as_xml(x, deep + 2, mut out); out.push("$gap  </Plan>\n") }
+                out.push("$gap</$tag>\n")
+            }
+        }
+    }
+}
+fn return_rows(c: Ctx, db: Db, x: ExplainSpec, ran: Option<std.Map<str, Ran>>, took: i64, planned: i64, steps: Vec<PlanStep>) -> Answer {
+    let settings: Vec<(str, str)> = []
+    if x.settings {
+        for (name, value) in c.settings {
+            if value != "" && for_plans(lower(name)) && setting_default(name) != .Some(value.clone()) && !(name == "search_path" && value == "\"$$user\", public") {
+                settings.push((lower(name), value.clone()))
+            }
+        }
+    }
+    let id = x.verbose && c.settings.any({ s => lower(s.0) == "compute_query_id" && s.1 is "on" | "regress" })
+    Telling { x: x.clone(), ran: ran.clone(), took, planned, settings: move settings, id }.answer(db, steps, c.me)
+}

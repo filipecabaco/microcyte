@@ -1,0 +1,252 @@
+namespace microcyte
+// Operator classes and families. They say how an index would find its way among the values of a type. Indexes here go by
+// the order that values have, so that these are only kept, and an index cannot ask for one of them.
+//
+// Both are `on` the number of their access method. A class has the number of its family, the type it is for, whether it is
+// the default one and what it stores. What they have is in `texts`, each as `o:number:left:right:operator` or
+// `f:number:left:right:function`, with the numbers of the types. That of a class counts for its family.
+
+/// `OPERATOR 1 < (int, int)`, `FUNCTION 1 (int, int) f(int, int)` or `STORAGE int`, as `o`, `f` and `s`.
+pub struct OpItem { what: str, number: i64 = 0, types: Vec<ArgSpec> = [], name: str = "", call: Option<RoutineRef> = .None, order: bool = false }
+
+fn is_ops(c: Class) -> bool { c is .Family | .OpClass }
+fn Parser.sees_ops(p: Parser) -> bool { p.sees("operator") && (p.sees_at(1, "class") || p.sees_at(1, "family")) }
+fn Parser.create_ops(mut p: Parser, mut s: ThingSpec) fails { SqlError } {
+    s.name = p.table_name()?
+    if s.class is .OpClass {
+        s.replace = p.take("default")
+        p.need("for")?
+        p.need("type")?
+        s.kind = .Some(p.arg_type()?)
+    }
+    p.need("using")?
+    s.table = plain(p.name()?)
+    if s.class is .Family { return }
+    if p.take("family") { s.family = .Some(p.table_name()?) }
+    p.need("as")?
+    s.items = p.op_items(true)?
+}
+fn Parser.op_items(mut p: Parser, adds: bool) -> Vec<OpItem> fails { SqlError } {
+    let out: Vec<OpItem> = []
+    while true {
+        if adds && p.take("storage") { out.push(OpItem { what: "s", types: [p.arg_type()?] }) } else {
+            let op = p.take("operator")
+            if !op { p.need("function")? }
+            let x = OpItem { what: if op { "o" } else { "f" }, number: p.whole_number()? }
+            if op && adds {
+                let schema = if p.words[p.i].token is .Op(_) { "" } else { let s = p.name()?; p.need(".")?; s }
+                let _ = schema
+                let .Op(o) = p.words[p.i].token else { fail p.wrong() }
+                x.name = o.clone()
+                p.i += 1
+            }
+            if p.take("(") { while true { x.types.push(p.arg_type()?); if !p.take(",") { break } }; p.need(")")? }
+            if !op && adds { x.call = .Some(p.routine_ref()?) }
+            if op && adds && p.take("for") { if p.take("order") { p.need("by")?; let _ = p.table_name()?; x.order = true } else { p.need("search")? } }
+            out.push(move x)
+        }
+        if !p.take(",") { break }
+    }
+    out
+}
+fn Parser.alter_ops(mut p: Parser, class: Class) -> ThingTurn fails { SqlError } {
+    if !(class is .Family) { fail p.wrong() }
+    let adds = p.take("add")
+    if !adds { p.need("drop")? }
+    .Items { adds, items: p.op_items(adds)? }
+}
+fn ops_missing(class: Class, name: Name, method: str) -> str { "${thing_word(class)} \"${name.shown()}\" does not exist for access method \"$method\"" }
+
+/// How many operators and functions an access method knows, where 0 is any number of them.
+priv fn most(method: i64) -> (i64, i64) { match method { 403 => (5, 6), 405 => (1, 3), 783 => (0, 12), 2742 => (0, 7), 4000 => (0, 7), _ => (0, 15) } }
+fn Ctx.make_ops(mut c: Ctx, mut db: Db, s: ThingSpec, schema: i64) -> Answer fails { SqlError } {
+    let out = done("CREATE ${thing_tag(s.class)}")
+    let (method, _) = method_number(db, s.table.name, c.me) ?? fail no_thing(.Access, s.table)
+    if c.who.limited { fail bad("42501", "must be superuser to create an operator ${if s.class is .Family { "family" } else { "class" }}") }
+    let there = db.objects.any({ x => x.class == s.class && x.schema == schema && x.name == s.name.name && x.on == method && x.there(c.me) })
+    let twice = bad("42710", "${thing_word(s.class)} \"${s.name.name}\" for access method \"${s.table.name}\" already exists")
+    let o = Object { class: s.class, oid: db.new_oid(), schema, name: s.name.name.clone(), on: method, numbers: [c.who.number] }
+    if s.class is .Family { if there { fail move twice }; db.put_object(move o, c.me); return out }
+    let of = db.arg_meant(s.kind ?? fail bad("XX000", "no type"), c.me)?
+    let family: Option<Object> = .None
+    if s.family is .Some(n) {
+        family = .Some(db.need_thing(.Family, n, s.table, c.me)?)
+    } else {
+        for x in db.objects { if x.class is .Family && x.schema == schema && x.name == s.name.name && x.on == method && x.there(c.me) { family = .Some(x.clone()) } }
+    }
+    let stores: i64 = 0
+    let items: Vec<OpItem> = []
+    for x in s.items { if x.what == "s" { stores = db.arg_meant(x.types[0], c.me)?.oid() } else { items.push(x.clone()) } }
+    if stores != 0 && stores != of.oid() && method is 403 | 405 { fail bad("42P17", "storage type cannot be different from data type for access method \"${s.table.name}\"") }
+    o.texts = c.op_texts(db, items, .Some(of), method, [])?
+    if there { fail move twice }
+    if s.replace {
+        let taken = ""
+        for x in db.objects { if x.class is .OpClass && x.on == method && x.numbers[2] == of.oid() && x.numbers[3] == 1 && x.there(c.me) { taken = x.name.clone() } }
+        if taken == "" && method is 403 | 405 && of.id == 0 && of.sorts() { taken = "${short_name(of)}_ops" }
+        if taken != "" {
+            fail SqlError { code: "42710", msg: "could not make operator class \"${s.name.name}\" be default for type ${db.spelled(of.name(), c.me)}",
+                detail: "Operator class \"$taken\" already is the default." }
+        }
+    }
+    let to: i64 = 0
+    if family is .Some(f) { to = f.oid; c.op_free(db, f, o.texts, true)? } else {
+        to = db.new_oid()
+        db.put_object(Object { class: .Family, oid: to, schema, name: s.name.name.clone(), on: method, numbers: [c.who.number] }, c.me)
+    }
+    o.numbers = [c.who.number, to, of.oid(), if s.replace { 1 } else { 0 }, if stores == of.oid() { 0 } else { stores }]
+    db.put_object(move o, c.me)
+    out
+}
+/// The operator classes with an operator or a function, as `op_texts` writes the end of it, or of a type.
+fn Ctx.classes_with(c: Ctx, db: Db, start: str, end: str, of: i64) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    for o in db.objects {
+        if !(o.class is .OpClass) || !o.there(c.me) { continue }
+        if (of != 0 && (o.numbers[2] == of || o.numbers[4] == of)) || (end != "" && o.texts.any({ x => x.starts_with(start) && x.ends_with(end) })) {
+            out.push((o.oid, db.thing_title(o, c.me)))
+        }
+    }
+    out
+}
+fn drop_class(mut db: Db, oid: i64, me: u64) { db.drop_objects_on(oid, me); db.drop_object(.OpClass, oid, me) }
+/// Fails when a family has one of these already.
+priv fn Ctx.op_free(c: Ctx, db: Db, f: Object, texts: Vec<str>, makes: bool) fails { SqlError } {
+    let has = f.texts.clone()
+    for o in db.objects { if o.class is .OpClass && o.numbers[1] == f.oid && o.there(c.me) { for x in o.texts { has.push(x.clone()) } } }
+    for x in texts {
+        let w = x.split(":")
+        if !has.any({ h => h.starts_with("${w[0]}:${w[1]}:${w[2]}:${w[3]}:") }) { continue }
+        if makes {
+            fail SqlError { code: "23505",
+                msg: "duplicate key value violates unique constraint \"${if w[0] == "o" { "pg_amop_fam_strat_index" } else { "pg_amproc_fam_proc_index" }}\"",
+                detail: "Key (${if w[0] == "o" { "amopfamily, amoplefttype, amoprighttype, amopstrategy" } else { "amprocfamily, amproclefttype, amprocrighttype, amprocnum" }})=(${f.oid}, ${w[2]}, ${w[3]}, ${w[1]}) already exists." }
+        }
+        fail bad("42710", "${c.op_shown(db, x)} already exists in operator family \"${f.name}\"")
+    }
+}
+/// `operator 1(integer,bigint)`
+priv fn Ctx.op_shown(c: Ctx, db: Db, text: str) -> str {
+    let w = text.split(":")
+    let names = [if db.type_at(std.num.parse_i64(w[i]) ?? 0) is .Some(t) { db.spelled(t.name(), c.me) } else { w[i].clone() } for i in 2..4]
+    "${if w[0] == "o" { "operator" } else { "function" }} ${w[1]}(${names[0]},${names[1]})"
+}
+/// What items say, once it is known that there is all that they name.
+priv fn Ctx.op_texts(c: Ctx, db: Db, items: Vec<OpItem>, of: Option<Ty>, method: i64, had: Vec<str>) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = had.clone()
+    let (operators, functions) = most(method)
+    for x in items {
+        let op = x.what == "o"
+        let top = if op { operators } else { functions }
+        if x.number < 1 || (top > 0 && x.number > top) {
+            fail bad("42P17", "invalid ${if op { "operator" } else { "function" }} number ${x.number}, must be between 1 and ${if top == 0 { 32767 } else { top }}")
+        }
+        let types: Vec<Ty> = []
+        for a in x.types { types.push(db.arg_meant(a, c.me)?.base()) }
+        if types.len() == 1 { types.push(types[0]) }
+        if types.len() > 2 { fail bad("42601", "one or two argument types must be specified") }
+        let line = ""
+        if op {
+            if types.len() == 0 { let t = of ?? fail bad("42601", "operator argument types must be specified in ALTER OPERATOR FAMILY"); types = [t.base(), t.base()] }
+            // Postgres wants one for these very types, and not one for any row or enum.
+            let (l, r) = (types[0], types[1])
+            if (l.id >= FIRST_OID || r.id >= FIRST_OID) && !db.objects.any({ o => o.class is .Operator && o.name == x.name && o.numbers[1] == l.oid() && o.numbers[3] == r.oid() && o.there(c.me) }) {
+                fail bad("42883", "operator does not exist: ${db.spelled(l.name(), c.me)} ${x.name} ${db.spelled(r.name(), c.me)}")
+            }
+            let e = parse_expr("(null::${types[0].name()}) ${x.name} (null::${types[1].name()})")?
+            let b = binder(c.me)
+            b.scopes.push(Scope {})
+            let found = b.expr(db, e) catch { e => fail SqlError { code: e.code.clone(), msg: e.msg.clone() } }
+            if !found.ty.is(.Bool) && !x.order {
+                fail bad("42P17", if method is 403 | 405 { "index search operators must return boolean" } else { "index search operators must return boolean" })
+            }
+            line = "o:${x.number}:${types[0].oid()}:${types[1].oid()}:${x.name}"
+        } else {
+            let r = x.call ?? fail bad("XX000", "no function")
+            let args: Vec<Ty> = []
+            if r.args is .Some(given) { for a in given { args.push(db.arg_meant(a, c.me)?.base()) } }
+            let what = ""
+            if db.routines_named(r.name, c.me).len() > 0 { what = "#${c.need_routine(db, "function", r)?.oid}" } else {
+                // Those of Postgres have such names, and none can be called here.
+                let known = ["bt", "hash", "in_range", "gin", "gist", "spg_", "brin_", "range_", "array", "inet_", "tsvector_", "jsonb_"].any({ w => r.name.name.starts_with(w) })
+                if !known { fail bad("42883", "function ${r.name.shown()}(${std.text.join([db.spelled(t.name(), c.me) for t in args], ", ")}) does not exist") }
+                what = r.name.name.clone()
+            }
+            if types.len() == 0 {
+                if method == 403 && args.len() == 2 {
+                    types = args.clone()
+                } else if of is .Some(t) {
+                    types = [t.base(), t.base()]
+                } else if method == 405 && args.len() > 0 {
+                    types = [args[0], args[0]]
+                } else {
+                    fail bad("42P17", "associated data types must be specified for index support function")
+                }
+            }
+            line = "f:${x.number}:${types[0].oid()}:${types[1].oid()}:$what"
+        }
+        let w = line.split(":")
+        if out.any({ h => h.starts_with("${w[0]}:${w[1]}:${w[2]}:${w[3]}:") }) {
+            fail bad("42P17",
+                "${if op { "operator" } else { "function" }} number ${x.number} for (${db.spelled(types[0].name(), c.me)},${db.spelled(types[1].name(), c.me)}) appears more than once")
+        }
+        out.push(move line)
+    }
+    [out[i].clone() for i in had.len()..out.len()]
+}
+fn Ctx.change_ops(c: Ctx, db: Db, mut o: Object, adds: bool, items: Vec<OpItem>) fails { SqlError } {
+    if c.who.limited { fail bad("42501", "must be superuser to alter an operator family") }
+    if adds {
+        let new = c.op_texts(db, items, .None, o.on, [])?
+        c.op_free(db, o, new, false)?
+        for x in new { o.texts.push(x.clone()) }
+        return
+    }
+    for x in items {
+        let types: Vec<Ty> = []
+        for a in x.types { types.push(db.arg_meant(a, c.me)?.base()) }
+        if types.len() == 0 { fail bad("42601", "syntax error") }
+        let key = "${x.what}:${x.number}:${types[0].oid()}:${types[types.len() - 1].oid()}:"
+        let i = o.texts.find_index({ h => h.starts_with(key) }) ?? fail bad("42704", "${c.op_shown(db, key)} does not exist in operator family \"${o.name}\"")
+        let _ = o.texts.remove(i) ?? continue
+    }
+}
+/// The rows of the system tables about them.
+fn Ctx.op_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    if name == "pg_opclass" {
+        for k in OPERATOR_CLASSES { out.push([.Int(k.0), .Int(k.1), .Text(k.2.clone()), .Int(CATALOG), .Int(OWNER), .Int(k.3), .Int(k.4), .Bool(k.5), .Int(k.6)]) }
+    }
+    if name == "pg_opfamily" { for k in OPERATOR_FAMILIES { out.push([.Int(k.0), .Int(k.1), .Text(k.2.clone()), .Int(CATALOG), .Int(OWNER)]) } }
+    for o in db.objects {
+        if !is_ops(o.class) || !o.there(c.me) { continue }
+        match name {
+            "pg_opclass" => {
+                if o.class is .OpClass {
+                    out.push([.Int(o.oid), .Int(o.on), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0]), .Int(o.numbers[1]), .Int(o.numbers[2]), .Bool(o.numbers[3] == 1),
+                        .Int(o.numbers[4])])
+                }
+            }
+            "pg_opfamily" => { if o.class is .Family { out.push([.Int(o.oid), .Int(o.on), .Text(o.name.clone()), .Int(o.schema), .Int(o.numbers[0])]) } }
+            _ => {
+                let family = if o.class is .Family { o.oid } else { o.numbers[1] }
+                for i in 0..o.texts.len() {
+                    let w = o.texts[i].split(":")
+                    if (w[0] == "o") != (name == "pg_amop") { continue }
+                    let (n, l, r): (i64, i64, i64) = (std.num.parse_i64(w[1]) ?? 0, std.num.parse_i64(w[2]) ?? 0, std.num.parse_i64(w[3]) ?? 0)
+                    let row: Vec<Value> = [.Int(o.oid * 100 + i.to_i64()), .Int(family), .Int(l), .Int(r), .Int(n)]
+                    if name == "pg_amop" {
+                        row.push(.Text("s"))
+                        row.push(.Int(0))
+                        row.push(.Int(o.on))
+                        row.push(.Int(0))
+                    } else {
+                        row.push(.Int(if w[4].starts_with("#") { std.num.parse_i64(w[4][1..w[4].len()]) ?? 0 } else { 0 }))
+                    }
+                    out.push(move row)
+                }
+            }
+        }
+    }
+    out
+}

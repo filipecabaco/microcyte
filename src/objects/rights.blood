@@ -1,0 +1,482 @@
+namespace microcyte
+// Who owns what, and who may do what with it: GRANT, REVOKE, ALTER DEFAULT PRIVILEGES and membership in roles.
+//
+// What something belongs to and what was granted on it is an object of the class Rights, which goes away with it.
+// Without one it belongs to number 10, and has the rights that Postgres gives by default. Whoever is a superuser is not
+// asked for any of this, so that a database that nobody shares pays nothing for it.
+
+/// The rights, as bits in the order in which Postgres writes them.
+const A_INSERT: u64 = 1
+const A_SELECT: u64 = 2
+const A_UPDATE: u64 = 4
+const A_DELETE: u64 = 8
+const A_TRUNCATE: u64 = 16
+const A_REFERENCES: u64 = 32
+const A_TRIGGER: u64 = 64
+const A_EXECUTE: u64 = 128
+const A_USAGE: u64 = 256
+const A_CREATE: u64 = 512
+const A_TEMP: u64 = 1024
+const A_CONNECT: u64 = 2048
+const A_MAINTAIN: u64 = 16384
+const RIGHTS: [(u64, str, str); 13] = [(A_INSERT, "a", "INSERT"), (A_SELECT, "r", "SELECT"), (A_UPDATE, "w", "UPDATE"), (A_DELETE, "d", "DELETE"), (A_TRUNCATE, "D", "TRUNCATE"), (A_REFERENCES, "x", "REFERENCES"), (A_TRIGGER, "t", "TRIGGER"),
+    (A_EXECUTE, "X", "EXECUTE"), (A_USAGE, "U", "USAGE"), (A_CREATE, "C", "CREATE"), (A_TEMP, "T", "TEMPORARY"), (A_CONNECT, "c", "CONNECT"), (A_MAINTAIN, "m", "MAINTAIN")]
+/// `by` lets `to` do what `bits` say, and give on what `again` says. `to` is 0 for everyone.
+@derive(Copy, Eq) pub struct Grant { to: i64, by: i64, bits: u64, again: u64 = 0 }
+
+/// The sorts of things: `r`elation, `S`equence, `n`amespace, `f`unction, `T`ype, `d`atabase, `l`anguage, and a `c`olumn.
+fn all_of(sort: str) -> u64 {
+    match sort {
+        "r" => A_INSERT | A_SELECT | A_UPDATE | A_DELETE | A_TRUNCATE | A_REFERENCES | A_TRIGGER | A_MAINTAIN, "S" => A_SELECT | A_UPDATE | A_USAGE, "n" => A_USAGE | A_CREATE,
+        "f" => A_EXECUTE, "d" => A_CREATE | A_TEMP | A_CONNECT, "c" => A_INSERT | A_SELECT | A_UPDATE | A_REFERENCES, _ => A_USAGE,
+    }
+}
+/// What everyone may do without being asked. A database is not open to everyone here, as it is in Postgres.
+priv fn public_bits(sort: str) -> u64 { match sort { "f" => A_EXECUTE, "T" | "l" => A_USAGE, "d" => A_TEMP, _ => 0 } }
+fn default_acl(sort: str, owner: i64, oid: i64) -> Vec<Grant> {
+    if sort == "c" { return [] }
+    if sort == "n" && oid == PUBLIC { return [Grant { to: owner, by: owner, bits: A_USAGE | A_CREATE }, Grant { to: 0, by: owner, bits: A_USAGE }] }
+    if sort == "n" && (oid == CATALOG || oid == INFORMATION) { return [Grant { to: owner, by: owner, bits: A_USAGE | A_CREATE }, Grant { to: 0, by: owner, bits: A_USAGE }] }
+    let out: Vec<Grant> = []
+    if public_bits(sort) != 0 { out.push(Grant { to: 0, by: owner, bits: public_bits(sort) }) }
+    out.push(Grant { to: owner, by: owner, bits: all_of(sort) })
+    out
+}
+/// What `acldefault` says about a sort of things, by the letter that Postgres has for it.
+fn usual_acl(what: str, owner: i64) -> Vec<Grant> fails { SqlError } {
+    match what {
+        "c" | "p" => [],
+        "s" => default_acl("S", owner, 0), "r" | "f" | "l" | "T" | "n" | "d" => default_acl(what, owner, 0), "F" | "S" => default_acl("W", owner, 0),
+        "t" => [Grant { to: owner, by: owner, bits: A_CREATE }], "L" => [Grant { to: owner, by: owner, bits: A_SELECT | A_UPDATE }],
+        _ => fail bad("22023", "unrecognized object type abbreviation: $what"),
+    }
+}
+fn sort_word(sort: str) -> str { match sort {
+    "r" => "table", "S" => "sequence", "n" => "schema", "f" => "function", "T" => "type", "d" => "database", "l" => "language", "W" => "foreign-data wrapper",
+    "V" => "foreign server", _ => "column",
+} }
+priv fn grants_of(n: Vec<i64>) -> Vec<Grant> { [Grant { to: n[i], by: n[i + 1], bits: n[i + 2].to_u64(), again: n[i + 3].to_u64() } for i in 3..n.len() if i % 4 == 3] }
+priv fn grant_numbers(g: Vec<Grant>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in g { out.push(x.to); out.push(x.by); out.push(x.bits.to_i64()); out.push(x.again.to_i64()) }
+    out
+}
+
+// -- what there is -----------------------------------------------------------
+
+/// Where the rights of something, or of a column of it, are written.
+fn Db.rights_at(db: Db, oid: i64, column: str, me: u64) -> Option<u64> {
+    if !db.guarded { return .None }
+    db.objects.find_index({ o => o.class is .Rights && o.on == oid && o.name == column && o.there(me) })
+}
+fn Db.owner_of(db: Db, oid: i64, me: u64) -> i64 { if db.objects.find_index({ o => o.oid == oid && o.class is .Wrapper | .Server && o.there(me) }) is .Some(i) {
+    db.objects[i].numbers[0]
+} else if db.rights_at(oid, "", me) is .Some(i) {
+    db.objects[i].numbers[1]
+} else if oid == PUBLIC {
+    DATABASE_OWNER
+} else {
+    OWNER
+} }
+/// What was granted, if anything ever was.
+fn Db.granted(db: Db, oid: i64, column: str, me: u64) -> Option<Vec<Grant>> {
+    let i = db.rights_at(oid, column, me) ?? return .None
+    if db.objects[i].numbers[2] == 0 { .None } else { .Some(grants_of(db.objects[i].numbers)) }
+}
+fn Db.acl(db: Db, sort: str, oid: i64, column: str, me: u64) -> Vec<Grant> { db.granted(oid, column, me) ?? default_acl(sort, db.owner_of(oid, me), oid) }
+fn Db.keep_rights(mut db: Db, sort: str, oid: i64, column: str, owner: i64, g: Option<Vec<Grant>>, temp: bool, me: u64) {
+    let at = db.rights_at(oid, column, me)
+    let list: Vec<Grant> = g ?? []
+    // A column without rights of its own is as if nothing had been said.
+    if (g.is_none() && owner == OWNER && oid != PUBLIC) || (column != "" && list.len() == 0) {
+        if at is .Some(i) { let own = db.objects[i].oid; db.drop_object(.Rights, own, me) }
+        return
+    }
+    let numbers: Vec<i64> = [match sort { "n" => IN_NAMESPACE, "f" => IN_PROC, "T" => IN_TYPE, _ => 1259 }, owner, if g.is_some() { 1 } else { 0 }]
+    for n in grant_numbers(list) { numbers.push(n) }
+    let own = if at is .Some(i) { db.objects[i].oid } else { db.new_oid() }
+    db.put_object(Object { class: .Rights, oid: own, on: oid, name: column.clone(), numbers: move numbers, temp }, me)
+}
+/// A column got another name, or went away.
+fn Db.rename_rights(mut db: Db, oid: i64, column: str, to: str, me: u64) {
+    let i = db.rights_at(oid, column, me) ?? return
+    let o = db.objects[i].clone()
+    if to == "" { db.drop_object(.Rights, o.oid, me); return }
+    o.name = to.clone()
+    db.put_object(move o, me)
+}
+
+// -- asking ------------------------------------------------------------------
+
+fn Who.owns(w: Who, db: Db, oid: i64, me: u64) -> bool { !w.limited || w.roles.contains(db.owner_of(oid, me)) }
+/// All that these rights let someone do.
+fn Who.bits(w: Who, g: Vec<Grant>) -> u64 { let out: u64 = 0; for x in g { if w.roles.contains(x.to) { out = out | x.bits } }; out }
+priv fn Who.built(w: Who, sort: str) -> u64 {
+    let out: u64 = 0
+    if w.roles.contains(READS_ALL) { out = out | match sort { "r" | "S" => A_SELECT, "n" => A_USAGE, _ => 0 } }
+    if w.roles.contains(WRITES_ALL) { out = out | match sort { "r" => A_INSERT | A_UPDATE | A_DELETE, "S" => A_UPDATE, "n" => A_USAGE, _ => 0 } }
+    if w.roles.contains(TENDS_ALL) && sort == "r" { out = out | A_MAINTAIN }
+    out
+}
+fn Who.has(w: Who, db: Db, sort: str, oid: i64, me: u64) -> u64 { if !w.limited { all_of(sort) } else { w.bits(db.acl(sort, oid, "", me)) | w.built(sort) } }
+fn Who.may(w: Who, db: Db, sort: str, oid: i64, bits: u64, me: u64) -> bool { !w.limited || w.has(db, sort, oid, me) & bits == bits }
+/// Whether someone may do something with these columns of a table: with all of it, or with each of them. Without any
+/// columns, whether they may do it with one at least.
+fn Who.may_with(w: Who, db: Db, t: Table, columns: Vec<str>, bit: u64, me: u64) -> bool {
+    if w.may(db, "r", t.oid, bit, me) { return true }
+    let ok = [k.name.clone() for k in t.columns if db.granted(t.oid, k.name, me) is .Some(g) && w.bits(g) & bit != 0]
+    if columns.len() == 0 { ok.len() > 0 } else { columns.all({ k => ok.contains(k) }) }
+}
+fn no_right(what: str) -> SqlError { bad("42501", "permission denied for $what") }
+fn not_owner(what: str) -> SqlError { bad("42501", "must be owner of $what") }
+fn Table.titled(t: Table) -> str { "${t.word()} ${t.name}" }
+/// Before a statement changes rows of a table or view through these columns.
+fn Ctx.may_change(c: Ctx, db: Db, t: Table, columns: Vec<str>, bit: u64) fails { SqlError } {
+    if !c.who.limited || c.planning { return }
+    if !(if bit == A_DELETE { c.who.may(db, "r", t.oid, bit, c.me) } else { c.who.may_with(db, t, columns, bit, c.me) }) { fail no_right(t.titled()) }
+}
+/// Takes the columns out of reach that the one who asks may not read.
+fn Who.shut(w: Who, db: Db, t: Table, mut s: Scope, me: u64) {
+    if !w.limited || w.may(db, "r", t.oid, A_SELECT, me) { return }
+    for i in 0..s.columns.len() {
+        if s.columns[i].from_table != t.oid { continue }
+        let k = s.columns[i].number.to_u64() - 1
+        if !(db.granted(t.oid, t.columns[k].name, me) is .Some(g) && w.bits(g) & A_SELECT != 0) { s.columns[i].shut = t.titled() }
+    }
+}
+/// Whether someone may look into the schema that something was found in.
+fn Who.enters(w: Who, db: Db, schema: i64, me: u64) fails { SqlError } {
+    if w.limited && schema > 0 && !w.may(db, "n", schema, A_USAGE, me) { fail no_right("schema ${db.schema_name(schema)}") }
+}
+fn Ctx.database_acl(c: Ctx) -> Vec<Grant> {
+    if c.users is .Some(u) { if u.acls.get_cloned(c.database) is .Some(g) { return g.clone() }; return default_acl("d", u.owner_number(c.database), 0) }
+    default_acl("d", OWNER, 0)
+}
+
+// -- who somebody is -----------------------------------------------------------
+
+/// The number that a statement means by the name of a role.
+fn Ctx.role_number(c: Ctx, name: str) -> i64 fails { SqlError } {
+    let real = c.role_name(name)
+    if real == "public" || real == "none" { fail no_role(real) }
+    if real == c.who.name { return c.who.number }
+    if c.users is .Some(u) { if u.number_of(real) is .Some(n) { return n }; if u.name_of(OWNER, c.login) is .Some(first) && first == real { return OWNER } }
+    fail no_role(real)
+}
+fn Ctx.role_name(c: Ctx, name: str) -> str { if name == "" { c.who.name.clone() } else if name == SESSION_ROLE { c.login.clone() } else { name.clone() } }
+fn Ctx.name_of(c: Ctx, number: i64) -> str {
+    if number == c.who.number { return c.who.name.clone() }
+    if c.users is .Some(u) && u.name_of(number, c.login) is .Some(n) { n } else { "unknown (OID=$number)" }
+}
+fn Ctx.owner_name(c: Ctx, db: Db, oid: i64) -> str { c.name_of(db.owner_of(oid, c.me)) }
+/// Somebody by their number, such as the owner of a view.
+fn Ctx.someone(c: Ctx, number: i64) -> Who {
+    if number == c.who.number { return c.who.clone() }
+    if c.users is .Some(u) && u.name_of(number, c.login) is .Some(n) { return if number == OWNER && !u.of.contains(n) { Who { name: n.clone() } } else { u.who(n, c.database) } }
+    if number == OWNER { return Who {} }
+    Who { number, limited: true, free: false, roles: [number, 0] }
+}
+/// The owners that there are besides number 10, for whatever is looked at on their behalf.
+fn Ctx.gather(mut c: Ctx, db: Db) {
+    c.crew = []
+    if !db.guarded { return }
+    let seen_: Vec<i64> = [OWNER]
+    for o in db.objects { if o.class is .Rights && o.name == "" && !seen_.contains(o.numbers[1]) { seen_.push(o.numbers[1]) } }
+    for n in seen_ { c.crew.push(c.someone(n)) }
+}
+fn in_crew(crew: Vec<Who>, number: i64) -> Who { if crew.find_index({ w => w.number == number }) is .Some(i) {
+    crew[i].clone()
+} else if number == OWNER {
+    Who {}
+} else {
+    Who { number, limited: true, free: false, roles: [number, 0] }
+} }
+/// Becomes another role, as `SET ROLE` and `SET SESSION AUTHORIZATION` do.
+fn Ctx.assume(mut c: Ctx, name: str, value: str) fails { SqlError } {
+    if c.definer { fail bad("42501", "cannot set parameter \"$name\" within security-definer function") }
+    let .Some(u) = c.users else { return }
+    if name == "role" {
+        let to = if value == "" || value == "none" { c.login.clone() } else { may_become(u, c.login, value)?; value.clone() }
+        c.who = u.who(to, c.database)
+    } else {
+        let to = if value == "" { c.entered.clone() } else { value.clone() }
+        may_be(u, c.entered, to)?
+        c.who = u.who(to, c.database)
+        c.login = move to
+    }
+    c.user = c.who.name.clone()
+}
+fn may_become(u: Users, who: str, value: str) fails { SqlError } {
+    let n = u.number_of(value) ?? { if value == who { return }; fail bad("22023", "role \"$value\" does not exist") }
+    if value != who && !u.becomes(who, n) { fail bad("42501", "permission denied to set role \"$value\"") }
+}
+fn may_be(u: Users, who: str, value: str) fails { SqlError } {
+    if value == who { return }
+    if u.number_of(value).is_none() { fail bad("22023", "role \"$value\" does not exist") }
+    if !u.is_super(who) { fail bad("42501", "permission denied to set session authorization \"$value\"") }
+}
+
+/// Lines for the file of roles. They count at once for this transaction, and for everyone else once it is over.
+fn Ctx.stage(mut c: Ctx, lines: str) {
+    if lines == "" { return }
+    let u = c.users.take() ?? return
+    if c.pristine.is_none() { c.pristine = .Some(u.clone()) }
+    for l in lines.split("\n") { if l != "" { let _ = u.note(l) } }
+    c.staged.push(lines)
+    c.users = .Some(move u)
+    c.know_self()
+}
+/// Goes back to when there were so many bytes of them.
+fn Ctx.unstage(mut c: Ctx, len: u64) {
+    if c.staged.len() <= len { return }
+    c.staged = c.staged[0..len].clone()
+    let u = (if c.pristine is .Some(p) { p.clone() } else { return })
+    for l in c.staged.split("\n") { if l != "" { let _ = u.note(l) } }
+    c.users = .Some(move u)
+    c.know_self()
+}
+priv fn Ctx.know_self(mut c: Ctx) { c.who = c.identify(c.who.name) }
+/// Somebody by name. Whoever may do everything because there were no users does so until the transaction is over.
+fn Ctx.identify(c: Ctx, name: str) -> Who {
+    let .Some(u) = c.users else { return Who { name: name.clone() } }
+    if c.pristine is .Some(p) && p.open() && !u.open() && u.number_of(name).is_none() { return p.who(name, c.database) }
+    u.who(name, c.database)
+}
+
+// -- what someone may do to things ---------------------------------------------
+
+/// Looks whether the one who asks may do what a statement says, as far as it is about things and not about rows.
+/// Things that are not there are left to the statement, which says so.
+fn Ctx.entitled(c: Ctx, db: Db, st: Statement) fails { SqlError } {
+    if !c.who.limited { return }
+    match st {
+        .CreateTable { name, life, foreign, columns, likes, .. } => {
+            c.may_place(db, name, life.temp)?
+            for f in foreign { c.may_point(db, f)? }
+            for k in columns { if k.references is .Some(f) { c.may_point(db, f)? } }
+            for l in likes { if db.table(l.table, c.me) is .Some(i) && !c.who.may_with(db, db.tables[i], [], A_SELECT, c.me) { fail no_right(db.tables[i].titled()) } }
+        }
+        .CreateTableAs { name, life, .. } => c.may_place(db, name, life.temp)?,
+        .CreateView { name, life, replace, .. } => { c.may_place(db, name, life.temp)?; if replace { c.must_own(db, name, false)? } }
+        .CreateSequence { name, temp, options, .. } => { c.may_place(db, name, temp)?; c.may_bind(db, options)? }
+        .AlterSequence { name, options, .. } => { c.must_own_sequence(db, name, false)?; c.may_bind(db, options)? }
+        .DropSequence { names, .. } => for n in names { c.must_own_sequence(db, n, true)? },
+        .AlterRelation { what, name, turn, .. } => match what {
+            "schema" => c.must_own_schema(db, name.name)?,
+            "sequence" => { c.must_own_sequence(db, name, false)?; if turn is .Schema(s) { c.may_place(db, Name { schema: s.clone(), name: "" }, false)? } }
+            _ => c.must_own_index(db, name, false)?,
+        },
+        .Tend { tables, indexes, .. } => {
+            for n in tables {
+                if db.table(n, c.me) is .Some(i) && !c.who.owns(db, db.tables[i].oid, c.me) && !c.who.may(db, "r", db.tables[i].oid, A_MAINTAIN, c.me) {
+                    fail no_right(db.tables[i].titled())
+                }
+            }
+            for n in indexes { if db.index(n, c.me) is .Some((i, _)) && !c.who.may(db, "r", db.tables[i].oid, A_MAINTAIN, c.me) { fail no_right("index ${n.name}") } }
+        }
+        .CreateSchema { name, .. } => if db.schema(name, c.me).is_none() { c.may_in_database(A_CREATE)? },
+        .RenameSchema { name, .. } => { c.must_own_schema(db, name)?; c.may_in_database(A_CREATE)? }
+        .DropSchema { names, .. } => for n in names { c.must_own_schema(db, n)? },
+        .DropTable { names, .. } => for n in names { c.must_own(db, n, true)? },
+        .AlterTable { name, changes, .. } => {
+            c.must_own(db, name, false)?
+            for k in changes {
+                match k {
+                    .AddForeign(f) => c.may_point(db, f)?, .AddColumn { spec, .. } => if spec.references is .Some(f) { c.may_point(db, f)? },
+                    .RenameTable { .. } => c.may_place(db, name, false)?, .Turn(.Schema(s)) => c.may_place(db, Name { schema: s.clone(), name: "" }, false)?, _ => {},
+                }
+            }
+        }
+        .Refresh { name, .. } => if db.table(name, c.me) is .Some(i) && !c.who.may(db, "r", db.tables[i].oid, A_MAINTAIN, c.me) { fail no_right(db.tables[i].titled()) },
+        .CreateType { name, .. } => { c.may_place(db, name, false)?; if db.type_place(name, c.me) is .Some(i) { c.must_own_type(db, i)? } }
+        .AlterType { name, .. } => if db.type_place(name, c.me) is .Some(i) { c.must_own_type(db, i)? },
+        .DropType { names, .. } => for n in names { if db.type_place(n, c.me) is .Some(i) { c.must_own_type(db, i)? } },
+        .CreateIndex { table, .. } => c.must_own(db, table, false)?,
+        .DropIndex { names, .. } => for n in names { c.must_own_index(db, n, true)? },
+        .RenameIndex { name, .. } => c.must_own_index(db, name, false)?,
+        .Comment { what, name, .. } => match what {
+            "schema" => c.must_own_schema(db, name.name)?, "sequence" => c.must_own_sequence(db, name, false)?, "index" => c.must_own_index(db, name, false)?,
+            "type" | "domain" | "domain constraint" => if db.type_place(name, c.me) is .Some(i) { c.must_own_type(db, i)? },
+            "database" => if !(c.who.roles.contains(DATABASE_OWNER) && (name.name == c.database || !c.who.limited)) { fail not_owner("database ${name.name}") },
+            "language" => if c.who.limited { fail not_owner("language ${name.name}") }, "tablespace" => if c.who.limited { fail not_owner("tablespace ${name.name}") },
+            _ => c.must_own(db, name, false)?,
+        },
+        .Truncate { names, .. } => for n in names { if db.table(n, c.me) is .Some(i) && !c.who.may(db, "r", db.tables[i].oid, A_TRUNCATE, c.me) { fail no_right(db.tables[i].titled()) } },
+        .LockTable { names, mode, .. } => for n in names {
+            if db.table(n, c.me) is .Some(i) && c.who.has(db, "r", db.tables[i].oid, c.me) & (if mode == 1 { A_SELECT } else { 0 } | if mode <= ROW_EXCLUSIVE { A_INSERT } else { 0 } | A_UPDATE | A_DELETE | A_TRUNCATE | A_MAINTAIN) == 0 {
+                fail no_right(db.tables[i].titled())
+            }
+        },
+
+        .CreateRoutine(spec) => {
+            c.may_place(db, spec.name, false)?
+            for r in db.routines_named(spec.name, c.me) {
+                let same = try c.need_routine(db, "routine", RoutineRef { name: spec.name.clone(), args: .Some(spec.args.clone()), pos: 0 })
+                if spec.replace && same is .Ok(x) && x.oid == r.oid { c.must_own_routine(db, r)? }
+            }
+        }
+        .CreateSum(spec) => c.may_place(db, spec.name, false)?,
+        .CreateOperator(spec) => c.may_place(db, Name { schema: spec.at.schema.clone(), name: spec.at.name.clone() }, false)?,
+        .AlterRoutine { what, target, .. } | .CommentRoutine { what, target, .. } => {
+            let found = try c.need_routine(db, what, target)
+            if found is .Ok(r) { c.must_own_routine(db, r)? }
+        }
+        .DropRoutine { what, names, .. } => for n in names { let found = try c.need_routine(db, what, n); if found is .Ok(r) { c.must_own_routine(db, r)? } },
+        .CreateTrigger(spec) => if db.table(spec.table, c.me) is .Some(i) && !c.who.may(db, "r", db.tables[i].oid, A_TRIGGER, c.me) { fail no_right(db.tables[i].titled()) },
+        .DropTrigger { table, .. } | .RenameTrigger { table, .. } => c.must_own(db, table, false)?,
+        .Tie { what, name, on, target, .. } => match what {
+            "trigger" => c.must_own(db, on, false)?, "index" => c.must_own_index(db, name, false)?, "materialized view" => c.must_own(db, name, false)?,
+            _ => if target is .Some(r) { let found = try c.need_routine(db, what, r); if found is .Ok(x) { c.must_own_routine(db, x)? } },
+        },
+        .CreatePolicy(p) => c.must_own(db, p.table, false)?,
+        .AlterPolicy { table, .. } => c.must_own(db, table, false)?,
+        .DropPolicy { table, .. } => if db.table(table, c.me) is .Some(i) { if !c.who.owns(db, db.tables[i].oid, c.me) { fail not_owner("relation ${table.name}") } },
+        _ => {}
+    }
+}
+/// Whether one may write something in a language.
+fn Ctx.may_speak(c: Ctx, db: Db, language: str) fails { SqlError } {
+    if !c.who.limited { return }
+    if c.who.bits(db.acl("l", if language == "sql" { 14 } else { PLPGSQL }, "", c.me)) & A_USAGE == 0 { fail no_right("language $language") }
+}
+fn Ctx.may_in_database(c: Ctx, bit: u64) fails { SqlError } { if c.who.bits(c.database_acl()) & bit == 0 && !c.who.roles.contains(DATABASE_OWNER) {
+    fail if bit == A_TEMP { bad("42501", "permission denied to create temporary tables in database \"${c.database}\"") } else { no_right("database ${c.database}") }
+} }
+/// Whether something with this name may be made where it would be.
+priv fn Ctx.may_place(c: Ctx, db: Db, name: Name, temp: bool) fails { SqlError } {
+    if temp || name.schema == "pg_temp" { c.may_in_database(A_TEMP)?; return }
+    let home = db.home(name, c.me) catch { _ => return }
+    if home > 0 && !c.who.may(db, "n", home, A_CREATE, c.me) { fail no_right("schema ${db.schema_name(home)}") }
+}
+/// Whether a foreign key may point there.
+priv fn Ctx.may_point(c: Ctx, db: Db, f: ForeignSpec) fails { SqlError } {
+    let i = db.table(f.table, c.me) ?? return
+    let columns = if f.target.len() > 0 {
+        f.target.clone()
+    } else if db.tables[i].primary() is .Some(k) {
+        [db.tables[i].columns[n].name.clone() for n in db.tables[i].indexes[k].columns]
+    } else {
+        []
+    }
+    if !c.who.may_with(db, db.tables[i], columns, A_REFERENCES, c.me) { fail no_right(db.tables[i].titled()) }
+}
+priv fn Ctx.may_bind(c: Ctx, db: Db, options: Vec<SeqOption>) fails { SqlError } { for o in options { if o is .OwnedBy(.Some((t, _))) { c.must_own(db, t, false)? } } }
+/// `drop`: whoever owns the schema may do that too.
+priv fn Ctx.must_own(c: Ctx, db: Db, name: Name, drop: bool) fails { SqlError } {
+    let i = db.table(name, c.me) ?? { if name.schema is "" | "pg_catalog" && system_columns(name.name).is_some() { fail not_owner("table ${name.name}") }; return }
+    if !c.who.owns(db, db.tables[i].oid, c.me) && !(drop && c.who.owns(db, db.tables[i].schema, c.me)) { fail not_owner(db.tables[i].titled()) }
+}
+priv fn Ctx.must_own_index(c: Ctx, db: Db, name: Name, drop: bool) fails { SqlError } {
+    let (i, _) = db.index(name, c.me) ?? return
+    if !c.who.owns(db, db.tables[i].oid, c.me) && !(drop && c.who.owns(db, db.tables[i].schema, c.me)) { fail not_owner("index ${name.name}") }
+}
+priv fn Ctx.must_own_sequence(c: Ctx, db: Db, name: Name, drop: bool) fails { SqlError } {
+    let i = c.sequence(db, name) ?? return
+    if !c.who.owns(db, c.sequences[i].oid, c.me) && !(drop && c.who.owns(db, sequence_schema(db, c.sequences[i], c.me), c.me)) { fail not_owner("sequence ${name.name}") }
+}
+priv fn Ctx.must_own_schema(c: Ctx, db: Db, name: str) fails { SqlError } { if db.schema(name, c.me) is .Some(s) && !c.who.owns(db, s, c.me) { fail not_owner("schema $name") } }
+priv fn Ctx.must_own_type(c: Ctx, db: Db, at: u64) fails { SqlError } {
+    let o = db.objects[at]
+    if !c.who.owns(db, o.oid, c.me) && !c.who.owns(db, o.schema, c.me) { fail not_owner("type ${type_mark(o.oid)}") }
+}
+priv fn Ctx.must_own_routine(c: Ctx, db: Db, r: Routine) fails { SqlError } { if !c.who.owns(db, r.oid, c.me) && !c.who.owns(db, r.schema, c.me) {
+    fail not_owner("${if r.procedure { "procedure" } else if r.sums() { "aggregate" } else { "function" }} ${r.name}")
+} }
+
+// -- has_table_privilege and the like --------------------------------------------
+
+/// `sort` as in `all_of`, `c` for a column and `m` for membership in a role. The one who is asked about may be left out.
+fn Ctx.has_right(c: Ctx, db: Db, sort: str, vs: Vec<Value>) -> Value fails { SqlError } {
+    let needs: u64 = if sort is "c" { 3 } else { 2 }
+    let who = c.who.clone()
+    let rest = vs.clone()
+    if vs.len() > needs {
+        let first = rest.remove(0) ?? return .Null
+        who = match first {
+            .Int(n) => if n == 0 { Who { number: 0, limited: true, free: false, roles: [0] } } else { c.someone(n) },
+            .Text(s) | .Cased(s) => if s == "public" { Who { number: 0, limited: true, free: false, roles: [0] } } else { c.someone(c.role_number(s)?) },
+            _ => return .Null,
+        }
+    }
+    let what = rest[0].clone()
+    let said = if rest[rest.len() - 1] is .Text(s) | .Cased(s) { s.clone() } else { return .Null }
+    if sort == "m" {
+        let role = match what { .Int(n) => n, .Text(s) | .Cased(s) => c.role_number(s)?, _ => return .Null }
+        for part in said.split(",") {
+            let word = lower(part.trim())
+            let good = match word.replace(" with admin option", "").replace(" with grant option", "") {
+                "usage" => !who.limited || who.roles.contains(role), "member" | "set" => !who.limited || who.number == role || (if c.users is .Some(u) { u.reached(who.number, role) } else { false }),
+                _ => fail bad("22023", "unrecognized privilege type: \"${part.trim()}\""),
+            }
+            if word.contains(" with ") { good = if c.users is .Some(u) { u.leads(who, role) } else { true } }
+            if good { return .Bool(true) }
+        }
+        return .Bool(false)
+    }
+    let real = if sort == "c" || sort == "a" { "r" } else { sort.clone() }
+    let oid: i64 = match what {
+        .Int(n) => n,
+        .Text(s) | .Cased(s) => match real {
+            "r" => {
+                let n = read_name(s)?
+                if db.table(n, c.me) is .Some(i) {
+                    db.tables[i].oid
+                } else if relation_oid(db, n, c.me) is .Some(o) {
+                    o
+                } else if system_columns(n.name).is_some() {
+                    1
+                } else {
+                    fail bad("42P01", "relation \"$s\" does not exist")
+                }
+            }
+            "S" => {
+                let n = read_name(s)?
+                if c.sequence(db, n) is .Some(i) {
+                    c.sequences[i].oid
+                } else if relation_oid(db, n, c.me).is_some() {
+                    fail bad("42809", "\"$s\" is not a sequence")
+                } else {
+                    fail bad("42P01", "relation \"$s\" does not exist")
+                }
+            }
+            "n" => db.need_schema(s, c.me)?,
+            "d" => { if s != c.database && !c.databases.any({ d => d.0 == s }) { fail bad("3D000", "database \"$s\" does not exist") }; 0 }
+            "T" => { let v = cast(db, .Text(s.clone()), ty(.Text), ty(.Regtype), -1, true, c.me)?; if v is .Int(n) { n } else { 0 } }
+            "l" => { let k = LANGUAGES.find_index({ l => l.1 == s }) ?? fail bad("42704", "language \"$s\" does not exist"); LANGUAGES[k].0 }
+            _ => { let v = cast(db, .Text(s.clone()), ty(.Text), ty(.Regprocedure), -1, true, c.me)?; if v is .Int(n) { n } else { 0 } }
+        },
+        _ => return .Null,
+    }
+    if real == "r" && c.sequences.any({ q => q.oid == oid }) { real = "S" }
+    let g = if real == "d" { c.database_acl() } else { db.acl(real, oid, "", c.me) }
+    let owner = if real == "d" { if c.users is .Some(u) { u.owner_number(c.database) } else { OWNER } } else { db.owner_of(oid, c.me) }
+    // The tables that describe a database can be read by everyone.
+    if real == "r" && oid < FIRST_OID { g = [Grant { to: OWNER, by: OWNER, bits: all_of("r") }, Grant { to: 0, by: OWNER, bits: A_SELECT }] }
+    let t: Option<u64> = if real == "r" { db.table_of(oid, c.me) } else { .None }
+    if real == "r" && oid >= FIRST_OID && t.is_none() { return .Null }
+    let names: Vec<str> = []
+    if sort == "c" && t is .Some(i) {
+        match rest[1] {
+            .Int(n) => { if n < 1 || n.to_u64() > db.tables[i].columns.len() { return .Null }; names.push(db.tables[i].columns[n.to_u64() - 1].name.clone()) }
+            .Text(k) | .Cased(k) => { if db.tables[i].column(k).is_none() { fail no_column(k, db.tables[i].name) }; names.push(k.clone()) }
+            _ => return .Null,
+        }
+    }
+    if sort == "a" && t is .Some(i) { names = [k.name.clone() for k in db.tables[i].columns] }
+    for part in said.split(",") {
+        let word = lower(part.trim())
+        let again = word.ends_with(" with grant option")
+        if again { word = word[0..word.len() - 18].clone() }
+        let bit = right_named(word) ?? fail bad("22023", "unrecognized privilege type: \"${part.trim()}\"")
+        if bit & (if sort == "c" || sort == "a" { all_of("c") } else if real == "S" && sort == "r" { all_of("r") } else { all_of(real) }) == 0 {
+            fail bad("22023", "unrecognized privilege type: \"${part.trim()}\"")
+        }
+        if !who.limited { return .Bool(true) }
+        if again { if who.roles.contains(owner) || g.any({ x => who.roles.contains(x.to) && x.again & bit != 0 }) { return .Bool(true) }; continue }
+        if (who.bits(g) | who.built(real)) & bit != 0 { return .Bool(true) }
+        for k in names { if db.granted(oid, k, c.me) is .Some(m) && who.bits(m) & bit != 0 { return .Bool(true) } }
+    }
+    .Bool(false)
+}
+priv fn Db.type_place(db: Db, name: Name, me: u64) -> Option<u64> { for s in db.spaces(name, me) { if db.type_named_in(s, name.name, me) is .Some(i) { return .Some(i) } }; .None }
+priv fn bits_in(x: u64) -> u64 { let (n, left): (u64, u64) = (0, x); while left != 0 { left = left & (left - 1); n += 1 }; n }

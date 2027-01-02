@@ -1,0 +1,242 @@
+namespace microcyte
+// The views of `information_schema`: what the SQL standard says about tables, columns and rights. `raw_rows` in system.blood picks the function.
+
+/// The rows of information_schema.table_privileges, information_schema.role_table_grants.
+fn Ctx.standard_table_privileges_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        for (by, to, right, again) in c.each_right(db.acl("r", x.oid, "", c.me), db.owner_of(x.oid, c.me)) {
+            if to != "PUBLIC" || name == "information_schema.table_privileges" {
+                out.push([t(by), t(to), t(c.database), .Text(db.schema_name(x.schema)), t(x.name), t(right), yes_no(again), yes_no(right == "SELECT")])
+            }
+        }
+    }
+}
+/// The rows of information_schema.column_privileges, information_schema.role_column_grants.
+fn Ctx.standard_column_privileges_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        for k in x.columns {
+            let had: Vec<(str, str, str)> = []
+            for g in [db.acl("r", x.oid, "", c.me), db.acl("c", x.oid, k.name, c.me)] {
+                for (by, to, right, again) in c.each_right(g, db.owner_of(x.oid, c.me)) {
+                    if !(right is "INSERT" | "SELECT" | "UPDATE" | "REFERENCES") || had.contains((by.clone(), to.clone(), right.clone())) || (to == "PUBLIC" && name == "information_schema.role_column_grants") {
+                        continue
+                    }
+                    had.push((by.clone(), to.clone(), right.clone()))
+                    out.push([t(by), t(to), t(c.database), .Text(db.schema_name(x.schema)), t(x.name), t(k.name), t(right), yes_no(again)])
+                }
+            }
+        }
+    }
+}
+/// The rows of information_schema.routine_privileges, information_schema.role_routine_grants.
+fn Ctx.standard_routine_privileges_lines(c: Ctx, db: Db, name: str, mut out: Vec<Vec<Value>>) {
+    for r in db.routines(c.me) {
+        for (by, to, right, again) in c.each_right(db.acl("f", r.oid, "", c.me), db.owner_of(r.oid, c.me)) {
+            if to != "PUBLIC" || name == "information_schema.routine_privileges" {
+                out.push([t(by), t(to), t(c.database), .Text(db.schema_name(r.schema)), t("${r.name}_${r.oid}"), t(c.database), .Text(db.schema_name(r.schema)), t(r.name),
+                    t(right), yes_no(again)])
+            }
+        }
+    }
+}
+/// The rows of information_schema.views.
+fn Ctx.standard_views_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if x.kind != "v" { continue }
+        let free = t(if updatable(x, db.own_sums(c.me)) { "YES" } else { "NO" })
+        let check = "NONE"
+        for o in x.options { if o.starts_with("check_option=") { check = upper(o[13..o.len()].clone()) } }
+        out.push([t(c.database), .Text(db.schema_name(x.schema)), t(x.name), t(view_definition(db, x, false, c.me)), t(check), free.clone(), free.clone(), t("NO"), t("NO"), t("NO")])
+    }
+}
+/// The rows of information_schema.triggers.
+fn Ctx.standard_triggers_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        let all = db.triggers(x.oid, c.me)
+        for (bit, word) in [(ON_INSERT, "INSERT"), (ON_DELETE, "DELETE"), (ON_UPDATE, "UPDATE")] {
+            let place: std.Map<str, i64> = std.Map.new()
+            for g in all {
+                if g.events & bit == 0 { continue }
+                let when = "${g.timing}${g.each}"
+                let order = (place.get_cloned(when) ?? 0) + 1
+                place.insert(move when, order)
+                let test_ = if g.when == "" {
+                    NO
+                } else {
+                    let d = g.definition(db, false, c.me)
+                    let from = d.split(" WHEN (")[1].clone()
+                    t(from.split(") EXECUTE FUNCTION ")[0])
+                }
+                out.push([t(c.database), .Text(db.schema_name(x.schema)), t(g.name), t(word), t(c.database), .Text(db.schema_name(x.schema)), t(x.name), n(order), move test_,
+                    .Text(g.action(db, c.me)), t(if g.each { "ROW" } else { "STATEMENT" }), t(match g.timing { 0 => "BEFORE", 1 => "AFTER", _ => "INSTEAD OF" }),
+                    some(g.old), some(g.new), NO])
+            }
+        }
+    }
+}
+/// The rows of information_schema.routines.
+fn Ctx.standard_routines_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for r in db.routines(c.me) {
+        let k = r.gives
+        let (kind, home, short): (Value, Value, Value) = if r.procedure {
+            (NO, NO, NO)
+        } else {
+            (t(standard_name(k)), .Text(db.home_name(k.id, c.me)), t("${if k.array { "_" } else { "" }}${db.bare_name(k, c.me)}"))
+        }
+        out.push([t(c.database), .Text(db.schema_name(r.schema)), t("${r.name}_${r.oid}"), t(c.database), .Text(db.schema_name(r.schema)), t(r.name),
+            t(if r.procedure { "PROCEDURE" } else { "FUNCTION" }), move kind, if r.procedure { NO } else { t(c.database) }, move home, move short,
+            t(if r.language == 0 { "SQL" } else { "EXTERNAL" }), t(if r.atomic > 0 { "" } else { r.body }), t(if r.language == 0 { "SQL" } else { "PLPGSQL" }),
+            t(if r.volatile == 0 { "YES" } else { "NO" }), t("MODIFIES"), if r.procedure { NO } else { t(if r.strict { "YES" } else { "NO" }) },
+            t(if r.definer { "DEFINER" } else { "INVOKER" })])
+    }
+}
+/// The rows of information_schema.tables.
+fn Ctx.standard_tables_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if x.kind != "m" {
+            out.push([t(c.database), .Text(db.schema_name(x.schema)), t(x.name), t(if x.kind == "v" { "VIEW" } else if x.is_far() { "FOREIGN" } else { "BASE TABLE" }),
+                t(if updatable(x, db.own_sums(c.me)) { "YES" } else { "NO" })])
+        }
+    }
+}
+/// The rows of information_schema.sequences.
+fn Ctx.standard_sequences_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for q in c.sequences {
+        if there(db, q, c.me) && db.identity_table(q, c.me).is_none() {
+            out.push([t(c.database), .Text(db.schema_name(sequence_schema(db, q, c.me))), t(q.name), t(ty(q.kind).name()),
+                n(match q.kind { .Int2 => 16, .Int4 => 32, _ => 64 }), n(2), n(0), t("${q.start}"), t("${q.least}"), t("${q.most}"), t("${q.by}"),
+                t(if q.cycle { "YES" } else { "NO" })])
+        }
+    }
+}
+/// The rows of information_schema.schemata.
+fn Ctx.standard_schemata_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for s in db.schemas { if s.there(c.me) { out.push([t(c.database), t(s.name), .Text(c.owner_name(db, s.oid))]) } }
+    for s in ["pg_catalog", "information_schema"] { out.push([t(c.database), t(s), .Text(c.name_of(OWNER))]) }
+}
+/// The rows of information_schema.table_constraints, information_schema.key_column_usage, information_schema.referential_constraints, information_schema.constraint_column_usage, information_schema.constraint_table_usage, information_schema.check_constraints.
+fn Ctx.standard_table_constraints_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: Vec<Vec<Value>>) {
+    for i in mine { c.standard_constraints(db, name[19..name.len()], db.tables[i], mut out) }
+    if name == "information_schema.check_constraints" { for o in types_of(db, A_DOMAIN, c.me) {
+        for k in 0..(o.numbers.len() - 5) / 2 {
+            out.push([t(c.database), .Text(db.schema_name(o.schema)), t(o.texts[1 + 2 * k]), t(domain_text(o.texts[2 + 2 * k], .Plain))])
+        }
+        if o.no_null() is .Some(name) { out.push([t(c.database), .Text(db.schema_name(o.schema)), t(name), t("VALUE IS NOT NULL")]) }
+    } }
+}
+/// The rows of information_schema.domain_constraints.
+fn Ctx.standard_domain_constraints_lines(c: Ctx, db: Db, name: str, mut out: Vec<Vec<Value>>) {
+    for o in types_of(db, A_DOMAIN, c.me) {
+        let names: Vec<str> = [o.texts[1 + 2 * k].clone() for k in 0..(o.numbers.len() - 5) / 2]
+        if o.no_null() is .Some(name) { names.push(move name) }
+        for s in names { out.push([t(c.database), .Text(db.schema_name(o.schema)), t(s), t(c.database), .Text(db.schema_name(o.schema)), t(o.name), t("NO"), t("NO")]) }
+    }
+}
+/// The rows of information_schema.domains.
+fn Ctx.standard_domains_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for o in types_of(db, A_DOMAIN, c.me) {
+        let k = db.type_coded(o.numbers[1], o.numbers[2] != 0) ?? ty(.Text)
+        out.push([t(c.database), .Text(db.schema_name(o.schema)), t(o.name), t(standard_name(k)), if k.is(.Varchar) && o.numbers[3] > 4 { n(o.numbers[3] - 4) } else { NO },
+            some(shown_default(db, o.texts[0], c.me)), t(c.database), .Text(db.home_name(k.id, c.me)), t("${if k.array { "_" } else { "" }}${db.bare_name(k, c.me)}")])
+    }
+}
+/// Rights one by one, as the standard lists them: who gave them, who has them, which, and whether they can be given on.
+priv fn Ctx.each_right(c: Ctx, g: Vec<Grant>, owner: i64) -> Vec<(str, str, str, bool)> {
+    let out: Vec<(str, str, str, bool)> = []
+    for x in g {
+        if c.who.limited && x.to != 0 && !c.who.roles.contains(x.to) && !c.who.roles.contains(x.by) { continue }
+        for i in 0..RIGHTS.len() {
+            if x.bits & RIGHTS[i].0 != 0 && RIGHTS[i].0 != A_MAINTAIN {
+                out.push((c.name_of(x.by), if x.to == 0 { "PUBLIC" } else { c.name_of(x.to) }, RIGHTS[i].2.clone(), x.again & RIGHTS[i].0 != 0 || x.to == owner))
+            }
+        }
+    }
+    out
+}
+/// What one of the standard views says about the constraints of a table.
+priv fn Ctx.standard_constraints(c: Ctx, db: Db, view: str, x: Table, mut out: Vec<Vec<Value>>) {
+    let home = db.schema_name(x.schema)
+    // What each is called, what it is, its letters, and its columns.
+    let all: Vec<(str, str, str, Vec<u64>)> = []
+    for i in 0..x.columns.len() { if x.columns[i].not_null { all.push((x.columns[i].rule.clone(), "", x.columns[i].mode.replace("e", ""), [i])) } }
+    for k in x.checks { all.push((k.name.clone(), "CHECK", k.state.clone(), [i for i in 0..x.columns.len() if mentions(k.text, x.columns[i].name)])) }
+    for k in x.indexes {
+        if k.constraint && (!k.state.contains("x") || k.over()) { all.push((k.name.clone(), if k.primary { "PRIMARY KEY" } else { "UNIQUE" }, k.state.clone(), k.columns.clone())) }
+    }
+    for f in x.foreign { all.push((f.name.clone(), "FOREIGN KEY", f.state.clone(), f.columns.clone())) }
+    for (name, what, state, columns) in all {
+        let whole: Vec<Value> = [t(c.database), t(home), t(name)]
+        let table: Vec<Value> = [t(c.database), t(home), t(x.name)]
+        let row: Vec<Value> = []
+        let f = x.foreign.find_index({ f => f.name == name && what == "FOREIGN KEY" })
+        // What a foreign key points at.
+        let there: Option<u64> = if f is .Some(i) { db.table_of(x.foreign[i].target, c.me) } else { .None }
+        match view {
+            "table_constraints" => {
+                for v in whole { row.push(v.clone()) }
+                for v in table { row.push(v.clone()) }
+                for v in [t(if what == "" { "CHECK" } else { what }), t(if state.contains("d") { "YES" } else { "NO" }), t(if state.contains("D") { "YES" } else { "NO" }), t(if state.contains("e") { "NO" } else { "YES" }), if what == "UNIQUE" { t(if state.contains("n") { "NO" } else { "YES" }) } else { NO }] {
+                    row.push(v.clone())
+                }
+                out.push(move row)
+            }
+            "check_constraints" => if what is "" | "CHECK" {
+                for v in whole { row.push(v.clone()) }
+                let text = ""
+                if what == "" {
+                    text = "${quote_name(x.columns[columns[0]].name)} IS NOT NULL"
+                } else {
+                    for k in x.checks { if k.name == name { text = dressed(db, .Some(x.clone()), k.text, false, c.me) } }
+                }
+                row.push(.Text(move text))
+                out.push(move row)
+            },
+            "key_column_usage" => if !(what is "" | "CHECK") { for i in 0..columns.len() {
+                let one: Vec<Value> = []
+                for v in whole { one.push(v.clone()) }
+                for v in table { one.push(v.clone()) }
+                one.push(t(x.columns[columns[i]].name))
+                one.push(n(i.to_i64() + 1))
+                let place: Option<u64> = .None
+                if f is .Some(j) && there is .Some(k) {
+                    let key = target_key(db.tables[k], x.foreign[j].target_columns)
+                    if key is .Some(m) { place = db.tables[k].indexes[m].columns.find_index({ y => y == x.foreign[j].target_columns[i] }) }
+                }
+                if place is .Some(p) { one.push(n(p.to_i64() + 1)) } else { one.push(.Null) }
+                out.push(move one)
+            } },
+            "referential_constraints" => if f is .Some(j) && there is .Some(k) {
+                for v in whole { row.push(v.clone()) }
+                let g = x.foreign[j]
+                let o = db.tables[k]
+                let key = target_key(o, g.target_columns)
+                for v in [t(c.database), .Text(db.schema_name(o.schema)), if key is .Some(m) && o.indexes[m].constraint { t(o.indexes[m].name) } else { NO }, t(if g.state.contains("f") { "FULL" } else { "NONE" }), t(action_word(g.on_update)), t(action_word(g.on_delete))] {
+                    row.push(v.clone())
+                }
+                out.push(move row)
+            },
+            _ => {
+                if view == "constraint_table_usage" && what is "" | "CHECK" { continue }
+                let at = if there is .Some(k) { db.tables[k] } else { x }
+                let places: Vec<u64> = if f is .Some(j) { x.foreign[j].target_columns.clone() } else { columns.clone() }
+                if view == "constraint_table_usage" { places = [0] }
+                for i in places {
+                    let one: Vec<Value> = [t(c.database), .Text(db.schema_name(at.schema)), t(at.name)]
+                    if view != "constraint_table_usage" { one.push(t(at.columns[i].name)) }
+                    for v in whole { one.push(v.clone()) }
+                    out.push(move one)
+                }
+            }
+        }
+    }
+}
+/// The index that a foreign key relies on.
+priv fn target_key(t: Table, columns: Vec<u64>) -> Option<u64> {
+    t.indexes.find_index({ k => k.unique && k.whole() && k.columns.len() == columns.len() && k.columns.all({ i => columns.contains(i) }) })
+}
+priv fn action_word(a: Action) -> str { match a { .NoAction => "NO ACTION", .Restrict => "RESTRICT", .Cascade => "CASCADE", .SetNull => "SET NULL", .SetDefault => "SET DEFAULT" } }

@@ -1,0 +1,906 @@
+namespace microcyte
+// What can be said about tables, indexes and sequences: CREATE, ALTER and DROP as they are written.
+
+/// Whether nothing but names stands between the brackets here.
+priv fn plain_names(p: Parser) -> bool {
+    if p.sees_at(1, ")") { return false }
+    for i in p.i + 1..p.words.len() {
+        match p.words[i].token {
+            .Op(o) => { if o == ")" { return true }; if o != "," || i == p.i + 1 { return false } },
+            .Word(_) | .Name(_) => { if p.words[i - 1].token is .Word(_) | .Name(_) { return false } }, _ => return false,
+        }
+    }
+    false
+}
+fn Parser.create_table(mut p: Parser, move life: Life) -> Statement fails { SqlError } {
+    let if_missing = p.if_missing()
+    let name = p.table_name()?
+    let typed = p.take("of")
+    if typed || p.take_all(["partition", "of"]) {
+        let whole = p.table_name()?
+        let columns: Vec<ColumnSpec> = []
+        let (keys, checks, foreign): (Vec<KeySpec>, Vec<CheckSpec>, Vec<ForeignSpec>) = ([], [], [])
+        if p.take("(") {
+            while true {
+                if p.starts_constraint() {
+                    match p.constraint()? {
+                        .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()),
+                        .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {},
+                    }
+                } else {
+                    let c = ColumnSpec { name: p.name()?, ty: ty(.Unknown), pos: p.pos().at }
+                    let _ = p.take_all(["with", "options"])
+                    p.column_rest(mut c)?
+                    columns.push(move c)
+                }
+                if !p.take(",") { break }
+            }
+            p.need(")")?
+        }
+        if typed { life.of = .Some(move whole) } else { life.whole = .Some((move whole, p.bound_spec()?)) }
+        p.table_tail(mut life)?
+        return .CreateTable { name: move name, columns: move columns, keys: move keys, checks: move checks, foreign: move foreign, if_missing, likes: [], life: move life }
+    }
+    let mark = p.i
+    let names: Vec<str> = if p.sees("(") && plain_names(p) { p.names()? } else { [] }
+    p.table_tail(mut life)?
+    if p.take("as") {
+        if p.sees("execute") {
+            let pos = p.pos()
+            p.i += 1
+            let nothing = whole_table(name, pos)
+            let run = p.execute(.None)?
+            let empty = p.with_data()?
+            let .Execute { name: of, args, pos: at, .. } = run else { fail p.wrong() }
+            return .Execute { name: of.clone(), args: args.clone(), pos: at,
+                into: .Some(.CreateTableAs { name: move name, names: move names, query: move nothing, if_missing, empty, life: move life, tag: "CREATE TABLE AS" }) }
+        }
+        p.no_changes = "microcyte does not support CREATE TABLE AS with a WITH that changes data"
+        let query = p.select()?
+        p.no_changes = ""
+        let empty = p.with_data()?
+        return .CreateTableAs { name: move name, names: move names, query: move query, if_missing, empty, life: move life, tag: "CREATE TABLE AS" }
+    }
+    p.i = mark
+    p.need("(")?
+    let columns: Vec<ColumnSpec> = []
+    let keys: Vec<KeySpec> = []
+    let checks: Vec<CheckSpec> = []
+    let foreign: Vec<ForeignSpec> = []
+    let likes: Vec<LikeSpec> = []
+    while !p.sees(")") || columns.len() + keys.len() + checks.len() + foreign.len() + likes.len() > 0 {
+        let pos = p.pos().at
+        if p.take("like") {
+            let table = p.table_name()?
+            let with_: Vec<str> = []
+            while true {
+                let adds = p.take("including")
+                if !adds && !p.take("excluding") { break }
+                let what = p.label()?
+                if !(what is "all" | "comments" | "compression" | "constraints" | "defaults" | "generated" | "identity" | "indexes" | "statistics" | "storage") {
+                    p.i -= 1
+                    fail p.wrong()
+                }
+                let each: Vec<str> = if what == "all" {
+                    ["comments", "compression", "constraints", "defaults", "generated", "identity", "indexes", "statistics", "storage"]
+                } else {
+                    [what]
+                }
+                for w in each { with_.retain({ x => x != w }); if adds { with_.push(w.clone()) } }
+            }
+            likes.push(LikeSpec { at: columns.len(), table: move table, with_: move with_, pos })
+        } else if p.starts_constraint() {
+            match p.constraint()? {
+                .AddKey(k) => keys.push(k.clone()), .AddCheck(c) => checks.push(c.clone()), .AddForeign(f) => foreign.push(f.clone()),
+                .AddExclude(x) => life.excludes.push(x.clone()), .AddRule(r) => life.rules.push(r.clone()), _ => {},
+            }
+        } else { columns.push(p.column_spec()?) }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    p.table_tail(mut life)?
+    .CreateTable { name: move name, columns: move columns, keys: move keys, checks: move checks, foreign: move foreign, if_missing, likes: move likes, life: move life }
+}
+/// After `CREATE`, or after `CREATE MATERIALIZED`.
+fn Parser.create_view(mut p: Parser, replace: bool, materialized: bool, move life: Life) -> Statement fails { SqlError } {
+    let at = p.pos()
+    let recursive = p.take("recursive")
+    p.need("view")?
+    let if_missing = materialized && p.if_missing()
+    let name = p.table_name()?
+    let columns: Vec<str> = if recursive || p.sees("(") { p.names()? } else { [] }
+    if materialized && p.take("using") { let _ = p.name()? }
+    if p.sees("with") && p.sees_at(1, "(") { p.i += 1; life.options = p.storage(if materialized { "table" } else { "view" }, true)? }
+    if materialized && p.take("tablespace") { p.tablespace()? }
+    p.need("as")?
+    p.no_changes = if materialized { "materialized views must not use data-modifying statements in WITH" } else { "views must not contain data-modifying statements in WITH" }
+    let query = p.select()?
+    p.no_changes = ""
+    if recursive {
+        // It is short for a view of a `WITH RECURSIVE` query with the same name.
+        if name.schema != "" && name.name == "" { fail p.wrong() }
+        let items = [Item { x: .Column { parts: [n.clone()], pos: Pos {} }, name: .None } for n in columns]
+        let core = Core { items: move items, from_: [.Table { name: [name.name.clone()], alias: .None, columns: [], pos: Pos {}, how: 0 }], where_: .None }
+        query = Select { ctes: [Cte { name: name.name.clone(), columns: columns.clone(), query: move query, height: p.height, pos: at, recursive: true }], body: .Core(move core) }
+    }
+    let empty = false
+    if materialized { empty = p.with_data()? } else if p.take("with") {
+        let how = if p.take("local") { "local" } else { let _ = p.take("cascaded"); "cascaded" }
+        p.need("check")?
+        p.need("option")?
+        if recursive { fail bad_at("0A000", "WITH CHECK OPTION not supported on recursive views", at.at) }
+        life.options = options_after(life.options, ["check_option=$how"])
+    }
+    .CreateView { name: move name, columns: move columns, query: move query, replace, if_missing, materialized, empty, life: move life }
+}
+/// `WITH NO DATA`, which means that the answer is true.
+fn Parser.with_data(mut p: Parser) -> bool fails { SqlError } {
+    if p.take_all(["with", "no", "data"]) { return true }
+    let _ = p.take_all(["with", "data"])
+    false
+}
+/// What stands after the columns of a table.
+priv fn Parser.table_tail(mut p: Parser, mut life: Life) fails { SqlError } {
+    while true {
+        if p.take("inherits") { p.need("(")?; while true { life.parents.push(p.table_name()?); if !p.take(",") { break } }; p.need(")")? }
+        else if p.sees("partition") { life.split = .Some(p.split_spec()?) }
+        else if life.state.contains("F") && p.take("server") { life.server = p.name()?; life.far = p.far_options()? }
+        else if p.take("using") { life.method = p.name()? }
+        else if p.sees("with") && p.sees_at(1, "(") { p.i += 1; life.options = p.storage("table", true)? }
+        else if p.sees("with") && p.sees_at(1, "oids") { p.i += 1; fail p.wrong() }
+        else if p.take_all(["without", "oids"]) {} else if p.take_all(["on", "commit"]) {
+            if p.take("drop") { life.ends = "drop" } else if p.take_all(["delete", "rows"]) { life.ends = "delete" } else { p.need("preserve")?; p.need("rows")? }
+            if !life.temp { fail bad("42P16", "ON COMMIT can only be used on temporary tables") }
+        } else if p.take("tablespace") { p.tablespace()? } else { return }
+    }
+}
+fn Parser.tablespace(mut p: Parser) fails { SqlError } {
+    let name = p.name()?
+    if name != "pg_default" { fail bad("42704", "tablespace \"$name\" does not exist") }
+}
+/// `(fillfactor = 70, ...)`: how Postgres stores something. The names have to be right, and nothing follows from them here.
+/// Gives each as `name=value`, or as its name alone for `RESET`.
+fn Parser.storage(mut p: Parser, what: str, sets: bool) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    p.need("(")?
+    while true {
+        let name = p.label()?
+        let base = name.clone()
+        let toast = false
+        if p.take(".") {
+            base = p.label()?
+            if name != "toast" || what is "view" | "index" { fail bad("22023", "unrecognized parameter namespace \"$name\"") }
+            name = "toast.$base"
+            toast = true
+        }
+        let value = "true"
+        if !sets && p.sees("=") { fail bad("42601", "RESET must not include values for parameters") }
+        let known = STORAGE.find_index({ o => o.0 == base && (if toast { o.1.contains("t") } else { o.1.contains(match what { "view" => "v", "index" => "i", _ => "h" }) || (what == "relation" && o.1.contains("v")) }) })
+        if known.is_none() && sets && base != "oids" { fail bad("22023", "unrecognized parameter \"$base\"") }
+        if p.take("=") {
+            let minus = p.take("-")
+            value = match p.words[p.i].token { .Op(_) | .End => fail p.wrong(), .Word(w) | .Name(w) | .Text(w) | .Number(w) => w.clone(), _ => fail p.wrong() }
+            if minus { value = "-$value" }
+            p.i += 1
+        }
+        if name == "oids" && sets && value != "false" { fail bad("0A000", "tables declared WITH OIDS are not supported") }
+        if known is .Some(k) && sets { storage_value(k, value)? }
+        if out.any({ o => o == name || o.starts_with("$name=") }) { fail bad("22023", "parameter \"$base\" specified more than once") }
+        if name != "oids" { out.push(if sets { "$name=$value" } else { name.clone() }) }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+/// What can be said about how something is stored: its name, for which relations (`h` a table, `t` its long values, `i` an index, `v` a view),
+/// whether it is an integer, a real number, a boolean or a word, and its limits.
+priv const STORAGE: [(str, str, str, i64, i64); 35] = [
+    ("fillfactor", "hi", "i", 10, 100), ("toast_tuple_target", "h", "i", 128, 8160), ("parallel_workers", "h", "i", 0, 1024), ("user_catalog_table", "h", "b", 0, 0),
+    ("vacuum_truncate", "ht", "b", 0, 0), ("vacuum_index_cleanup", "ht", "e", 0, 0), ("vacuum_max_eager_freeze_failure_rate", "ht", "r", 0, 1), ("log_autovacuum_min_duration", "ht", "i", -1, 2147483647),
+    ("autovacuum_enabled", "ht", "b", 0, 0), ("autovacuum_vacuum_threshold", "ht", "i", 0, 2147483647), ("autovacuum_vacuum_max_threshold", "ht", "i", -2, 2147483647),
+    ("autovacuum_vacuum_insert_threshold", "ht", "i", -2, 2147483647), ("autovacuum_analyze_threshold", "h", "i", 0, 2147483647), ("autovacuum_vacuum_cost_limit", "ht", "i", 1, 10000),
+    ("autovacuum_freeze_min_age", "ht", "i", 0, 1000000000), ("autovacuum_multixact_freeze_min_age", "ht", "i", 0, 1000000000), ("autovacuum_freeze_max_age", "ht", "i", 100000, 2000000000),
+    ("autovacuum_multixact_freeze_max_age", "ht", "i", 10000, 2000000000), ("autovacuum_freeze_table_age", "ht", "i", 0, 2000000000), ("autovacuum_multixact_freeze_table_age", "ht", "i", 0, 2000000000),
+    ("autovacuum_vacuum_cost_delay", "ht", "r", -1, 100), ("autovacuum_vacuum_scale_factor", "ht", "r", 0, 100),
+    ("autovacuum_vacuum_insert_scale_factor", "ht", "r", 0, 100), ("autovacuum_analyze_scale_factor", "h", "r", 0, 100),
+    ("deduplicate_items", "i", "b", 0, 0), ("fastupdate", "i", "b", 0, 0), ("gin_pending_list_limit", "i", "i", 64, 2147483647), ("buffering", "i", "e", 0, 0),
+    ("pages_per_range", "i", "i", 1, 131072), ("autosummarize", "i", "b", 0, 0),
+    ("siglen", "i", "i", 1, 2024), ("numranges", "i", "i", 1, 4096),
+    ("security_barrier", "v", "b", 0, 0), ("security_invoker", "v", "b", 0, 0), ("check_option", "v", "e", 0, 0),
+]
+/// Whether all of some options can be said about a relation of a sort.
+fn storage_of(said: Vec<str>, sort: str) fails { SqlError } {
+    for s in said {
+        let name = s.split("=")[0].clone()
+        if s.contains("=") && !name.starts_with("toast.") && !STORAGE.any({ o => o.0 == name && o.1.contains(sort) }) {
+            fail bad("22023", "unrecognized parameter \"$name\"")
+        }
+    }
+}
+/// Fails unless a value is one that the option can have.
+priv fn storage_value(k: u64, value: str) fails { SqlError } {
+    let (name, _, sort, least, most) = STORAGE[k]
+    match sort {
+        "b" => if !(value is "true" | "false" | "on" | "off" | "yes" | "no" | "0" | "1" | "t" | "f") { fail bad("22023", "invalid value for boolean option \"$name\": $value") },
+        "i" | "r" => {
+            let n: f64 = std.num.parse_f64(value) catch { _ => fail bad("22023", "invalid value for ${if sort == "i" { "integer" } else { "floating point" }} option \"$name\": $value") }
+            if n < least.to_f64() || n > most.to_f64() {
+                let tail = if sort == "r" { ".000000" } else { "" }
+                fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$name\"",
+                    detail: "Valid values are between \"$least$tail\" and \"$most$tail\"." }
+            }
+        }
+        _ => {
+            let (good, all) = match name {
+                "check_option" => (value is "local" | "cascaded", "\"local\" and \"cascaded\""),
+                "buffering" => (value is "on" | "off" | "auto" | "true" | "false", "\"on\", \"off\", and \"auto\""),
+                _ => (value is "on" | "off" | "auto" | "true" | "false" | "yes" | "no" | "0" | "1", "\"on\", \"off\", and \"auto\""),
+            }
+            if !good { fail SqlError { code: "22023", msg: "invalid value for enum option \"$name\": $value", detail: "Valid values are $all." } }
+        }
+    }
+}
+/// Options after `SET (...)` or `RESET (...)`.
+fn options_after(was: Vec<str>, said: Vec<str>) -> Vec<str> {
+    let out = was.clone()
+    for s in said {
+        let name = s.split("=")[0].clone()
+        out.retain({ o => !o.starts_with("$name=") })
+        if s.contains("=") { out.push(s.clone()) }
+    }
+    out
+}
+
+// -- constraints -------------------------------------------------------------
+
+fn Parser.starts_constraint(p: Parser) -> bool {
+    p.sees("constraint") || p.sees("primary") || p.sees("unique") || p.sees("foreign") || p.sees("check") || (p.sees("not") && p.sees_at(1, "null")) || (p.sees("exclude") && (p.sees_at(1, "using") || p.sees_at(1, "(")))
+}
+fn Parser.constraint(mut p: Parser) -> Change fails { SqlError } {
+    let name = if p.take("constraint") { p.name()? } else { "" }
+    if p.sees("primary") || p.sees("unique") {
+        let primary = p.take("primary")
+        if primary { p.need("key")? } else { p.i += 1 }
+        let k = KeySpec { name: move name, columns: [], primary }
+        if p.take_all(["using", "index"]) { k.from_index = p.name()?; k.state = p.attributes(if primary { "PRIMARY KEY" } else { "UNIQUE" })?; return .AddKey(move k) }
+        if !primary { k.state = p.nulls() }
+        let over = false
+        p.need("(")?
+        while true { k.columns.push(p.name()?); if p.take_all(["without", "overlaps"]) { over = true; break }; if !p.take(",") { break } }
+        p.need(")")?
+        if over { k.state.push("w") }
+        let (include, options) = p.key_tail()?
+        k.include = move include
+        k.options = move options
+        k.state.push(p.attributes(if primary { "PRIMARY KEY" } else { "UNIQUE" })?)
+        return .AddKey(move k)
+    }
+    if p.sees("check") { return .AddCheck(p.check(name)?) }
+    if p.take("foreign") {
+        p.need("key")?
+        let (columns, over) = p.names_over()?
+        if over { let f = p.references(name, move columns)?; f.state.push("P"); return .AddForeign(move f) }
+        return .AddForeign(p.references(name, move columns)?)
+    }
+    if p.take("exclude") { return p.exclude(name)? }
+    if p.take_all(["not", "null"]) { let column = p.name()?; return .AddRule(RuleSpec { name: move name, column: move column, state: p.attributes("NOT NULL")? }) }
+    fail p.wrong()
+}
+/// `(a, b, PERIOD c)`, and whether the last one is such.
+priv fn Parser.names_over(mut p: Parser) -> (Vec<str>, bool) fails { SqlError } {
+    let out: Vec<str> = []
+    p.need("(")?
+    while true {
+        if out.len() > 0 && p.sees("period") && !p.sees_at(1, ")") && !p.sees_at(1, ",") { p.i += 1; out.push(p.name()?); p.need(")")?; return (out, true) }
+        out.push(p.name()?)
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    (out, false)
+}
+/// `NULLS NOT DISTINCT`
+priv fn Parser.nulls(mut p: Parser) -> str {
+    if p.take_all(["nulls", "not", "distinct"]) { return "n" }
+    let _ = p.take_all(["nulls", "distinct"])
+    ""
+}
+priv fn Parser.key_tail(mut p: Parser) -> (Vec<str>, Vec<str>) fails { SqlError } {
+    let include: Vec<str> = if p.take("include") { p.names()? } else { [] }
+    let options: Vec<str> = []
+    if p.sees("with") && p.sees_at(1, "(") { p.i += 1; options = p.storage("index", true)? }
+    if p.take_all(["using", "index", "tablespace"]) { p.tablespace()? }
+    (move include, move options)
+}
+/// What stands after a constraint, as letters.
+fn Parser.attributes(mut p: Parser, what: str) -> str fails { SqlError } {
+    let out = ""
+    let checks = what is "CHECK" | "NOT NULL"
+    let never = false
+    while true {
+        let pos = p.pos().at
+        if p.take_all(["not", "deferrable"]) { never = true; if out.contains("D") { fail bad_at("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos) } } else if p.take("deferrable") || p.sees("initially") {
+            let deferred = false
+            if p.take("initially") { if p.take("deferred") { deferred = true } else { p.need("immediate")? } }
+            if checks && (deferred || !p.sees("initially")) { fail bad_at("0A000", "$what constraints cannot be marked DEFERRABLE", pos) }
+            if deferred && never { fail bad_at("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos) }
+            if deferred && !out.contains("D") { out.push("D") }
+            if !out.contains("d") && !never { out.push("d") }
+        } else if p.take_all(["not", "valid"]) {
+            if what is "UNIQUE" | "PRIMARY KEY" { fail bad_at("0A000", "$what constraints cannot be marked NOT VALID", pos) }
+            if !out.contains("v") { out.push("v") }
+        } else if p.take_all(["not", "enforced"]) {
+            if !(what is "CHECK" | "FOREIGN KEY") { fail bad_at("0A000", "$what constraints cannot be marked NOT ENFORCED", pos) }
+            out.push("e")
+            if !out.contains("v") { out.push("v") }
+        } else if p.take("enforced") {} else if p.take_all(["no", "inherit"]) {
+            if !checks { fail bad_at("0A000", "$what constraints cannot be marked NO INHERIT", pos) }
+            out.push("i")
+        } else { return out }
+    }
+    out
+}
+fn Parser.check(mut p: Parser, name: str) -> CheckSpec fails { SqlError } {
+    p.need("check")?
+    p.need("(")?
+    let from = p.words[p.i].from_
+    let x = p.expr()?
+    let text = p.sql[from..p.words[p.i].from_].trim()
+    p.need(")")?
+    CheckSpec { name: name.clone(), x: move x, text: move text, state: p.attributes("CHECK")? }
+}
+fn Parser.references(mut p: Parser, name: str, move columns: Vec<str>) -> ForeignSpec fails { SqlError } {
+    p.need("references")?
+    let pos = p.pos().at
+    let table = p.table_name()?
+    let (target, over) = if p.sees("(") { p.names_over()? } else { (Vec.new<str>(), false) }
+    let f = ForeignSpec { name: name.clone(), columns: move columns, table: move table, target: move target, pos }
+    if over { f.state.push("Q") }
+    while p.sees("on") || p.sees("match") {
+        if p.take("match") {
+            if p.take("full") { f.state.push("f") } else if p.sees("partial") { fail bad_at("0A000", "MATCH PARTIAL not yet implemented", p.pos().at) } else { p.need("simple")? }
+            continue
+        }
+        p.i += 1
+        let deletes = p.take("delete")
+        if !deletes { p.need("update")? }
+        let sets = p.sees("set")
+        let what: Action = if p.take_all(["no", "action"]) {
+            .NoAction
+        } else if p.take("restrict") {
+            .Restrict
+        } else if p.take("cascade") {
+            .Cascade
+        } else if p.take_all(["set", "null"]) {
+            .SetNull
+        } else if p.take_all(["set", "default"]) {
+            .SetDefault
+        } else {
+            fail p.wrong()
+        }
+        if sets && p.sees("(") {
+            if !deletes { fail bad_at("0A000", "a column list with SET ${if what is .SetNull { "NULL" } else { "DEFAULT" }} is only supported for ON DELETE actions", p.pos().at) }
+            f.only = p.names()?
+        }
+        if deletes { f.on_delete = what } else { f.on_update = what }
+    }
+    f.state.push(p.attributes("FOREIGN KEY")?)
+    f
+}
+
+// -- columns -----------------------------------------------------------------
+
+fn Parser.default_text(p: Parser, from: u64) -> str { p.sql[from..p.words[p.i - 1].to].clone() }
+fn Parser.column_spec(mut p: Parser) -> ColumnSpec fails { SqlError } {
+    let name = p.name()?
+    let pos = p.pos().at
+    let serial = true
+    let kind: Kind = if p.take("serial") || p.take("serial4") {
+        Kind.Int4
+    } else if p.take("bigserial") || p.take("serial8") {
+        .Int8
+    } else if p.take("smallserial") || p.take("serial2") {
+        .Int2
+    } else {
+        serial = false
+        .Text
+    }
+    let c = ColumnSpec { name: move name, ty: ty(kind), serial, not_null: serial }
+    if !serial { let (t, modifier, named) = p.type_name()?; c.ty = t; c.modifier = modifier; c.named = move named; c.pos = pos }
+    p.column_rest(mut c)?
+    c
+}
+/// What stands after the type of a column.
+priv fn Parser.column_rest(mut p: Parser, mut c: ColumnSpec) fails { SqlError } {
+    let pos = c.pos
+    for x in p.far_options()? { c.far.push(x.clone()) }
+    while true {
+        let label = if p.take("constraint") { p.name()? } else { "" }
+        let at = p.pos().at
+        if p.take_all(["not", "null"]) {
+            let mode = p.attributes("NOT NULL")?
+            if label != "" && c.rule != "" && c.rule != label { fail bad("XX000", "conflicting not-null constraint names \"${c.rule}\" and \"$label\"") }
+            if c.ruled && c.mode.contains("i") != mode.contains("i") { fail bad("42601", "conflicting NO INHERIT declarations for not-null constraints on column \"${c.name}\"") }
+            if label != "" { c.rule = label.clone() }
+            c.not_null = true
+            c.ruled = true
+            c.mode = move mode
+        } else if p.take("null") { c.nullable = true } else if p.sees("primary") || p.sees("unique") {
+            let primary = p.take("primary")
+            if primary { p.need("key")? } else { p.i += 1 }
+            let state = if primary { "" } else { p.nulls() }
+            let _ = p.key_tail()?
+            if p.sees("enforced") { fail bad_at("42601", "misplaced ENFORCED clause", p.pos().at) }
+            if p.sees("not") && p.sees_at(1, "enforced") { fail bad_at("42601", "misplaced NOT ENFORCED clause", p.pos().at) }
+            state.push(p.attributes(if primary { "PRIMARY KEY" } else { "UNIQUE" })?)
+            if primary { c.primary = true; c.not_null = true; c.key_name = label.clone() } else { c.unique = true; if !c.primary { c.key_name = label.clone() } }
+            c.key_state = move state
+        } else if p.take("default") {
+            let from = p.words[p.i].from_
+            // What may follow a default is not a part of it: `NOT NULL`, `COLLATE`.
+            if c.default.is_some() { c.twice = "multiple default values" }
+            p.bare = true
+            c.default = .Some(p.level(3)?)
+            p.bare = false
+            c.default_text = p.default_text(from)
+        } else if p.sees("check") { c.checks.push(p.check(label)?) } else if p.sees("references") { c.references = .Some(p.references(label, [c.name.clone()])?) }
+        else if p.take("generated") {
+            let how = if p.take("always") { "a" } else { p.need("by")?; p.need("default")?; "d" }
+            p.need("as")?
+            if p.take("identity") {
+                if p.take("(") { c.options = p.sequence_options()?; p.need(")")? }
+                if !c.ty.is_int() && !c.ty.is(.Unknown) { fail bad_at("22023", "identity column type must be smallint, integer, or bigint", pos) }
+                if c.identity != "" { c.twice = "multiple identity" }
+                c.identity = move how
+                c.not_null = true
+                continue
+            }
+            if how == "d" { fail bad_at("42601", "for a generated column, GENERATED ALWAYS must be specified", at) }
+            let (x, text) = p.in_brackets()?
+            if c.made_of.is_some() { c.twice = "multiple generation" }
+            c.made_of = .Some(move x)
+            c.made_text = move text
+            c.virtual = !p.take("stored")
+            if c.virtual { let _ = p.take("virtual") }
+        } else if p.sees("collate") {
+            let at = p.pos().at
+            if c.looks.any({ s => s.starts_with("collation=") }) { fail bad_at("42601", "multiple COLLATE clauses not allowed", at) }
+            c.looks.push("collation=${p.collation_for(c.ty, c.named)?}")
+        } else if p.take("storage") { c.looks = options_after(c.looks, [p.storage_kind()?]) } else if p.take("compression") { c.looks = options_after(c.looks, [p.compression()?]) } else { break }
+    }
+    if c.mode.contains("i") && (c.serial || c.primary || c.identity != "") {
+        fail bad("42601", "conflicting NO INHERIT declarations for not-null constraints on column \"${c.name}\"")
+    }
+}
+/// What they say, as `Column.looks` has it.
+priv fn Parser.storage_kind(mut p: Parser) -> str fails { SqlError } {
+    let how = lower(p.label()?)
+    match how {
+        "plain" => "storage=p",
+        "external" => "storage=e",
+        "extended" => "storage=x",
+        "main" => "storage=m",
+        "default" => "storage",
+        _ => fail bad("22023", "invalid storage type \"$how\"")
+    }
+}
+priv fn Parser.compression(mut p: Parser) -> str fails { SqlError } {
+    let how = p.label()?
+    match how { "pglz" => "compression=p", "lz4" => "compression=l", "default" => "compression", _ => fail bad("22023", "invalid compression method \"$how\"") }
+}
+/// The number after `SET STATISTICS`. Without one of its own a column has -1.
+priv fn Parser.goal(mut p: Parser) -> i64 fails { SqlError } {
+    if p.take("default") { return -1 }
+    let n = p.whole_number()?
+    if n < -1 { fail bad("22023", "statistics target $n is too low") }
+    n
+}
+priv fn kept(column: str, said: str) -> Change { .Look { column: column.clone(), said: [said.clone()] } }
+priv fn Parser.in_brackets(mut p: Parser) -> (Expr, str) fails { SqlError } {
+    p.need("(")?
+    let from = p.words[p.i].from_
+    let x = p.expr()?
+    let text = p.default_text(from)
+    p.need(")")?
+    (move x, move text)
+}
+/// The name of a collation. Texts are ordered by their bytes, whichever it is.
+fn Parser.collation(mut p: Parser) -> str fails { SqlError } {
+    let name = p.label()?
+    let space = ""
+    if p.take(".") { space = move name; name = p.label()? }
+    p.known_collation(name)
+    if space is "" | "pg_catalog" { name } else { "$space$LATE$name" }
+}
+/// `COLLATE name`, if it is there, for a type that has to be able to have one.
+fn Parser.collation_for(mut p: Parser, t: Ty, named: Name) -> str fails { SqlError } {
+    let at = p.pos().at
+    if !p.take("collate") { return "" }
+    let name = p.collation()?
+    if named.name == "" && !t.is(.Unknown) && kind_collation(t.kind) == 0 { fail bad_at("42804", "collations are not supported by type ${t.name()}", at) }
+    if name is "unicode" | "pg_unicode_fast" { fail unsupported("the collation \"$name\"", at) }
+    name
+}
+/// Those that every Postgres has. Others have to be made, or depend on the machine.
+priv fn Parser.known_collation(mut p: Parser, name: str) {
+    if !(name is "default" | "C" | "POSIX" | "ucs_basic" | "unicode" | "pg_c_utf8" | "pg_unicode_fast") { p.strange.push((name.clone(), 0)) }
+}
+
+// -- indexes -----------------------------------------------------------------
+
+fn Parser.create_index(mut p: Parser, unique: bool) -> Statement fails { SqlError } {
+    let _ = p.take("concurrently")
+    let if_missing = p.if_missing()
+    let name = if p.sees("on") { "" } else { p.name()? }
+    p.need("on")?
+    let table = p.only_name()?
+    let look = IndexLook {}
+    if p.take("using") { look.how = p.method()? }
+    let parts = p.index_parts()?
+    look.include = if p.take("include") { p.names()? } else { [] }
+    look.state = p.nulls()
+    if p.sees("with") { p.i += 1; look.options = p.storage("index", true)? }
+    if p.take("tablespace") { p.tablespace()? }
+    let where_: Option<Expr> = .None
+    let filter = ""
+    if p.take("where") {
+        let from = p.words[p.i].from_
+        where_ = .Some(p.expr()?)
+        filter = p.default_text(from)
+    }
+    .CreateIndex { name: move name, table: move table, parts: move parts, where_: move where_, filter: move filter, unique, if_missing, look: move look }
+}
+/// What an index is over: columns, calls of functions, and other expressions in brackets.
+fn Parser.index_parts(mut p: Parser) -> Vec<IndexPart> fails { SqlError } {
+    p.need("(")?
+    let out: Vec<IndexPart> = []
+    while true {
+        let from = p.words[p.i].from_
+        let part = IndexPart { column: "" }
+        if p.take("(") {
+            from = p.words[p.i].from_
+            let x = p.expr()?
+            let text = p.default_text(from)
+            p.need(")")?
+            // A column stays one in brackets.
+            if x is .Column { parts, .. } && parts.len() == 1 { part.column = parts[0].clone() } else { part.x = .Some(move x); part.text = move text }
+        } else if p.sees_at(1, "(") || (p.sees_at(1, ".") && p.sees_at(3, "(")) {
+            let x = p.level(50)?
+            part.x = .Some(move x)
+            part.text = p.default_text(from)
+        } else { part.column = p.name()? }
+        if p.take("collate") { let name = p.label()?; if p.take(".") { name = p.label()? }; p.known_collation(name); part.mark.push(" COLLATE ${quote_name(name)}") }
+        if !(p.sees("asc") || p.sees("desc") || p.sees("nulls") || p.sees("with") || p.sees(",") || p.sees(")")) {
+            let name = p.label()?
+            if p.take(".") { name = p.label()? }
+            part.mark.push(" $name")
+            if p.sees("(") { let _ = p.storage("index", true)? }
+        }
+        let desc = p.take("desc")
+        if !desc { let _ = p.take("asc") }
+        if desc { part.mark.push(" DESC") }
+        if p.take("nulls") {
+            let first = p.take("first")
+            if !first { p.need("last")? }
+            if first != desc { part.mark.push(if first { " NULLS FIRST" } else { " NULLS LAST" }) }
+        }
+        if p.excluding { part.mark.push(" WITH ${p.with_operator()?}") }
+        out.push(move part)
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+
+// -- sequences ---------------------------------------------------------------
+
+fn Parser.whole_number(mut p: Parser) -> i64 fails { SqlError } {
+    let minus = p.take("-")
+    if !minus { let _ = p.take("+") }
+    let .Number(n) = p.words[p.i].token else { fail p.wrong() }
+    let shown = if minus { "-$n" } else { n.clone() }
+    let out: i64 = std.num.parse_i64(shown) catch { _ => fail bad("22003", "value \"$shown\" is out of range for type bigint") }
+    p.i += 1
+    out
+}
+fn Parser.sequence_options(mut p: Parser) -> Vec<SeqOption> fails { SqlError } {
+    let out: Vec<SeqOption> = []
+    let had: Vec<str> = []
+    while true {
+        let pos = p.pos().at
+        let what = if p.words[p.i].token is .Word(w) { w.clone() } else { "" }
+        if p.take("as") { let (t, _, _) = p.type_name()?; if !t.is_int() { fail bad("22023", "sequence type must be smallint, integer, or bigint") }; out.push(.As(t.kind)) }
+        else if p.take("start") { let _ = p.take("with"); out.push(.Start(p.whole_number()?)) }
+        else if p.take("increment") { let _ = p.take("by"); out.push(.By(p.whole_number()?)) }
+        else if p.take("minvalue") { out.push(.Least(.Some(p.whole_number()?))) } else if p.take("maxvalue") { out.push(.Most(.Some(p.whole_number()?))) }
+        else if p.take_all(["no", "minvalue"]) { what = "minvalue"; out.push(.Least(.None)) } else if p.take_all(["no", "maxvalue"]) { what = "maxvalue"; out.push(.Most(.None)) }
+        else if p.take_all(["no", "cycle"]) { what = "cycle"; out.push(.Cycle(false)) } else if p.take("cycle") { out.push(.Cycle(true)) }
+        else if p.take("cache") { out.push(.Cache(p.whole_number()?)) }
+        else if p.take("restart") { let _ = p.take("with"); out.push(.Restart(if p.words[p.i].token is .Number(_) || p.sees("-") || p.sees("+") { .Some(p.whole_number()?) } else { .None })) }
+        else if p.take_all(["sequence", "name"]) { out.push(.Called(p.table_name()?)) }
+        else if p.take_all(["owned", "by"]) {
+            if p.take("none") { out.push(.OwnedBy(.None)) } else {
+                let parts: Vec<str> = [p.name()?]
+                while p.take(".") { parts.push(p.label()?) }
+                if parts.len() < 2 { fail SqlError { code: "42601", msg: "invalid OWNED BY option", hint: "Specify OWNED BY table.column or OWNED BY NONE." } }
+                let column = parts.pop() ?? ""
+                out.push(.OwnedBy(.Some((Name { schema: if parts.len() > 1 { parts[0].clone() } else { "" }, name: parts[parts.len() - 1].clone() }, move column))))
+            }
+        } else { return out }
+        if had.contains(what) { fail bad_at("42601", "conflicting or redundant options", pos) }
+        had.push(move what)
+    }
+    out
+}
+
+// -- ALTER -------------------------------------------------------------------
+
+/// `RENAME TO`, `SET SCHEMA` and `OWNER TO`, which all kinds of things have.
+fn Parser.turn(mut p: Parser) -> Option<Turn> fails { SqlError } {
+    if p.take_all(["rename", "to"]) { return .Some(.Rename(p.name()?)) }
+    if p.take_all(["set", "schema"]) { return .Some(.Schema(p.name()?)) }
+    if p.take_all(["owner", "to"]) { return .Some(.Owner(p.user_name()?)) }
+    .None
+}
+/// `CASCADE` or `RESTRICT`. The second is what happens without either.
+fn Parser.cascades(mut p: Parser) -> bool { if p.take("cascade") { true } else { let _ = p.take("restrict"); false } }
+
+fn Parser.alter_index(mut p: Parser) -> Statement fails { SqlError } {
+    if p.all_in_tablespace("INDEX")? is .Some(st) { return st.clone() }
+    if p.tie("index")? is .Some(st) { return st.clone() }
+    let at = p.pos().at
+    let if_exists = p.if_exists()
+    let name = p.table_name()?
+    if p.take_all(["rename", "to"]) { return .RenameIndex { name: move name, to: p.name()?, if_exists } }
+    if p.take_all(["attach", "partition"]) { return .AlterRelation { what: "index", name: move name, turn: .Attach(p.table_name()?), if_exists } }
+    let turn: Turn = .Nothing
+    if p.take("set") { if p.take("tablespace") { p.tablespace()? } else { turn = .Options(p.storage("index", true)?) } } else if p.take("reset") { turn = .Options(p.storage("index", false)?) } else if p.take("alter") {
+        let _ = p.take("column")
+        let (column, place): (str, i64) = ("", 0)
+        if p.words[p.i].token is .Number(_) {
+            let from = p.pos().at
+            place = p.whole_number()?
+            if place < 1 || place > 32767 { fail bad_at("22023", "column number must be in range from 1 to 32767", from) }
+        } else { column = p.name()? }
+        p.need("set")?
+        p.need("statistics")?
+        turn = .Aim { column: move column, place, goal: p.goal()? }
+    } else { fail unsupported("this ALTER INDEX", at) }
+    .AlterRelation { what: "index", name: move name, turn: move turn, if_exists }
+}
+fn Parser.alter_sequence(mut p: Parser) -> Statement fails { SqlError } {
+    let if_exists = p.if_exists()
+    let name = p.table_name()?
+    if p.turn()? is .Some(turn) { return .AlterRelation { what: "sequence", name: move name, turn: turn.clone(), if_exists } }
+    if p.take_all(["set", "logged"]) || p.take_all(["set", "unlogged"]) { return .AlterRelation { what: "sequence", name: move name, turn: .Nothing, if_exists } }
+    let options = p.sequence_options()?
+    if options.len() == 0 { fail p.wrong() }
+    .AlterSequence { name: move name, options: move options, if_exists }
+}
+fn Parser.alter_table(mut p: Parser, word: str) -> Statement fails { SqlError } {
+    if word != "view" { if p.all_in_tablespace(upper(word))? is .Some(st) { return st.clone() } }
+    if word == "materialized view" { if p.tie(word)? is .Some(st) { return st.clone() } }
+    let if_exists = p.if_exists()
+    let pos = p.pos().at
+    let name = p.only_name()?
+    let changes: Vec<Change> = []
+    while true {
+        // The options of views are others.
+        if word == "view" && (p.sees("set") || p.sees("reset")) && p.sees_at(1, "(") {
+            let sets = p.sees("set")
+            p.i += 1
+            changes.push(.Turn(.Options(p.storage("view", sets)?)))
+        } else {
+            changes.push(p.change()?)
+        }
+        if !p.take(",") { break }
+    }
+    .AlterTable { name: move name, changes: move changes, if_exists, pos, word: word.clone() }
+}
+
+priv fn Parser.change(mut p: Parser) -> Change fails { SqlError } {
+    let here = p.pos().at
+    if p.take("add") {
+        if p.starts_constraint() { return p.constraint()? }
+        let _ = p.take("column")
+        let if_missing = p.if_missing()
+        return .AddColumn { spec: p.column_spec()?, if_missing }
+    }
+    if p.take("drop") {
+        if p.take("constraint") { let if_exists = p.if_exists(); return .DropConstraint { name: p.name()?, if_exists, cascade: p.cascades() } }
+        let _ = p.take("column")
+        let if_exists = p.if_exists()
+        return .DropColumn { name: p.name()?, if_exists, cascade: p.cascades() }
+    }
+    if p.turn()? is .Some(turn) { return if turn is .Rename(to) { .RenameTable { to: to.clone() } } else { .Turn(turn.clone()) } }
+    if p.take("rename") {
+        let constraint = p.take("constraint")
+        if !constraint { let _ = p.take("column") }
+        let from = p.name()?
+        p.need("to")?
+        return if constraint { .RenameConstraint { name: move from, to: p.name()? } } else { .RenameColumn { name: move from, to: p.name()? } }
+    }
+    if p.sees("options") && p.sees_at(1, "(") { return .Far { column: "", said: p.far_options()? } }
+    if p.take_all(["attach", "partition"]) { return .Attach { part: p.table_name()?, spec: p.bound_spec()? } }
+    if p.take_all(["detach", "partition"]) {
+        let part = p.table_name()?
+        return .Detach { part: move part, how: if p.take("concurrently") { "CONCURRENTLY" } else if p.take("finalize") { "FINALIZE" } else { "" } }
+    }
+    if p.take_all(["not", "of"]) { return .Of(.None) }
+    if p.take("of") { return .Of(.Some(p.table_name()?)) }
+    if p.take("inherit") { return .Inherit { parent: p.table_name()?, on: true } }
+    if p.take_all(["no", "inherit"]) { return .Inherit { parent: p.table_name()?, on: false } }
+    if p.take_all(["validate", "constraint"]) { return .ValidateConstraint(p.name()?) }
+    let ways: Vec<(str, i64)> = [("enable trigger", FIRES), ("disable trigger", STOPPED), ("enable always trigger", 65), ("enable replica trigger", FOR_REPLICAS)]
+    for (words, code) in ways {
+        if p.take_all([w.clone() for w in words.split(" ")]) {
+            if p.take("all") || p.take("user") { return .Trigger { name: "", code } }
+            return .Trigger { name: p.name()?, code }
+        }
+    }
+    for (words, code) in ways {
+        if p.take_all([w.clone() for w in words.replace("trigger", "rule").split(" ")]) { return .RuleSwitch { name: p.name()?, code } }
+    }
+    for (words, on, off) in [("enable row level security", "r", ""), ("disable row level security", "", "r"), ("force row level security", "R", ""), ("no force row level security", "", "R")] {
+        if p.take_all([w.clone() for w in words.split(" ")]) { return .Rows { on: on.clone(), off: off.clone() } }
+    }
+    if p.take_all(["alter", "constraint"]) {
+        let which = p.name()?
+        // Capitals are for what it gets, and small letters for what it does not get any more.
+        if p.take("inherit") { return .AlterConstraint { name: move which, state: "I" } }
+        if p.take_all(["no", "inherit"]) { return .AlterConstraint { name: move which, state: "i" } }
+        let from = p.i
+        let state = p.attributes("FOREIGN KEY")?
+        if p.i == from { fail p.wrong() }
+        if state.contains("v") && !state.contains("e") { fail bad("0A000", "constraints cannot be altered to be NOT VALID") }
+        for i in from..p.i {
+            if p.words[i].token is .Word("enforced") && !(p.words[i - 1].token is .Word("not")) {
+                state.push("E")
+            } else if p.words[i].token is .Word("deferrable" | "initially") {
+                state.push("X")
+            }
+        }
+        return .AlterConstraint { name: move which, state: move state }
+    }
+    if p.take("alter") {
+        if p.words[p.i].token is .Number(_) && p.sees_at(1, "set") && p.sees_at(2, "statistics") { fail bad("0A000", "cannot refer to non-index column by number") }
+        return p.column_change(here)?
+    }
+    if p.take("set") {
+        if p.sees("(") { return .Turn(.Options(p.storage("relation", true)?)) }
+        if p.take("tablespace") { p.tablespace()?; return .Touch }
+        if p.sees("logged") || p.sees("unlogged") { let on = p.sees("logged"); p.i += 1; return .Turn(.Logged(on)) }
+        if p.take_all(["without", "cluster"]) { return .Clustered("") }
+        if p.take_all(["without", "oids"]) { return .Touch }
+        if p.take_all(["access", "method"]) { let how = p.label()?; return .Method(if how == "default" { "heap" } else { move how }) }
+        fail p.wrong()
+    }
+    if p.take("reset") { return .Turn(.Options(p.storage("relation", false)?)) }
+    if p.take_all(["cluster", "on"]) { return .Clustered(p.name()?) }
+    if p.take_all(["replica", "identity"]) {
+        if p.take_all(["using", "index"]) { return .Replica { how: "", index: p.name()? } }
+        for how in ["full", "nothing", "default"] { if p.take(how) { return .Replica { how: how.clone(), index: "" } } }
+        fail p.wrong()
+    }
+    fail unsupported("this change of a table", here)
+}
+priv fn Parser.column_change(mut p: Parser, here: u64) -> Change fails { SqlError } {
+    let _ = p.take("column")
+    let name = p.name()?
+    if p.sees("options") && p.sees_at(1, "(") { return .Far { column: move name, said: p.far_options()? } }
+    if p.take_all(["set", "not", "null"]) { return .SetNotNull { name: move name, on: true } }
+    if p.take_all(["drop", "not", "null"]) { return .SetNotNull { name: move name, on: false } }
+    if p.take_all(["drop", "default"]) { return .SetDefault { name: move name, value: .None, text: "" } }
+    if p.take_all(["set", "default"]) {
+        let from = p.words[p.i].from_
+        let x = p.expr()?
+        return .SetDefault { name: move name, value: .Some(move x), text: p.default_text(from) }
+    }
+    if p.take("type") || p.take_all(["set", "data", "type"]) {
+        let (t, modifier, named) = p.type_name()?
+        let coll = p.collation_for(t, named)?
+        let from = p.words[p.i].from_
+        let using: Option<Expr> = if p.take("using") { .Some(p.expr()?) } else { .None }
+        let text = if using.is_some() { p.default_text(from) } else { "" }
+        return .SetType { name: move name, ty: t, named: move named, modifier, using: move using, text: move text, coll: move coll }
+    }
+    if p.take_all(["add", "generated"]) {
+        let always = p.take("always")
+        if !always { p.need("by")?; p.need("default")? }
+        p.need("as")?
+        p.need("identity")?
+        let options: Vec<SeqOption> = if p.take("(") { let found = p.sequence_options()?; p.need(")")?; found } else { [] }
+        return .AddIdentity { name: move name, always, options: move options }
+    }
+    if p.take_all(["drop", "identity"]) { return .DropIdentity { name: move name, if_exists: p.if_exists() } }
+    if p.take_all(["drop", "expression"]) { return .DropExpression { name: move name, if_exists: p.if_exists() } }
+    if p.take_all(["set", "expression", "as"]) { let (x, text) = p.in_brackets()?; return .SetExpression { name: move name, x: move x, text: move text } }
+    if p.take_all(["set", "statistics"]) { let n = p.goal()?; return kept(name, if n < 0 { "statistics" } else { "statistics=$n" }) }
+    if p.take_all(["set", "storage"]) { return kept(name, p.storage_kind()?) }
+    if p.take_all(["set", "compression"]) { return kept(name, p.compression()?) }
+    if (p.sees("set") || p.sees("reset")) && p.sees_at(1, "(") {
+        let sets = p.sees("set")
+        let said: Vec<str> = []
+        p.i += 2
+        while true {
+            let option = p.label()?
+            if !(option is "n_distinct" | "n_distinct_inherited") { fail bad("22023", "unrecognized parameter \"$option\"") }
+            if sets {
+                p.need("=")?
+                let minus = p.take("-")
+                if !minus { let _ = p.take("+") }
+                let n = p.digits()?
+                let value = if minus { "-$n" } else { n.clone() }
+                                let size: f64 = std.num.parse_f64(value) catch { _ => fail bad("22023", "invalid value for floating point option \"$option\": $value") }
+                if size < -1.0 {
+                    fail SqlError { code: "22023", msg: "value $value out of bounds for option \"$option\"",
+                        detail: "Valid values are between \"-1.000000\" and \"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000\"." }
+                }
+                said.push("$option=$value")
+            } else { said.push(move option) }
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+        return .Look { column: move name, said: move said }
+    }
+    // What an identity column is, and the options of its sequence, each after `SET`.
+    let how = ""
+    let options: Vec<SeqOption> = []
+    let from = p.i
+    while true {
+        if p.take_all(["set", "generated"]) { how = if p.take("always") { "a" } else { p.need("by")?; p.need("default")?; "d" }; continue }
+        if p.sees("restart") { for o in p.sequence_options()? { options.push(o.clone()) }; continue }
+        if p.sees("set") { p.i += 1; let more = p.sequence_options()?; if more.len() == 0 { fail p.wrong() }; for o in more { options.push(o.clone()) }; continue }
+        break
+    }
+    if p.i == from { fail unsupported("this change of a column", here) }
+    .SetIdentity { name: move name, how: move how, options: move options }
+}
+
+// -- DROP --------------------------------------------------------------------
+
+fn Parser.drop_relation(mut p: Parser, what: str) -> Statement fails { SqlError } {
+    if what == "index" { let _ = p.take("concurrently") }
+    let if_exists = p.if_exists()
+    let names = p.table_names()?
+    let cascade = p.cascades()
+    match what {
+        "index" => .DropIndex { names: move names, if_exists, cascade },
+        "sequence" => .DropSequence { names: move names, if_exists, cascade },
+        _ => .DropTable { names: move names, if_exists, cascade, word: what.clone() },
+    }
+}
+/// `REINDEX`, `CLUSTER` and `ANALYZE`.
+fn Parser.tend(mut p: Parser, word: str) -> Statement fails { SqlError } {
+    let out = (Vec.new<Name>(), Vec.new<Name>())
+    if word == "analyze" {
+        let s = VacuumSpec {}
+        if p.sees("(") { let _ = p.upkeep_options("analyze")? } else { let _ = p.take("verbose") }
+        p.upkeep_tables(mut s)?
+        return .Tend { what: "ANALYZE", tables: std.mem.take(mut s.tables), indexes: [], columns: std.mem.take(mut s.columns) }
+    }
+    if p.take("(") { while !p.take(")") { if p.words[p.i].token == .End { fail p.wrong() }; p.i += 1 } }
+    if word == "reindex" {
+        let what = p.label()?
+        let _ = p.take("concurrently")
+        match what {
+            "table" => out.0.push(p.table_name()?), "index" => out.1.push(p.table_name()?), "schema" => { let _ = p.name()? },
+            "database" | "system" => if p.words[p.i].token is .Word(_) | .Name(_) { let _ = p.name()? }, _ => { p.i -= 1; fail p.wrong() },
+        }
+    } else {
+        let _ = p.take("verbose")
+        if p.words[p.i].token is .Word(_) | .Name(_) {
+            let first = p.table_name()?
+            if word == "cluster" && p.take("using") {
+                out.1.push(Name { schema: first.schema.clone(), name: p.name()? })
+            } else if word == "cluster" && p.take("on") {
+                out.1.push(move first)
+                first = p.table_name()?
+            } else if p.sees("(") {
+                let _ = p.names()?
+            }
+            out.0.push(move first)
+        }
+    }
+    let (tables, indexes) = move out
+    .Tend { what: upper(word), tables: move tables, indexes: move indexes, columns: [] }
+}

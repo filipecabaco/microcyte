@@ -1,0 +1,584 @@
+namespace microcyte
+// Window functions: how `OVER` is read, planned and computed.
+
+// -- syntax ------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum FrameUnit { Rows, Range, Groups }
+@derive(Copy, Eq) pub enum Edge { Start, Before, Here, After, End }
+@derive(Copy, Eq) pub enum Exclude { Nothing, Row, Group, Ties }
+@derive(Eq) pub struct WindowFrame { unit: FrameUnit, from_: Edge, to: Edge, from_by: Option<Expr>, to_by: Option<Expr>, exclude: Exclude, pos: Pos }
+/// What follows `OVER`. `of` is the window of the WINDOW clause that it builds on, and with `whole` it is that very one.
+@derive(Eq) pub struct WindowSpec { of: str = "", whole: bool = false, partition: Vec<Expr> = [], order: Vec<Order> = [], frame: Option<WindowFrame> = .None, pos: Pos = Pos {} }
+@derive(Eq) pub struct NamedWindow { name: str, window: WindowSpec, pos: Pos }
+
+fn Parser.over(mut p: Parser) -> WindowSpec fails { SqlError } {
+    let pos = p.pos()
+    if !p.sees("(") { return WindowSpec { of: p.name()?, whole: true, pos } }
+    p.window()?
+}
+/// `WINDOW w AS (...), ...`
+fn Parser.windows(mut p: Parser) -> Vec<NamedWindow> fails { SqlError } {
+    let out: Vec<NamedWindow> = []
+    if !p.take("window") { return out }
+    while true {
+        let pos = p.pos()
+        let name = p.name()?
+        p.need("as")?
+        out.push(NamedWindow { name: move name, window: p.window()?, pos })
+        if !p.take(",") { break }
+    }
+    out
+}
+priv fn Parser.window(mut p: Parser) -> WindowSpec fails { SqlError } {
+    p.need("(")?
+    let pos = p.pos()
+    let plain = p.sees(")") || p.sees("partition") || p.sees("order") || p.sees("rows") || p.sees("range") || p.sees("groups")
+    let of = if plain { "" } else { p.name()? }
+    let partition: Vec<Expr> = []
+    if p.take("partition") { p.need("by")?; partition = p.exprs()? }
+    let order = p.order_by()?
+    let frame = p.frame()?
+    p.need(")")?
+    WindowSpec { of: move of, partition: move partition, order: move order, frame: move frame, pos }
+}
+priv fn Parser.frame(mut p: Parser) -> Option<WindowFrame> fails { SqlError } {
+    let pos = p.pos()
+    let unit: FrameUnit = if p.take("rows") { .Rows } else if p.take("range") { .Range } else if p.take("groups") { .Groups } else { return .None }
+    let both = p.take("between")
+    let at = p.pos().at
+    let (from_, from_by) = p.edge()?
+    if from_ is .End { fail bad_at("42P20", "frame start cannot be UNBOUNDED FOLLOWING", at) }
+    let to = Edge.Here
+    let to_by: Option<Expr> = .None
+    if both {
+        p.need("and")?
+        let end = p.pos().at
+        let (edge, by) = p.edge()?
+        if edge is .Start { fail bad_at("42P20", "frame end cannot be UNBOUNDED PRECEDING", end) }
+        if from_ is .Here && edge is .Before { fail bad_at("42P20", "frame starting from current row cannot have preceding rows", end) }
+        if from_ is .After && edge is .Before | .Here { fail bad_at("42P20", "frame starting from following row cannot have preceding rows", end) }
+        to = edge
+        to_by = move by
+    } else if from_ is .After { fail bad_at("42P20", "frame starting from following row cannot end with current row", at) }
+    let exclude = Exclude.Nothing
+    if p.take("exclude") {
+        exclude = if p.take_all(["current", "row"]) {
+            .Row
+        } else if p.take("group") {
+            .Group
+        } else if p.take("ties") {
+            .Ties
+        } else if p.take_all(["no", "others"]) {
+            .Nothing
+        } else {
+            fail p.wrong()
+        }
+    }
+    .Some(WindowFrame { unit, from_, to, from_by: move from_by, to_by: move to_by, exclude, pos })
+}
+priv fn Parser.edge(mut p: Parser) -> (Edge, Option<Expr>) fails { SqlError } {
+    if p.take_all(["unbounded", "preceding"]) { return (.Start, .None) }
+    if p.take_all(["unbounded", "following"]) { return (.End, .None) }
+    if p.take_all(["current", "row"]) { return (.Here, .None) }
+    let by = p.expr()?
+    if p.take("preceding") { return (.Before, .Some(move by)) }
+    p.need("following")?
+    (.After, .Some(move by))
+}
+
+// -- plans -------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum WinFun { RowNumber, Rank, DenseRank, PercentRank, CumeDist, Ntile, Lag, Lead, First, Last, Nth, Sum }
+/// The offsets of `ROWS` and `GROUPS` are counts. Those of `RANGE` are taken from or added to `key`, which gives `from_at` and `to_at`.
+pub struct FramePlan {
+    unit: FrameUnit = .Range, from_: Edge = .Start, to: Edge = .Here, exclude: Exclude = .Nothing, from_by: Option<Node> = .None, to_by: Option<Node> = .None,
+    key: Option<Node> = .None, zero: Value = .Null, from_at: Option<Node> = .None, to_at: Option<Node> = .None,
+}
+/// The rows are sorted by `keys`. Those that have the first `parts` of them in common belong together.
+pub struct WindowPlan { keys: Vec<Node> = [], parts: u64 = 0, sorts: Vec<Sort> = [], frame: FramePlan = FramePlan {}, calls: Vec<WindowCall> = [], rank: Vec<u64> = [] }
+/// `slot` is where its value goes, counted from the end of the row.
+pub struct WindowCall { f: WinFun, args: Vec<Node>, sum: Option<Aggregate>, slot: u64 }
+
+/// The functions that only work with OVER.
+fn window_function(name: str) -> Option<WinFun> {
+    .Some(match name {
+        "row_number" => WinFun.RowNumber, "rank" => .Rank, "dense_rank" => .DenseRank, "percent_rank" => .PercentRank, "cume_dist" => .CumeDist, "ntile" => .Ntile,
+        "lag" => .Lag, "lead" => .Lead, "first_value" => .First, "last_value" => .Last, "nth_value" => .Nth, _ => return .None,
+    })
+}
+
+/// A call with OVER. It is computed before the answers are, and read from behind the row.
+fn Binder.over(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Over { call, window } = e else { fail bad("XX000", "not a window function") }
+    let .Call { name, args, star, distinct, order, filter, pos } = call else { fail bad("XX000", "not a call") }
+    let top = b.scopes.len() - 1
+    let banned = if b.no_windows != "" { b.no_windows.clone() } else { b.no_sums.clone() }
+    if banned != "" { fail bad_at("42P20", "window functions are not allowed in $banned", pos.at) }
+    if b.scopes[top].inside_sum { fail bad_at("42803", "aggregate function calls cannot contain window function calls", pos.at) }
+    if b.scopes[top].inside_window { fail bad_at("42P20", "window function calls cannot be nested", pos.at) }
+    if !b.scopes[top].takes_windows { fail bad_at("42P20", "window functions are not allowed here", pos.at) }
+    b.lowest = std.num.min(b.lowest, top)
+    if b.scopes[top].window_exprs.find_index({ x => x == e }) is .Some(i) { return bound(.Window(i), b.scopes[top].window_types[i]) }
+    let own = window_function(name)
+    if own.is_none() && !is_sum(name) && !db.is_own_sum(name, b.me) {
+        let _ = b.expr(db, call)?
+        fail bad_at("42809", "OVER specified, but $name is not a window function nor an aggregate function", pos.at)
+    }
+    if star && own.is_some() { fail bad_at("42809", "$name(*) specified, but $name is not an aggregate function", pos.at) }
+    if distinct { fail bad_at("0A000", "DISTINCT is not implemented for window functions", pos.at) }
+    if order.len() > 0 { fail bad_at("0A000", "aggregate ORDER BY is not implemented for window functions", pos.at) }
+    if filter.is_some() && own.is_some() { fail bad_at("0A000", "FILTER is not implemented for non-aggregate window functions", pos.at) }
+
+    b.scopes[top].inside_window = true
+    let slot = b.scopes[top].window_exprs.len()
+    let gives = ty(.Int8)
+    let made = if own is .Some(f) {
+        let all: Vec<Bound> = []
+        for a in args { all.push(b.expr(db, a)?) }
+        let types = [a.ty for a in all]
+        if f is .Lag | .Lead | .First | .Last | .Nth && (types.len() == 1 || types.len() == 2) && types[0].is(.Unknown) {
+            fail bad_at("42804", "could not determine polymorphic type because input has type unknown", pos.at)
+        }
+        let (takes, t) = window_types(f, types) ?? fail no_function(name, types, pos)
+        gives = t
+        let nodes: Vec<Node> = []
+        let i: u64 = 0
+        for a in move all { nodes.push(b.turn(db, move a, takes[i])?); i += 1 }
+        WindowCall { f, args: move nodes, sum: .None, slot }
+    } else {
+        let s = b.aggregate(db, call)?
+        gives = s.ty
+        WindowCall { f: .Sum, args: [], sum: .Some(move s), slot }
+    }
+    b.scopes[top].inside_window = false
+    let sets = std.mem.replace(mut b.scopes[top].takes_sets, false)
+    let at = b.window(db, window)?
+    b.scopes[top].takes_sets = sets
+    b.scopes[top].windows[at].calls.push(move made)
+    b.scopes[top].window_exprs.push(e.clone())
+    b.scopes[top].window_types.push(gives)
+    bound(.Window(slot), gives)
+}
+/// The types that a function takes, and the one that it gives.
+priv fn window_types(f: WinFun, given: Vec<Ty>) -> Option<(Vec<Ty>, Ty)> {
+    let whole = ty(.Int4)
+    let n = given.len()
+    match f {
+        .RowNumber | .Rank | .DenseRank => if n == 0 { .Some(([], ty(.Int8))) } else { .None },
+        .PercentRank | .CumeDist => if n == 0 { .Some(([], ty(.Float8))) } else { .None },
+        .Ntile => if n == 1 && turns_into(given[0], whole) { .Some(([whole], whole)) } else { .None },
+        .First | .Last | .Nth | .Lag | .Lead => {
+            let (least, most): (u64, u64) = match f { .First | .Last => (1, 1), .Nth => (2, 2), _ => (1, 3) }
+            if n < least || n > most || (n > 1 && !turns_into(given[1], whole)) { return .None }
+            let t = common_type(if n == 3 { [given[0], given[2]] } else { [given[0]] }) ?? return .None
+            .Some(([if i == 1 { whole } else { t } for i in 0..n], t))
+        }
+        .Sum => .None,
+    }
+}
+
+/// Checks and plans the windows of the WINDOW clause, also those that nothing uses.
+fn Binder.named_windows(mut b: Binder, db: Db, all: Vec<NamedWindow>) fails { SqlError } {
+    let top = b.scopes.len() - 1
+    for n in all {
+        if b.scopes[top].named_windows.any({ o => o.name == n.name }) { fail bad_at("42P20", "window \"${n.name}\" is already defined", n.pos.at) }
+        let window = b.resolved(n.window)?
+        let _ = b.window(db, window)?
+        b.scopes[top].named_windows.push(NamedWindow { name: n.name.clone(), window: move window, pos: n.pos })
+    }
+}
+/// A window without the name of another in it.
+priv fn Binder.resolved(b: Binder, w: WindowSpec) -> WindowSpec fails { SqlError } {
+    if w.of == "" { return w.clone() }
+    let top = b.scopes.len() - 1
+    let i = b.scopes[top].named_windows.find_index({ n => n.name == w.of }) ?? fail bad_at("42704", "window \"${w.of}\" does not exist", w.pos.at)
+    let base = b.scopes[top].named_windows[i].window.clone()
+    if w.whole { return base }
+    if w.partition.len() > 0 { fail bad_at("42P20", "cannot override PARTITION BY clause of window \"${w.of}\"", w.pos.at) }
+    if w.order.len() > 0 && base.order.len() > 0 { fail bad_at("42P20", "cannot override ORDER BY clause of window \"${w.of}\"", w.pos.at) }
+    if base.frame.is_some() {
+        fail SqlError { code: "42P20", msg: "cannot copy window \"${w.of}\" because it has a frame clause", pos: w.pos.at,
+            hint: if w.order.len() == 0 && w.frame.is_none() { "Omit the parentheses in this OVER clause." } else { "" } }
+    }
+    WindowSpec { partition: base.partition.clone(), order: if w.order.len() > 0 { w.order.clone() } else { base.order.clone() }, frame: w.frame.clone(), pos: w.pos }
+}
+/// The place of a window among those of the query. The same one is planned once.
+priv fn Binder.window(mut b: Binder, db: Db, spec: WindowSpec) -> u64 fails { SqlError } {
+    let w = b.resolved(spec)?
+    let top = b.scopes.len() - 1
+    if b.scopes[top].window_specs.find_index({ s => s == w }) is .Some(i) { return i }
+    b.no_windows = "window definitions"
+    let plan = WindowPlan { parts: w.partition.len() }
+    let last = Bound { node: .Const(.Null), ty: ty(.Unknown) }
+    for e in w.partition {
+        let (desc, nulls_first) = if w.order.find_index({ o => o.x == e }) is .Some(i) { (w.order[i].desc, w.order[i].nulls_first) } else { (false, false) }
+        let x = b.window_key(db, e, "equality")?
+        plan.sorts.push(Sort { i: plan.keys.len(), desc, nulls_first })
+        plan.keys.push(in_rank(x))
+    }
+    for o in w.order {
+        last = b.window_key(db, o.x, "ordering")?
+        plan.sorts.push(Sort { i: plan.keys.len(), desc: o.desc, nulls_first: o.nulls_first })
+        plan.keys.push(in_rank(last))
+    }
+    b.no_windows = ""
+    if w.frame is .Some(f) { plan.frame = b.frame(db, f, w, last)? }
+    // Postgres numbers what it sorts by, which decides the order that it computes the windows in.
+    for o in w.order { b.numbered(o.x) }
+    for e in w.partition { b.numbered(e) }
+    let rank: Vec<u64> = []
+    for e in w.partition { let n = b.numbered(e); if !rank.contains(n) { rank.push(n) } }
+    for o in w.order { let n = b.numbered(o.x); if !rank.contains(n) { rank.push(n) } }
+    plan.rank = move rank
+    b.scopes[top].window_specs.push(move w)
+    b.scopes[top].windows.push(move plan)
+    b.scopes[top].windows.len() - 1
+}
+priv fn Binder.window_key(mut b: Binder, db: Db, e: Expr, what: str) -> Bound fails { SqlError } {
+    let x = b.expr(db, e)?
+    if !x.ty.sorts() {
+        fail SqlError { code: "42883", msg: "could not identify an $what operator for type ${x.ty.name()}", pos: place(e).at,
+            hint: if what == "ordering" { "Use an explicit ordering operator or modify the query." } else { "" } }
+    }
+    if x.ty.is(.Unknown) { return bound(b.turn(db, move x, ty(.Text))?, ty(.Text)) }
+    x
+}
+priv fn Binder.numbered(mut b: Binder, e: Expr) -> u64 {
+    let top = b.scopes.len() - 1
+    if b.scopes[top].window_refs.find_index({ x => x == e }) is .Some(i) { return i }
+    b.scopes[top].window_refs.push(e.clone())
+    b.scopes[top].window_refs.len() - 1
+}
+priv fn Binder.frame(mut b: Binder, db: Db, f: WindowFrame, w: WindowSpec, key: Bound) -> FramePlan fails { SqlError } {
+    let word = match f.unit { .Rows => "ROWS", .Range => "RANGE", .Groups => "GROUPS" }
+    let out = FramePlan { unit: f.unit, from_: f.from_, to: f.to, exclude: f.exclude }
+    let offsets = f.from_by.is_some() || f.to_by.is_some()
+    if f.unit is .Range && offsets && w.order.len() != 1 { fail bad_at("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", f.pos.at) }
+    if f.unit is .Groups && w.order.len() == 0 { fail bad_at("42P20", "GROUPS mode requires an ORDER BY clause", f.pos.at) }
+    if f.from_by is .Some(e) {
+        let (by, at) = b.frame_offset(db, e, word, key, (f.from_ is .Before) != w.order.any({ o => o.desc }), mut out)?
+        out.from_by = .Some(move by)
+        out.from_at = move at
+    }
+    if f.to_by is .Some(e) {
+        let (by, at) = b.frame_offset(db, e, word, key, (f.to is .Before) != w.order.any({ o => o.desc }), mut out)?
+        out.to_by = .Some(move by)
+        out.to_at = move at
+    }
+    out
+}
+/// An offset, and for `RANGE` how far the frame of a row reaches with it.
+priv fn Binder.frame_offset(mut b: Binder, db: Db, e: Expr, word: str, key: Bound, down: bool, mut out: FramePlan) -> (Node, Option<Node>) fails { SqlError } {
+    b.no_sums = "window $word"
+    let x = b.expr(db, e)?
+    b.no_sums = ""
+    let r = reach(x.node)
+    if r.all || r.high > 0 { fail bad_at("42P10", "argument of $word must not contain variables", place(e).at) }
+    if word != "RANGE" {
+        if !turns_into(x.ty, ty(.Int8)) { fail bad_at("42804", "argument of $word must be type bigint, not type ${x.ty.name()}", place(e).at) }
+        return (b.turn(db, move x, ty(.Int8))?, .None)
+    }
+    let k = key.ty
+    // Integers are counted as `numeric`, which has room for what is beyond their ends.
+    let (as_, by): (Ty, Ty) = if k.is_int() || k.is(.Numeric) { (ty(.Numeric), ty(.Numeric)) } else if k.is(.Float8) { (k, k) } else if k.is(.Date) { (ty(.Timestamp), ty(.Interval)) } else if k.is_time() || k.is(.Interval) { (k, ty(.Interval)) } else {
+        fail bad_at("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${k.name()}", place(e).at)
+    }
+    if !turns_into(x.ty, by) || (k.is_int() && !(x.ty.is_int() || x.ty.is(.Unknown))) {
+        fail SqlError { code: "0A000", msg: "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${k.name()} and offset type ${x.ty.name()}",
+            pos: place(e).at, hint: "Cast the offset value to an appropriate type." }
+    }
+    let offset = b.turn(db, if k.is_int() && x.ty.is(.Unknown) { bound(b.turn(db, move x, k)?, k) } else { move x }, by)?
+    let own = b.turn(db, bound(key.node.clone(), k), as_)?
+    out.key = .Some(own.clone())
+    out.zero = parse_value("0", by)?
+    let at = b.operator(db, if down { "-" } else { "+" }, bound(move own, as_), bound(offset.clone(), by), Pos {})?
+    (move offset, .Some(move at.node))
+}
+/// The windows that compute something, in the order in which Postgres does, as that decides how the rows come out.
+fn used_windows(move all: Vec<WindowPlan>) -> Vec<WindowPlan> {
+    let out: Vec<WindowPlan> = []
+    for w in move all { if w.calls.len() > 0 { out.push(move w) } }
+    out.sort_by({ (a: WindowPlan, b: WindowPlan) -> std.Ordering => {
+        for i in 0..std.num.min(a.rank.len(), b.rank.len()) { if a.rank[i] != b.rank[i] { return if a.rank[i] > b.rank[i] { .Less } else { .Greater } } }
+        if a.rank.len() == b.rank.len() { .Equal } else if a.rank.len() > b.rank.len() { .Less } else { .Greater }
+    } })
+    out
+}
+fn Ctx.learn_window(mut c: Ctx, w: WindowPlan) {
+    for x in w.keys { c.learn(x) }
+    if w.frame.from_by is .Some(x) { c.learn(x) }
+    if w.frame.to_by is .Some(x) { c.learn(x) }
+    for k in w.calls { for x in k.args { c.learn(x) }; if k.sum is .Some(s) { c.learn_sum(s) } }
+}
+
+// -- values ------------------------------------------------------------------
+
+priv struct Framed { row: Vec<Value>, keys: Vec<Value>, shown: Vec<Value> }
+/// Rows of one partition that sort alike have the same number in `of`. `starts` holds where each number begins, and the end.
+priv struct Peers { of: Vec<u64>, starts: Vec<u64> }
+
+/// Puts the values of all windows behind each row, the first one last.
+fn Ctx.windows(mut c: Ctx, db: Db, ws: Vec<WindowPlan>, move rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let slots: u64 = 0
+    for w in ws { slots += w.calls.len() }
+    c.hold(rows.len() * slots)?
+    let all: Vec<Framed> = []
+    for r in move rows { all.push(Framed { row: move r, keys: [], shown: Vec.filled<Value>(slots, .Null) }) }
+    for w in ws {
+        c.step(all.len() * 4)?
+        if w.keys.len() > 0 {
+            c.hold(all.len() * w.keys.len())?
+            for i in 0..all.len() {
+                let keys: Vec<Value> = Vec.with_capacity<Value>(w.keys.len())
+                for n in w.keys { keys.push(c.eval(db, n, all[i].row)?) }
+                all[i].keys = move keys
+            }
+            let sorts = w.sorts
+            all.sort_by({ (a: Framed, b: Framed) -> std.Ordering => by_order(a.keys, b.keys, sorts) })
+        }
+        let parted = w.sorts.slice(0, w.parts)
+        let from: u64 = 0
+        while from < all.len() {
+            let to = from + 1
+            while to < all.len() && by_order(all[from].keys, all[to].keys, parted) == .Equal { to += 1 }
+            c.partition(db, w, mut all, from, to)?
+            from = to
+        }
+    }
+    let out: Vec<Vec<Value>> = []
+    for f in move all {
+        let row = move f.row
+        let shown = move f.shown
+        for i in 0..shown.len() { row.push(shown[shown.len() - 1 - i].clone()) }
+        out.push(move row)
+    }
+    out
+}
+priv fn Ctx.partition(mut c: Ctx, db: Db, w: WindowPlan, mut all: Vec<Framed>, from: u64, to: u64) needs { Machine } fails { SqlError } {
+    let peers = Peers { of: [0], starts: [from] }
+    if w.keys.len() == w.parts { peers.of = Vec.filled<u64>(to - from, 0) } else {
+        for i in from + 1..to {
+            if by_order(all[i - 1].keys, all[i].keys, w.sorts) != .Equal { peers.starts.push(i) }
+            peers.of.push(peers.starts.len() - 1)
+        }
+    }
+    peers.starts.push(to)
+    let framed = w.frame.from_by.is_some() || w.frame.to_by.is_some() || w.calls.any({ k => k.f is .Sum | .First | .Last | .Nth })
+    let frames = if framed { c.frames(db, w, all, from, to, peers)? } else { [] }
+    for k in w.calls {
+        c.step(to - from)?
+        let values = if k.sum is .Some(s) {
+            c.window_sums(db, s, w.frame.exclude, all, from, to, peers, frames)?
+        } else {
+            c.window_values(db, k, w.frame.exclude, all, from, to, peers, frames)?
+        }
+        let i = from
+        for v in move values { all[i].shown[k.slot] = move v; i += 1 }
+    }
+}
+
+/// Where the frame of each row begins, and where it ends.
+priv fn Ctx.frames(mut c: Ctx, db: Db, w: WindowPlan, all: Vec<Framed>, from: u64, to: u64, peers: Peers) -> Vec<(u64, u64)> needs { Machine } fails { SqlError } {
+    let f = w.frame
+    let before = c.offset(db, f, f.from_by, "starting")?
+    let after = c.offset(db, f, f.to_by, "ending")?
+    let last = peers.starts.len() - 1
+    let desc = w.sorts.len() > 0 && w.sorts[w.sorts.len() - 1].desc
+    // Rows without a value are out of reach of those that have one, and all of them are at one end.
+    let keys: Vec<Value> = []
+    let (low, high) = (from, to)
+    if f.key is .Some(n) {
+        for i in from..to { keys.push(c.eval(db, n, all[i].row)?) }
+        while low < high && keys[low - from].is_null() { low += 1 }
+        while high > low && keys[high - 1 - from].is_null() { high -= 1 }
+        c.step((to - from) * 32)?
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(to - from)
+    for i in from..to {
+        let g = peers.of[i - from]
+        let alone = f.unit is .Rows
+        let far = keys.len() > 0 && !keys[i - from].is_null()
+        let start = match f.from_ {
+            .Start => from,
+            .End => to,
+            .Here => if alone { i } else { peers.starts[g] },
+            .Before | .After => match f.unit {
+                .Rows => if f.from_ is .Before { if before > i - from { from } else { i - before } } else { std.num.min(to, i.saturating_add(before)) },
+                .Groups => if f.from_ is .Before { if before > g { from } else { peers.starts[g - before] } } else { peers.starts[std.num.min(last, g.saturating_add(before))] },
+                .Range => if f.from_at is .Some(n) && far { let v = c.eval(db, n, all[i].row)?; first_from(keys, from, low, high, v, desc, false) } else { peers.starts[g] },
+            },
+        }
+        let end = match f.to {
+            .Start => from,
+            .End => to,
+            .Here => if alone { i + 1 } else { peers.starts[g + 1] },
+            .Before | .After => match f.unit {
+                .Rows => if f.to is .Before { if after > i - from { from } else { i + 1 - after } } else { std.num.min(to, i.saturating_add(after).saturating_add(1)) },
+                .Groups => if f.to is .Before { if after > g { from } else { peers.starts[g + 1 - after] } } else { peers.starts[std.num.min(last, g.saturating_add(after).saturating_add(1))] },
+                .Range => if f.to_at is .Some(n) && far { let v = c.eval(db, n, all[i].row)?; first_from(keys, from, low, high, v, desc, true) } else { peers.starts[g + 1] },
+            },
+        }
+        out.push((start, end))
+    }
+    out
+}
+/// The first row whose key is not before `v`, or with `past` the first one after it.
+priv fn first_from(keys: Vec<Value>, from: u64, low: u64, high: u64, v: Value, desc: bool, past: bool) -> u64 {
+    let (a, b) = (low, high)
+    while a < b {
+        let mid = a + (b - a) / 2
+        let o = compare(keys[mid - from], v)
+        let short = if o == .Equal { past } else { (o == .Less) != desc }
+        if short { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+priv fn Ctx.offset(mut c: Ctx, db: Db, f: FramePlan, by: Option<Node>, what: str) -> u64 needs { Machine } fails { SqlError } {
+    let .Some(n) = by else { return 0 }
+    let v = c.eval(db, n, [])?
+    if v.is_null() { fail bad("22004", "frame $what offset must not be null") }
+    if f.unit is .Range {
+        if v is .Float(x) {
+            if x != x { fail bad("22013", "invalid preceding or following size in window function") }
+            if x - x != 0.0 { fail unsupported("an infinite offset in RANGE", 0) }
+        }
+        if compare(v, f.zero) == .Less { fail bad("22013", "invalid preceding or following size in window function") }
+        return 0
+    }
+    let .Int(k) = v else { return 0 }
+    if k < 0 { fail bad("22013", "frame $what offset must not be negative") }
+    k.to_u64()
+}
+/// The rows of a frame without those that EXCLUDE takes away.
+priv fn kept_rows(frame: (u64, u64), i: u64, group: (u64, u64), exclude: Exclude) -> Vec<(u64, u64)> {
+    let (start, end) = frame
+    let (low, high) = match exclude { .Nothing => (end, end), .Row => (i, i + 1), .Group | .Ties => group }
+    let out: Vec<(u64, u64)> = []
+    if start < std.num.min(end, low) { out.push((start, std.num.min(end, low))) }
+    if exclude is .Ties && i >= start && i < end { out.push((i, i + 1)) }
+    if std.num.max(start, high) < end { out.push((std.num.max(start, high), end)) }
+    out
+}
+
+priv fn Ctx.window_values(mut c: Ctx, db: Db, k: WindowCall, exclude: Exclude, all: Vec<Framed>, from: u64, to: u64, peers: Peers, frames: Vec<(u64, u64)>) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let n = to - from
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    let buckets: u64 = 0
+    if k.f is .Ntile {
+        let .Int(b) = c.eval(db, k.args[0], all[from].row)? else { return Vec.filled<Value>(n, .Null) }
+        if b <= 0 { fail bad("22014", "argument of ntile must be greater than zero") }
+        buckets = b.to_u64()
+    }
+    for i in from..to {
+        let at = i - from
+        let g = peers.of[at]
+        out.push(match k.f {
+            .RowNumber => .Int((at + 1).to_i64()),
+            .Rank => .Int((peers.starts[g] - from + 1).to_i64()),
+            .DenseRank => .Int((g + 1).to_i64()),
+            .PercentRank => .Float(if n == 1 { 0.0 } else { (peers.starts[g] - from).to_f64() / (n - 1).to_f64() }),
+            .CumeDist => .Float((peers.starts[g + 1] - from).to_f64() / n.to_f64()),
+            .Ntile => {
+                // The first ones have one row more when the rows cannot be shared out evenly.
+                let (size, more) = (n / buckets, n % buckets)
+                let large = more * (size + 1)
+                .Int((if at < large { at / (size + 1) } else { more + (at - large) / size } + 1).to_i64())
+            }
+            .Lag | .Lead => {
+                let by = if k.args.len() > 1 { c.eval(db, k.args[1], all[i].row)? } else { Value.Int(1) }
+                if by is .Int(d) {
+                    let j = if k.f is .Lag { at.to_i64() - d } else { at.to_i64() + d }
+                    if j >= 0 && j < n.to_i64() {
+                        c.eval(db, k.args[0], all[from + j.to_u64()].row)?
+                    } else if k.args.len() > 2 {
+                        c.eval(db, k.args[2], all[i].row)?
+                    } else {
+                        .Null
+                    }
+                } else { .Null }
+            }
+            .First | .Last | .Nth => {
+                let kept = kept_rows(frames[at], i, (peers.starts[g], peers.starts[g + 1]), exclude)
+                let which: Option<u64> = .None
+                match k.f {
+                    .First => if kept.len() > 0 { which = .Some(kept[0].0) },
+                    .Last => if kept.len() > 0 { which = .Some(kept[kept.len() - 1].1 - 1) },
+                    _ => if c.eval(db, k.args[1], all[i].row)? is .Int(nth) {
+                        if nth <= 0 { fail bad("22016", "argument of nth_value must be greater than zero") }
+                        let left = nth.to_u64() - 1
+                        for part in kept { let size = part.1 - part.0; if left < size { which = .Some(part.0 + left); break }; left -= size }
+                    },
+                }
+                if which is .Some(j) { c.eval(db, k.args[0], all[j].row)? } else { .Null }
+            }
+            .Sum => fail bad("XX000", "not a window function"),
+        })
+    }
+    out
+}
+
+/// An aggregate over the frame of each row. Rows are added while the frame grows, and taken away again where that is exact.
+priv fn Ctx.window_sums(mut c: Ctx, db: Db, s: Aggregate, exclude: Exclude, all: Vec<Framed>, from: u64, to: u64, peers: Peers, frames: Vec<(u64, u64)>) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let given: Vec<Option<Vec<Value>>> = Vec.with_capacity<Option<Vec<Value>>>(to - from)
+    c.hold((to - from) * s.args.len())?
+    for i in from..to {
+        if s.filter is .Some(f) { if !c.truth(db, f, all[i].row)? { given.push(.None); continue } }
+        let args: Vec<Value> = Vec.with_capacity<Value>(s.args.len())
+        for a in s.args { args.push(c.eval(db, a, all[i].row)?) }
+        given.push(.Some(move args))
+    }
+    let out: Vec<Value> = Vec.with_capacity<Value>(to - from)
+    let t = Tally { had: std.Set.new<Vec<u8>>() }
+    if !(exclude is .Nothing) {
+        for i in from..to {
+            let g = peers.of[i - from]
+            t = Tally { had: std.Set.new<Vec<u8>>() }
+            for part in kept_rows(frames[i - from], i, (peers.starts[g], peers.starts[g + 1]), exclude) {
+                c.step(part.1 - part.0)?
+                for j in part.0..part.1 { if given[j - from] is .Some(args) { t.put(s.f, args)? } }
+            }
+            out.push(c.window_sum(db, t, s)?)
+        }
+        return out
+    }
+    // The rows that are in the tally.
+    let (low, high) = (from, from)
+    let known = false
+    for i in from..to {
+        let (start, end) = frames[i - from]
+        if start > low {
+            if start < high && s.f is .SumInt | .Count | .CountAll {
+                c.step(start - low)?
+                for j in low..start { if given[j - from] is .Some(args) { t.undo(s.f, args) } }
+            } else { t = Tally { had: std.Set.new<Vec<u8>>() }; high = start }
+            low = start
+            known = false
+        }
+        if end > high {
+            c.step(end - high)?
+            for j in high..end { if given[j - from] is .Some(args) { t.put(s.f, args)? } }
+            high = end
+            known = false
+        }
+        // Rows with the same frame have the same answer.
+        if known { let same = out[out.len() - 1].clone(); if t.items.len() > 0 { c.hold(t.items.len())? }; out.push(move same) } else { out.push(c.window_sum(db, t, s)?) }
+        known = true
+    }
+    out
+}
+priv fn Ctx.window_sum(mut c: Ctx, db: Db, t: Tally, s: Aggregate) -> Value needs { Machine } fails { SqlError } {
+    if t.items.len() > 0 { c.step(t.items.len())?; c.hold(t.items.len())? }
+    if s.own is .Some(own) { return c.fold(db, own, t.items, s.args.len())? }
+    t.result(s)?
+}
+priv fn Tally.put(mut t: Tally, f: Sum, args: Vec<Value>) fails { SqlError } {
+    if !(f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own) { return t.add(f, args)? }
+    if f is .StringAgg && args[0].is_null() { return }
+    t.items.push(args.clone())
+}
+/// Takes back a value that was added first.
+priv fn Tally.undo(mut t: Tally, f: Sum, args: Vec<Value>) {
+    if !(f is .CountAll) && args[0].is_null() { return }
+    t.count -= 1
+    if f is .SumInt { if args[0] is .Int(n) { t.whole -= n } }
+}

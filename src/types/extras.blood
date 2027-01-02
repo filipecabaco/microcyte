@@ -1,0 +1,220 @@
+namespace microcyte
+// How the less common types of Postgres are read and written: bits, money, addresses, points and times with a zone.
+//
+// Each is kept so that the order of its values is that of Postgres: an address is its family, its network, the length
+// of that and then the address, as bytes; a time with a zone is a pair of the moment in UTC and the zone.
+
+fn misread(t: Ty, s: str) -> SqlError { bad("22P02", "invalid input syntax for type ${t.name()}: \"$s\"") }
+
+/// The nearest `real`.
+fn as_real(f: f64) -> f64 { f.to_f32().to_f64() }
+fn parse_real(s: str) -> f64 fails { SqlError } {
+    let .Float(f) = parse_value(s, ty(.Float8)) catch { e => fail if e.code == "22P02" { misread(ty(.Float4), s) } else { move e } } else { return 0.0 }
+    let r = as_real(f)
+    if std.f64.is_infinite(r) != std.f64.is_infinite(f) || (r == 0.0 && f != 0.0) { fail bad("22003", "\"$s\" is out of range for type real") }
+    r
+}
+
+fn parse_bits(s: str, t: Ty) -> str fails { SqlError } {
+    let b: [u8] = s
+    let from: u64 = 0
+    if b.len() > 0 && b[0] is 'x' | 'X' {
+        let out = ""
+        for i in 1..b.len() {
+            let c = std.text.ascii_lower(b[i])
+            let n: u8 = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { fail bad("22P02", "\"${s[i..i + 1]}\" is not a valid hexadecimal digit") }
+            for k in [8u8, 4u8, 2u8, 1u8] { out.push(if n & k != 0 { "1" } else { "0" }) }
+        }
+        return out
+    }
+    if b.len() > 0 && b[0] is 'b' | 'B' { from = 1 }
+    for i in from..b.len() {
+        if b[i] != '0' && b[i] != '1' {
+            let end = i + 1
+            while end < b.len() && b[end] & 0xc0 == 0x80 { end += 1 }
+            fail bad("22P02", "\"${s[i..end]}\" is not a valid binary digit")
+        }
+    }
+    let _ = t
+    s[from..s.len()].clone()
+}
+
+/// Money in cents.
+fn parse_money(s: str) -> i64 fails { SqlError } {
+    let wrong = misread(ty(.Money), s)
+    let w = s.trim().clone()
+    let negative = false
+    if w.starts_with("(") && w.ends_with(")") { negative = true; w = w[1..w.len() - 1].clone() }
+    if w.starts_with("-") { negative = true; w = w[1..w.len()].clone() }
+    if w.starts_with("$$") { w = w[1..w.len()].clone() }
+    if w.starts_with("-") { negative = true; w = w[1..w.len()].clone() }
+    w = w.replace(",", "")
+    if w.len() == 0 || !std.bytes.of_str(w).all({ c => is_digit(c) || c == '.' }) { fail move wrong }
+    cents(parse_numeric(w) catch { _ => fail move wrong }, negative)?
+}
+fn cents(d: decimal.Decimal, negative: bool) -> i64 fails { SqlError } {
+    let n = numeric_round(numeric_round(d, 2)?.checked_mul(decimal.Decimal.from_i64(100)) ?? fail out_of_range(ty(.Money)), 0)?
+    let c = decimal.Decimal.to_i64_trunc(n) ?? fail out_of_range(ty(.Money))
+    if negative { -c } else { c }
+}
+fn show_money(n: i64) -> str {
+    let size = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    let whole = "${size / 100}"
+    let out = ""
+    for i in 0..whole.len() { if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }; out.push(whole[i..i + 1]) }
+    "${if n < 0 { "-" } else { "" }}$$$out.${pad((size % 100).to_i64(), 2)}"
+}
+
+/// `10:00:00+02`: the pair of the moment, as if of one day in UTC, and the seconds that the zone is west of it. Without a zone
+/// it is the one at home, as it is today or on the day that is there too.
+fn read_timetz(s: str, now: i64, home: Zone) -> Value fails { SqlError } {
+    let got = parse_timetz(s) catch { e => {
+        if e.code != "22007" { fail move e }
+        let m = read_moment(s, ty(.Timetz), now, home)?
+        if m.endless != 0 || !m.timed || (!m.dated && m.placed) { fail move e }
+        if m.exact is .Some(at) { return home.time_of_day(at) }
+        let .Some(z) = m.zone else { return if m.dated { home.time_of_day(home.moment(m.days * DAY_US + m.us)) } else { home.today_at(now, m.us) } }
+        return z.time_of_day(z.moment(m.days * DAY_US + m.us))
+    } }
+    if got.1 is .Some(west) { .Array([.Int(got.0 + west * 1_000_000), .Int(west)]) } else { home.today_at(now, got.0) }
+}
+priv fn parse_timetz(s: str) -> (i64, Option<i64>) fails { SqlError } {
+    let wrong = bad("22007", "invalid input syntax for type time with time zone: \"$s\"")
+    let w = s.trim()
+    let at: u64 = 0
+    while at < w.len() && !(w.byte(at) is '+' | '-' | 'Z' | 'z' | ' ') { at += 1 }
+    let us = parse_time(w[0..at]) catch { e => fail if e.code == "22007" { move wrong } else { move e } }
+    let zone = w[at..w.len()].trim().clone()
+    let west: i64 = 0
+    if zone == "" { return (us, .None) }
+    if !(lower(zone) is "z" | "utc" | "gmt") {
+        let sign: i64 = if zone.starts_with("+") { -1 } else if zone.starts_with("-") { 1 } else { fail move wrong }
+        let digits = zone[1..zone.len()].clone()
+        let parts: Vec<str> = [p.clone() for p in digits.split(":")]
+        if parts.len() == 1 && parts[0].len() == 4 { parts = [zone[1..3].clone(), zone[3..5].clone()] }
+        if parts.len() > 3 { fail move wrong }
+        let unit: i64 = 3600
+        for p in parts { let n: i64 = std.num.parse_i64(p) catch { _ => fail move wrong }; if n < 0 || n > 59 { fail move wrong }; west += n * unit; unit = unit / 60 }
+        if west > 57_540 { fail bad("22009", "time zone displacement out of range: \"$s\"") }
+        west = west * sign
+    }
+    (us, .Some(west))
+}
+fn show_timetz(vs: Vec<Value>) -> str {
+    let us = if vs[0] is .Int(n) { n } else { 0 }
+    let west = if vs[1] is .Int(n) { n } else { 0 }
+    "${show_time(us - west * 1_000_000)}${ahead_text(-west, false)}"
+}
+
+fn parse_point(s: str) -> Value fails { SqlError } {
+    let wrong = misread(ty(.Point), s)
+    let w = s.trim().clone()
+    if w.starts_with("(") != w.ends_with(")") { fail move wrong }
+    if w.starts_with("(") { w = w[1..w.len() - 1].clone() }
+    let parts = w.split(",")
+    if parts.len() != 2 { fail move wrong }
+    let out: Vec<Value> = []
+    for p in parts { out.push(parse_value(p.trim(), ty(.Float8)) catch { _ => fail move wrong }) }
+    .Array(move out)
+}
+
+// -- addresses ---------------------------------------------------------------
+
+/// An address with the length of its network. A `cidr` is a network, and can leave out bytes at the end.
+fn parse_address(s: str, t: Ty) -> Value fails { SqlError } {
+    let cidr = t.is(.Cidr)
+    let wrong = misread(t, s)
+    let cut = std.bytes.find_byte(s, 0, s.len(), '/')
+    let head = s[0..cut].clone()
+    let bytes: Vec<u8> = []
+    let six = head.contains(":")
+    if six { bytes = six_bytes(head) ?? fail move wrong } else {
+        for p in head.split(".") { let n: u64 = std.num.parse_u64(p) catch { _ => fail move wrong }; if n > 255 || p.len() > 3 { fail move wrong }; bytes.push(n.to_u8()) }
+        if bytes.len() > 4 || (bytes.len() < 4 && !cidr) { fail move wrong }
+    }
+    let most: u64 = if six { 128 } else { 32 }
+    let given = bytes.len()
+    let bits = if cut < s.len() { std.num.parse_u64(s[cut + 1..s.len()]) catch { _ => fail move wrong } } else if !cidr || six { most } else {
+        // As in the days of classes.
+        std.num.max(given * 8, if bytes[0] >= 240 { 32 } else if bytes[0] >= 224 { 8 } else if bytes[0] >= 192 { 24 } else if bytes[0] >= 128 { 16 } else { 8 })
+    }
+    if bits > most { fail move wrong }
+    while bytes.len() < most / 8 { bytes.push(0) }
+    let net = network(bytes, bits)
+    if cidr && net != bytes { fail SqlError { code: "22P02", msg: "invalid cidr value: \"$s\"", detail: "Value has bits set to right of mask." } }
+    .Bytes(address(bytes, bits))
+}
+priv fn network(bytes: Vec<u8>, bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        let left = if bits > i * 8 { std.num.min(bits - i * 8, 8) } else { 0 }
+        let keep: u64 = 256 - (256 >> left)
+        out.push((bytes[i].to_u64() & keep).to_u8())
+    }
+    out
+}
+fn address(bytes: Vec<u8>, bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = [if bytes.len() == 4 { 2 } else { 3 }]
+    out.push_bytes(network(bytes, bits))
+    out.push(bits.to_u8())
+    out.push_bytes(bytes)
+    out
+}
+priv fn six_bytes(s: str) -> Option<Vec<u8>> {
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    let sides: Vec<Vec<u8>> = []
+    for h in halves {
+        let side: Vec<u8> = []
+        if h != "" {
+            let groups = h.split(":")
+            for i in 0..groups.len() {
+                if i + 1 == groups.len() && groups[i].contains(".") {
+                    let four = groups[i].split(".")
+                    if four.len() != 4 { return .None }
+                    for p in four { let n: u64 = std.num.parse_u64(p) catch { _ => return .None }; if n > 255 { return .None }; side.push(n.to_u8()) }
+                    continue
+                }
+                if groups[i].len() == 0 || groups[i].len() > 4 { return .None }
+                let n: u64 = 0
+                for c in std.bytes.of_str(groups[i]) { n = n * 16 + (hex_digit(c) ?? return .None) }
+                side.push((n >> 8).to_u8())
+                side.push((n & 255).to_u8())
+            }
+        }
+        sides.push(move side)
+    }
+    let out = sides[0].clone()
+    if sides.len() == 2 {
+        if out.len() + sides[1].len() > 14 { return .None }
+        while out.len() + sides[1].len() < 16 { out.push(0) }
+        out.push_bytes(sides[1])
+    }
+    if out.len() == 16 { .Some(move out) } else { .None }
+}
+fn hex_digit(c: u8) -> Option<u64> { if hex_of(c) is .Some(n) { .Some(n.to_u64()) } else { .None } }
+/// The bytes of the address itself, and the length of its network.
+fn address_parts(b: Vec<u8>) -> (Vec<u8>, u64) { let size: u64 = if b[0] == 2 { 4 } else { 16 }; (b[size + 2..b.len()].to_vec(), b[size + 1].to_u64()) }
+fn show_address(b: Vec<u8>, t: Ty) -> str {
+    let (bytes, bits) = address_parts(b)
+    let whole = bits == bytes.len() * 8
+    let end = if whole && !t.is(.Cidr) { "" } else { "/$bits" }
+    if bytes.len() == 4 { return "${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}$end" }
+    let groups: Vec<u64> = [bytes[2 * i].to_u64() * 256 + bytes[2 * i + 1].to_u64() for i in 0..8]
+    // The longest row of zeros is left out.
+    let (at, len): (u64, u64) = (8, 0)
+    let i: u64 = 0
+    while i < 8 { let n: u64 = 0; while i + n < 8 && groups[i + n] == 0 { n += 1 }; if n > len && n > 1 { at = i; len = n }; i += std.num.max(n, 1) }
+    if at == 0 && len == 6 { return "::${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}$end" }
+    if at == 0 && len == 5 && groups[5] == 0xffff { return "::ffff:${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}$end" }
+    if len == 0 { "${hex_groups(groups, 0, 8)}$end" } else { "${hex_groups(groups, 0, at)}::${hex_groups(groups, at + len, 8)}$end" }
+}
+priv fn hex_groups(groups: Vec<u64>, from: u64, to: u64) -> str { std.text.join([hex_group(groups[k]) for k in from..to], ":") }
+priv fn hex_group(n: u64) -> str { let out: Vec<u8> = []; out.push_hex(n, 1, .Lower); std.text.from_utf8_lossy(out) }
+fn parse_mac(s: str) -> Value fails { SqlError } {
+    let digits: Vec<u64> = []
+    for c in std.bytes.of_str(s.trim()) { if c is ':' | '-' | '.' { continue }; digits.push(hex_digit(c) ?? fail misread(ty(.Macaddr), s)) }
+    if digits.len() != 12 { fail misread(ty(.Macaddr), s) }
+    .Bytes([(digits[2 * i] * 16 + digits[2 * i + 1]).to_u8() for i in 0..6])
+}
+fn show_mac(b: Vec<u8>) -> str { let out: Vec<u8> = []; for i in 0..b.len() { if i > 0 { out.push(':') }; out.push_hex(b[i].to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(out) }

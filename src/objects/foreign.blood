@@ -1,0 +1,387 @@
+namespace microcyte
+// Data that is somewhere else: wrappers, servers, mappings of users, and foreign tables. Postgres reads such data with code
+// that an extension brings, and there is none here, so that all of it can be made and shown and nothing be read. Postgres
+// says the same about a wrapper without a handler.
+//
+// A server has its type and its version before its options. A foreign table has an object with the number of its server, and
+// another one for each column that has options. Every option is kept as `name=value`.
+
+/// `ADD`, `SET` or `DROP`, the name of an option and its value.
+/// `OPTIONS (a 'b', SET c 'd', DROP e)`, if it stands here.
+fn Parser.far_options(mut p: Parser) -> Vec<(str, str, str)> fails { SqlError } {
+    let out: Vec<(str, str, str)> = []
+    if !p.sees("options") || !p.sees_at(1, "(") { return out }
+    p.i += 2
+    while true {
+        let how = "add"
+        for w in ["add", "set", "drop"] { if p.sees(w) && !(p.words[p.i + 1].token is .Text(_)) { p.i += 1; how = w.clone(); break } }
+        let name = p.label()?
+        let value = if how == "drop" { "" } else { p.literal()? }
+        out.push((move how, move name, move value))
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+fn far_kept(was: Vec<str>, said: Vec<(str, str, str)>) -> Vec<str> fails { SqlError } {
+    let out = was.clone()
+    for (how, name, value) in said {
+        let at = out.find_index({ o => o.starts_with("$name=") })
+        if how == "add" { if at.is_some() { fail bad("42710", "option \"$name\" provided more than once") }; out.push("$name=$value"); continue }
+        let i = at ?? fail bad("42704", "option \"$name\" not found")
+        if how == "set" { out[i] = "$name=$value" } else { let _ = out.remove(i) ?? continue }
+    }
+    out
+}
+fn far_shown(options: Vec<str>) -> Value { if options.len() == 0 { .Null } else { .Array([Value.Text(o.clone()) for o in options]) } }
+
+// -- how it is written -------------------------------------------------------
+
+fn Parser.sees_mapping(p: Parser) -> bool { p.sees("user") && p.sees_at(1, "mapping") && (p.sees_at(2, "for") || p.sees_at(2, "if")) }
+/// After `CREATE SERVER` and the like.
+fn Parser.create_far(mut p: Parser, mut s: ThingSpec) fails { SqlError } {
+    match s.class {
+        .Wrapper => { s.name = plain(p.name()?); p.handlers()? }
+        .Server => {
+            s.name = plain(p.name()?)
+            let (kind, version) = ("", "")
+            if p.take("type") { kind = p.literal()? }
+            if p.take("version") { if !p.take("null") { version = p.literal()? } }
+            for w in ["foreign", "data", "wrapper"] { p.need(w)? }
+            s.table = plain(p.name()?)
+            s.texts = [move kind, move version]
+        }
+        _ => {
+            p.need("for")?
+            s.name = plain(if p.take("user") { "" } else { p.user_name()? })
+            p.need("server")?
+            s.table = plain(p.name()?)
+        }
+    }
+    s.said = p.far_options()?
+}
+/// `IMPORT FOREIGN SCHEMA`, which always fails: no wrapper here has a handler.
+fn Parser.import_far(mut p: Parser) -> Statement fails { SqlError } {
+    let _ = p.name()?
+    if p.take_all(["limit", "to"]) || p.take("except") { p.need("(")?; while true { let _ = p.table_name()?; if !p.take(",") { break } }; p.need(")")? }
+    for w in ["from", "server"] { p.need(w)? }
+    let s = ThingSpec { class: .Foreign, name: plain(p.name()?) }
+    p.need("into")?
+    s.table = plain(p.name()?)
+    s.said = p.far_options()?
+    .MakeThing(move s)
+}
+/// `HANDLER f` and the like. Without an extension no function can be one.
+priv fn Parser.handlers(mut p: Parser) fails { SqlError } {
+    while true {
+        if p.take_all(["no", "handler"]) || p.take_all(["no", "validator"]) { continue }
+        let handler = p.take("handler")
+        if !handler && !p.take("validator") { return }
+        let name = p.table_name()?
+        fail bad("42883", "function ${name.shown()}(${if handler { "" } else { "text[], oid" }}) does not exist")
+    }
+}
+/// What `ALTER` says about one of these besides its name and owner.
+fn Parser.alter_far(mut p: Parser, class: Class) -> ThingTurn fails { SqlError } {
+    let at = p.i
+    let version: Option<str> = .None
+    if class is .Wrapper { p.handlers()? }
+    if class is .Server && p.take("version") { version = .Some(if p.take("null") { "" } else { p.literal()? }) }
+    let said = p.far_options()?
+    if p.i == at { fail p.wrong() }
+    .Far { version: move version, said: move said }
+}
+
+// -- making and changing -----------------------------------------------------
+
+priv fn Ctx.role_shown(c: Ctx, number: i64) -> str { if number == 0 { "public" } else { c.name_of(number) } }
+priv fn Ctx.mapping_role(c: Ctx, name: str) -> i64 fails { SqlError } { if name == "public" { 0 } else { c.role_number(name)? } }
+fn Db.mapping(db: Db, server: i64, role: i64, me: u64) -> Option<Object> {
+    for o in db.objects { if o.class is .Mapping && o.on == server && o.numbers[0] == role && o.there(me) { return .Some(o.clone()) } }
+    .None
+}
+fn Ctx.make_far(mut c: Ctx, mut db: Db, s: ThingSpec, mut o: Object) fails { SqlError } {
+    if s.class is .Wrapper {
+        if c.who.limited {
+            fail SqlError { code: "42501", msg: "permission denied to create foreign-data wrapper \"${s.name.name}\"", hint: "Must be superuser to create a foreign-data wrapper." }
+        }
+        o.texts = far_kept([], s.said)?
+        return
+    }
+    let of = db.need_thing(.Wrapper, s.table, plain(""), c.me)?
+    if !c.who.may(db, "W", of.oid, A_USAGE, c.me) { fail no_right("foreign-data wrapper ${of.name}") }
+    o.numbers.push(of.oid)
+    o.texts = s.texts.clone()
+    if of_files(of) && s.said.len() > 0 { fail SqlError { code: "HV00D", msg: "invalid option \"${s.said[0].1}\"", hint: "There are no valid options in this context." } }
+    for x in far_kept([], s.said)? { o.texts.push(x.clone()) }
+}
+/// Someone may map themselves with the right to use a server, and its owner everyone.
+priv fn Ctx.may_map(c: Ctx, db: Db, server: Object, role: i64) fails { SqlError } {
+    if !c.who.limited || c.who.roles.contains(server.numbers[0]) { return }
+    if role == c.who.number && role != 0 { if !c.who.may(db, "V", server.oid, A_USAGE, c.me) { fail no_right("foreign server ${server.name}") }; return }
+    fail not_owner("foreign server ${server.name}")
+}
+fn Ctx.map_user(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer fails { SqlError } {
+    let role = c.mapping_role(s.name.name)?
+    let server = db.need_thing(.Server, s.table, plain(""), c.me)?
+    c.may_map(db, server, role)?
+    if db.mapping(server.oid, role, c.me).is_some() {
+        let msg = "user mapping for \"${c.role_shown(role)}\" already exists for server \"${server.name}\""
+        if s.if_missing { return Answer { tag: "CREATE USER MAPPING", notices: ["$msg, skipping"] } }
+        fail bad("42710", msg)
+    }
+    let oid = db.new_oid()
+    db.put_object(Object { class: .Mapping, oid, name: "", on: server.oid, numbers: [role], texts: far_kept([], s.said)? }, c.me)
+    done("CREATE USER MAPPING")
+}
+/// `ALTER USER MAPPING` with options, and `DROP USER MAPPING` without.
+fn Ctx.change_mapping(mut c: Ctx, mut db: Db, name: Name, on: Name, said: Option<Vec<(str, str, str)>>, if_exists: bool) -> Answer fails { SqlError } {
+    let out = done(if said.is_some() { "ALTER USER MAPPING" } else { "DROP USER MAPPING" })
+    let role = c.mapping_role(name.name) catch { e => { if !if_exists { fail move e }; out.notices.push("role \"${name.name}\" does not exist, skipping"); return out } }
+    let server = db.need_thing(.Server, on, plain(""), c.me) catch { e => { if !if_exists { fail move e }; out.notices.push("${e.msg}, skipping"); return out } }
+    let .Some(o) = db.mapping(server.oid, role, c.me) else {
+        let msg = "user mapping for \"${c.role_shown(role)}\" does not exist for server \"${server.name}\""
+        if !if_exists { fail bad("42704", msg) }
+        out.notices.push("$msg, skipping")
+        return out
+    }
+    c.may_map(db, server, role)?
+    if said is .Some(all) { let next = o.clone(); next.texts = far_kept(o.texts, all)?; db.put_object(move next, c.me) } else { db.drop_object(.Mapping, o.oid, c.me) }
+    out
+}
+/// What a statement says about the options of a server or a wrapper.
+fn alter_far(mut o: Object, version: Option<str>, said: Vec<(str, str, str)>) fails { SqlError } {
+    let from: u64 = if o.class is .Server { 2 } else { 0 }
+    let rest = far_kept([o.texts[i].clone() for i in from..o.texts.len()], said)?
+    let next: Vec<str> = []
+    if from == 2 { next.push(o.texts[0].clone()); next.push(if version is .Some(v) { v.clone() } else { o.texts[1].clone() }) }
+    for x in rest { next.push(x.clone()) }
+    o.texts = move next
+}
+
+// -- what goes with what -----------------------------------------------------
+
+/// Something that is there only as long as another thing is: its number, whether it is a table, how it is called, and
+/// what it needs. `text` is given where the whole line is known.
+pub struct Hanger { oid: i64, table: bool = false, what: str, needs: str, text: str = "" }
+fn Ctx.far_title(c: Ctx, db: Db, o: Object) -> str {
+    if o.class is .Mapping {
+        return "user mapping for ${c.role_shown(o.numbers[0])} on server ${if db.object(.Server, o.on, c.me) is .Some(i) { db.objects[i].name.clone() } else { "" }}"
+    }
+    db.thing_title(o, c.me)
+}
+fn Ctx.hangers(c: Ctx, db: Db, of: Object) -> Vec<Hanger> {
+    let out: Vec<Hanger> = []
+    let needs = c.far_title(db, of)
+    let near: Vec<(i64, Option<Object>)> = []
+    for o in db.objects {
+        if !o.there(c.me) { continue }
+        let hangs = match of.class {
+            .Wrapper => o.class is .Server && o.numbers[1] == of.oid,
+            .Server => o.class is .Mapping && o.on == of.oid,
+            .Dictionary => o.class is .Config && uses_dictionary(o, of.oid),
+            .WordTemplate => o.class is .Dictionary && o.numbers.len() > 1 && o.numbers[1] == of.oid,
+            .Family => o.class is .OpClass && o.numbers[1] == of.oid,
+            _ => false,
+        }
+        if hangs { near.push((o.oid, .Some(o.clone()))) }
+        if of.class is .Server && o.class is .Foreign && o.name == "" && o.numbers[0] == of.oid { near.push((o.on, .None)) }
+    }
+    near.sort_by({ (a: (i64, Option<Object>), b: (i64, Option<Object>)) -> std.Ordering => a.0.cmp(b.0) })
+    for (oid, thing) in near {
+        if thing is .Some(o) {
+            out.push(Hanger { oid, what: c.far_title(db, o), needs: needs.clone() })
+            for h in c.hangers(db, o) { out.push(h.clone()) }
+        } else {
+            out.push(Hanger { oid, table: true, what: "foreign table ${relation_name(db, oid, c.me)}", needs: needs.clone() })
+            for d in c.dependents(db, [oid], 0, true) { out.push(Hanger { oid: 0, what: d.shown.clone(), needs: "", text: d.why.clone() }) }
+        }
+    }
+    out
+}
+/// Drops what hangs on something, and says what that was.
+fn Ctx.drop_hangers(mut c: Ctx, mut db: Db, all: Vec<Hanger>) -> Vec<str> needs { Machine } {
+    let also: Vec<str> = []
+    for h in all {
+        also.push("drop cascades to ${h.what}")
+        if h.table {
+            let _ = c.drop_oids(mut db, [h.oid])
+        } else if h.oid != 0 && db.thing_by(h.oid, c.me) is .Some(o) {
+            db.drop_objects_on(o.oid, c.me)
+            db.drop_object(o.class, o.oid, c.me)
+        }
+    }
+    also
+}
+
+// -- foreign tables ----------------------------------------------------------
+
+fn Table.is_far(t: Table) -> bool { t.state.contains("F") }
+/// Fails for a constraint that a foreign table cannot have.
+fn near_only(t: Table, what: str) fails { SqlError } { if t.is_far() { fail bad("0A000", "$what constraints are not supported on foreign tables") } }
+fn Ctx.need_server(c: Ctx, db: Db, name: str) -> i64 fails { SqlError } {
+    let s = db.need_thing(.Server, plain(name), plain(""), c.me)?
+    if !c.who.may(db, "V", s.oid, A_USAGE, c.me) { fail no_right("foreign server ${s.name}") }
+    s.oid
+}
+/// The options of a foreign table, or of a column of it.
+priv fn Db.far_part(db: Db, table: i64, column: str, me: u64) -> Option<Object> {
+    for o in db.objects { if o.class is .Foreign && o.on == table && o.name == column && o.there(me) { return .Some(o.clone()) } }
+    .None
+}
+fn Db.far_column(db: Db, table: i64, column: str, me: u64) -> Value { if db.far_part(table, column, me) is .Some(o) { far_shown(o.texts) } else { .Null } }
+fn Ctx.keep_far(mut c: Ctx, mut db: Db, t: Table, column: str, said: Vec<(str, str, str)>, server: i64) fails { SqlError } {
+    if !t.is_far() { fail bad("42809", "\"${t.name}\" is not a foreign table") }
+    let there = db.far_part(t.oid, column, c.me)
+    let o = Object { class: .Foreign, oid: 0, name: column.clone(), on: t.oid, numbers: [server] }
+    if there is .Some(x) { o = x.clone() } else { o.oid = db.new_oid() }
+    o.texts = far_kept(o.texts, said)?
+    let files = db.reads_files(if db.far_part(t.oid, "", c.me) is .Some(x) { x.numbers[0] } else { server }, c.me)
+    if column != "" && o.texts.len() == 0 { if there.is_some() { db.drop_object(.Foreign, o.oid, c.me) }; return }
+    db.put_object(move o, c.me)
+    if files { c.vet_file(db, t, column, said)? }
+}
+// -- files -------------------------------------------------------------------
+
+/// Whether someone may read or write files of the server.
+fn Ctx.may_use_files(c: Ctx, writes: bool, what: str) fails { SqlError } {
+    let (role, name): (i64, str) = if writes { (4570, "pg_write_server_files") } else { (4569, "pg_read_server_files") }
+    if c.who.limited && !c.who.roles.contains(role) {
+        fail SqlError { code: "42501", msg: "permission denied to $what", detail: "Only roles with privileges of the \"$name\" role may $what.",
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone." }
+    }
+    if c.confined {
+        fail SqlError { code: "42501", msg: "permission denied to $what", detail: "Files are not for connections that come through the port of a database.",
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone." }
+    }
+}
+/// The way to a file from the directory that is open to statements.
+priv fn inner_path(path: str) -> str needs { Machine } fails { SqlError } {
+    let base = Machine.files()
+    if base == "" {
+        fail SqlError { code: "0A000", msg: "files of the server are not open to statements",
+            hint: "Start microcyte with --files DIR to open those in a directory, or use psql's \\copy." }
+    }
+    let inner = if path.starts_with("$base/") { path[base.len() + 1..path.len()].clone() } else { "" }
+    for part in inner.split("/") {
+        if part is "" | "." | ".." || part.contains("\u{0}") {
+            fail SqlError { code: "42501", msg: "file \"$path\" is not open to statements", detail: "Only those in $base are." }
+        }
+    }
+    inner
+}
+priv fn file_trouble(path: str, kind: std.sys.IoKind, writes: bool) -> SqlError {
+    if kind is .IsDir { return bad("42809", "\"$path\" is a directory") }
+    let (code, why): (str, str) = match kind { .NotFound | .NotDir => ("58P01", "No such file or directory"), .Denied | .NotPermitted => ("42501", "Permission denied"), _ => ("58030", "$kind") }
+    SqlError { code, msg: "could not open file \"$path\" for ${if writes { "writing" } else { "reading" }}: $why",
+        hint: "COPY ${if writes { "TO" } else { "FROM" }} instructs the PostgreSQL server process to ${if writes { "write" } else { "read" }} a file. You may want a client-side facility such as psql's \\copy." }
+}
+fn take_server_file(path: str) -> Vec<u8> needs { Machine } fails { SqlError } {
+    let inner = inner_path(path)?
+    Machine.take_file(inner, COPY_ROOM) catch { e => fail file_trouble(path, e.kind, false) }
+}
+fn put_server_file(path: str, data: Vec<u8>) needs { Machine } fails { SqlError } {
+    let inner = inner_path(path)?
+    Machine.put_file(inner, data) catch { e => fail file_trouble(path, e.kind, true) }
+}
+/// The wrapper of a server, if it is the one that reads files.
+priv fn Db.reads_files(db: Db, server: i64, me: u64) -> bool {
+    if db.object(.Server, server, me) is .Some(s) && db.object(.Wrapper, db.objects[s].numbers[1], me) is .Some(w) { of_files(db.objects[w]) } else { false }
+}
+fn of_files(o: Object) -> bool { o.class is .Wrapper && o.name == "file_fdw" && o.numbers.len() > 1 }
+/// The options of a foreign table and its columns, as those of `COPY`, and the file.
+priv fn Db.file_form(db: Db, t: Table, me: u64) -> (str, CopyForm, Vec<u64>) fails { SqlError } {
+    let places = [i for i in 0..t.columns.len() if t.columns[i].made_of == ""]
+    let s = CopySpec { table: .None, columns: [], query: .None, reads: true, options: [], where_: .None, pos: 0 }
+    let file = ""
+    if db.far_part(t.oid, "", me) is .Some(o) {
+        for x in o.texts {
+            let cut = x.split_once("=") catch { _ => continue }
+            if cut.before == "filename" { file = cut.after.clone() } else { s.options.push((cut.before.clone(), .Word(cut.after.clone()), 0)) }
+        }
+    }
+    for what in ["force_not_null", "force_null"] {
+        let yes = ["$what=$v" for v in ["true", "on", "1", "yes"]]
+        let on = [t.columns[i].name.clone() for i in places if db.far_part(t.oid, t.columns[i].name, me) is .Some(o) && o.texts.any({ x => yes.contains(lower(x)) })]
+        if on.len() > 0 { s.options.push((what.clone(), .List(move on), 0)) }
+    }
+    (move file, s.form([t.columns[i].name.clone() for i in places])?, move places)
+}
+/// Looks at what was said about a table whose rows are in a file.
+priv fn Ctx.vet_file(c: Ctx, db: Db, t: Table, column: str, said: Vec<(str, str, str)>) fails { SqlError } {
+    for (how, name, _) in said {
+        if how == "drop" { continue }
+        if column != "" {
+            if !(name is "force_not_null" | "force_null") { fail SqlError { code: "HV00D", msg: "invalid option \"$name\"" } }
+            continue
+        }
+        if !(name is "filename" | "program" | "format" | "header" | "delimiter" | "quote" | "escape" | "null" | "default" | "encoding" | "on_error" | "log_verbosity" | "reject_limit") {
+            fail SqlError { code: "HV00D", msg: "invalid option \"$name\"" }
+        }
+        if name == "program" { fail unsupported("the option \"program\" of a file_fdw foreign table", 0) }
+        if name == "filename" && (c.confined || (c.who.limited && !c.who.roles.contains(4569))) {
+            fail SqlError { code: "42501", msg: "permission denied to set the \"filename\" option of a file_fdw foreign table",
+                detail: if c.who.limited { "Only roles with privileges of the \"pg_read_server_files\" role may set this option." } else { "Files are not for connections that come through the port of a database." } }
+        }
+    }
+    let (file, _, _) = db.file_form(t, c.me)?
+    if file == "" { fail bad("HV002", "either filename or program is required for file_fdw foreign tables") }
+}
+fn Db.far_file(db: Db, table: i64, me: u64) -> Option<str> {
+    let o = db.far_part(table, "", me) ?? return .None
+    for x in o.texts { if x.starts_with("filename=") && db.reads_files(o.numbers[0], me) { return .Some(x[9..x.len()].clone()) } }
+    .None
+}
+/// The rows of a foreign table, which are in a file.
+fn Ctx.far_scan(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let t = db.tables[at].clone()
+    if !(if db.far_part(t.oid, "", c.me) is .Some(o) { db.reads_files(o.numbers[0], c.me) } else { false }) { fail db.no_handler(t.oid, c.me) }
+    let (file, f, places) = db.file_form(t, c.me)?
+    let h = c.read_rows(db, t, places, f, take_server_file(file)?)?
+    if h.wrong is .Some(e) { fail e.clone() }
+    let out: Vec<Vec<Value>> = []
+    for r in h.rows {
+        let row = [Value.Null for _ in t.columns]
+        for k in 0..places.len() { if r[k] is .Some(v) { row[places[k]] = v.clone() } }
+        c.base = base
+        if c.passes(db, tests, which, row)? { c.hold_row(row)?; out.push(move row) }
+    }
+    out
+}
+/// Why a foreign table cannot be changed.
+fn Db.not_changed(db: Db, table: i64, verb: str, me: u64) -> SqlError {
+    if db.far_part(table, "", me) is .Some(o) && db.reads_files(o.numbers[0], me) && db.table_of(table, me) is .Some(at) {
+        return bad("0A000", "cannot $verb foreign table \"${db.tables[at].name}\"")
+    }
+    db.no_handler(table, me)
+}
+/// Why nothing can be read from or written to a foreign table.
+fn Db.no_handler(db: Db, table: i64, me: u64) -> SqlError {
+    let name = ""
+    if db.far_part(table, "", me) is .Some(o) && db.object(.Server, o.numbers[0], me) is .Some(s) && db.object(.Wrapper, db.objects[s].numbers[1], me) is .Some(w) {
+        name = db.objects[w].name.clone()
+    }
+    bad("55000", "foreign-data wrapper \"$name\" has no handler")
+}
+/// The rows of the system tables about all this.
+fn Ctx.far_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    let sort: Class = match name { "pg_foreign_data_wrapper" => .Wrapper, "pg_foreign_server" => .Server, "pg_foreign_table" => .Foreign, _ => .Mapping }
+    for o in db.objects {
+        if o.class != sort || !o.there(c.me) { continue }
+        match name {
+            "pg_foreign_data_wrapper" => out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(0), .Int(0), c.acl_of(db, "x", o.oid, ""), far_shown(o.texts)]),
+            "pg_foreign_server" => out.push([.Int(o.oid), .Text(o.name.clone()), .Int(o.numbers[0]), .Int(o.numbers[1]), if o.texts[0] == "" { .Null } else { .Text(o.texts[0].clone()) },
+                if o.texts[1] == "" { .Null } else { .Text(o.texts[1].clone()) }, c.acl_of(db, "x", o.oid, ""), far_shown([o.texts[i].clone() for i in 2..o.texts.len()])]),
+            "pg_foreign_table" => { if o.name == "" { out.push([.Int(o.on), .Int(o.numbers[0]), far_shown(o.texts)]) } }
+            "pg_user_mapping" => out.push([.Int(o.oid), .Int(o.numbers[0]), .Int(o.on), far_shown(o.texts)]),
+            _ => {
+                let server = if db.object(.Server, o.on, c.me) is .Some(i) { db.objects[i].name.clone() } else { "" }
+                let role = c.role_shown(o.numbers[0])
+                out.push([.Int(o.oid), .Int(o.on), .Text(move server), .Int(o.numbers[0]), .Text(move role),
+                    if c.who.limited && !c.who.roles.contains(o.numbers[0]) { .Null } else { far_shown(o.texts) }])
+            }
+        }
+    }
+    out
+}

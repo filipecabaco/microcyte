@@ -1,0 +1,220 @@
+namespace microcyte
+// The rights and owners of what is new, and `OWNER TO`.
+
+/// `ALTER DEFAULT PRIVILEGES`
+fn Ctx.grant_later(mut c: Ctx, mut db: Db, g: GrantSpec) -> Answer fails { SqlError } {
+    let whose: Vec<i64> = []
+    for r in g.roles {
+        let n = c.role_number(r)?
+        if c.who.limited && !c.who.roles.contains(n) { fail bad("42501", "permission denied to change default privileges") }
+        whose.push(n)
+    }
+    if g.roles.len() == 0 { whose.push(c.who.number) }
+    let spaces: Vec<i64> = []
+    for s in g.schemas { spaces.push(db.need_schema(s, c.me)?) }
+    let (bits, some_) = g.bits(g.sort)? catch { SqlError { code, msg, .. } => fail bad(code, msg.replace("for table", "for relation")) }
+    if g.schemas.len() == 0 { spaces.push(0) } else if g.sort == "n" { fail bad("0LP01", "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS") }
+    let to: Vec<i64> = []
+    for n in g.to { to.push(if n == "public" { 0 } else { c.role_number(n)? }) }
+    if g.give && g.option && to.contains(0) { fail bad("0LP01", "grant options can only be granted to roles") }
+    if some_.len() > 0 { fail bad("0LP01", "default privileges cannot be set for columns") }
+    for r in whose { for s in spaces {
+        let at = db.default_at(r, s, g.sort, c.me)
+        let base: Vec<Grant> = if s == 0 { default_acl(g.sort, r, 0) } else { [] }
+        let list = if at is .Some(i) { default_grants(db.objects[i]) } else { base.clone() }
+        let next = changed_acl(list, r, r, to, bits, g)?
+        if same_acl(next, base) { if at is .Some(i) { let own = db.objects[i].oid; db.drop_object(.Default, own, c.me) }; continue }
+        let numbers: Vec<i64> = [r, 0, 1]
+        for n in grant_numbers(next) { numbers.push(n) }
+        let own = if at is .Some(i) { db.objects[i].oid } else { db.new_oid() }
+        db.put_object(Object { class: .Default, oid: own, schema: s, on: s, texts: [g.sort.clone()], numbers: move numbers }, c.me)
+    } }
+    done("ALTER DEFAULT PRIVILEGES")
+}
+fn default_grants(o: Object) -> Vec<Grant> { grants_of(o.numbers) }
+priv fn same_acl(a: Vec<Grant>, b: Vec<Grant>) -> bool { a.len() == b.len() && a.all({ x => b.contains(x) }) }
+priv fn Db.default_at(db: Db, role: i64, schema: i64, sort: str, me: u64) -> Option<u64> {
+    if !db.guarded { return .None }
+    db.objects.find_index({ o => o.class is .Default && o.numbers[0] == role && o.schema == schema && o.texts[0] == sort && o.there(me) })
+}
+/// What something new begins with, where `ALTER DEFAULT PRIVILEGES` said anything about it.
+priv fn Db.first_acl(db: Db, role: i64, schema: i64, sort: str, me: u64) -> Option<Vec<Grant>> {
+    let everywhere = db.default_at(role, 0, sort, me)
+    let here = if schema == 0 { Option<u64>.None } else { db.default_at(role, schema, sort, me) }
+    if everywhere.is_none() && here.is_none() { return .None }
+    let out = if everywhere is .Some(i) { default_grants(db.objects[i]) } else { default_acl(sort, role, 0) }
+    if here is .Some(i) {
+        for x in default_grants(db.objects[i]) {
+            if out.find_index({ o => o.to == x.to && o.by == x.by }) is .Some(k) {
+                out[k].bits = out[k].bits | x.bits
+                out[k].again = out[k].again | x.again
+            } else {
+                out.push(x)
+            }
+        }
+    }
+    if same_acl(out, default_acl(sort, role, 0)) { .None } else { .Some(move out) }
+}
+/// Whatever a statement made since `from` belongs to who made it.
+fn Ctx.claim(mut c: Ctx, mut db: Db, from: i64) {
+    let to = db.next_oid
+    if to <= from { return }
+    defer c.claimed.push((from, to))
+    let owner = c.who.number
+    if owner == OWNER && !db.guarded { return }
+    let new: Vec<(str, i64, i64, bool)> = []
+    for t in db.tables { if t.oid >= from && t.oid < to && t.there(c.me) { new.push(("r", t.oid, t.schema, t.temp != 0)) } }
+    for q in c.sequences { if q.oid >= from && q.oid < to && there(db, q, c.me) { new.push(("S", q.oid, sequence_schema(db, q, c.me), q.temp != 0)) } }
+    for s in db.schemas { if s.oid >= from && s.oid < to && s.there(c.me) { new.push(("n", s.oid, 0, false)) } }
+    for o in db.objects {
+        if o.oid >= from && o.oid < to && (o.class is .Type | .Function) && o.there(c.me) { new.push((if o.class is .Type { "T" } else { "f" }, o.oid, o.schema, o.temp)) }
+    }
+    for (sort, oid, schema, temp) in new {
+        if db.rights_at(oid, "", c.me).is_some() || c.claimed.any({ r => oid >= r.0 && oid < r.1 }) { continue }
+        // One that belongs to a column belongs to who owns the table.
+        let whose = if sort == "S" && c.sequences.find_index({ q => q.oid == oid && q.table != 0 }) is .Some(i) { db.owner_of(c.sequences[i].table, c.me) } else { owner }
+        let first = if temp { Option<Vec<Grant>>.None } else { db.first_acl(owner, schema, sort, c.me) }
+        if whose != OWNER || first.is_some() { db.keep_rights(sort, oid, "", whose, first, temp, c.me) }
+    }
+
+}
+/// `OWNER TO`. Rights that the old owner gave are now those of the new one.
+fn Ctx.hand_over(mut c: Ctx, mut db: Db, sort: str, oid: i64, name: str, temp: bool) fails { SqlError } {
+    let to = c.role_number(name)?
+    let was = db.owner_of(oid, c.me)
+    if was == to { return }
+    if c.who.limited {
+        if !(if c.users is .Some(u) { u.becomes(c.who.name, to) } else { false }) { fail bad("42501", "must be able to SET ROLE \"${c.role_name(name)}\"") }
+        let home = if sort == "r" { if db.table_of(oid, c.me) is .Some(i) { db.tables[i].schema } else { 0 } } else { 0 }
+        if home > 0 && !c.someone(to).may(db, "n", home, A_CREATE, c.me) { fail no_right("schema ${db.schema_name(home)}") }
+    }
+    c.move_owner(mut db, sort, oid, was, to, temp)
+    if sort == "r" { for q in c.sequences.clone() { if q.table == oid && there(db, q, c.me) { c.move_owner(mut db, "S", q.oid, db.owner_of(q.oid, c.me), to, q.temp != 0) } } }
+}
+priv fn Ctx.move_owner(mut c: Ctx, mut db: Db, sort: str, oid: i64, was: i64, to: i64, temp: bool) {
+    let next: Option<Vec<Grant>> = if db.granted(oid, "", c.me) is .Some(g) { .Some(passed_on(g, was, to)) } else { .None }
+    db.keep_rights(sort, oid, "", to, next, temp, c.me)
+    if sort == "r" && db.table_of(oid, c.me) is .Some(i) {
+        for k in db.tables[i].columns.clone() {
+            if db.granted(oid, k.name, c.me) is .Some(g) { db.keep_rights("c", oid, k.name, 0, .Some(passed_on(g, was, to)), temp, c.me) }
+        }
+    }
+}
+priv fn passed_on(g: Vec<Grant>, was: i64, to: i64) -> Vec<Grant> {
+    let out: Vec<Grant> = []
+    for x in g {
+        let y = Grant { to: if x.to == was { to } else { x.to }, by: if x.by == was { to } else { x.by }, bits: x.bits, again: x.again }
+        if out.find_index({ o => o.to == y.to && o.by == y.by }) is .Some(i) { out[i].bits = out[i].bits | y.bits; out[i].again = out[i].again | y.again } else { out.push(y) }
+    }
+    out
+}
+/// `REASSIGN OWNED BY`
+fn Ctx.reassign(mut c: Ctx, mut db: Db, from: Vec<str>, to: str) -> Answer fails { SqlError } {
+    let new = c.role_number(to)?
+    for n in from {
+        let old = c.role_number(n)?
+        if c.who.limited && !(c.who.roles.contains(old) && c.who.roles.contains(new)) {
+            fail denied("permission denied to reassign objects", "Only roles with privileges of role \"${c.role_name(n)}\" may reassign objects owned by it.")
+        }
+        if old == OWNER { fail SqlError { code: "2BP01", msg: "cannot reassign ownership of objects owned by role ${quote_name(c.role_name(n))} because they are required by the database system" } }
+        for o in db.objects.clone() {
+            if o.class is .Rights && o.name == "" && o.numbers[1] == old && o.there(c.me) {
+                c.move_owner(mut db,
+                    match o.numbers[0] { IN_NAMESPACE => "n", IN_PROC => "f", IN_TYPE => "T", _ => if db.table_of(o.on, c.me).is_some() { "r" } else { "S" } }, o.on, old,
+                    new, o.temp)
+            }
+        }
+        for o in db.objects.clone() {
+            if is_thing(o.class) && !(o.class is .Mapping) && o.numbers[0] == old && o.there(c.me) { let next = o.clone(); next.numbers[0] = new; db.put_object(move next, c.me) }
+        }
+    }
+    done("REASSIGN OWNED")
+}
+/// `DROP OWNED BY`: all of this database that belongs to a role, and what it was let do with anything else.
+fn Ctx.drop_owned(mut c: Ctx, mut db: Db, names: Vec<str>, cascade: bool) -> Answer needs { Machine } fails { SqlError } {
+    let gone: Vec<i64> = []
+    for n in names {
+        let who = c.role_number(n)?
+        if who == OWNER { fail SqlError { code: "2BP01", msg: "cannot drop objects owned by role ${quote_name(c.role_name(n))} because they are required by the database system" } }
+        if c.who.limited && !c.who.roles.contains(who) {
+            fail denied("permission denied to drop objects", "Only roles with privileges of role \"${c.role_name(n)}\" may drop objects owned by it.")
+        }
+        gone.push(who)
+    }
+    let said: Vec<str> = []
+    for o in db.objects.clone() { if o.class is .Operator && gone.contains(o.numbers[0]) && o.there(c.me) {
+        let users = c.oper_users(db, o)
+        if users.len() > 0 && !cascade {
+            fail SqlError { code: "2BP01", msg: "cannot drop desired object(s) because other objects depend on them",
+                detail: std.text.join([db.spelled("${u.what} depends on ${u.needs}", c.me) for u in users], "\n"),
+                hint: "Use DROP ... CASCADE to drop the dependent objects too." }
+        }
+        for l in c.drop_oper_oid(mut db, o.oid)? { said.push(l.clone()) }
+    } }
+    for o in db.objects.clone() { if o.class is .Mapping && gone.contains(o.numbers[0]) && o.there(c.me) { db.drop_object(.Mapping, o.oid, c.me) } }
+    for o in db.objects.clone() { if is_ops(o.class) && gone.contains(o.numbers[0]) && o.there(c.me) { db.drop_objects_on(o.oid, c.me); db.drop_object(o.class, o.oid, c.me) } }
+    for o in db.objects.clone() {
+        if is_thing(o.class) && !(o.class is .Rule | .Operator | .Mapping | .Family | .OpClass) && gone.contains(o.numbers[0]) && o.there(c.me) {
+            let _ = c.drop_things(mut db, o.class,
+                [Name { schema: if o.schema == 0 || o.class is .Extension { "" } else { db.schema_name(o.schema) }, name: o.name.clone() }], plain(""), true, cascade)?
+        }
+    }
+    let mine = [o.clone() for o in db.objects if o.class is .Rights && o.name == "" && gone.contains(o.numbers[1]) && o.there(c.me)]
+    for o in mine {
+        let at = db.rights_at(o.on, "", c.me)
+        // It may have gone with something else already.
+        if at.is_none() { continue }
+
+        match o.numbers[0] {
+            IN_NAMESPACE => { let s = db.schema_name(o.on); for m in c.drop_schemas(mut db, [move s], true, cascade)?.notices { said.push(m.clone()) } }
+            IN_PROC => {
+                let r = db.routine(o.on, c.me) ?? continue
+                for m in c.drop_routines(mut db, if r.procedure { "procedure" } else if r.sums() { "aggregate" } else { "function" }, [RoutineRef { name: Name { schema: db.schema_name(r.schema), name: r.name.clone() }, args: .Some([ArgSpec { name: a.name.clone(), mode: a.mode.clone(), ty: a.ty.clone() } for a in r.args]), pos: 0 }], true, cascade)?.notices {
+                    said.push(m.clone())
+                }
+            }
+            IN_TYPE => {
+                let i = db.type_object(o.on, c.me) ?? continue
+                let name = Name { schema: db.schema_name(db.objects[i].schema), name: db.objects[i].name.clone() }
+                for m in c.drop_types(mut db, [move name], true, cascade, "type")?.notices { said.push(m.clone()) }
+            }
+            _ => {
+                if db.table_of(o.on, c.me) is .Some(i) {
+                    let t = db.tables[i].clone()
+                    for m in c.drop_tables(mut db, [Name { schema: db.schema_name(t.schema), name: t.name.clone() }], true, cascade, t.word())?.notices {
+                        said.push(m.clone())
+                    }
+                }
+                else if c.sequences.find_index({ q => q.oid == o.on && there(db, q, c.me) }) is .Some(k) {
+                    if c.sequences[k].table == 0 {
+                        let q = c.sequences[k].clone()
+                        for m in c.drop_sequences(mut db, [Name { schema: db.schema_name(q.schema), name: q.name.clone() }], true, cascade)?.notices {
+                            said.push(m.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for o in db.objects.clone() {
+        if !o.there(c.me) { continue }
+        if o.class is .Default && gone.contains(o.numbers[0]) { db.drop_object(.Default, o.oid, c.me); continue }
+        if o.class is .Rights | .Default && grants_of(o.numbers).any({ x => gone.contains(x.to) }) {
+            let next = o.clone()
+            next.numbers = o.numbers.slice(0, 3)
+            for n in grant_numbers([x for x in grants_of(o.numbers) if !gone.contains(x.to)]) { next.numbers.push(n) }
+            db.put_object(move next, c.me)
+        }
+        if o.class is .Policy {
+            let p = o.policy()
+            if p.roles.any({ r => gone.contains(r) }) {
+                p.roles.retain({ r => !gone.contains(r) })
+                if p.roles.len() == 0 { db.drop_object(.Policy, o.oid, c.me) } else { db.keep_policy(p, c.me) }
+            }
+        }
+    }
+    if c.users is .Some(u) && u.acls.get_cloned(c.database) is .Some(g) && g.any({ x => gone.contains(x.to) }) {
+        c.stage(acl_line(c.database, [x for x in g if !gone.contains(x.to)]))
+    }
+    Answer { tag: "DROP OWNED", notices: move said }
+}

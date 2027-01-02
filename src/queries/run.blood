@@ -1,0 +1,589 @@
+namespace microcyte
+// Runs queries. Each step holds its rows in memory: databases are small, and what a statement may hold is limited.
+
+fn Ctx.truth(mut c: Ctx, db: Db, n: Node, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } { c.eval(db, n, row)? is .Bool(true) }
+
+fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    match node {
+        .Const(v) => v.clone(),
+        .Param { n, .. } => if n >= SLOTS { c.vars[n - SLOTS].value.clone() } else if c.generic && n <= c.params.len() { c.params[n - 1].1.clone() } else { fail bad("42P02", "there is no parameter $$$n") },
+        .Col(i) => row[i - c.base].clone(),
+        .Outer { up, i } => c.outer[c.outer.len() - up][i].clone(),
+        .And(a, b) => {
+            let x = c.eval(db, a, row)?
+            if x is .Bool(false) { return x }
+            let y = c.eval(db, b, row)?
+            if y is .Bool(false) { y } else if x.is_null() { x } else { y }
+        }
+        .Or(a, b) => {
+            let x = c.eval(db, a, row)?
+            if x is .Bool(true) { return x }
+            let y = c.eval(db, b, row)?
+            if y is .Bool(true) { y } else if x.is_null() { x } else { y }
+        }
+        .Not(x) => if c.eval(db, x, row)? is .Bool(v) { .Bool(!v) } else { .Null },
+        .Compare { op, l, r } => {
+            // Most comparisons are of a column with a constant, and need no copies.
+            if l is .Col(i) && r is .Const(y) { return compared(op, row[i - c.base], y) }
+            let x = c.eval(db, l, row)?
+            if x.is_null() { return .Null }
+            compared(op, x, c.eval(db, r, row)?)
+        }
+        .Math { op, kind, l, r } => {
+            let x = c.eval(db, l, row)?
+            let y = c.eval(db, r, row)?
+            if x.is_null() || y.is_null() { .Null } else { compute(op, kind, x, y, db.zone.get())? }
+        }
+        .Cast { x, from_, to, modifier, explicit } => { let v = c.eval(db, x, row)?; cast(db, v, from_, to, modifier, explicit, c.me)? }
+        .Case { arms, other } => {
+            for i in 0..arms.len() { if c.truth(db, arms[i].0, row)? { return c.eval(db, arms[i].1, row)? } }
+            c.eval(db, other, row)?
+        }
+        .Coalesce(xs) => { for x in xs { let v = c.eval(db, x, row)?; if !v.is_null() { return v } }; .Null }
+        .In { x, list, negated } => {
+            let v = c.eval(db, x, row)?
+            if v.is_null() { return .Null }
+            let unknown = false
+            for y in list {
+                let w = c.eval(db, y, row)?
+                if w.is_null() { unknown = true } else if compare(v, w) == .Equal { return .Bool(!negated) }
+            }
+            if unknown { .Null } else { .Bool(negated) }
+        }
+        .Sub { id, query, use_, x, correlated } => {
+            let left: Value = if x is .Some(e) { c.eval(db, e, row)? } else { .Null }
+            c.subquery(db, id, query, use_, move left, row, correlated)?
+        }
+        .Quantified { op, x, array, all } => {
+            let v = c.eval(db, x, row)?
+            let list = c.eval(db, array, row)?
+            if list.is_null() { return .Null }
+            let ys = cells(list)
+            let unknown = false
+            for y in ys {
+                match compared(op, v, y) { .Bool(hit) => if hit != all { return .Bool(!all) }, _ => unknown = true }
+            }
+            if unknown { .Null } else { .Bool(all) }
+        }
+        .Each { x, array, test_, all } => {
+            let v = c.eval(db, x, row)?
+            let list = c.eval(db, array, row)?
+            if list.is_null() { return .Null }
+            let unknown = false
+            let base = c.base
+            c.base = 0
+            for y in cells(list) {
+                c.step(1)?
+                match c.eval(db, test_, [v.clone(), y.clone()])? { .Bool(hit) => if hit != all { c.base = base; return .Bool(!all) }, _ => unknown = true }
+            }
+            c.base = base
+            if unknown { .Null } else { .Bool(all) }
+        }
+        .Window(i) => row[row.len() - 1 - i].clone(),
+        .Given(k) => if k < c.spreads.len() { c.spreads[k].clone() } else { .Null },
+        .IsNull { x, negated } => .Bool(c.eval(db, x, row)?.is_null() != negated),
+        .IsBool { x, want, negated } => { let hit = if c.eval(db, x, row)? is .Bool(v) { v == want } else { false }; .Bool(hit != negated) }
+        .IsDistinct { l, r, negated } => {
+            let x = c.eval(db, l, row)?
+            let y = c.eval(db, r, row)?
+            let differ = if x.is_null() || y.is_null() { x.is_null() != y.is_null() } else { compare(x, y) != .Equal }
+            .Bool(differ == negated)
+        }
+        .Item { x, i } => {
+            let list = c.eval(db, x, row)?
+            let at = c.eval(db, i, row)?
+            match (list, at) { (.Array(xs), .Int(k)) => if k >= 1 && k <= xs.len().to_i64() { xs[k.to_u64() - 1].clone() } else { .Null },
+                (.Grid { sides, .. }, .Int(k)) => if sides.len() == 1 { pick(list, ty(.Text), [k]) } else { .Null },
+                // The letters of a name are counted from 0.
+                (.Text(s), .Int(k)) => if k >= 0 && k < s.len().to_i64() { .Text(std.text.from_utf8_lossy([s.byte(k.to_u64())])) } else { .Text("") },
+                _ => .Null }
+        }
+        .List(xs) => { let out: Vec<Value> = []; for x in xs { out.push(c.eval(db, x, row)?) }; .Array(move out) }
+        .Call { f, args, types } => {
+            // A long JSON is looked into where it is.
+            if f is .JsonGet | .JsonGetText | .JsonAt | .JsonAtText | .JsonHasKey | .JsonTypeof && args[0] is .Param { .. } | .Col(_) {
+                let key: Value = if args.len() > 1 { c.eval(db, args[1], row)? } else { .Null }
+                if args[0] is .Param { n, .. } && n >= SLOTS { return json_asked(f, c.vars[n - SLOTS].value, key, types[0])? }
+                if args[0] is .Col(i) { return json_asked(f, row[i - c.base], key, types[0])? }
+            }
+            let vs: Vec<Value> = []
+            for a in args { vs.push(c.eval(db, a, row)?) }
+            call_function(mut c, db, f, vs, types)?
+        }
+        .User { oid, args, types, ty: gives, strict, many, .. } => {
+            let vs: Vec<Value> = []
+            for a in args { vs.push(c.eval(db, a, row)?) }
+            if strict && vs.any({ v => v.is_null() }) { return .Null }
+            if many { fail bad("0A000", "set-valued function called in context that cannot accept a set") }
+            let out = c.call_reading(db, oid, move vs, types, gives)?
+            if out.len() > 0 { out[0].clone() } else if gives.is(.Void) { .Text("") } else { .Null }
+        }
+    }
+}
+fn compared(op: Cmp, x: Value, y: Value) -> Value {
+    if x.is_null() || y.is_null() { return .Null }
+    let o = compare(x, y)
+    .Bool(match op { .Eq => o == .Equal, .Ne => o != .Equal, .Lt => o == .Less, .Le => o != .Greater, .Gt => o == .Greater, .Ge => o != .Less })
+}
+
+// -- queries -----------------------------------------------------------------
+
+fn Ctx.query(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if c.trace.is_none() { return c.query_rows(db, q)? }
+    let tried = c.tried
+    let back = c.tread("q", false)
+    let rows = c.query_rows(db, q)?
+    c.note("", rows.len(), 0)
+    c.tread_back(back)
+    c.tried = tried
+    rows
+}
+priv fn Ctx.query_rows(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    for i in 0..q.with_.len() { if !c.with_plans.contains(q.with_[i].0) { c.with_plans.insert(q.with_[i].0, q.with_[i].1.clone()) } }
+    let limit = c.count(db, q.limit, "LIMIT")?
+    let skip = c.count(db, q.offset, "OFFSET")? ?? 0
+    let most: Option<u64> = limit.map({ move n => n.saturating_add(skip) })
+    let first: Option<Vec<Vec<Value>>> = if walk_of(db, q) is .Some(w) && q.body is .Core(p) { c.walk(db, p, w, most ?? std.u64.MAX)? } else { .None }
+    let in_order = first.is_some()
+    let rows = if move first is .Some(got) { move got } else { match q.body {
+        .Core(core) => c.core(db, core, if q.order.len() > 0 { .None } else { limit.map({ move n => n.saturating_add(skip) }) })?,
+        .Values(lists) => {
+            let out: Vec<Vec<Value>> = []
+            for l in lists { let row: Vec<Value> = []; for x in l { row.push(c.eval(db, x, [])?) }; out.push(move row) }
+            c.hold(lists.len() * q.columns.len())?
+            out
+        }
+        .Nested(inner) => c.query(db, inner)?,
+        .Loop { .. } => c.loop_rows(db, q, .None)?,
+        .Set { op, all, l, r } => {
+            let back = c.tread("l", false)
+            let x = c.query(db, l)?
+            c.tread_back(back)
+            let _ = c.tread("r", false)
+            let y = c.query(db, r)?
+            c.tread_back(back)
+            c.step(x.len() + y.len())?
+            combine(op, all, move x, move y)
+        }
+    } }
+    if c.trace.is_some() { c.note("#c", rows.len(), 0) }
+    if q.order.len() > 0 && !in_order {
+        c.step(rows.len() * 4)?
+        let order = q.order
+        rows.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
+    }
+    if q.body is .Core(core) {
+        if core.distinct_on > 0 {
+            let last: Vec<u8> = []
+            let kept: Vec<Vec<Value>> = []
+            for r in move rows {
+                let key: Vec<u8> = []
+                for i in 0..core.distinct_on { push_key(mut key, r[q.order[i].i]) }
+                if kept.len() == 0 || key != last { last = move key; kept.push(move r) }
+            }
+            rows = move kept
+            if c.trace.is_some() { c.note("#u", rows.len(), 0) }
+        }
+        if core.keeps.len() > 0 { c.keep_rows(db, core.keeps, rows, if limit is .Some(n) { n.saturating_add(skip) } else { rows.len() })? }
+        if core.targets.len() > core.visible { for i in 0..rows.len() { rows[i].truncate(core.visible) } }
+    }
+    if skip > 0 { rows = if skip >= rows.len() { [] } else { rows.slice(skip, rows.len()) } }
+    if limit is .Some(n) { if n < rows.len() { rows.truncate(n) } }
+    rows
+}
+fn Ctx.count(mut c: Ctx, db: Db, n: Option<Node>, what: str) -> Option<u64> needs { Machine } fails { SqlError } {
+    let .Some(x) = n else { return .None }
+    let .Int(v) = c.eval(db, x, [])? else { return .None }
+    if v < 0 { fail bad(if what == "LIMIT" { "2201W" } else { "2201X" }, "$what must not be negative") }
+    .Some(v.to_u64())
+}
+/// As `jsonb` is put in order.
+fn json_order(a: Value, b: Value) -> std.Ordering {
+    let x = try { json_rank(Json.parse(words_of(a))?, true)? } catch { _ => Value.Null }
+    let y = try { json_rank(Json.parse(words_of(b))?, true)? } catch { _ => Value.Null }
+    compare(x, y)
+}
+fn by_order(a: Vec<Value>, b: Vec<Value>, order: Vec<Sort>) -> std.Ordering {
+    for o in order {
+        let (x, y) = (a[o.i].is_null(), b[o.i].is_null())
+        if x && y { continue }
+        if x || y { return if x == o.nulls_first { .Less } else { .Greater } }
+        let r = if o.json { json_order(a[o.i], b[o.i]) } else { compare(a[o.i], b[o.i]) }
+        if r != .Equal { return if o.desc { if r == .Less { .Greater } else { .Less } } else { r } }
+    }
+    .Equal
+}
+fn combine(op: SetOp, all: bool, move x: Vec<Vec<Value>>, move y: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    if op is .Union {
+        for r in move y { x.push(move r) }
+        return if all { x } else { distinct(move x) }
+    }
+    // How often each row is on the right.
+    let counts = std.Map.new<Vec<u8>, u64>()
+    for r in y { let k = key_of(r); let n = counts.get(k) ?? 0; counts.insert(move k, n + 1) }
+    let out: Vec<Vec<Value>> = []
+    for r in move x {
+        let k = key_of(r)
+        let n = counts.get(k) ?? 0
+        if all && n > 0 { counts.insert(move k, n - 1) }
+        if (n > 0) == (op is .Intersect) { out.push(move r) }
+    }
+    if all { out } else { distinct(move out) }
+}
+priv fn distinct(move rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let had = std.Set.new<Vec<u8>>()
+    let out: Vec<Vec<Value>> = []
+    for r in move rows { if had.insert(key_of(r)) { out.push(move r) } }
+    out
+}
+
+/// The rows of a query, before what it answers is made of them.
+fn Ctx.core_rows(mut c: Ctx, db: Db, p: CorePlan) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let filters = [Filter { reach: reach(n), done: false } for n in p.where_]
+    let rows: Vec<Vec<Value>> = [[]]
+    let count = c.trace.is_some()
+    c.base = 0
+    if p.from_ is .Some(feed) {
+        c.bare = only_counts(p, feed, filters)
+        rows = c.feed(db, feed, p.where_, mut filters)?
+        c.bare = false
+        c.base = 0
+    }
+    let before = rows.len()
+    for i in 0..filters.len() {
+        if filters[i].done { continue }
+        // One that looks at no column is the same for every row, unless it is random.
+        let kept: Vec<Vec<Value>> = []
+        for r in move rows { c.step(1)?; if c.truth(db, p.where_[i], r)? { kept.push(move r) } }
+        rows = move kept
+    }
+    if count { c.note("#j", rows.len(), before) }
+    if p.group is .Some(g) {
+        rows = c.group(db, g, move rows)?
+        // A few groups come in the order of their keys, unless the rows had an order of their own.
+        if rows.len() > 1 && rows.len() <= ORDERLY && g.keys.len() > 0 && !(p.from_ is .Some(.Query { query, .. }) && query.order.len() > 0) {
+            let order = [Sort { i, desc: false, nulls_first: false } for i in 0..g.keys.len()]
+            rows.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
+        }
+        let made = rows.len()
+        if p.having is .Some(h) {
+            let kept: Vec<Vec<Value>> = []
+            for r in move rows { if c.truth(db, h, r)? { kept.push(move r) } }
+            rows = move kept
+        }
+        if count { c.note("#g", rows.len(), made) }
+    }
+    if p.windows.len() > 0 { rows = c.windows(db, p.windows, move rows)?; if count { c.note("#w", rows.len(), 0) } }
+    rows
+}
+/// Whether nothing looks into the rows once they are found, as in `select count(*) from t where x = 1`.
+priv fn only_counts(p: CorePlan, f: Feed, filters: Vec<Filter>) -> bool {
+    let .Some(g) = p.group else { return false }
+    if !(f is .Table { .. } | .Family { .. } | .System { .. }) { return false }
+    let (base, width) = f.span()
+    g.keys.len() == 0 && g.sums.all({ s => s.args.all({ n => known_before(n) }) && s.order.all({ o => known_before(o.0) }) && (if s.filter is .Some(n) { known_before(n) } else { true }) })
+        && filters.all({ x => x.fits(base, width) || (x.reach.high == 0 && !x.reach.all) })
+}
+/// How many groups are put in order, though nobody asked for it.
+const ORDERLY: u64 = 1000
+/// How many databases are looked at in one go.
+const AT_ONCE: u64 = 1000
+fn of_databases(name: str) -> bool { name is "pg_database" | "microcyte_ports" }
+priv fn Ctx.core(mut c: Ctx, db: Db, p: CorePlan, enough: Option<u64>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    // There can be a million databases, so what is asked of each is found before the next ones are looked at.
+    if p.from_ is .Some(.System { name, .. }) && of_databases(name) && c.databases.len() > AT_ONCE && c.last_base > c.databases.len() && p.group.is_none() && !p.distinct && p.windows.len() == 0 && c.trace.is_none() {
+        let out: Vec<Vec<Value>> = []
+        let from: u64 = 0
+        let was = (c.first_base, c.last_base)
+        defer { c.first_base = was.0; c.last_base = was.1 }
+        while from < c.databases.len() {
+            let left: Option<u64> = if enough is .Some(n) { .Some(n.saturating_sub(out.len())) } else { .None }
+            if left is .Some(0) { break }
+            c.first_base = from; c.last_base = from + AT_ONCE
+            let held = c.held
+            let some = c.core_all(db, p, left)?
+            c.held = held
+            c.hold(some.len() * p.targets.len())?
+            for r in move some { out.push(move r) }
+            from += AT_ONCE
+        }
+        return out
+    }
+    c.core_all(db, p, enough)?
+}
+priv fn Ctx.core_all(mut c: Ctx, db: Db, p: CorePlan, enough: Option<u64>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    // `select * from t limit 10` of a query that never ends is one that can be answered.
+    if enough is .Some(n) && !p.distinct && p.group.is_none() && p.having.is_none() && p.sets.len() == 0 && p.windows.len() == 0 && p.where_.len() == 0 && p.from_ is .Some(.With { id, .. }) && !c.with_rows.contains(id) {
+        if c.with_plans.get_cloned(id) is .Some(plan) && plan.body is .Loop { .. } {
+            let few = c.loop_rows(db, plan, .Some(n))?
+            let out: Vec<Vec<Value>> = []
+            for i in 0..std.num.min(n, few.len()) { let row: Vec<Value> = []; for t in p.targets { row.push(c.eval(db, t, few[i])?) }; out.push(move row) }
+            return out
+        }
+    }
+    let rows = c.core_rows(db, p)?
+    let out: Vec<Vec<Value>> = []
+    let had = std.Set.new<Vec<u8>>()
+    for r in rows {
+        if enough is .Some(n) { if out.len() >= n { break } }
+        c.step(1)?
+        if p.sets.len() > 0 { c.spread_row(db, p, r, enough, mut had, mut out)?; continue }
+        let row: Vec<Value> = Vec.with_capacity<Value>(p.targets.len())
+        for t in p.targets { row.push(c.eval(db, t, r)?) }
+        if p.distinct { let key: Vec<u8> = []; for i in 0..p.visible { push_key(mut key, row[i]) }; if !had.insert(move key) { continue } }
+        c.hold_row(row)?
+        out.push(move row)
+    }
+    out
+}
+/// All the rows that one becomes, where functions in the targets give rows.
+priv fn Ctx.spread_row(mut c: Ctx, db: Db, p: CorePlan, r: Vec<Value>, enough: Option<u64>, mut had: std.Set<Vec<u8>>, mut out: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
+    let around = std.mem.take(mut c.spreads)
+    defer { c.spreads = around.clone() }
+    let most: u64 = 0
+    for s in p.sets { most = std.num.max(most, s.level) }
+    let rounds: Vec<Vec<Value>> = [Vec.filled<Value>(p.sets.len(), .Null)]
+    for level in 0..most + 1 {
+        let next: Vec<Vec<Value>> = []
+        for g in rounds {
+            c.spreads = g.clone()
+            let some: Vec<Vec<Vec<Value>>> = []
+            for s in p.sets { some.push(if s.level == level { c.set_rows(db, s.f, s.args, r)? } else { [] }) }
+            in_step(p.sets, level, g, some, mut next)
+        }
+        rounds = move next
+    }
+    for g in rounds {
+        if enough is .Some(n) { if out.len() >= n { break } }
+        c.step(1)?
+        c.spreads = g.clone()
+        let row: Vec<Value> = Vec.with_capacity<Value>(p.targets.len())
+        for t in p.targets { row.push(c.eval(db, t, r)?) }
+        if p.distinct { let key: Vec<u8> = []; for i in 0..p.visible { push_key(mut key, row[i]) }; if !had.insert(move key) { continue } }
+        c.hold_row(row)?
+        out.push(move row)
+    }
+}
+/// The functions of one level go in step, and one that has ended is null until the last one has.
+fn in_step(sets: Vec<SetTarget>, level: u64, given: Vec<Value>, some: Vec<Vec<Vec<Value>>>, mut out: Vec<Vec<Value>>) {
+    let most: u64 = 0
+    for g in some { most = std.num.max(most, g.len()) }
+    for i in 0..most {
+        let next = given.clone()
+        for k in 0..sets.len() {
+            if sets[k].level == level { next[k] = if i >= some[k].len() { .Null } else if some[k][i].len() == 1 { some[k][i][0].clone() } else { .Array(some[k][i].clone()) } }
+        }
+        out.push(move next)
+    }
+}
+
+// -- groups ------------------------------------------------------------------
+
+struct Tally { count: i64 = 0, whole: i64 = 0, exact: decimal.Decimal = decimal.Decimal.ZERO, float: f64 = 0.0, best: Value = .Null, items: Vec<Vec<Value>> = [], sums: Vec<f64> = [], had: std.Set<Vec<u8>> }
+
+priv fn Ctx.group(mut c: Ctx, db: Db, g: GroupPlan, move rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let places = std.Map.new<Vec<u8>, u64>()
+    let keys: Vec<Vec<Value>> = []
+    let tallies: Vec<Vec<Tally>> = []
+    let fresh = [Tally { had: std.Set.new<Vec<u8>>() } for _ in g.sums]
+    if g.keys.len() == 0 { keys.push([]); tallies.push(fresh.clone()) }
+    for r in rows {
+        c.step(1)?
+        let at: u64 = 0
+        if g.keys.len() > 0 {
+            let key: Vec<Value> = []
+            for k in g.keys { key.push(c.eval(db, k, r)?) }
+            let bytes = key_of(key)
+            at = places.get(bytes) ?? keys.len()
+            if at == keys.len() { places.insert(move bytes, at); c.hold(key.len() + g.sums.len())?; keys.push(move key); tallies.push(fresh.clone()) }
+        }
+        for i in 0..g.sums.len() {
+            let s = g.sums[i]
+            if s.filter is .Some(f) { if !c.truth(db, f, r)? { continue } }
+            let args: Vec<Value> = []
+            for a in s.args { args.push(c.eval(db, a, r)?) }
+            if s.distinct {
+                if args.len() > 0 && args[0].is_null() && !(s.f is .ArrayAgg | .ArraysAgg | .JsonAgg | .Own) { continue }
+                let key = key_of(args)
+                if !tallies[at][i].had.insert(move key) { continue }
+            }
+            // What is put in order later keeps what it is ordered by behind it.
+            if s.f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own {
+                if s.f is .StringAgg && args[0].is_null() { continue }
+                for i in 0..s.order.len() { args.push(c.eval(db, s.order[i].0, r)?) }
+                c.hold(args.len())?
+                tallies[at][i].items.push(move args)
+                continue
+            }
+            tallies[at][i].add(s.f, args)?
+        }
+    }
+    let out: Vec<Vec<Value>> = []
+    for n in 0..keys.len() {
+        let row = keys[n].clone()
+        for i in 0..g.sums.len() {
+            row.push(if g.sums[i].own is .Some(own) { c.fold(db, own, tallies[n][i].sorted(g.sums[i]), g.sums[i].args.len())? } else { tallies[n][i].result(g.sums[i])? })
+        }
+        out.push(move row)
+    }
+    out
+}
+fn Tally.add(mut t: Tally, f: Sum, args: Vec<Value>) fails { SqlError } {
+    if f is .CountAll { t.count += 1; return }
+    let v = args[0]
+    if v.is_null() { return }
+    t.count += 1
+    match f {
+        .SumInt => if v is .Int(n) { t.whole += n },
+        .SumNumeric | .AvgNumeric => if v is .Num(d) { t.exact = numeric_add(t.exact, d)? },
+        .SumFloat | .AvgFloat => if v is .Float(x) { t.float += x },
+        .Min => if t.best.is_null() || compare(v, t.best) == .Less { t.best = v.clone() },
+        .Max => if t.best.is_null() || compare(v, t.best) == .Greater { t.best = v.clone() },
+        .Every => if t.best.is_null() || v is .Bool(false) { t.best = v.clone() },
+        .Some => if t.best.is_null() || v is .Bool(true) { t.best = v.clone() },
+        .Any => if t.best.is_null() { t.best = v.clone() },
+        .BitAnd | .BitOr | .BitXor => t.best = if t.best.is_null() { v.clone() } else { bits_of_both(f, t.best, v)? },
+        .SumSpan | .AvgSpan => if v is .Span(s) { t.best = .Span(if t.best is .Span(had) { had.add(s)? } else { s }) },
+        .Stats(s) => t.add_stat(s, args)?,
+        _ => {}
+    }
+}
+/// `json_agg` puts rows and arrays on lines of their own.
+priv fn on_lines(s: Aggregate) -> bool { if s.ty.is(.Json) && s.args[0] is .Call { args, types, .. } { types[0].array || types[0].is(.Record) || s.lines } else { false } }
+/// What was put aside, in the order that is asked for.
+fn Tally.sorted(t: Tally, s: Aggregate) -> Vec<Vec<Value>> {
+    let items = t.items.clone()
+    let first = s.args.len()
+    if s.order.len() > 0 {
+        let order = [Sort { i: first + i, desc: s.order[i].1, nulls_first: s.order[i].2 } for i in 0..s.order.len()]
+        items.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
+    } else if s.distinct { items.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, [Sort { i: 0, desc: false, nulls_first: false }]) }) }
+    items
+}
+fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
+    if s.f is .CountAll | .Count { return .Int(t.count) }
+    if s.f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg {
+        if t.items.len() == 0 { return .Null }
+        let items = t.sorted(s)
+        return match s.f {
+            .StringAgg => {
+                let out = std.bytes.Bytes.new()
+                for i in 0..items.len() {
+                    if i > 0 && items[i][1] is .Text(by) { out.push_str(by) }
+                    if items[i][0] is .Text(w) { out.push_str(w) }
+                    if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
+                }
+                .Text(std.text.from_utf8_lossy(out.view_of()))
+            }
+            .ArrayAgg => .Array([x[0].clone() for x in items]),
+            .ArraysAgg => stacked([x[0].clone() for x in items], true)?,
+            .JsonAgg => .Text("[${std.text.join([if x[0] is .Text(j) { j.clone() } else { "null" } for x in items], if on_lines(s) { ", \n " } else { ", " })}]"),
+            _ if s.ty.is(.Json) => {
+                let out: Vec<str> = []
+                for x in items {
+                    let .Text(k) = x[0] else { fail bad("22023", "field name must not be null") }
+                    out.push("${if Json.parse(k)? is .Str(_) { k.clone() } else { Json.Str(k.clone()).show() }} : ${if x[1] is .Text(j) { j.clone() } else { "null" }}")
+                }
+                .Text(if out.len() == 0 { "{}" } else { "{ ${std.text.join(out, ", ")} }" })
+            }
+            _ => {
+                let fs: Vec<Field> = []
+                for x in items {
+                    if x[0] is .Text(k) {
+                        let key = match Json.parse(k)? { .Str(w) => w.clone(), j => j.show() }
+                        fs.push(Field { key: move key, value: if x[1] is .Text(j) { Json.parse(j)? } else { .Null } })
+                    } else {
+                        fail bad("22023", "field name must not be null")
+                    }
+                }
+                .Text(Json.Object(ordered(move fs)).show())
+            }
+        }
+    }
+    if s.f is .Stats(k) { return t.stat(k, s.ty)? }
+    if t.count == 0 { return .Null }
+    match s.f {
+        .AvgSpan => if t.best is .Span(all) { .Span(all.scale(t.count.to_f64(), true)?) } else { .Null },
+        .SumInt => .Int(t.whole),
+        .SumNumeric => .Num(t.exact),
+        .AvgNumeric => .Num(numeric_divide(t.exact, decimal.Decimal.from_i64(t.count))?),
+        .SumFloat => .Float(t.float),
+        .AvgFloat => .Float(t.float / t.count.to_f64()),
+        _ => t.best.clone(),
+    }
+}
+priv fn inside(q: Reach, from: u64, size: u64) -> bool { !q.all && q.high > 0 && q.low >= from && q.high <= from + size }
+/// Moves conditions of inner joins up to `WHERE`, where each is tested as early as it can be.
+fn hoist(move f: Feed, mut where_: Vec<Node>) -> Feed {
+    match move f {
+        .Join { kind, l, r, on, base, width } => {
+            let kept: Vec<Node> = []
+            if kind is .Inner { for n in move on { where_.push(move n) } } else { kept = move on }
+            let left = move l
+            let right = move r
+            if kind is .Inner | .Left { left = hoist(move left, mut where_) }
+            if kind is .Inner | .Right { right = hoist(move right, mut where_) }
+            .Join { kind, l: move left, r: move right, on: move kept, base, width }
+        }
+        other => move other,
+    }
+}
+/// What a query inside an expression gives. One that does not look at the row outside is run only once, and kept under `id`.
+priv fn Ctx.subquery(mut c: Ctx, db: Db, id: u64, query: Query, use_: Use, move left: Value, row: Vec<Value>, correlated: bool) -> Value needs { Machine } fails { SqlError } {
+    if correlated { let _ = c.found.remove(id) }
+    if !c.found.contains(id) {
+        let here: Vec<Value> = Vec.filled<Value>(c.base, .Null)
+        for v in row { here.push(v.clone()) }
+        c.outer.push(move here)
+        let base = c.base
+        let back = c.tread("s$id", true)
+        let rows = c.query(db, query)?
+        c.tread_back(back)
+        c.base = base
+        c.outer.truncate(c.outer.len() - 1)
+        let f = Found { rows: [], keys: std.Set.new<Vec<u8>>(), has_null: false }
+        if use_ is .In | .NotIn && query.columns.len() > 1 {
+            for r in rows { if !r.any({ v => v.is_null() }) { let _ = f.keys.insert(key_of(r)) } else { f.has_null = true } }
+            f.rows = move rows
+        } else if use_ is .In | .NotIn {
+            for r in rows { if r[0].is_null() { f.has_null = true } else { let _ = f.keys.insert(key_of(r)) } }
+        } else {
+            f.rows = move rows
+        }
+        c.found.insert(id, move f)
+    }
+    let .Some(f) = c.found.get_view(id) else { return .Null }
+    match use_ {
+        .Exists => .Bool(f.rows.len() > 0),
+        .Scalar => {
+            if f.rows.len() > 1 { fail bad("21000", "more than one row returned by a subquery used as an expression") }
+            if f.rows.len() == 0 { .Null } else { f.rows[0][0].clone() }
+        }
+        .Row => {
+            if f.rows.len() > 1 { fail bad("21000", "more than one row returned by a subquery used as an expression") }
+            if f.rows.len() == 0 { .Null } else { .Array(f.rows[0].clone()) }
+        }
+        .Array => .Array([r[0].clone() for r in f.rows]),
+        .In | .NotIn => {
+            if f.keys.len() == 0 && !f.has_null { return .Bool(use_ is .NotIn) }
+            if query.columns.len() > 1 {
+                let .Array(vs) = left else { return .Null }
+                let whole = !vs.any({ v => v.is_null() })
+                if whole && f.keys.contains(key_of(vs)) { return .Bool(use_ is .In) }
+                // With nulls on either side a row may be the same, unless something else in it is not.
+                if !whole || f.has_null {
+                    for r in f.rows {
+                        let apart = false
+                        for i in 0..vs.len() {
+                            if !vs[i].is_null() && !r[i].is_null() && key_of([vs[i].clone()]) != key_of([r[i].clone()]) { apart = true; break }
+                        }
+                        if !apart { return .Null }
+                    }
+                }
+                return .Bool(use_ is .NotIn)
+            }
+            if left.is_null() { return .Null }
+            if f.keys.contains(key_of([left])) { .Bool(use_ is .In) } else if f.has_null { .Null } else { .Bool(use_ is .NotIn) }
+        }
+    }
+}

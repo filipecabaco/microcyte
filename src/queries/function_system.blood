@@ -1,0 +1,99 @@
+namespace microcyte
+// Functions about the database itself: sequences, settings, and what the catalog says. `call_function` picks them.
+
+/// The functions BaseType.
+fn base_type_call(mut c: Ctx, db: Db, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let oid = int_of(vs[0])
+    if db.type_at(oid).is_none() && db.type_shown(oid, c.me) == "???" { return .Null }
+    while db.type_object(oid, c.me) is .Some(i) {
+        if db.objects[i].numbers[0] != A_DOMAIN { break }
+        oid = (db.type_coded(db.objects[i].numbers[1], db.objects[i].numbers[2] != 0) ?? ty(.Text)).oid()
+    }
+    .Int(oid)
+}
+/// The functions NoteOf.
+fn note_of_call(mut c: Ctx, db: Db, vs: Vec<Value>, n: i64) -> Value needs { Machine } fails { SqlError } {
+    if vs.len() > 1 && vs[1] is .Text("pg_database") && c.users is .Some(u) {
+        let i = int_of(vs[0]) - 5
+        let said = if i >= 0 && i.to_u64() < c.databases.len() { u.look_of(c.databases[i.to_u64()].0, "@note") } else { "" }
+        if said != "" { return .Text(move said) }
+    }
+    let note = note_of(db, int_of(vs[0]), n, c.me)
+    if note == "" { .Null } else { .Text(move note) }
+}
+/// The functions Nextval, Currval, Setval.
+fn nextval_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, n: i64) -> Value needs { Machine } fails { SqlError } {
+    let oid = int_of(vs[0])
+    let .Some(i) = c.sequences.find_index({ q => q.oid == oid }) else {
+        fail SqlError { code: "42809", msg: "cannot open relation \"${relation_name(db, oid, c.me)}\"", detail: "This operation is not supported for tables." }
+    }
+    let needs: u64 = match f { .Nextval => A_USAGE | A_UPDATE, .Currval => A_USAGE | A_SELECT, _ => A_UPDATE }
+    if c.who.limited && !(f is .Nextval && vs.len() > 1) && c.who.has(db, "S", oid, c.me) & needs == 0 { fail no_right("sequence ${c.sequences[i].name}") }
+    if c.read_only && !(f is .Currval) { fail bad("25006", "cannot execute ${if f is .Nextval { "nextval" } else { "setval" }}() in a read-only transaction") }
+    if f is .Currval {
+        for (q, last, _) in c.drawn_from { if q == oid { return .Int(last) } }
+        fail bad("55000", "currval of sequence \"${c.sequences[i].name}\" is not yet defined in this session")
+    }
+    if db.shaped_by_other(c.me) {
+        let v = c.sequences[i].version
+        if !db.sequences.any({ q => q.oid == oid && q.version == v && q.gone == 0 }) { c.awaits(db, db.shaper)? }
+    }
+    let counts = !(vs.len() > 2 && vs[2] is .Bool(false))
+    let next = if f is .Nextval { c.sequences[i].next()? } else { c.sequences[i].jump(n, counts)?; n }
+    if f is .Nextval {
+        c.drawn_from.retain({ d => d.0 != oid })
+        c.drawn_from.push((oid, next, true))
+    } else if counts {
+        if c.drawn_from.find_index({ d => d.0 == oid }) is .Some(k) { c.drawn_from[k].1 = next } else { c.drawn_from.push((oid, next, false)) }
+    }
+    .Int(next)
+}
+/// The functions SerialSequence.
+fn serial_sequence_call(mut c: Ctx, db: Db, vs: Vec<Value>, s: str) -> Value needs { Machine } fails { SqlError } {
+    let column = str_of(vs[1])
+    let .Some(at) = db.table(read_name(s)?, c.me) else { fail bad("42P01", "relation \"$s\" does not exist") }
+    let oid = db.tables[at].oid
+    if db.tables[at].column(column).is_none() { fail no_column(column, s) }
+    for q in c.sequences { if q.table == oid && q.column == column { return .Text("${quote_name(db.schema_name(db.tables[at].schema))}.${quote_name(q.name)}") } }
+    .Null
+}
+/// The functions FunctionDef, SqlBody, ArgumentsOf, IdentityOf, ResultOf, FunctionVisible.
+fn function_def_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let .Some(r) = db.routine(int_of(vs[0]), c.me) else { return .Null }
+    if f is .FunctionDef && r.sums() { fail bad("42809", "\"${r.name}\" is an aggregate function") }
+    match f {
+        .SqlBody => { let body = r.sql_body(); if body == "" { .Null } else { .Text(move body) } }, .FunctionDef => .Text(r.definition(db, c.me)),
+        .ArgumentsOf => .Text(r.args_text(db, true, c.me)), .IdentityOf => .Text(r.args_text(db, false, c.me)),
+        .ResultOf => if r.procedure { .Null } else { .Text(r.result_text(db, c.me)) },
+        _ => .Bool(db.routines_named(plain(r.name), c.me).any({ x => x.oid == r.oid })),
+    }
+}
+/// The functions RowCalled.
+fn row_called_call(vs: Vec<Value>, types: Vec<Ty>, n: i64) -> Value needs { Machine } fails { SqlError } {
+    let .Array(names) = vs[vs.len() - 1] else { return .Null }
+    let all: Vec<Value> = if vs.len() == 2 && types.len() > 0 && vs[0] is .Array(xs) && types[0].is(.Record) && xs.len() == names.len() && names.len() == types.len() - 1 {
+        xs.clone()
+    } else {
+        vs.slice(0, vs.len() - 1)
+    }
+    if all.len() == 1 && names.len() != 1 && vs.len() == 2 { return vs[0].clone() }
+    let from = if types.len() == names.len() + 1 { 1 } else { 0u64 }
+    .Loose([(types[i + from].base(), all[i].clone(), if names[i] is .Text(n) { n.clone() } else { "" }) for i in 0..std.num.min(all.len(), names.len())])
+}
+/// The functions SetSetting.
+fn set_setting_call(mut c: Ctx, db: Db, vs: Vec<Value>, s: str) -> Value needs { Machine } fails { SqlError } {
+    let name = lower(s)
+    let value = if name == "timezone" && str_of(vs[1]) == "" {
+        fail bad("22023", "invalid value for parameter \"TimeZone\": \"\"")
+    } else if has_form(name) {
+        fitted(name, str_of(vs[1]))?
+    } else {
+        str_of(vs[1])
+    }
+    if name is "role" | "session_authorization" { c.assume(name, value)? }
+    may_limit(name, value, !c.confined && !c.who.limited)?
+    c.assigned.push((name.clone(), value.clone(), vs[2] is .Bool(true)))
+    if c.settings.find_index({ x => lower(x.0) == name }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((move name, value.clone())) }
+    c.zoned(db)
+    .Text(move value)
+}

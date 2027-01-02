@@ -1,0 +1,138 @@
+namespace microcyte
+// What foreign keys ask for when rows change.
+
+priv fn key_at(row: Vec<Value>, at: Vec<u64>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in at { if row[i].is_null() { return .None }; push_key(mut out, row[i]) }
+    .Some(move out)
+}
+/// What the columns of a foreign key have to become before they are compared with the key that it points at, where the types differ.
+priv fn key_turns(db: Db, t: Table, f: Foreign, me: u64) -> Vec<(Ty, Ty)> {
+    let out: Vec<(Ty, Ty)> = []
+    let .Some(there) = db.table_of(f.target, me) else { return out }
+    let any = false
+    for i in 0..f.columns.len() {
+        let (a, b) = (t.columns[f.columns[i]].ty.base(), db.tables[there].columns[f.target_columns[i]].ty.base())
+        if a == b || (a.is_int() && b.is_int()) || (a.is_text() && b.is_text()) || (a.is_float() && b.is_float()) { b = a } else { any = true }
+        out.push((a, b))
+    }
+    if any { out } else { [] }
+}
+priv fn turned_key(db: Db, row: Vec<Value>, at: Vec<u64>, turns: Vec<(Ty, Ty)>, me: u64) -> Option<Vec<u8>> fails { SqlError } {
+    if turns.len() == 0 { return key_at(row, at) }
+    let out: Vec<u8> = []
+    for i in 0..at.len() {
+        if row[at[i]].is_null() { return .None }
+        let (a, b) = turns[i]
+        if a == b { push_key(mut out, row[at[i]]) } else { let v = cast(db, row[at[i]], a, b, -1, true, me)?; push_key(mut out, v) }
+    }
+    .Some(move out)
+}
+/// Whether a row with these values in these columns is there.
+priv fn exists_with(db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>, me: u64) -> bool {
+    if db.split_of(db.tables[at].oid, me).is_none() { return stands_with(db, at, columns, key, me) }
+    db.members(at, me).any({ m => stands_with(db, m.at, if m.map.len() == 0 { columns.clone() } else { [m.map[k] for k in columns] }, key, me) })
+}
+priv fn stands_with(db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>, me: u64) -> bool {
+    let t = db.tables[at]
+    if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == columns }) is .Some(i) {
+        for p in t.find(t.indexes[i], key) { if t.sees(p, me) { return true } }
+        return false
+    }
+    for r_ in 0..t.rows.len() { let r = t.row(r_); if r.there(me) && key_at(r.values, columns) is .Some(k) { if k == key { return true } } }
+    false
+}
+/// The same for a row that this transaction stores: whoever is taking away what it points at has to end first, and nobody can do that later.
+priv fn Ctx.leans_with(mut c: Ctx, db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>) -> bool needs { Machine } fails { SqlError } {
+    let members: Vec<Heir> = if db.split_of(db.tables[at].oid, c.me).is_none() { [Heir { at, map: [] }] } else { db.members(at, c.me) }
+    for m in members {
+        let own = if m.map.len() == 0 { columns.clone() } else { [m.map[k] for k in columns] }
+        let t = db.tables[m.at]
+        let places: Vec<u64> = if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == own }) is .Some(i) {
+            t.find(t.indexes[i], key)
+        } else {
+            [p for p in 0..t.rows.len() if t.sees(p, c.me) && key_at(t.values_at(p), own) is .Some(k) && k == key]
+        }
+        for p in places {
+            if !t.sees(p, c.me) { continue }
+            let by = t.disputed(p, c.me)
+            if by != 0 { if t.same_key(p, by) is .Some(q) { c.leans_on(t, q)? } else { c.awaits(db, by)? } }
+            c.leans_on(t, p)?
+            return true
+        }
+    }
+    false
+}
+/// Whether what a row points at is there. One with a `PERIOD` has to have rows for all of that time. `own`: this transaction stored the row.
+fn Ctx.held_in(mut c: Ctx, db: Db, there: u64, f: Foreign, row: Vec<Value>, key: Vec<u8>, own_: bool) -> bool needs { Machine } fails { SqlError } {
+    if own_ { c.takes(db, there, ROW_SHARE)? }
+    if !f.state.contains("P") { return if own_ { c.leans_with(db, there, f.target_columns, key)? } else { exists_with(db, there, f.target_columns, key, c.me) } }
+    let n = f.columns.len() - 1
+    let .Array(time) = row[f.columns[n]] else { return true }
+    let .Some(own) = key_at(row, f.columns.slice(0, n)) else { return true }
+    let parts: Vec<Vec<Value>> = []
+    let members: Vec<Heir> = if db.split_of(db.tables[there].oid, c.me).is_none() { [Heir { at: there, map: [] }] } else { db.members(there, c.me) }
+    for m in members {
+        let at = if m.map.len() == 0 { f.target_columns.clone() } else { [m.map[k] for k in f.target_columns] }
+        let first = at.slice(0, n)
+        c.step(db.tables[m.at].rows.len())?
+        if own_ { c.awaits_table(db, m.at)? }
+        for r_ in 0..db.tables[m.at].rows.len() {
+            let r = db.tables[m.at].row(r_)
+            if r.there(c.me) && r.values[at[n]] is .Array(x) && key_at(r.values, first) is .Some(k) { if k == own { parts.push(x.clone()) } }
+        }
+    }
+    ranges_cover(parts, time)?
+}
+/// The row that went away and that one of a table needs for its `PERIOD`, as its place in `old`.
+fn Ctx.time_lost(mut c: Ctx, db: Db, m: Shift, at: u64, f: Foreign) -> Option<u64> needs { Machine } fails { SqlError } {
+    let there = db.table_of(f.target, c.me) ?? return .None
+    let places = key_places(db, m.at, f, c.me)
+    let n = f.columns.len() - 1
+    c.awaits_table(db, at)?
+    for r_ in 0..db.tables[at].rows.len() { let r = db.tables[at].row(r_);
+        if !r.there(c.me) { continue }
+        let .Some(key) = key_at(r.values, f.columns) else { continue }
+        let .Some(own) = key_at(r.values, f.columns.slice(0, n)) else { continue }
+        let .Array(time) = r.values[f.columns[n]] else { continue }
+        for k in 0..m.old.len() {
+            if !(key_at(m.old[k], places.slice(0, n)) is .Some(x) && x == own && m.old[k][places[n]] is .Array(was) && ranges_meet(was, time)) { continue }
+            if !c.held_in(db, there, f, r.values, key, false)? { return .Some(k) }
+            break
+        }
+    }
+    .None
+}
+/// Every foreign key of these rows has to have its row. With `was`, only those that changed since are looked at.
+fn Ctx.points_somewhere(mut c: Ctx, db: Db, at: u64, rows: Vec<Vec<Value>>, was: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
+    let t = db.tables[at]
+    if c.copies() { return }
+    for f in t.foreign {
+        if f.state.contains("e") { continue }
+        let .Some(there) = db.table_of(f.target, c.me) else { continue }
+        let full = f.state.contains("f") && f.columns.len() > 1
+        let late = c.is_late(f.state, f.oid) || c.joint.is_some()
+        let turns = key_turns(db, t, f, c.me)
+        if late && rows.len() > 0 { c.owe(Later { table: t.oid, constraint: f.oid }) }
+        if late && !full { continue }
+        for i in 0..rows.len() {
+            c.step(1)?
+            let .Some(key) = turned_key(db, rows[i], f.columns, turns, c.me)? else {
+                if full && f.columns.any({ k => !rows[i][k].is_null() }) {
+                    fail no_such_key(t, f, "MATCH FULL does not allow mixing of null and nonnull key values.")
+                }
+                continue
+            }
+            if late { continue }
+            if i < was.len() && turned_key(db, was[i], f.columns, turns, c.me)? is .Some(before) && before == key { continue }
+            if !c.held_in(db, there, f, rows[i], key, true)? {
+                fail no_such_key(t, f, "${c.lost_key(db, t, f.columns, rows[i])} is not present in table \"${db.tables[there].name}\".")
+            }
+        }
+    }
+}
+/// The error for a row whose foreign key leads nowhere.
+fn no_such_key(t: Table, f: Foreign, detail: str) -> SqlError {
+    SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: detail.clone(), table: t.name.clone(),
+        space: t.schema, constraint: f.name.clone() }
+}

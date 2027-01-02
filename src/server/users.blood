@@ -1,0 +1,529 @@
+namespace microcyte
+// Roles: who may connect, and to what. Until one of them can log in with a password, everyone on this computer gets in,
+// and whoever has no role here may do everything. From then on every connection needs a user and a password, and a user
+// who is no superuser reaches only the databases that belong to them, or that they were given CONNECT for. What they
+// may do inside of one is in `rights.blood`.
+//
+// Roles are in `DIR/users`, a line for each change, the last one about something counts:
+//   mock SECRET                       what the server answers with for names that do not exist is made from it
+//   user NUMBER NAME FLAGS VERIFIER [LIMIT UNTIL]
+//        flags: `s`uperuser, creates `d`atabases, creates `r`oles, may `l`og in, re`p`lication, `b`ypasses policies,
+//        does `n`ot inherit. `-` is none
+//   rename NAME NAME
+//   gone NAME
+//   owner DATABASE NAME               `!` when it belongs to nobody but the superusers
+//   in ROLE MEMBER GIVER FLAGS        numbers. flags: `a`dmin, `i`nherit, `s`et, or `-`
+//   out ROLE MEMBER GIVER
+//   acl DATABASE GRANTS               each as `to,by,rights,options`, with `;` between them
+//   set DATABASE ROLE NAME VALUE      `*` is every database or role. Without a value it is taken away
+//   note NAME TEXT
+
+/// What the server knows of a password. The password cannot be found from it other than by trying.
+pub struct Verifier { rounds: u64, salt: Vec<u8>, stored: Vec<u8>, server: Vec<u8> }
+pub struct User { number: i64, all: bool = false, creates: bool = false, enters: bool = false, secret: Option<Verifier> = .None,
+    makes: bool = false, inherits: bool = true, copies: bool = false, free: bool = false, most: i64 = -1, until: str = "", note: str = "" }
+/// That one role is in another. `by` is who said so.
+@derive(Copy, Eq) pub struct Member { role: i64, member: i64, by: i64, admin: bool = false, inherit: bool = true, set: bool = true }
+pub struct Users { file: str, size: u64 = 0, of: Map<str, User>, owner: Map<str, str>, members: Vec<Member> = [], acls: Map<str, Vec<Grant>>, settings: Vec<(str, str, str, str)> = [], mock: Vec<u8> = [], next: i64 = 16384,
+    /// How many can log in with a password.
+    doors: u64 = 0,
+    /// The file could not be read. Nobody gets in, instead of everybody.
+    damaged: bool = false,
+    /// Which thread this is for, of how many.
+    turn: i64 = 0, step: i64 = 1 }
+/// What CREATE USER and ALTER USER ask for. A password of `.Some(.None)` is one that is taken away.
+pub struct AccountChange {
+    all: Option<bool> = .None, creates: Option<bool> = .None, enters: Option<bool> = .None, password: Option<Option<str>> = .None,
+    makes: Option<bool> = .None, inherits: Option<bool> = .None, copies: Option<bool> = .None, free: Option<bool> = .None, most: Option<i64> = .None, until: Option<str> = .None,
+    /// Roles that a new one is in, those that are in it, and those of them that may give it on. `ALTER GROUP` uses them too.
+    inside: Vec<str> = [], holds: Vec<str> = [], admins: Vec<str> = [], leaves: Vec<str> = [],
+}
+@derive(Copy, Eq) pub enum AccountDeed { Create, Alter, Drop }
+/// A row of `pg_roles`.
+pub struct RoleRow { number: i64, name: str, user: User }
+/// Someone who does something. `limited` is everyone but a superuser, and `free` whoever no policy stops.
+/// `roles` are those whose rights they have: their own number, 0 for everyone, and the roles that they are in.
+pub struct Who { number: i64 = 10, name: str = "", limited: bool = false, free: bool = true, roles: Vec<i64> = [] }
+
+const VERIFIER_ROUNDS: u64 = 4096
+const NOBODY: str = "!"
+/// What stands for `SESSION_USER` where a role is named. `CURRENT_USER` is an empty name.
+const SESSION_ROLE: str = "\u{1}session"
+/// Whoever owns the database that they are in has this role.
+const DATABASE_OWNER: i64 = 6171
+const READS_ALL: i64 = 6181
+const WRITES_ALL: i64 = 6182
+const TENDS_ALL: i64 = 6337
+/// The roles that there always are, and nobody is.
+const BUILT_ROLES: [(i64, str); 16] = [
+    (DATABASE_OWNER, "pg_database_owner"), (READS_ALL, "pg_read_all_data"), (WRITES_ALL, "pg_write_all_data"), (3373, "pg_monitor"), (3374, "pg_read_all_settings"), (3375, "pg_read_all_stats"),
+    (3377, "pg_stat_scan_tables"), (4569, "pg_read_server_files"), (4570, "pg_write_server_files"), (4571, "pg_execute_server_program"), (4200, "pg_signal_backend"), (4544, "pg_checkpoint"),
+    (TENDS_ALL, "pg_maintain"), (4550, "pg_use_reserved_connections"), (6304, "pg_create_subscription"), (6392, "pg_signal_autovacuum_worker"),
+]
+
+fn Users.none(dir: str) -> Users { Users { file: "$dir/users", of: Map.new(), owner: Map.new(), acls: Map.new() } }
+fn Users.load(dir: str) -> Users needs { Machine } fails { SqlError } {
+    let u = Users.none(dir)
+    let data: Vec<u8> = try { if Machine.exists(u.file)? { Machine.read(u.file)? } else { [] } } catch { e => fail disk("read the users", e) }
+    let text = std.text.from_utf8_lossy(data)
+    // What is behind the last line break was cut off by a crash, and never confirmed.
+    let lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    let last = lines.pop() ?? ""
+    u.size = data.len() - std.num.min(last.len(), data.len())
+    for line in lines { if !u.note(line) { fail bad("58030", "the file ${u.file} is damaged at the line \"${line[0..std.num.min(line.len(), 12)]}...\"") } }
+    if u.of.len() > 0 && u.mock.len() != 32 { fail bad("58030", "the file ${u.file} is damaged: its first line is missing") }
+    let kept = u.of.len() + u.owner.len() + u.members.len() + u.acls.len() + u.settings.len()
+    if lines.len() > 2 * kept + 64 {
+        let all = u.whole()
+        try { Machine.replace(u.file, all)? } catch { e => fail disk("write the users", e) }
+        u.size = all.len()
+    }
+    u
+}
+/// Everything in as few lines as it takes.
+priv fn Users.whole(u: Users) -> str {
+    let all = u.mock_line()
+    for (name, x) in u.of.entries() { all.push(user_line(name, x)); if x.note != "" { all.push("note ${file_name(name)} ${file_name(x.note)}\n") } }
+    for (d, name) in u.owner.entries() { all.push("owner ${file_name(d)} ${file_name(name)}\n") }
+    for m in u.members { all.push(member_line(m)) }
+    for (d, g) in u.acls.entries() { all.push(acl_line(d, g)) }
+    for (d, r, name, value) in u.settings { all.push(setting_line(d, r, name, value)) }
+    all
+}
+/// Nobody has a password yet, so that nobody is asked for one.
+fn Users.open(u: Users) -> bool { u.doors == 0 && !u.damaged }
+fn Users.has(u: Users, name: str, number: i64) -> bool { if u.of.get_cloned(name) is .Some(x) { x.number == number } else { false } }
+fn Users.is_super(u: Users, name: str) -> bool { if u.of.get_cloned(name) is .Some(x) { x.all } else { u.open() } }
+/// Whether someone may connect to a database.
+fn Users.reaches(u: Users, name: str, database: str) -> bool {
+    if u.open() || u.is_super(name) { return true }
+    if !u.of.contains(name.clone()) { return false }
+    let who = u.who(name, database)
+    if who.roles.contains(DATABASE_OWNER) { return true }
+    if u.acls.get_view(database) is .Some(g) { g.any({ x => x.bits & A_CONNECT != 0 && who.roles.contains(x.to) }) } else { false }
+}
+
+priv fn Users.mock_line(u: Users) -> str { "mock ${std.enc.base64_str(u.mock, .Standard)}\n" }
+priv fn role_flag(on: bool, letter: str) -> str { if on { letter.clone() } else { "" } }
+priv fn user_line(name: str, x: User) -> str {
+    let flags = "${role_flag(x.all, "s")}${role_flag(x.creates, "d")}${role_flag(x.makes, "r")}${role_flag(x.enters, "l")}${role_flag(x.copies, "p")}${role_flag(x.free, "b")}${role_flag(!x.inherits, "n")}"
+    let more = if x.most == -1 && x.until == "" { "" } else { " ${x.most} ${if x.until == "" { "-" } else { file_name(x.until) }}" }
+    "user ${x.number} ${file_name(name)} ${if flags == "" { "-" } else { flags }} ${if x.secret is .Some(v) { v.shown() } else { "-" }}$more\n"
+}
+fn member_line(m: Member) -> str {
+    let flags = "${role_flag(m.admin, "a")}${role_flag(m.inherit, "i")}${role_flag(m.set, "s")}"
+    "in ${m.role} ${m.member} ${m.by} ${if flags == "" { "-" } else { flags }}\n"
+}
+fn acl_line(database: str, g: Vec<Grant>) -> str {
+    "acl ${file_name(database)} ${if g.len() == 0 { "-" } else { std.text.join(["${x.to},${x.by},${x.bits},${x.again}" for x in g], ";") }}\n"
+}
+fn setting_line(database: str, role: str, name: str, value: str) -> str {
+    "set ${if database == "*" { "*" } else { file_name(database) }} ${if role == "*" { "*" } else { file_name(role) }} ${file_name(name)}${if value == "" { "" } else { " ${file_name(value)}" }}\n"
+}
+/// Takes in a line of the file. False when it is none.
+fn Users.note(mut u: Users, line: str) -> bool {
+    let w: Vec<str> = [x.clone() for x in line.split(" ")]
+    match w[0] {
+        "mock" => { if w.len() != 2 { return false }; u.mock = std.enc.base64_decode_vec(w[1], .Standard) catch { std.Malformed { .. } => return false }; u.mock.len() == 32 }
+        "gone" => {
+            if w.len() != 2 { return false }
+            let name = real_name(w[1]) ?? return false
+            let x = u.of.remove(name) ?? return true
+            if x.enters && x.secret.is_some() { u.doors -= 1 }
+            u.members.retain({ m => m.role != x.number && m.member != x.number })
+            u.settings.retain({ s => s.1 != name })
+            true
+        }
+        "rename" => {
+            if w.len() != 3 { return false }
+            let was = real_name(w[1]) ?? return false
+            let to = real_name(w[2]) ?? return false
+            let x = u.of.remove(was) ?? return false
+            u.of.insert(to.clone(), move x)
+            let mine: Vec<str> = [d.clone() for (d, o) in u.owner.entries() if o == was]
+            for d in mine { u.owner.insert(d.clone(), to.clone()) }
+            for i in 0..u.settings.len() { if u.settings[i].1 == was { u.settings[i].1 = to.clone() } }
+            true
+        }
+        "owner" => {
+            if w.len() != 3 { return false }
+            let d = real_name(w[1]) ?? return false
+            if w[2] == NOBODY { let _ = u.owner.remove(d) } else { u.owner.insert(move d, real_name(w[2]) ?? return false) }
+            true
+        }
+        "in" | "out" => {
+            if w.len() != (if w[0] == "in" { 5 } else { 4 }) { return false }
+            let m = Member { role: std.num.parse_i64(w[1]) ?? return false, member: std.num.parse_i64(w[2]) ?? return false, by: std.num.parse_i64(w[3]) ?? return false }
+            let (role, member, by) = (m.role, m.member, m.by)
+            u.members.retain({ o => !(o.role == role && o.member == member && o.by == by) })
+            if w[0] == "in" { m.admin = w[4].contains("a"); m.inherit = w[4].contains("i"); m.set = w[4].contains("s"); u.members.push(m) }
+            true
+        }
+        "acl" => {
+            if w.len() != 3 { return false }
+            let d = real_name(w[1]) ?? return false
+            let all: Vec<Grant> = []
+            if w[2] != "-" { for part in w[2].split(";") {
+                let n: Vec<i64> = []
+                for x in part.split(",") { n.push(std.num.parse_i64(x) ?? return false) }
+                if n.len() != 4 { return false }
+                all.push(Grant { to: n[0], by: n[1], bits: n[2].to_u64(), again: n[3].to_u64() })
+            } }
+            if all.len() == 0 { let _ = u.acls.remove(d) } else { u.acls.insert(move d, move all) }
+            true
+        }
+        "set" => {
+            if w.len() != 4 && w.len() != 5 { return false }
+            let (d, r) = (if w[1] == "*" { "*" } else { real_name(w[1]) ?? return false }, if w[2] == "*" { "*" } else { real_name(w[2]) ?? return false })
+            let name = real_name(w[3]) ?? return false
+            // What `ALTER SYSTEM` said is kept with a `!`, and what a database is like with an `@`.
+            u.settings.retain({ s => !(s.0 == d && s.1 == r && (s.2 == name || (name == "all" && !s.2.starts_with("!") && !s.2.starts_with("@")) || (name == "!all" && s.2.starts_with("!")))) })
+            if w.len() == 5 { u.settings.push((move d, move r, move name, real_name(w[4]) ?? return false)) }
+            true
+        }
+        "note" => {
+            if w.len() != 3 { return false }
+            let name = real_name(w[1]) ?? return false
+            let x = u.of.remove(name) ?? return true
+            x.note = if w[2] == "-" { "" } else { real_name(w[2]) ?? "" }
+            u.of.insert(move name, move x)
+            true
+        }
+        "user" => {
+            if w.len() != 5 && w.len() != 7 { return false }
+            let number = (std.num.parse_u64(w[1]) ?? return false).to_i64()
+            for i in 0..w[3].len() { if !(w[3].byte(i) is 's' | 'd' | 'r' | 'l' | 'p' | 'b' | 'n' | '-') { return false } }
+            let secret: Option<Verifier> = if w[4] == "-" { .None } else { .Some(Verifier.read(w[4]) ?? return false) }
+            let name = real_name(w[2]) ?? return false
+            let f = w[3].clone()
+            let x = User { number, all: f.contains("s"), creates: f.contains("d"), enters: f.contains("l"), secret: move secret, makes: f.contains("r"),
+                inherits: !f.contains("n"), copies: f.contains("p"), free: f.contains("b") }
+            if w.len() == 7 { x.most = std.num.parse_i64(w[5]) ?? return false; x.until = if w[6] == "-" { "" } else { real_name(w[6]) ?? return false } }
+            if u.of.remove(name) is .Some(old) { if old.enters && old.secret.is_some() { u.doors -= 1 }; x.note = old.note.clone() }
+            if x.enters && x.secret.is_some() { u.doors += 1 }
+            u.of.insert(move name, move x)
+            u.next = std.num.max(u.next, number + 1)
+            true
+        }
+        _ => false,
+    }
+}
+/// Writes lines down, and only then goes by them. They were made from what a transaction saw, and others may have changed
+/// the same since.
+fn Users.write(mut u: Users, lines: str) needs { Machine } fails { SqlError } {
+    Machine.alone()
+    defer Machine.together()
+    u.catch_up()?
+    let whole = if u.mock.len() == 0 && lines != "" {
+        // The secret stays the same afterwards, or an attacker could tell which names exist.
+        let mock = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
+        "mock ${std.enc.base64_str(mock, .Standard)}\n$lines"
+    } else { lines.clone() }
+    // Names that it takes away can be given again.
+    let gone: Vec<str> = []
+    for l in lines.split("\n") {
+        let w: Vec<str> = [x.clone() for x in l.split(" ")]
+        if w[0] is "gone" | "rename" { gone.push(w[1].clone()) }
+        if w[0] == "user" && !gone.contains(w[2]) && u.of.get_cloned(real_name(w[2]) ?? "") is .Some(x) && "${x.number}" != w[1] {
+            fail bad("23505", "role \"${real_name(w[2]) ?? ""}\" was created by another transaction")
+        }
+        if w[0] == "user" && u.of.get_cloned(real_name(w[2]) ?? "").is_none() && u.of.entries().any({ e => "${e.1.number}" == w[1] }) && !lines.contains("rename ") {
+            fail bad("40001", "could not serialize access due to concurrent changes of roles")
+        }
+    }
+    try { Machine.append(u.file, u.size, whole, .Stable)? } catch { e => fail disk("write down the users", e) }
+    u.size += whole.len()
+    for l in whole.split("\n") { if l != "" { let _ = u.note(l) } }
+    Machine.changed()
+}
+/// Takes in what other threads wrote since. Only whole lines are ever written.
+fn Users.catch_up(mut u: Users) needs { Machine } fails { SqlError } {
+    if Machine.threads() == 1 { return }
+    let data = Vec.new<u8>()
+    try {
+        while Machine.exists(u.file)? {
+            let part = Machine.read_part(u.file, u.size + data.len(), 65_536)?
+            data.push_bytes(part)
+            if part.len() < 65_536 { break }
+        }
+    } catch { e => fail disk("read the users", e) }
+    let text = std.text.from_utf8_lossy(data)
+    let end = data.len()
+    while end > 0 && data[end - 1] != '\n' { end -= 1 }
+    if end == 0 { return }
+    let whole = text[0..end].clone()
+    for l in whole.split("\n") { if l != "" { let _ = u.note(l) } }
+    u.size += end
+}
+
+// -- who is who --------------------------------------------------------------
+
+/// The number of a role, or `.None` when there is none.
+fn Users.number_of(u: Users, name: str) -> Option<i64> {
+    if u.of.get_cloned(name) is .Some(x) { return .Some(x.number) }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].1 == name { return .Some(BUILT_ROLES[i].0) } }
+    .None
+}
+/// What casts to and from `regrole` go by.
+fn Db.role_name(db: Db, number: i64) -> Option<str> {
+    for (n, name) in db.roles { if n == number { return .Some(name.clone()) } }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].0 == number { return .Some(BUILT_ROLES[i].1.clone()) } }
+    .None
+}
+fn Db.role_named(db: Db, name: str) -> Option<i64> {
+    for (n, x) in db.roles { if x == name { return .Some(n) } }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].1 == name { return .Some(BUILT_ROLES[i].0) } }
+    .None
+}
+/// Brings the list up to date when it is from another time: number 10 first, which is whoever asks while there are no superusers.
+fn Db.lend_roles(mut db: Db, u: Users, me: str, anew: bool) {
+    let stamp = if anew { -1 } else { u.size.to_i64() }
+    if db.roles.len() == 0 || stamp < 0 || db.roles[0].0 != stamp {
+        db.roles = [(stamp, ""), (OWNER, "")]
+        for (n, x) in u.of.entries() { db.roles.push((x.number, n.clone())) }
+    }
+    db.roles[1].1 = u.name_of(OWNER, me) ?? ""
+}
+/// The superuser that was there first, to whom everything belongs that has no other owner.
+fn Users.eldest(u: Users) -> str {
+    let (name, number): (str, i64) = ("", std.i64.MAX)
+    for (n, x) in u.of.entries() { if x.all && x.number < number { name = n.clone(); number = x.number } }
+    name
+}
+/// `me` is the one who asks: while there are no superusers, number 10 is whoever has no role.
+fn Users.name_of(u: Users, number: i64, me: str) -> Option<str> {
+    for (n, x) in u.of.entries() { if x.number == number { return .Some(n.clone()) } }
+    for i in 0..BUILT_ROLES.len() { if BUILT_ROLES[i].0 == number { return .Some(BUILT_ROLES[i].1.clone()) } }
+    if number != OWNER { return .None }
+    if !u.of.contains(me.clone()) && me != "" && u.open() { return .Some(me.clone()) }
+    let first = u.eldest()
+    .Some(if first == "" { "postgres" } else { move first })
+}
+/// The roles that one is in, at any distance, through memberships of a kind.
+priv fn Users.above(u: Users, from: Vec<i64>, inherit: bool) -> Vec<i64> {
+    let out = from.clone()
+    let i: u64 = 0
+    while i < out.len() { for m in u.members { if m.member == out[i] && (if inherit { m.inherit } else { m.set }) && !out.contains(m.role) { out.push(m.role) } }; i += 1 }
+    out
+}
+priv fn Users.owns(u: Users, name: str, database: str) -> bool { u.owner.get_cloned(database) is .Some(o) && o == name }
+/// Whether a role may use replication slots.
+fn Users.copies(u: Users, name: str) -> bool { if u.of.get_cloned(name) is .Some(x) { x.all || x.copies } else { false } }
+fn Users.who(u: Users, name: str, database: str) -> Who {
+    let found = u.of.get_cloned(name)
+    let .Some(x) = found else {
+        for i in 0..BUILT_ROLES.len() {
+            if BUILT_ROLES[i].1 == name { return Who { number: BUILT_ROLES[i].0, name: name.clone(), limited: true, free: false, roles: u.above([BUILT_ROLES[i].0, 0], true) } }
+        }
+        return Who { number: if u.open() { OWNER } else { -1 }, name: name.clone(), limited: !u.open(), free: u.open(), roles: if u.open() { [OWNER, 0] } else { [0] } }
+    }
+    let roles = u.above([x.number, 0], true)
+    let owner = u.owner.get_cloned(database) ?? ""
+    if owner != "" && u.of.get_cloned(owner) is .Some(o) && roles.contains(o.number) { roles.push(DATABASE_OWNER); roles = u.above(roles, true) }
+    Who { number: x.number, name: name.clone(), limited: !x.all, free: x.all || x.free, roles: move roles }
+}
+/// Whether someone can become another role.
+fn Users.becomes(u: Users, name: str, role: i64) -> bool { u.is_super(name) || (if u.of.get_cloned(name) is .Some(x) { u.above([x.number], false).contains(role) } else { false }) }
+/// Whether someone may say who is in a role.
+fn Users.leads(u: Users, who: Who, role: i64) -> bool { !who.limited || u.members.any({ m => m.role == role && m.admin && m.member != 0 && who.roles.contains(m.member) }) }
+fn Users.owner_number(u: Users, database: str) -> i64 { if u.owner.get_cloned(database) is .Some(o) { u.number_of(o) ?? OWNER } else { OWNER } }
+/// Databases of others are nobody's business, and neither are the roles that only they have to do with.
+/// Whoever may make roles sees all of them, as `CREATE ROLE` would tell anyway.
+fn Users.hides(u: Users, who: str, database: str, number: i64, name: str) -> bool {
+    if u.open() || u.is_super(who) || name == who || u.of.get_cloned(who) is .Some(x) && x.makes || !u.of.contains(name.clone()) { return false }
+    let mine = u.number_of(who) ?? return true
+    !(u.reaches(name, database) || u.above([mine], false).contains(number) || u.above([number], false).contains(mine))
+}
+/// All roles. While nobody was made a superuser, whoever has no role is one.
+fn Users.rows(u: Users, me: str) -> Vec<RoleRow> {
+    let out: Vec<RoleRow> = []
+    let first = false
+    for (n, x) in u.of.entries() { if x.number == OWNER { first = true }; out.push(RoleRow { number: x.number, name: n.clone(), user: x.clone() }) }
+    if !first && u.open() {
+        let name = u.name_of(OWNER, me) ?? "postgres"
+        if !u.of.contains(name.clone()) {
+            out.push(RoleRow { number: OWNER, name: move name, user: User { number: OWNER, all: true, creates: true, enters: true, makes: true, copies: true, free: true } })
+        }
+    }
+    for i in 0..BUILT_ROLES.len() { out.push(RoleRow { number: BUILT_ROLES[i].0, name: BUILT_ROLES[i].1.clone(), user: User { number: BUILT_ROLES[i].0 } }) }
+    out.sort_by({ (a: RoleRow, b: RoleRow) -> std.Ordering => a.number.cmp(b.number) })
+    out
+}
+
+// -- changes, each as lines of the file ----------------------------------------
+
+fn denied(msg: str, detail: str) -> SqlError { SqlError { code: "42501", msg: msg.clone(), detail: detail.clone() } }
+fn no_role(name: str) -> SqlError { bad("42704", "role \"$name\" does not exist") }
+/// CREATE USER and ALTER USER. `by` is who asks, and a password is mixed with `salt`.
+fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, salt: Vec<u8>) -> str fails { SqlError } {
+    let first = u.open()
+    if u.damaged { fail bad("58030", "the users could not be read") }
+    let may = !by.limited || (if u.of.get_cloned(by.name) is .Some(x) { x.makes } else { false })
+    if create {
+        if !may { fail denied("permission denied to create role", "Only roles with the CREATEROLE attribute may create roles.") }
+        free_role_name(name)?
+        if u.number_of(name).is_some() || (name == by.name && !(first && c.all is .Some(true))) { fail bad("42710", "role \"$name\" already exists") }
+    }
+    // Threads give out different numbers.
+    let number = u.next + (u.turn + u.step - u.next % u.step) % u.step
+    // Everything that was there before belongs to number 10, which whoever asked was until now.
+    if create && c.all == Option.Some(true) && first && !u.of.entries().any({ e => e.1.number == OWNER || e.1.all }) && (name == by.name || (c.password.is_some() && c.enters == Option.Some(true))) {
+        number = OWNER
+    }
+    let x = if create { User { number } } else { u.of.get_cloned(name) ?? fail no_role(name) }
+    if by.limited {
+        let verb = if create { "create" } else { "alter" }
+        for (what, asked, has) in [("SUPERUSER", if create { c.all == Option.Some(true) } else { c.all.is_some() || x.all }, false), ("REPLICATION", c.copies.is_some() && (!create || c.copies == Option.Some(true)), if u.of.get_cloned(by.name) is .Some(o) { o.copies } else { false }), ("BYPASSRLS", c.free.is_some() && (!create || c.free == Option.Some(true)), by.free), ("CREATEDB", c.creates.is_some() && (!create || c.creates == Option.Some(true)), if u.of.get_cloned(by.name) is .Some(o) { o.creates } else { false })] {
+            if !asked || has { continue }
+            fail denied("permission denied to $verb role",
+                if create {
+                    "Only roles with the $what attribute may create roles with the $what attribute."
+                } else if what == "SUPERUSER" && c.all.is_none() {
+                    "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."
+                } else {
+                    "Only roles with the $what attribute may change the $what attribute."
+                })
+        }
+        // Everyone can change their own password.
+        let own = by.name == name && c.makes.is_none() && c.enters.is_none() && c.inherits.is_none() && c.most.is_none() && c.until.is_none()
+        if !create && !own && !(may && u.leads(by, x.number)) {
+            fail denied("permission denied to alter role", "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may alter this role.")
+        }
+    }
+    if c.all is .Some(on) { x.all = on }
+    if c.creates is .Some(on) { x.creates = on }
+    if c.enters is .Some(on) { x.enters = on }
+    if c.makes is .Some(on) { x.makes = on }
+    if c.inherits is .Some(on) { x.inherits = on }
+    if c.copies is .Some(on) { x.copies = on }
+    if c.free is .Some(on) { x.free = on }
+    if c.most is .Some(n) { if n < -1 { fail bad("22023", "invalid connection limit: $n") }; x.most = n }
+    if c.until is .Some(s) { x.until = if s == "infinity" { "" } else { show_value(parse_value(s, ty(.Timestamptz))?, ty(.Timestamptz)) } }
+    if c.password is .Some(p) { x.secret = if p is .Some(word) { .Some(Verifier.of(word, salt)?) } else { .None } }
+    let door = x.enters && x.secret.is_some()
+    if first && door && !x.all {
+        fail SqlError { code: "55000", msg: "the first user with a password has to be a superuser",
+            hint: "CREATE USER name SUPERUSER PASSWORD '...'. From then on every connection needs a user and a password." }
+    }
+    if !first && !(x.all && door) && !u.another_super(name) { fail last_super() }
+    let out = user_line(name, x)
+    let giver = if by.limited { by.number } else { OWNER }
+    // Whoever creates a role without being a superuser may say who is in it.
+    if create && by.limited { out.push(member_line(Member { role: x.number, member: by.number, by: OWNER, admin: true, inherit: false, set: false })) }
+    for r in c.inside {
+        let role = u.number_of(r) ?? fail no_role(r)
+        if !u.leads(by, role) { fail denied("permission denied to grant role \"$r\"", "Only roles with the ADMIN option on role \"$r\" may grant this role.") }
+        out.push(member_line(Member { role, member: x.number, by: giver, inherit: x.inherits }))
+    }
+    for (list, admin) in [(c.holds.clone(), false), (c.admins.clone(), true)] {
+        for m in list {
+            let y = u.of.get_cloned(m) ?? fail no_role(m)
+            out.push(member_line(Member { role: x.number, member: y.number, by: giver, admin, inherit: y.inherits }))
+        }
+    }
+    for m in c.leaves { let y = u.of.get_cloned(m) ?? fail no_role(m); out.push("out ${x.number} ${y.number} $giver\n") }
+    out
+}
+fn free_role_name(name: str) fails { SqlError } {
+    if name is "public" | "none" || name == "" { fail bad("42939", "role name \"$name\" is reserved") }
+    if name.starts_with("pg_") { fail SqlError { code: "42939", msg: "role name \"$name\" is reserved", detail: "Role names starting with \"pg_\" are reserved." } }
+}
+priv fn last_super() -> SqlError { bad("55000", "this would leave no superuser who can log in") }
+priv fn Users.another_super(u: Users, name: str) -> bool { u.of.entries().any({ e => e.0 != name && e.1.all && e.1.enters && e.1.secret.is_some() }) }
+/// DROP USER: whether someone may do that to a role.
+fn Users.may_drop(u: Users, by: Who, name: str) fails { SqlError } {
+    let x = u.of.get_cloned(name) ?? fail no_role(name)
+    let may = !by.limited || (if u.of.get_cloned(by.name) is .Some(o) { o.makes } else { false })
+    if u.damaged || !may { fail denied("permission denied to drop role", "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.") }
+    if by.limited && x.all { fail denied("permission denied to drop role", "Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.") }
+    if by.limited && !u.leads(by, x.number) {
+        fail denied("permission denied to drop role", "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may drop this role.")
+    }
+    if !u.open() && !u.another_super(name) { fail last_super() }
+}
+fn Users.renamed(u: Users, by: Who, name: str, to: str) -> str fails { SqlError } {
+    let x = u.of.get_cloned(name) ?? fail no_role(name)
+    let may = !by.limited || (if u.of.get_cloned(by.name) is .Some(o) { o.makes } else { false })
+    if by.limited && (!may || x.all || !u.leads(by, x.number)) {
+        fail denied("permission denied to rename role",
+            if x.all {
+                "Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute."
+            } else {
+                "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may rename this role."
+            })
+    }
+    free_role_name(to)?
+    if u.number_of(to).is_some() || to == by.name { fail bad("42710", "role \"$to\" already exists") }
+    "rename ${file_name(name)} ${file_name(to)}\n"
+}
+/// Says to whom a database belongs. Nothing is written when that is so already.
+fn Users.give(mut u: Users, database: str, to: Option<str>) needs { Machine } fails { SqlError } {
+    let lines = if to.is_none() && u.acls.contains(database.clone()) { acl_line(database, []) } else { "" }
+    if to.is_none() { for (d, r, name, _) in u.settings { if d == database { lines.push(setting_line(d, r, name, "")) } } }
+    if u.owner.get_cloned(database) != to { lines.push("owner ${file_name(database)} ${if to is .Some(name) { file_name(name) } else { NOBODY }}\n") }
+    if lines != "" { u.write(lines)? }
+}
+/// What `ALTER ROLE ... SET` and `ALTER DATABASE ... SET` said about a connection. What is said about less counts more.
+fn Users.begins_with(u: Users, name: str, database: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (_, _, k, v) in u.settings { if k.starts_with("!") { out.push((k[1..k.len()].clone(), v.clone())) } }
+    for (d, r) in [("*", "*"), (database.clone(), "*"), ("*", name.clone()), (database.clone(), name.clone())] {
+        for (a, b, k, v) in u.settings { if a == d && b == r && !k.starts_with("!") && !k.starts_with("@") { out.retain({ o => o.0 != k }); out.push((k.clone(), v.clone())) } }
+    }
+    out
+}
+
+// -- statements ----------------------------------------------------------------
+
+/// What follows `CREATE USER name` or `ALTER USER name`.
+fn Parser.account(mut p: Parser, enters: Option<bool>) -> AccountChange fails { SqlError } {
+    let c = AccountChange {}
+    let _ = p.take("with")
+    while !(p.sees(";") || p.words[p.i].token == .End) {
+        let at = p.pos().at
+        let twice = false
+        let word = if p.words[p.i].token is .Word(w) { w.clone() } else { fail p.wrong() }
+        let on = !word.starts_with("no")
+        p.i += 1
+        match word {
+            "superuser" | "nosuperuser" => { twice = c.all.is_some(); c.all = .Some(on) }
+            "createdb" | "nocreatedb" => { twice = c.creates.is_some(); c.creates = .Some(on) }
+            "createrole" | "nocreaterole" => { twice = c.makes.is_some(); c.makes = .Some(on) }
+            "login" | "nologin" => { twice = c.enters.is_some(); c.enters = .Some(on) }
+            "inherit" | "noinherit" => { twice = c.inherits.is_some(); c.inherits = .Some(on) }
+            "replication" | "noreplication" => { twice = c.copies.is_some(); c.copies = .Some(on) }
+            "bypassrls" | "nobypassrls" => { twice = c.free.is_some(); c.free = .Some(on) }
+            "connection" => {
+                p.need("limit")?
+                twice = c.most.is_some()
+                let less = p.take("-")
+                let .Number(s) = p.words[p.i].token else { fail p.wrong() }
+                let n: i64 = std.num.parse_i64(s) catch { _ => fail p.wrong() }
+                p.i += 1
+                c.most = .Some(if less { -n } else { n })
+            }
+            "valid" => { p.need("until")?; twice = c.until.is_some(); c.until = .Some(p.literal()?) }
+            "sysid" => p.i += 1,
+            "password" | "encrypted" => {
+                if word == "encrypted" { p.need("password")? }
+                twice = c.password.is_some()
+                if p.take("null") { c.password = .Some(.None) } else { let s = p.literal()?; c.password = .Some(if s == "" { .None } else { .Some(move s) }) }
+            }
+            "in" => { if !p.take("role") { p.need("group")? }; for n in p.role_list()? { c.inside.push(n.clone()) } }
+            "role" | "user" => for n in p.role_list()? { c.holds.push(n.clone()) },
+            "admin" => for n in p.role_list()? { c.admins.push(n.clone()) },
+            _ => fail bad_at("42601", "unrecognized role option \"$word\"", at),
+        }
+        if twice { fail bad_at("42601", "conflicting or redundant options", at) }
+    }
+    if c.enters.is_none() { c.enters = enters }
+    c
+}
+fn Parser.user_name(mut p: Parser) -> str fails { SqlError } {
+    if p.take("current_user") || p.take("current_role") { "" } else if p.take("session_user") { SESSION_ROLE.clone() } else { p.name()? }
+}
+fn Parser.role_list(mut p: Parser) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = [p.user_name()?]
+    while p.take(",") { out.push(p.user_name()?) }
+    out
+}

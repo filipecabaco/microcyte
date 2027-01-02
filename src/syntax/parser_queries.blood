@@ -1,0 +1,276 @@
+namespace microcyte
+// Text to tree: `SELECT` and what belongs to it.
+
+fn Parser.select(mut p: Parser) -> Select fails { SqlError } {
+    let first = p.pos().at
+    let parts = p.with_parts()?
+    let ctes = p.only_queries(move parts, first)?
+    p.query_after(move ctes, first)?
+}
+/// A query, from what comes after its `WITH`, which started at `first`.
+fn Parser.query_after(mut p: Parser, move ctes: Vec<Cte>, first: u64) -> Select fails { SqlError } {
+    let body = p.set_body(0)?
+    let order = p.order_by()?
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+    while true {
+        if p.take("limit") { if !p.take("all") { limit = .Some(p.expr()?) } } else if p.take("offset") {
+            offset = .Some(p.expr()?)
+            if !p.take("rows") { let _ = p.take("row") }
+        } else if p.take("fetch") {
+            if !p.take("first") { p.need("next")? }
+            limit = .Some(p.expr()?)
+            if !p.take("rows") { p.need("row")? }
+            p.need("only")?
+        } else if p.sees("for") {
+            let at = p.pos().at
+            p.i += 1
+            let force: u64 = TO_REMOVE
+            if p.take("no") {
+                p.need("key")?
+                p.need("update")?
+                force = TO_CHANGE
+            } else if p.take("key") {
+                p.need("share")?
+                force = KEY_SHARE
+            } else if p.take("share") {
+                force = SHARE
+            } else {
+                p.need("update")?
+            }
+            let of: Vec<str> = []
+            if p.take("of") { of.push(p.name()?); while p.take(",") { of.push(p.name()?) } }
+            let how = KEEPS | force * FORCE
+            if p.take("nowait") { p.nowait = true; p.waits = true; how |= HURRIES } else if p.take_all(["skip", "locked"]) { how |= SKIPS } else { p.waits = true }
+            body = keeping(body, of, how, at)?
+            p.locking = true
+        } else { break }
+    }
+    // What is said after the parentheses is a part of the query inside, so that it is sorted before its rows are counted.
+    if body is .Nested(q) {
+        let inner = q.clone()
+        if order.len() > 0 { if inner.order.len() > 0 { fail bad_at("42601", "multiple ORDER BY clauses not allowed", place(order[0].x).at) }; inner.order = move order }
+        if offset is .Some(x) { if inner.offset.is_some() { fail bad_at("42601", "multiple OFFSET clauses not allowed", place(x).at) }; inner.offset = .Some(x.clone()) }
+        if limit is .Some(x) { if inner.limit.is_some() { fail bad_at("42601", "multiple LIMIT clauses not allowed", place(x).at) }; inner.limit = .Some(x.clone()) }
+        if ctes.len() > 0 { if inner.ctes.len() > 0 { fail bad_at("42601", "multiple WITH clauses not allowed", first) }; inner.ctes = move ctes }
+        return inner
+    }
+    Select { ctes: move ctes, body: move body, order: move order, limit: move limit, offset: move offset }
+}
+priv fn Parser.set_body(mut p: Parser, least: u64) -> Body fails { SqlError } {
+    p.deeper()?
+    let l: Body = if p.take("(") { let q = p.select()?; p.need(")")?; Body.Nested(move q) } else { p.core()? }
+    while true {
+        let pos = p.pos()
+        let (op, strength): (SetOp, u64) = if p.sees("union") {
+            (SetOp.Union, 1)
+        } else if p.sees("except") {
+            (.Except, 1)
+        } else if p.sees("intersect") {
+            (.Intersect, 2)
+        } else {
+            break
+        }
+        if strength <= least { break }
+        p.i += 1
+        let all = p.take("all")
+        if !all { let _ = p.take("distinct") }
+        l = .Set { op, all, l: move l, r: (p.set_body(strength)?), pos }
+        p.higher(1)?
+    }
+    p.depth -= 1
+    l
+}
+priv fn Parser.core(mut p: Parser) -> Body fails { SqlError } {
+    if p.take("values") {
+        let rows: Vec<Vec<Expr>> = []
+        while true {
+            p.need("(")?
+            rows.push(p.exprs()?)
+            p.need(")")?
+            if !p.take(",") { break }
+        }
+        return .Values(move rows)
+    }
+    if p.sees("table") { let pos = p.pos(); p.i += 1; let name = p.table_name()?; return whole_table(name, pos).body }
+    p.need("select")?
+    let distinct = p.take("distinct")
+    let distinct_on: Vec<Expr> = []
+    if distinct && p.take("on") { p.need("(")?; distinct_on = p.exprs()?; p.need(")")? }
+    if !distinct { let _ = p.take("all") }
+    let items: Vec<Item> = if p.sees("from") || p.sees("where") || p.sees(";") || p.sees(")") || p.words[p.i].token == .End { [] } else { p.items()? }
+    if p.sees("into") {
+        let open: i64 = 0
+        for w in p.words.view_of()[0..p.i] { if w.token is .Op("(") { open += 1 } else if w.token is .Op(")") { open -= 1 } }
+        if !p.takes_into || open != 0 || p.into.is_some() { fail bad_at("42601", "SELECT ... INTO is not allowed here", p.pos().at) }
+        p.i += 1
+        let life = Life {}
+        if p.take("temp") || p.take("temporary") { life.temp = true } else if p.take("unlogged") { life.state = "u" }
+        let _ = p.take("table")
+        // It is taken by a statement that is nothing but this query.
+        p.into = .Some((p.table_name()?, move life))
+    }
+    let sources: Vec<Source> = []
+    if p.take("from") { sources = p.sources()? }
+    let where_: Option<Expr> = if p.take("where") { .Some(p.expr()?) } else { .None }
+    let group: Vec<Expr> = []
+    if p.take("group") {
+        p.need("by")?
+        if p.sees("rollup") || p.sees("cube") || p.sees("grouping") { fail unsupported("GROUPING SETS", p.pos().at) }
+        group = p.exprs()?
+    }
+    let having: Option<Expr> = if p.take("having") { .Some(p.expr()?) } else { .None }
+    let windows = p.windows()?
+    .Core((Core { distinct, distinct_on: move distinct_on, items: move items, from_: move sources, where_: move where_, group: move group, having: move having, windows: move windows }))
+}
+fn Parser.items(mut p: Parser) -> Vec<Item> fails { SqlError } {
+    let out: Vec<Item> = []
+    while true {
+        let pos = p.pos()
+        if p.take("*") { out.push(Item { x: .Star { table: .None, pos }, name: .None }) } else {
+            let x = p.expr()?
+            let name: Option<str> = if p.take("as") { .Some(p.label()?) } else if p.is_alias() { .Some(p.name()?) } else { .None }
+            out.push(Item { x: move x, name: move name })
+        }
+        if !p.take(",") { break }
+    }
+    out
+}
+priv fn Parser.is_alias(p: Parser) -> bool { match p.words[p.i].token { .Name(_) => true, .Word(w) => !is_reserved(w) && w != "fetch", _ => false } }
+fn Parser.order_by(mut p: Parser) -> Vec<Order> fails { SqlError } {
+    let out: Vec<Order> = []
+    if !p.take("order") { return out }
+    p.need("by")?
+    while true {
+        let x = p.expr()?
+        let desc = p.take("desc")
+        if !desc { let _ = p.take("asc") }
+        let nulls_first = desc
+        if p.take("nulls") { nulls_first = p.take("first"); if !nulls_first { p.need("last")? } }
+        out.push(Order { x: move x, desc, nulls_first })
+        if !p.take(",") { break }
+    }
+    out
+}
+
+fn Parser.sources(mut p: Parser) -> Vec<Source> fails { SqlError } {
+    let out = [p.joined()?]
+    while p.take(",") { out.push(p.joined()?) }
+    out
+}
+priv fn Parser.joined(mut p: Parser) -> Source fails { SqlError } {
+    let l = p.source()?
+    while true {
+        let pos = p.pos()
+        let natural = p.take("natural")
+        let cross = !natural && p.take("cross")
+        let kind: JoinKind = if cross || p.take("inner") {
+            JoinKind.Inner
+        } else if p.take("left") {
+            let _ = p.take("outer")
+            .Left
+        } else if p.take("right") {
+            let _ = p.take("outer")
+            .Right
+        }
+            else if p.take("full") { let _ = p.take("outer"); .Full } else if p.sees("join") { .Inner } else { break }
+        p.need("join")?
+        let r = p.source()?
+        let on: Option<Expr> = .None
+        let using: Vec<str> = []
+        let using_as = ""
+        if !cross && !natural { if p.take("using") { using = p.names()?; if p.take("as") { using_as = p.name()? } } else { p.need("on")?; on = .Some(p.expr()?) } }
+        l = .Join { kind, l: move l, r: move r, on: move on, using: move using, using_as: move using_as, natural, pos }
+        p.higher(1)?
+    }
+    l
+}
+priv fn Parser.alias(mut p: Parser) -> (Option<str>, Vec<str>) fails { SqlError } {
+    let alias: Option<str> = if p.take("as") { .Some(p.name()?) } else if p.is_alias() && !p.sees("set") { .Some(p.name()?) } else { .None }
+    let columns = if alias.is_some() && p.sees("(") { p.names()? } else { Vec.new<str>() }
+    (move alias, move columns)
+}
+/// `(a JOIN b ...) AS j`, which hides the names inside, as a query of all its columns does.
+priv fn Parser.called_join(mut p: Parser, move inner: Source, pos: Pos) -> Source fails { SqlError } {
+    let (alias, columns) = p.alias()?
+    let .Some(name) = alias else { return move inner }
+    let all = Item { x: .Star { table: .None, pos }, name: .None }
+    let core = Core { items: [move all], from_: [move inner], where_: .None }
+    .Query { query: Select { body: .Core(move core) }, alias: name.clone(), columns: move columns, lateral: true }
+}
+fn Parser.source(mut p: Parser) -> Source fails { SqlError } {
+    let pos = p.pos()
+    let lateral = p.take("lateral")
+    if lateral && !p.sees("(") && !p.sees("rows") && !p.sees_at(1, "(") && !p.sees_at(1, ".") { let _ = p.name()?; fail p.wrong() }
+    let how: u64 = if p.take("only") { 1 } else { 0 }
+    if p.asks_whence() { how += 2 }
+    if how & 1 == 1 && p.take("(") {
+        let n = p.table_name()?
+        p.need(")")?
+        let (alias, columns) = p.alias()?
+        return .Table { name: if n.schema == "" { [n.name.clone()] } else { [n.schema.clone(), n.name.clone()] }, alias: move alias, columns: move columns, pos, how }
+    }
+    if p.sees("(") {
+        if !p.starts_query(1) { p.i += 1; p.deeper()?; let inner = p.joined()?; p.need(")")?; p.depth -= 1; return p.called_join(move inner, pos)? }
+        p.i += 1
+        let query = (p.select()?)
+        p.need(")")?
+        let (alias, columns) = p.alias()?
+        return .Query { query: move query, alias: alias ?? "", columns: move columns, lateral }
+    }
+    if p.sees("rows") && p.sees_at(1, "from") && p.sees_at(2, "(") {
+        p.i += 3
+        let calls: Vec<Source> = []
+        while true {
+            let at = p.pos().at
+            let one = p.source()?
+            if one is .Rows { calls: several, ordinality: false, alias: none, .. } {
+                if none.is_none() { for x in several { calls.push(x.clone()) }; if !p.take(",") { break }; continue }
+            }
+            if !(one is .Call { ordinality: false, lateral: false, .. }) { fail bad_at("42601", "syntax error in ROWS FROM", at) }
+            calls.push(move one)
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+        let ordinality = p.take_all(["with", "ordinality"])
+        let (alias, columns) = p.alias()?
+        // With nothing next to it, it is no more than the call.
+        if calls.len() == 1 && calls[0] is .Call { call, defs, pos: at, alias: none, .. } {
+            if defs.len() == 0 && none.is_none() { return .Call { call: call.clone(), ordinality, alias: move alias, columns: move columns, defs: [], pos: at, lateral } }
+        }
+        return .Rows { calls: move calls, ordinality, alias: move alias, columns: move columns, lateral }
+    }
+    let first = p.i
+    let name: Vec<str> = [p.name()?]
+    while p.take(".") { name.push(p.label()?) }
+    if p.sees("(") {
+        p.i = first
+        let called = p.column_or_call()?
+        let ordinality = p.take_all(["with", "ordinality"])
+        // Of several arrays at once, each is a call of its own.
+        if called is .Call { name: "unnest", args, star: false, distinct: false, order, filter: none, pos: at } && args.len() > 1 && order.len() == 0 && none.is_none() {
+            let (alias, columns) = p.alias()?
+            return .Rows { calls: [Source.Call { call: call("unnest", [x.clone()], at), ordinality: false, alias: .None, columns: [], defs: [], pos, lateral: false } for x in args],
+                ordinality, alias: move alias, columns: move columns, lateral }
+        }
+        let defs: Vec<TypeRef> = []
+        // `f() AS (a int)` and `f() AS t(a int)`
+        let bare = p.sees("as") && p.sees_at(1, "(")
+        if bare || (p.sees("as") && p.sees_at(2, "(") && !(p.sees_at(4, ",") || p.sees_at(4, ")"))) || (p.sees_at(1, "(") && !p.sees("as") && p.is_alias() && !(p.sees_at(3, ",") || p.sees_at(3, ")"))) {
+            let _ = p.take("as")
+            let alias: Option<str> = if p.sees("(") { .None } else { .Some(p.name()?) }
+            p.need("(")?
+            let columns: Vec<str> = []
+            while true { columns.push(p.name()?); let (t, m, n) = p.type_name()?; defs.push(TypeRef { ty: t, modifier: m, named: move n }); if !p.take(",") { break } }
+            p.need(")")?
+            return .Call { call: move called, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
+        }
+        let (alias, columns) = p.alias()?
+        return .Call { call: move called, ordinality, alias: move alias, columns: move columns, defs: move defs, pos, lateral }
+    }
+    if lateral { fail p.wrong() }
+    if !p.sees_at(1, "(") { let _ = p.take("*") }
+    let (alias, columns) = p.alias()?
+    if p.sees("tablesample") { fail unsupported("TABLESAMPLE", p.pos().at) }
+    .Table { name: move name, alias: move alias, columns: move columns, pos, how }
+}

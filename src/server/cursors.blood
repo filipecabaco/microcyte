@@ -1,0 +1,347 @@
+namespace microcyte
+// What a connection keeps by name: prepared statements that came as SQL, and cursors.
+
+/// `PREPARE name (types) AS statement`.
+fn Parser.prepare(mut p: Parser) -> Statement fails { SqlError } {
+    let name = p.name()?
+    let types: Vec<FieldSpec> = []
+    if p.take("(") { while true { types.push(p.field_type("")?); if !p.take(",") { break } }; p.need(")")? }
+    p.need("as")?
+    if !["select", "with", "values", "table", "(", "insert", "update", "delete", "merge"].any({ w => p.sees(w) }) { fail p.wrong() }
+    let from = p.words[p.i].from_
+    let st = p.statement()?
+    if st is .CreateTableAs { .. } { fail bad("42601", "SELECT ... INTO is not allowed here") }
+    .Prepare { name: move name, types: move types, st: move st, text: p.default_text(from) }
+}
+/// `EXECUTE name (values)`. `into` is the table that it makes.
+fn Parser.execute(mut p: Parser, into: Option<Statement>) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    let name = p.name()?
+    let args: Vec<Expr> = []
+    if p.take("(") { while true { args.push(p.expr()?); if !p.take(",") { break } }; p.need(")")? }
+    .Execute { name: move name, args: move args, into: into.clone(), pos }
+}
+pub struct CursorSpec { name: str, st: Statement, hold: bool, scroll: Option<bool> }
+fn Parser.declare(mut p: Parser) -> Statement fails { SqlError } {
+    let name = p.name()?
+    let scroll: Option<bool> = .None
+    while !p.take("cursor") {
+        if p.sees("binary") { fail unsupported("a BINARY cursor", p.pos().at) }
+        if p.take("scroll") {
+            scroll = .Some(true)
+        } else if p.take_all(["no", "scroll"]) {
+            scroll = .Some(false)
+        } else if !p.take("insensitive") && !p.take("asensitive") {
+            fail p.wrong()
+        }
+    }
+    let hold = p.take_all(["with", "hold"])
+    if !hold { let _ = p.take_all(["without", "hold"]) }
+    p.need("for")?
+    if !["select", "with", "values", "table", "("].any({ w => p.sees(w) }) { fail p.wrong() }
+    let st = p.statement()?
+    if st is .CreateTableAs { .. } { fail bad("42601", "SELECT ... INTO is not allowed here") }
+    if st is .With { parts, st: inner, .. } {
+        if inner is .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } { fail bad("42601", "a cursor is for a query") }
+        if parts.len() > 0 { fail bad_at("0A000", "DECLARE CURSOR must not contain data-modifying statements in WITH", 0) }
+    }
+    if st is .Locking { .. } && scroll == .Some(true) {
+        fail SqlError { code: "0A000", msg: "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", detail: "Scrollable cursors must be READ ONLY." }
+    }
+    if st is .Locking { .. } && hold {
+        fail SqlError { code: "0A000", msg: "DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported", detail: "Holdable cursors must be READ ONLY." }
+    }
+    .Declare(CursorSpec { name: move name, st: move st, hold, scroll })
+}
+/// Which rows to take from a cursor: so many on from where it is (or back), the one at a place, or the one that far away.
+@derive(Copy, Eq) pub enum Going { Forward(i64), Absolute(i64), Relative(i64) }
+const EVERY: i64 = 1_000_000_000_000
+priv fn Parser.count(mut p: Parser) -> Option<i64> fails { SqlError } {
+    let less = p.take("-")
+    if !less { let _ = p.take("+") }
+    if p.words[p.i].token is .Number(s) { let n = std.num.parse_i64(s) catch { _ => fail p.wrong() }; p.i += 1; return .Some(if less { -n } else { n }) }
+    if less { fail p.wrong() }
+    .None
+}
+/// The direction of FETCH and MOVE, here and in routines.
+fn Parser.going(mut p: Parser) -> Going fails { SqlError } {
+    if p.take("next") { return .Forward(1) }
+    if p.take("prior") { return .Forward(-1) }
+    if p.take("first") { return .Absolute(1) }
+    if p.take("last") { return .Absolute(-1) }
+    if p.take("absolute") { return .Absolute(p.count()? ?? fail p.wrong()) }
+    if p.take("relative") { return .Relative(p.count()? ?? fail p.wrong()) }
+    if p.take("all") { return .Forward(EVERY) }
+    for (w, sign) in [("forward", 1i64), ("backward", -1i64)] {
+        if p.sees(w) { p.i += 1; if p.take("all") { return .Forward(EVERY * sign) }; return .Forward((p.count()? ?? 1) * sign) }
+    }
+    .Forward(p.count()? ?? 1)
+}
+fn Parser.fetch(mut p: Parser, moves: bool) -> Statement fails { SqlError } {
+    // A cursor can have the name of a direction.
+    let plain = p.sees_at(1, ";") || p.words[p.i + 1].token is .End
+    let how: Going = if plain { .Forward(1) } else { p.going()? }
+    if !p.take("from") { let _ = p.take("in") }
+    .Fetch { name: p.name()?, how, moves }
+}
+
+// -- prepared statements -----------------------------------------------------
+
+fn Session.prepare_named(mut s: Session, mut db: Db, mut g: Shared, name: str, of: Vec<FieldSpec>, st: Statement, text: str) needs { Machine } fails { SqlError } {
+    let types: Vec<Ty> = []
+    for f in of { types.push(db.meant(f.ty, f.named, f.pos, s.me)?.base()) }
+    let w = lower(text)
+    let made = s.plan_ahead(mut db, mut g, text, st, move types,
+        Prepared { sql: s.text.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(text).1, named: true })?
+    if s.prepared.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
+    made.since = s.clock
+    s.prepared.insert(name.clone(), move made)
+}
+/// What `EXECUTE` stands for, with its values as parameters.
+fn Session.unfold(mut s: Session, mut db: Db, mut g: Shared, name: str, args: Vec<Expr>, into: Option<Statement>) -> (Statement, Prepared) needs { Machine } fails { SqlError } {
+    let .Some(of) = s.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+    let st = of.statement.clone() ?? fail bad("26000", "prepared statement \"$name\" is empty")
+    if into is .Some(t) {
+        let .Select(q) = st else { fail bad("42809", "prepared statement is not a SELECT") }
+        let .CreateTableAs { name: to, names, if_missing, empty, life, tag, .. } = t else { fail unsupported("this EXECUTE", 0) }
+        st = .CreateTableAs { name: to.clone(), names: names.clone(), query: q.clone(), if_missing, empty, life: life.clone(), tag: tag.clone() }
+    }
+    if args.len() != of.types.len() {
+        fail SqlError { code: "42601", msg: "wrong number of parameters for prepared statement \"$name\"", detail: "Expected ${of.types.len()} parameters but got ${args.len()}." }
+    }
+    let c = s.context(mut db, mut g)
+    c.params = s.params.clone()
+    c.drawn_from = s.drawn_from.clone()
+    let got: Result<Vec<(Ty, Value)>, SqlError> = try c.values_of(mut db, args, of.types)
+    c.leave(mut db, mut g)
+    s.drawn_from = c.drawn_from.clone()
+    for n in c.said { s.said.push(n.clone()) }
+    if s.me != 0 { for q in c.sequences { if db.sequences.find_index({ o => o.oid == q.oid }) is .Some(i) { db.sequences[i] = q.clone() } } }
+    s.params = got?
+    s.text = of.sql.clone()
+    of.uses += 1
+    s.prepared.insert(name.clone(), of.clone())
+    (st, of)
+}
+/// `PREPARE` in a routine.
+fn Ctx.prepare_within(mut c: Ctx, mut db: Db, name: str, of: Vec<FieldSpec>, st: Statement, text: str) needs { Machine } fails { SqlError } {
+    let types: Vec<Ty> = []
+    for f in of { types.push(db.meant(f.ty, f.named, f.pos, c.me)?.base()) }
+    let given = types.len()
+    // First which types the parameters have, and then what it answers with.
+    let a = c.only_planned(mut db, st, types, given)?
+    for i in 0..a.1.len() { if i < types.len() { if types[i].is(.Unknown) { types[i] = a.1[i] } } else { types.push(a.1[i]) } }
+    for word in lex(text)? { if word.token is .Param(n) { while types.len() < n { types.push(ty(.Unknown)) } } }
+    types = [if t.is(.Unknown) { ty(.Text) } else { t } for t in types]
+    let (answer, _) = c.only_planned(mut db, st, types, types.len())?
+    if c.prepared is .Some(all) && all.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
+    let w = lower(text)
+    let made = Prepared { sql: "prepare $name as $text", statement: .Some(st.clone()), types: move types, columns: answer.columns.clone(), has_rows: answer.has_rows,
+        writes_all: takes_numbers(w), called: deeds_of(text).1, named: true, since: c.now }
+    let all = c.prepared.take() ?? Map.new()
+    all.insert(name.clone(), move made)
+    c.prepared = .Some(move all)
+}
+/// What a statement would answer with, and the types that it wants for its parameters.
+priv fn Ctx.only_planned(mut c: Ctx, mut db: Db, st: Statement, types: Vec<Ty>, given: u64) -> (Answer, Vec<Ty>) needs { Machine } fails { SqlError } {
+    let _ = given
+    let planning = std.mem.replace(mut c.planning, true)
+    let learned = std.mem.take(mut c.learned)
+    let params = std.mem.replace(mut c.params, [(t, Value.Null) for t in types])
+    let vars = std.mem.take(mut c.vars)
+    let got: Result<Answer, SqlError> = try c.run(mut db, st)
+    c.vars = move vars
+    c.params = move params
+    c.planning = planning
+    let wants = std.mem.replace(mut c.learned, move learned)
+    (got?, move wants)
+}
+/// `EXECUTE` in a routine: what it stands for, with its values.
+fn Ctx.unfold_within(mut c: Ctx, mut db: Db, name: str, args: Vec<Expr>, into: Option<Statement>) -> (Statement, Vec<(Ty, Value)>) needs { Machine } fails { SqlError } {
+    let all = c.prepared.take() ?? Map.new()
+    let found = all.get_cloned(name)
+    if found is .Some(p) { let next = p.clone(); next.uses += 1; all.insert(name.clone(), move next) }
+    c.prepared = .Some(move all)
+    let .Some(of) = found else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+    if into is .Some(_) { fail unsupported("CREATE TABLE AS EXECUTE in a function", 0) }
+    if args.len() != of.types.len() {
+        fail SqlError { code: "42601", msg: "wrong number of parameters for prepared statement \"$name\"", detail: "Expected ${of.types.len()} parameters but got ${args.len()}." }
+    }
+    (of.statement.clone() ?? fail bad("26000", "prepared statement \"$name\" is empty"), c.values_of(mut db, args, of.types)?)
+}
+/// `DEALLOCATE` in a routine.
+fn Ctx.forget_within(mut c: Ctx, name: Option<str>) fails { SqlError } {
+    let all = c.prepared.take() ?? Map.new()
+    let there = true
+    if name is .Some(n) { there = all.contains(n.clone()); let _ = all.remove(n) } else { all = Map.new() }
+    c.prepared = .Some(move all)
+    if !there { fail bad("26000", "prepared statement \"${name ?? ""}\" does not exist") }
+}
+priv fn Ctx.values_of(mut c: Ctx, mut db: Db, args: Vec<Expr>, types: Vec<Ty>) -> Vec<(Ty, Value)> needs { Machine } fails { SqlError } {
+    let out: Vec<(Ty, Value)> = []
+    for i in 0..args.len() {
+        let b = c.binder()
+        b.no_sums = "EXECUTE parameters"
+        b.scopes.push(Scope {})
+        let pos = place(args[i])
+        let x = b.expr(db, args[i])?
+        let from = x.ty
+        let n = assignable(db, move x, Column { name: "", ty: types[i], modifier: -1, not_null: false, default: "", identity: "" }, pos, c.me) catch { e => fail if e.code == "42804" { SqlError { code: "42804", msg: "parameter $$${i + 1} of type ${from.name()} cannot be coerced to the expected type ${types[i].name()}", pos: pos.at, hint: "You will need to rewrite or cast the expression." } } else { e } }
+        c.base = 0
+        out.push((types[i], c.eval(db, n, [])?))
+    }
+    out
+}
+
+// -- cursors -----------------------------------------------------------------
+
+/// A query that ran, and where the next row is taken from: 0 is before the first, and one more than there are is behind the last.
+/// `fresh` is one of the transaction that is open, `number` counts them in a connection.
+pub struct Cursor { name: str, sql: str, columns: Vec<OutColumn>, rows: Vec<Vec<Value>>, at: u64 = 0, hold: bool, scroll: bool, fresh: bool = true, number: u64, since: i64, hidden: bool = false,
+    /// For a simple query of one table, the number of the table and of the row that each row is.
+    spots: Vec<(i64, u64)> = [], simple: bool = false }
+/// The name of the column with these numbers, and what stands for `CURRENT OF` in a condition.
+const SPOT: str = "\u{1}spot"
+const CURRENT: str = "\u{1}current"
+
+/// The query with a column more that says which row of a table it is, if it is so simple that there is one.
+fn Ctx.with_spots(mut c: Ctx, db: Db, q: Select) -> Select {
+    if c.planning || q.ctes.len() > 0 { return q.clone() }
+    let .Core(k) = q.body else { return q.clone() }
+    if k.distinct || k.distinct_on.len() > 0 || k.group.len() > 0 || k.having.is_some() || k.windows.len() > 0 || k.from_.len() != 1 { return q.clone() }
+    let .Table { name, alias, columns, pos, how } = k.from_[0] else { return q.clone() }
+    if how & 2 != 0 { return q.clone() }
+    let core = k.clone()
+    core.from_ = [.Table { name: name.clone(), alias: alias.clone(), columns: columns.clone(), pos, how: how + 8 }]
+    core.items.push(Item { x: .Column { parts: [SPOT.clone()], pos: Pos {} }, name: .Some(SPOT.clone()) })
+    let more = q.clone()
+    more.body = .Core(move core)
+    let b = c.binder()
+    let bound_: Result<Query, SqlError> = try b.select(db, more)
+    if bound_ is .Ok(_) { more } else { q.clone() }
+}
+/// Takes that column out of an answer again.
+fn Answer.take_spots(mut a: Answer) -> (bool, Vec<(i64, u64)>) {
+    let out: Vec<(i64, u64)> = []
+    if a.columns.len() == 0 || a.columns[a.columns.len() - 1].name != SPOT { return (false, move out) }
+    a.columns.truncate(a.columns.len() - 1)
+    for i in 0..a.rows.len() {
+        let last = a.rows[i].pop() ?? Value.Null
+        out.push(if last is .Array(v) && v[0] is .Int(oid) && v[1] is .Int(id) { (oid, id.to_u64()) } else { (0, 0) })
+    }
+    (true, move out)
+}
+/// Whether Postgres can go back in the rows of a query without being asked to keep them.
+fn walks_back(q: Select) -> bool {
+    if q.order.len() > 0 { return true }
+    match q.body {
+        .Values(_) => true,
+        .Nested(x) => walks_back(x),
+        .Set { op, all, l, r, .. } => op is .Union && all && walks_back(Select { body: l.clone() }) && walks_back(Select { body: r.clone() }),
+        .Core(k) => {
+            if k.from_.len() != 1 || k.distinct || k.distinct_on.len() > 0 || k.group.len() > 0 || k.having.is_some() || k.windows.len() > 0 || k.items.any({ i => has_sum(i.x, []) }) {
+                return false
+            }
+            match k.from_[0] { .Table { .. } | .Call { .. } => true, .Query { query, .. } => walks_back(query), .Join { .. } | .Rows { .. } => false }
+        }
+    }
+}
+/// What `WHERE CURRENT OF` means: no condition, but the row that the cursor is at.
+fn Ctx.at_cursor(mut c: Ctx, db: Db, at: u64, where_: Option<Expr>) -> (Option<Expr>, Option<(i64, u64)>) fails { SqlError } {
+    let .Some(x) = where_ else { return (.None, .None) }
+    let .Column { parts, .. } = x else { return (.Some(x.clone()), .None) }
+    if parts[0] != CURRENT { return (.Some(x.clone()), .None) }
+    if c.planning { return (.None, .None) }
+    if db.tables[at].kind == "v" { fail bad("0A000", "WHERE CURRENT OF on a view is not implemented") }
+    let name = parts[1].clone()
+    if has_name(c.vars, name) is .Some(i) && c.vars[i].ty.is(.Refcursor) {
+        if c.vars[i].value is .Text(n) { name = n.clone() } else { fail bad("22004", "cursor variable \"$name\" is null") }
+    }
+    let k = c.cursors.find_index({ x => x.name == name }) ?? fail no_cursor(name)
+    if c.cursors[k].hold && !c.cursors[k].fresh { fail bad("24000", "cursor \"$name\" is held from a previous transaction") }
+    let odd = bad("24000", "cursor \"$name\" is not a simply updatable scan of table \"${db.tables[at].name}\"")
+    if !c.cursors[k].simple { fail move odd }
+    let on = c.cursors[k].at
+    if on == 0 || on > c.cursors[k].spots.len() { fail bad("24000", "cursor \"$name\" is not positioned on a row") }
+    let (oid, id) = c.cursors[k].spots[on - 1]
+    if !db.members(at, c.me).any({ m => db.tables[m.at].oid == oid }) { fail move odd }
+    (.None, .Some((oid, id)))
+}
+
+fn Ctx.declare_cursor(mut c: Ctx, mut db: Db, d: CursorSpec) -> Answer needs { Machine } fails { SqlError } {
+    let (st, back): (Statement, bool) = match d.st {
+        .Select(q) => (.Select(c.with_spots(db, q)), walks_back(q)),
+        .Locking { query, nowait, skips } => (.Locking { query: c.with_spots(db, query), nowait, skips }, false),
+        other => (other.clone(), false),
+    }
+    let a = c.run(mut db, st)?
+    if c.planning { return Answer { tag: "", columns: [], rows: [], has_rows: false } }
+    if c.cursors.any({ x => x.name == d.name }) { fail bad("42P03", "cursor \"${d.name}\" already exists") }
+    let least = if d.scroll is .Some(on) { on } else { back }
+    let (simple, spots) = a.take_spots()
+    c.opened += 1
+    c.cursors.push(Cursor { name: d.name.clone(), sql: c.text.clone(), columns: a.columns.clone(), rows: std.mem.take(mut a.rows), hold: d.hold, scroll: least, number: c.opened, since: c.now, spots: move spots, simple })
+    done("DECLARE CURSOR")
+}
+/// Moves a cursor, and gives the places of the rows that it came by.
+fn Cursor.go(mut k: Cursor, how: Going, only_moves: bool) -> Vec<u64> fails { SqlError } {
+    let count = k.rows.len().to_i64()
+    let at = k.at.to_i64()
+    let out: Vec<u64> = []
+    let (to, back) = match how {
+        .Forward(0) | .Relative(0) => {
+            if !k.scroll && !only_moves { fail only_forward() }
+            if at >= 1 && at <= count { out.push(k.at - 1) }
+            return out
+        }
+        .Forward(n) => {
+            let to = std.num.min(std.num.max(at + n, 0), count + 1)
+            if n < 0 && !k.scroll { fail only_forward() }
+            if n > 0 {
+                for i in at + 1..=std.num.min(to, count) { out.push((i - 1).to_u64()) }
+            } else {
+                let i = at - 1
+                while i >= 1 && i >= at + n { out.push((i - 1).to_u64()); i -= 1 }
+            }
+            (to, false)
+        }
+        .Absolute(n) => (if n >= 0 { std.num.min(n, count + 1) } else { std.num.max(count + 1 + n, 0) }, true),
+        .Relative(n) => (std.num.min(std.num.max(at + n, 0), count + 1), true),
+    }
+    if back {
+        if to <= at && !k.scroll && at != 0 { fail only_forward() }
+        if to >= 1 && to <= count { out.push((to - 1).to_u64()) }
+    }
+    k.at = to.to_u64()
+    out
+}
+priv fn only_forward() -> SqlError { SqlError { code: "55000", msg: "cursor can only scan forward", hint: "Declare it with SCROLL option to enable backward scan." } }
+fn no_cursor(name: str) -> SqlError { bad("34000", "cursor \"$name\" does not exist") }
+fn Ctx.fetch_rows(mut c: Ctx, name: str, how: Going, moves: bool) -> Answer fails { SqlError } {
+    let i = c.cursors.find_index({ x => x.name == name }) ?? fail no_cursor(name)
+    let places = c.cursors[i].go(how, moves)?
+    if moves { return done("MOVE ${places.len()}") }
+    let rows = [c.cursors[i].rows[p].clone() for p in places]
+    Answer { tag: "FETCH ${places.len()}", columns: c.cursors[i].columns.clone(), rows: move rows, has_rows: true }
+}
+fn Ctx.close_cursor(mut c: Ctx, name: Option<str>) -> Answer fails { SqlError } {
+    let .Some(n) = name else { c.cursors = []; return done("CLOSE CURSOR ALL") }
+    let i = c.cursors.find_index({ x => x.name == n }) ?? fail no_cursor(n)
+    let _ = c.cursors.remove(i) catch { _ => fail no_cursor(n) }
+    done("CLOSE CURSOR")
+}
+/// The rows of `pg_cursors` and `pg_prepared_statements`.
+fn Ctx.held_rows(c: Ctx, what: str) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    if what == "pg_cursors" {
+        for k in c.cursors { if !k.hidden { out.push([.Text(k.name.clone()), .Text(k.sql.clone()), .Bool(k.hold), .Bool(false), .Bool(k.scroll), .Int(k.since)]) } }
+        return out
+    }
+    let .Some(all) = c.prepared else { return out }
+    for (name, p) in all.entries() {
+        let early = if p.types.len() == 0 { 0 } else { std.num.min(p.uses, 5) }
+        out.push([.Text(name.clone()), .Text(p.sql.clone()), .Int(p.since), .Array([Value.Int(t.oid()) for t in p.types]),
+            if p.has_rows { .Array([Value.Int(k.ty.oid()) for k in p.columns]) } else { .Null }, .Bool(p.named), .Int(p.uses - early), .Int(early)])
+    }
+    out
+}

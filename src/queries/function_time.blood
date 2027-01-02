@@ -1,0 +1,41 @@
+namespace microcyte
+// Functions of dates and times. `call_function` picks them.
+
+/// The functions DateTrunc.
+fn date_trunc_call(db: Db, vs: Vec<Value>, types: Vec<Ty>, s: str) -> Value needs { Machine } fails { SqlError } {
+    let (unit, at, home) = (lower(s), int_of(vs[1]), db.zone.get())
+    if !types[1].is(.Timestamptz) || is_endless(at) { return .Int(truncate_time(unit, at, types[1])?) }
+    let z = if vs.len() > 2 { zone_asked(vs[2], home, at)? } else { home }
+    let ahead = z.ahead_at(at)
+    let cut = truncate_time(unit, z.local(at), types[1])?
+    // Hours and what is smaller end before the clocks can be changed.
+    .Int(if unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" { cut - ahead } else { z.moment(cut) })
+}
+/// The functions Extract, DatePart.
+fn extract_call(db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>, s: str, n: i64, t: Ty) -> Value needs { Machine } fails { SqlError } {
+    let (unit, t) = (lower(s), types[1])
+    let d: Value = match vs[1] {
+        .Span(x) => span_field(unit, x)?,
+        .Array(vs) => { let west = int_of(vs[1]); time_part(unit, int_of(vs[0]) - west * 1_000_000, t, -west)? }
+        .Int(us) if t.is(.Time) => time_part(unit, us, t, 0)?,
+        .Int(n) => {
+            let us = if t.is(.Date) { day_start(n)? } else { n }
+            if is_endless(us) { return endless_part(unit, us > 0, t, f is .DatePart)? }
+            let z = if t.is(.Timestamptz) { db.zone.get() } else { Zone {} }
+            extract(unit, z.local(us), t, z.ahead_at(us) / 1_000_000)?
+        }
+        _ => .Null,
+    }
+    if f is .DatePart && d is .Num(x) { .Float(x.to_f64()) } else { d }
+}
+/// The functions AtZone.
+fn at_zone_call(mut c: Ctx, db: Db, vs: Vec<Value>, types: Vec<Ty>, n: i64) -> Value needs { Machine } fails { SqlError } {
+    let (home, last) = (db.zone.get(), vs.len() - 1)
+    let z = if last == 0 { home } else { zone_asked(vs[0], home, if vs[last] is .Int(n) { n } else { c.now })? }
+    match vs[last] {
+        .Int(n) => .Int(if types[last].is(.Timestamptz) { z.local(n) } else { z.moment(n) }),
+        // How far it is ahead now, whatever the day is.
+        .Array(pair) => { let ahead = z.ahead_at(c.now); .Array([.Int(floor_mod(int_of(pair[0]) + ahead, DAY_US) - ahead), .Int(-ahead / 1_000_000)]) }
+        _ => .Null,
+    }
+}

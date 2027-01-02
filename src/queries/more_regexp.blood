@@ -1,0 +1,215 @@
+namespace microcyte
+// Regular expressions: the `regexp_` functions. `more_call` picks them.
+
+/// The pattern as the matcher wants it: Postgres has letters of its own for the edges of words.
+fn own_regexp(p: str) -> str fails { SqlError } {
+    let b: [u8] = p
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // In brackets nothing of this counts. How often what stands before is repeated, and whether that is said already.
+    let (inside, repeated) = (false, false)
+    while at < b.len() {
+        let c = b[at]
+        if inside {
+            out.push(c)
+            if c == '\\' && at + 1 < b.len() { out.push(b[at + 1]); at += 2; continue }
+            // `[:alpha:]` has a bracket too.
+            if c == '[' && at + 1 < b.len() && b[at + 1] is ':' | '.' | '=' {
+                let end = std.bytes.find(b, at + 2, b.len(), std.text.from_utf8_lossy([b[at + 1], ']']))
+                if b[at + 1] != ':' { fail unsupported("\"[${std.text.from_utf8_lossy([b[at + 1]])}\" in a regular expression", 0) }
+                out.push_bytes(b[at + 1..std.num.min(end + 2, b.len())])
+                at = std.num.min(end + 2, b.len())
+                continue
+            }
+            if c == ']' { inside = false }
+            at += 1
+            continue
+        }
+        if c is '*' | '+' && repeated { fail bad("2201B", "invalid regular expression: quantifier operand invalid") }
+        repeated = c is '*' | '+' || (c == '?' && !repeated) || (c == '}' && at > 0 && b[at - 1] >= '0' && b[at - 1] <= '9') || (c == '}' && at > 0 && b[at - 1] == ',')
+        if c == '[' {
+            inside = true
+            out.push(c)
+            at += 1
+            if at < b.len() && b[at] == '^' { out.push('^'); at += 1 }
+            // First in the brackets it is one of them.
+            if at < b.len() && b[at] == ']' { out.push('\\'); out.push(']'); at += 1 }
+            continue
+        }
+        if c == '(' && at + 2 < b.len() && b[at + 1] == '?' && b[at + 2] is '=' | '!' | '<' { fail unsupported("looking ahead or behind in a regular expression", 0) }
+        if c == '\\' && at + 1 < b.len() {
+            let e = b[at + 1]
+            at += 2
+            match e {
+                'm' => out.push_bytes("\\b{start}"), 'M' => out.push_bytes("\\b{end}"), 'y' => out.push_bytes("\\b"), 'Y' => out.push_bytes("\\B"),
+                'A' => out.push_bytes("(?-m:^)"), 'Z' => out.push_bytes("(?-m:$$)"),
+                '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => fail unsupported("a reference back in a regular expression", 0),
+                'b' => { out.push('\\'); out.push_bytes("x08") }
+                'B' => { out.push('\\'); out.push('\\') }
+                _ => { out.push('\\'); out.push(e) }
+            }
+            continue
+        }
+        out.push(c)
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// What is wrong with a pattern in the words of Postgres.
+fn regexp_wrong(why: str) -> str {
+    for (part, said) in [("a group needs", "parentheses () not balanced"), ("unmatched `)`", "parentheses () not balanced"), ("unclosed character class", "brackets [] not balanced"), ("bound needs `}`", "braces {} not balanced"), ("nothing before it", "quantifier operand invalid"),
+        ("range needs one", "invalid character range"), ("escape", "invalid escape \\ sequence"), ("ends before it starts", "invalid repetition count(s)"), ("unknown POSIX", "invalid character class")] { if why.contains(part) { return said.clone() } }
+    why.clone()
+}
+
+/// Reads the letters that say how to match. Gives the pattern, whether all matches are asked for.
+fn Ctx.flagged(mut c: Ctx, p: str, flags: str, who: str, may_all: bool) -> (u64, bool) fails { SqlError } {
+    let all = false
+    let (any, dot, lines, loose, plain) = (false, true, false, false, false)
+    for f in std.bytes.of_str(flags) {
+        match f {
+            'g' => all = true,
+            'i' => any = true, 'c' => any = false,
+            'n' | 'm' => { dot = false; lines = true }
+            'p' => { dot = false; lines = false }
+            's' => { dot = true; lines = false }
+            'w' => { dot = true; lines = true }
+            'x' => loose = true, 't' => loose = false,
+            'q' => plain = true, 'e' => {}
+            'b' => fail unsupported("the flag \"b\" of a regular expression", 0),
+            _ => fail bad("22023", "invalid regular expression option: \"${std.text.from_utf8_lossy([f])}\""),
+        }
+    }
+    if all && !may_all {
+        fail SqlError { code: "22023", msg: "$who() does not support the \"global\" option", hint: if who == "regexp_match" { "Use the regexp_matches function instead." } else { "" } }
+    }
+    let text = if plain { plain_words(p) } else { p.clone() }
+    // Without any of these a `.` is any character, and `^` only the beginning of the text.
+    let how = "${if lines { "m" } else { "" }}${if loose { "x" } else { "" }}"
+    if !dot { if p.contains("[^") && !plain { fail unsupported("\"[^\" with the flag that keeps to lines", 0) }; text = lined(text) }
+    (c.pattern(if how == "" { text } else { "(?$how)$text" }, any)?, all)
+}
+priv fn plain_words(p: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(p) { if b is '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' { out.push_byte('\\') }; out.push(b) }
+    std.text.from_utf8_lossy(out)
+}
+priv fn lined(p: str) -> str { "(?-s)$p" }
+
+/// Where a pattern is found, the whole and each of its parts in brackets.
+struct Caught { lo: u64, hi: u64, parts: Vec<Option<(u64, u64)>> }
+fn Ctx.hits(mut c: Ctx, i: u64, s: str, from: u64, most: u64) -> Vec<Caught> needs { Machine } fails { SqlError } {
+    let out: Vec<Caught> = []
+    let at = from
+    while at <= s.len() && out.len() < most {
+        c.step(1)?
+        let .Some(hit) = c.patterns[i].matcher.find_bytes_at(s, at) else { break }
+        let parts: Vec<Option<(u64, u64)>> = []
+        if c.patterns[i].matcher.capture_names().len > 0 {
+            let caught = c.patterns[i].matcher.captures_at(s, hit.lo)
+            // The longest match counts, and its parts are those inside of it.
+            let same = if caught is .Some(k) { if k.group(0) is .Some(w) { w.0 == hit.lo && w.1 == hit.hi } else { false } } else { false }
+            if !same { let scratch = c.patterns[i].matcher.scratch(); caught = c.patterns[i].matcher.captures_bytes_span_scratch(s, hit, mut scratch) }
+            if caught is .Some(k) { for g in 1..k.len() { parts.push(k.group(g)) } } else { for _ in c.patterns[i].matcher.capture_names() { parts.push(.None) } }
+        }
+        out.push(Caught { lo: hit.lo, hi: hit.hi, parts: move parts })
+        c.hold(1)?
+        at = if hit.hi > hit.lo { hit.hi } else if hit.hi < s.len() { hit.hi + char_at(s[hit.hi..s.len()], 1) } else { s.len() + 1 }
+    }
+    out
+}
+priv fn part_text(s: str, p: Option<(u64, u64)>) -> Value { if p is .Some((lo, hi)) { .Text(s[lo..hi].clone()) } else { .Null } }
+/// What `regexp_match` gives: the parts in brackets, or else the whole.
+fn Caught.words(h: Caught, s: str) -> Value { if h.parts.len() == 0 { .Array([Value.Text(s[h.lo..h.hi].clone())]) } else { .Array([part_text(s, p) for p in h.parts]) } }
+/// What stands between the matches. Empty ones at either end or right after another do not count.
+fn Ctx.split_by(mut c: Ctx, s: str, p: str, flags: str, who: str) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let (i, _) = c.flagged(p, flags, who, false)?
+    let out: Vec<Value> = []
+    let from: u64 = 0
+    for h in c.hits(i, s, 0, std.u64.MAX)? {
+        if h.hi == h.lo && (h.lo == 0 || h.lo >= s.len() || h.lo == from) { continue }
+        out.push(.Text(s[from..h.lo].clone()))
+        from = h.hi
+    }
+    out.push(.Text(s[from..s.len()].clone()))
+    out
+}
+/// `regexp_replace`. `\1` to `\9` in what comes instead are parts of the match, and `\&` is all of it.
+fn Ctx.replaced(mut c: Ctx, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (s, by) = (words_of(vs[0]), words_of(vs[2]))
+    let (start, nth, flags): (i64, i64, str) = if vs.len() > 3 && vs[3] is .Int(n) {
+        (n, if vs.len() > 4 { int_of(vs[4]) } else { 1 }, if vs.len() > 5 { words_of(vs[5]) } else { "" })
+    } else {
+        (1, 1, if vs.len() > 3 { words_of(vs[3]) } else { "" })
+    }
+    if start <= 0 { fail param("start", start) }
+    if nth < 0 { fail param("n", nth) }
+    let (i, all) = c.flagged(words_of(vs[1]), flags, "regexp_replace", true)?
+    if vs.len() > 4 { all = nth == 0 }
+    let found = c.hits(i, s, char_at(s, start - 1), if all { std.u64.MAX } else { nth.to_u64() })?
+    if start - 1 > std.text.char_count(s).to_i64() { return .Text(move s) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let b: [u8] = by
+    for k in 0..found.len() {
+        if !all && k.to_i64() + 1 != nth { continue }
+        let h = found[k]
+        out.push_str(s[at..h.lo])
+        let j: u64 = 0
+        while j < b.len() {
+            if b[j] != '\\' || j + 1 == b.len() { out.push_byte(b[j]); j += 1; continue }
+            let m = b[j + 1]
+            if m == '&' {
+                out.push_str(s[h.lo..h.hi])
+            } else if m >= '1' && m <= '9' {
+                let g = (m - '1').to_u64()
+                if g < h.parts.len() { if h.parts[g] is .Some((lo, hi)) { out.push_str(s[lo..hi]) } }
+            } else if m == '\\' {
+                out.push_byte('\\')
+            } else {
+                out.push_byte('\\')
+                out.push_byte(m)
+            }
+            j += 2
+        }
+        if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
+        at = h.hi
+    }
+    out.push_str(s[at..s.len()])
+    .Text(std.text.from_utf8_lossy(out.view_of()))
+}
+priv fn param(name: str, n: i64) -> SqlError { bad("22023", "invalid value for parameter \"$name\": $n") }
+priv fn int_at(vs: Vec<Value>, i: u64, other: i64) -> i64 { if i < vs.len() { int_of(vs[i]) } else { other } }
+priv fn word_in(vs: Vec<Value>, i: u64) -> str { if i < vs.len() { words_of(vs[i]) } else { "" } }
+fn Ctx.regexp_call(mut c: Ctx, f: More, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (s, p) = (words_of(vs[0]), words_of(vs[1]))
+    match f {
+        .RegexpMatch => { let (i, _) = c.flagged(p, word_in(vs, 2), "regexp_match", false)?; let h = c.hits(i, s, 0, 1)?; if h.len() > 0 { h[0].words(s) } else { .Null } }
+        .RegexpLike => { let (i, _) = c.flagged(p, word_in(vs, 2), "regexp_like", false)?; .Bool(c.patterns[i].matcher.is_match_bytes_at(s, 0)) }
+        .RegexpSplit => .Array(c.split_by(s, p, word_in(vs, 2), "regexp_split_to_array")?),
+        .RegexpCount => {
+            let start = int_at(vs, 2, 1)
+            if start <= 0 { fail param("start", start) }
+            let (i, _) = c.flagged(p, word_in(vs, 3), "regexp_count", false)?
+            if start - 1 > std.text.char_count(s).to_i64() { return .Int(0) }
+            .Int(c.hits(i, s, char_at(s, start - 1), std.u64.MAX)?.len().to_i64())
+        }
+        _ => {
+            let place = f is .RegexpInstr
+            let (start, nth, end, part) = (int_at(vs, 2, 1), int_at(vs, 3, 1), if place { int_at(vs, 4, 0) } else { 0 }, int_at(vs, if place { 6 } else { 5 }, 0))
+            if start <= 0 { fail param("start", start) }
+            if nth <= 0 { fail param("n", nth) }
+            if end != 0 && end != 1 { fail param("endoption", end) }
+            if part < 0 { fail param("subexpr", part) }
+            let (i, _) = c.flagged(p, word_in(vs, if place { 5 } else { 4 }), if place { "regexp_instr" } else { "regexp_substr" }, false)?
+            let none: Value = if place { .Int(0) } else { .Null }
+            if start - 1 > std.text.char_count(s).to_i64() { return none }
+            let found = c.hits(i, s, char_at(s, start - 1), nth.to_u64())?
+            if found.len() < nth.to_u64() { return none }
+            let h = found[nth.to_u64() - 1].clone()
+            let spot: Option<(u64, u64)> = if part == 0 { .Some((h.lo, h.hi)) } else if part.to_u64() <= h.parts.len() { h.parts[part.to_u64() - 1] } else { .None }
+            let .Some((lo, hi)) = spot else { return none }
+            if place { .Int(std.text.char_count(s[0..if end == 1 { hi } else { lo }]).to_i64() + 1) } else { .Text(s[lo..hi].clone()) }
+        }
+    }
+}

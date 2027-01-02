@@ -1,0 +1,202 @@
+namespace microcyte
+// Functions of numbers: angles, logarithms, divisors, buckets and random ones. `more_call` picks them.
+
+const PI: f64 = 3.14159265358979323846
+priv fn outside() -> SqlError { bad("22003", "input is out of range") }
+
+/// The sine of an angle in degrees, exact where it is a round number.
+priv fn sine_d(x: f64) -> f64 {
+    let at = x % 360.0
+    if at < 0.0 { at += 360.0 }
+    if at % 180.0 == 0.0 { return 0.0 }
+    let sign: f64 = 1.0
+    if at >= 180.0 { at -= 180.0; sign = -1.0 }
+    if at > 90.0 { at = 180.0 - at }
+    sign * (if at == 0.0 { 0.0 } else if at == 30.0 { 0.5 } else if at == 90.0 { 1.0 } else if at > 45.0 { std.f64.cos((90.0 - at) * (PI / 180.0)) } else { std.f64.sin(at * (PI / 180.0)) })
+}
+priv fn cosine_d(x: f64) -> f64 { sine_d(std.f64.abs(x % 360.0) + 90.0) }
+priv fn tangent_d(x: f64) -> f64 {
+    let at = x % 180.0
+    if at < 0.0 { at += 180.0 }
+    if at == 0.0 {
+        0.0
+    } else if at == 45.0 {
+        1.0
+    } else if at == 135.0 {
+        -1.0
+    } else if at == 90.0 {
+        if x % 360.0 == 90.0 || x % 360.0 == -270.0 { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY }
+    } else {
+        sine_d(x) / cosine_d(x)
+    }
+}
+/// An angle in degrees, with what stands for a round one made round.
+priv fn in_degrees(x: f64) -> f64 {
+    let d = x * (180.0 / PI)
+    let near = std.f64.round_ties_even(d / 15.0) * 15.0
+    if std.f64.abs(d - near) < 1.0e-13 { near } else { d }
+}
+/// The logarithm of the gamma function above 0, after Lanczos.
+priv fn ln_gamma(x: f64) -> f64 {
+    if x < 0.5 { return std.f64.ln(PI / std.f64.abs(std.f64.sin(PI * x))) - ln_gamma(1.0 - x) }
+    let parts: [f64; 8] = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    let y = x - 1.0
+    let sum: f64 = 0.99999999999980993
+    for i in 0..8u64 { sum += parts[i] / (y + i.to_f64() + 1.0) }
+    let t = y + 7.5
+    0.5 * std.f64.ln(2.0 * PI) + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+priv fn gamma(x: f64) -> f64 fails { SqlError } {
+    if std.f64.is_nan(x) { return x }
+    if std.f64.is_infinite(x) { if x < 0.0 { fail outside() }; return x }
+    if std.f64.trunc(x) == x {
+        if x <= 0.0 { fail bad("22003", "value out of range: overflow") }
+        if x > 171.0 { fail bad("22003", "value out of range: overflow") }
+        let out: f64 = 1.0
+        let k: f64 = 2.0
+        while k < x { out *= k; k += 1.0 }
+        return out
+    }
+    if x < 0.5 { return PI / (std.f64.sin(PI * x) * gamma(1.0 - x)?) }
+    let out = std.f64.exp(ln_gamma(x))
+    if std.f64.is_infinite(out) { fail bad("22003", "value out of range: overflow") }
+    out
+}
+priv fn of_float(f: More, x: f64, y: f64) -> f64 fails { SqlError } {
+    let sound = std.f64.is_finite(x)
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return std.f64.NAN }
+    match f {
+        .Sin | .Cos | .Tan | .Cot | .SinD | .CosD | .TanD | .CotD if !sound => fail outside(),
+        .Sin => std.f64.sin(x), .Cos => std.f64.cos(x), .Tan => std.f64.tan(x), .Cot => 1.0 / std.f64.tan(x),
+        .SinD => sine_d(x), .CosD => cosine_d(x), .TanD => tangent_d(x), .CotD => tangent_d(90.0 - x),
+        .Asin | .Acos | .AsinD | .AcosD if x < -1.0 || x > 1.0 => fail outside(),
+        .Asin => std.f64.asin(x), .Acos => std.f64.acos(x), .AsinD => in_degrees(std.f64.asin(x)), .AcosD => in_degrees(std.f64.acos(x)),
+        .Atan => std.f64.atan(x), .AtanD => in_degrees(std.f64.atan(x)), .Atan2 => std.f64.atan2(x, y), .Atan2D => in_degrees(std.f64.atan2(x, y)),
+        .Sinh => std.f64.sinh(x), .Cosh => std.f64.cosh(x), .Tanh => std.f64.tanh(x),
+        .Asinh => if !sound || x == 0.0 { x } else { let a = std.f64.abs(x); let r = std.f64.log1p(a + a * a / (1.0 + std.f64.sqrt(a * a + 1.0))); if x < 0.0 { -r } else { r } },
+        .Acosh => { if x < 1.0 { fail outside() }; if !sound { x } else { let t = x - 1.0; std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t)) } }
+        .Atanh => {
+            if x < -1.0 || x > 1.0 { fail outside() }
+            if x == 1.0 { std.f64.INFINITY } else if x == -1.0 { 0.0 - std.f64.INFINITY } else { 0.5 * std.f64.log1p(2.0 * x / (1.0 - x)) }
+        }
+        .Cbrt => std.f64.cbrt(x), .Erf => std.f64.erf(x), .Erfc => std.f64.erfc(x), .Gamma => gamma(x)?,
+        .LnGamma => if !sound { std.f64.INFINITY } else if x <= 0.0 && std.f64.trunc(x) == x { fail bad("22003", "value out of range: overflow") } else { ln_gamma(x) },
+        .Degrees => { let d = x / (PI / 180.0); if sound && std.f64.is_infinite(d) { fail bad("22003", "value out of range: overflow") }; d }
+        _ => x * (PI / 180.0),
+    }
+}
+priv fn least_scale(d: decimal.Decimal) -> decimal.Decimal {
+    let out = d
+    while out.scale() > 0 { let less = decimal.Decimal.rescale_exact(out, out.scale() - 1) catch { _ => break }; out = less }
+    out
+}
+priv fn common_part(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    let (x, y) = (a.abs(), b.abs())
+    while !y.is_zero() { let rest = decimal.Decimal.checked_rem(x, y) ?? fail too_precise(); x = y; y = rest }
+    decimal.Decimal.rescale(x, std.num.max(a.scale(), b.scale()), .TowardZero) ?? fail too_precise()
+}
+priv fn common_factor(a: i64, b: i64) -> u64 {
+    let (x, y) = (a.unsigned_abs(), b.unsigned_abs())
+    while y != 0 { let rest = x % y; x = y; y = rest }
+    x
+}
+priv fn bucket_count(n: i64) fails { SqlError } { if n <= 0 { fail bad("2201G", "count must be greater than zero") } }
+priv fn too_wide() -> SqlError { bad("22003", "integer out of range") }
+priv fn same_ends() -> SqlError { bad("2201G", "lower bound cannot equal upper bound") }
+priv fn as_unsigned(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { 18446744073709551615 - (-(n + 1)).to_u64() } }
+priv fn as_signed(u: u64) -> i64 { if u <= 9223372036854775807 { u.to_i64() } else { -((18446744073709551615 - u).to_i64()) - 1 } }
+fn Ctx.draw(mut c: Ctx) -> u64 { let b = c.random(); let r = std.bytes.Reader.new(b); r.u64_le() ?? 0 }
+/// A number up to `most`, each as likely.
+priv fn Ctx.draw_to(mut c: Ctx, most: u64) -> u64 {
+    if most == 18446744073709551615 { return c.draw() }
+    let size = most + 1
+    let fair = 18446744073709551615 - 18446744073709551615 % size
+    for _ in 0..64 { let x = c.draw(); if x < fair { return x % size } }
+    0
+}
+priv fn crossed() -> SqlError { bad("22023", "lower bound must be less than or equal to upper bound") }
+/// The digits of a number in base 2, 8 or 16, as if it had no sign.
+priv fn digits_in(n: i64, k: Kind, bits: u64) -> str {
+    let left: u64 = if k is .Int8 { as_unsigned(n) } else { as_unsigned(n) & 0xffffffff }
+    let out: Vec<u8> = []
+    while left > 0 || out.len() == 0 { let d = (left & ((1 << bits) - 1)).to_u8(); out.push(if d < 10 { d + '0' } else { d - 10 + 'a' }); left = left >> bits }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+/// The functions Log10.
+fn log10_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    match vs[0] {
+        .Num(d) => .Num(numeric_log10(d)?),
+        .Float(x) => {
+            if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }
+            if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }
+            .Float(std.f64.log10(x))
+        }
+        _ => .Null,
+    }
+}
+/// The functions Gcd, Lcm.
+fn gcd_call(f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    if vs[0] is .Num(a) && vs[1] is .Num(b) {
+        let g = common_part(a, b)?
+        if f is .Gcd || g.is_zero() { return .Num(g) }
+        let part = numeric_divide(a.abs(), g)?
+        return .Num(decimal.Decimal.rescale(decimal.Decimal.checked_mul(decimal.Decimal.round(part) ?? fail too_precise(), b.abs()) ?? fail too_precise(),
+            std.num.max(a.scale(), b.scale()), .TowardZero) ?? fail too_precise())
+    }
+    let (a, b) = (int_of(vs[0]), int_of(vs[1]))
+    let g = common_factor(a, b)
+    let wide = out_of_range(types[0])
+    if g > 9223372036854775807 { fail move wide }
+    if f is .Gcd || g == 0 { return whole(g.to_i64(), types[0].kind)? }
+    if a == 0 || b == 0 { return .Int(0) }
+    let most = (a / g.to_i64()).checked_mul(b) ?? fail move wide
+    whole(if most < 0 { (0i64).checked_sub(most) ?? fail move wide } else { most }, types[0].kind)?
+}
+/// The functions WidthBucket.
+fn width_bucket_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let count = int_of(vs[3])
+    bucket_count(count)?
+    if vs[0] is .Num(x) && vs[1] is .Num(lo) && vs[2] is .Num(hi) {
+        if lo == hi { fail same_ends() }
+        let up = lo.lt(hi)
+        if (if up { x.lt(lo) } else { x.gt(lo) }) { return .Int(0) }
+        if (if up { x.ge(hi) } else { x.le(hi) }) { return whole(count + 1, .Int4) catch { _ => fail too_wide() } }
+        let far = decimal.Decimal.checked_sub(x, lo) ?? fail too_precise()
+        let all = decimal.Decimal.checked_sub(hi, lo) ?? fail too_precise()
+        let at = try { decimal.Decimal.div_rounded(decimal.Decimal.checked_mul(far, decimal.Decimal.from_i64(count))?, all, 0, .TowardZero)? } catch { _ => fail too_precise() }
+        return .Int((decimal.Decimal.to_i64_trunc(at) ?? fail too_wide()) + 1)
+    }
+    let (x, lo, hi) = (float_of(vs[0]), float_of(vs[1]), float_of(vs[2]))
+    if std.f64.is_nan(x) || std.f64.is_nan(lo) || std.f64.is_nan(hi) { fail bad("2201G", "operand, lower bound, and upper bound cannot be NaN") }
+    if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) { fail bad("2201G", "lower and upper bounds must be finite") }
+    if lo == hi { fail same_ends() }
+    if (if lo < hi { x < lo } else { x > lo }) { return .Int(0) }
+    if (if lo < hi { x >= hi } else { x <= hi }) { return whole(count + 1, .Int4) catch { _ => fail too_wide() } }
+    .Int(std.num.min(std.f64.floor((x - lo) / (hi - lo) * count.to_f64()).to_i64(), count - 1) + 1)
+}
+/// The functions RandomIn.
+fn random_in_call(mut c: Ctx, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    if vs[0] is .Num(a) && vs[1] is .Num(b) {
+        if a.gt(b) { fail crossed() }
+        let scale = std.num.max(a.scale(), b.scale())
+        let (x, far) = (decimal.Decimal.rescale(a, scale, .TowardZero) ?? fail too_precise(), decimal.Decimal.checked_sub(b, a) ?? fail too_precise())
+        let unit = decimal.Decimal.from_i64_scale(1, scale) ?? fail too_precise()
+        let steps = decimal.Decimal.to_u64_trunc(try { decimal.Decimal.div_rounded(far, unit, 0, .TowardZero)? } catch { _ => fail too_precise() }) ?? fail unsupported("random() of numbers so far apart", 0)
+        let drawn = c.draw_to(steps)
+        return .Num(numeric_add(x, decimal.Decimal.checked_mul(decimal.Decimal.from_u64(drawn), unit) ?? fail too_precise())?)
+    }
+    let (a, b) = (int_of(vs[0]), int_of(vs[1]))
+    if a > b { fail crossed() }
+    .Int(a.wrapping_add(as_signed(c.draw_to(as_unsigned(b.wrapping_sub(a))))))
+}
+/// The functions BitCount.
+fn bit_count_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let n: i64 = 0
+    if vs[0] is .Bytes(b) {
+        for x in b { let y = x; while y != 0 { n += 1; y = y & (y - 1) } }
+    } else {
+        for x in std.bytes.of_str(words_of(vs[0])) { if x == '1' { n += 1 } }
+    }
+    .Int(n)
+}

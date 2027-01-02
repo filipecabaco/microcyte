@@ -1,0 +1,402 @@
+namespace microcyte
+// The functions there are, and what they take and give.
+
+@derive(Copy, Eq) pub enum Fun {
+    /// Those of ltree.
+    Labels(Labels),
+    /// Those of isn. There are only valid numbers here, and both types keep them alike.
+    IsbnValid, IsbnSame,
+    Lower, Upper, Length, Btrim, Ltrim, Rtrim, Substr, Replace, Concat, ConcatWs, Join, Left, Right, Strpos, SplitPart, Repeat, Reverse, Lpad, Rpad, Md5, StartsWith, Initcap, Chr, Ascii, QuoteIdent, QuoteLiteral,
+    Like, Ilike, Match, MatchAnyCase, RegexpReplace, StringToArray, ByteLength, Encode, Decode, Sha256, JoinBytes,
+    Neg, Abs, Round, RoundTo, Ceil, Floor, Trunc, Sqrt, Power, Sign, Ln, Exp, Random, Greatest, Least,
+    Now, Clock, Today, DateTrunc, Extract, ToTimestamp, AtZone, DatePart,
+    /// Looks whether a value may be in a domain, and gives it back. Then what can be done with ranges.
+    CountNulls, CountValues, Notify, SignalRoom, Guard, RangeMake, RangePart, RangeMeets, RangeHolds, RangeHoldsItem, RangeTouches, RangeBefore, RangeEndsIn,
+    RangeStartsIn, RangeTimes, RangePlus, RangeMinus, RowText, TypeVisible, ArrayOverlap,
+    Digest, Hmac, RandomBytes, TimeUuid, Md5Uuid, Sha1Uuid, Unaccent, Levenshtein, LevenshteinUpTo, Soundex, SoundexAlike, KnownUuid0, KnownUuid1, KnownUuid2, KnownUuid3,
+    KnownUuid4, Similarity, WordSimilarity, Trigrams, Similar, Dissimilarity,
+    FloatAccum, FloatMean, OwnEncoding, EncodingNumber, RuleDef, StatisticsDef, StatisticsList, ThingVisible, Publishable,
+    NewUuid, Version, CurrentDatabase, CurrentUser, CurrentSchema, CurrentSchemas, PgTypeof,
+    JsonGet, JsonGetText, JsonAt, JsonAtText, JsonPath, JsonPathText, JsonContains, JsonHasKey, JsonJoin, JsonBuildObject, JsonBuildArray, ToJson, JsonTypeof, JsonArrayLength, JsonSet,
+    ArrayNdims, ArrayDims, ArrayPrepend, ArrayPositions, ArrayReplace, ArrayFill, ArrayTrim, ArrayShuffle, ArraySample, ArrayReverse, ArraySort, ArrayBucket, QuoteNullable,
+    /// Arrays put together, and parts of them: one item, a slice, and what gives one of these another value.
+    ArrayStack, Pick, Slice, PutCell, PutSlice, PutField,
+    ArrayToString, ArrayLength, ArrayLower, ArrayUpper, Cardinality, ArrayAppend, ArrayJoin, ArrayContains, ArrayPosition, ArrayRemove, NoteOf,
+    Nextval, Currval, Setval, Lastval, SerialSequence,
+    SimilarTo, LikeEscape, InputValid, BaseType, RegexpSubstr,
+    TruncTo, Format, TimeText, JsonRemove, AsJson, RowJson, TextObject, TextArray, BitAnd, BitOr, BitXor, BitLeft, BitRight, BitNot,
+    FunctionDef, SqlBody, TriggerDef, ArgumentsOf, IdentityOf, ResultOf, FunctionVisible, TriggerDepth, ToReg, RewriteTable, RewriteReason,
+    PartKey, PartRoot, PartRule, Visible, UserName, FormatType, Yes, No, Nothing, Encoding, IndexDef, ConstraintDef, ViewDef, Expression, TableSize, DatabaseSize,
+    SizePretty, Backend, AclDefault, Setting, SetSetting, Lock, TryLock, LockXact, TryLockXact, Unlock, UnlockAll, LockShared, TryLockShared, LockXactShared,
+    TryLockXactShared, UnlockShared,
+    /// Words of texts, and looking for them.
+    VectorOf, VectorJoin, VectorWeigh, VectorStrip, VectorLength, VectorWords, VectorMake, VectorDrop, VectorKeep, QueryOf, QueryPlain, QueryPhrase, QueryWeb, QueryBoth,
+    QueryEither, QueryNext, QueryNot, QueryHolds, QuerySize, QueryTree,
+    Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
+    /// A row of values without a type of its own.
+    RowOf, RowCalled, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
+    Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
+}
+@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
+    /// One that the database defines.
+    Own }
+@derive(Copy, Eq) pub enum SetFun { Members(u64), Backends, Savepoints, Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys,
+    /// Makes rows of `json`. Whether it gives many, and whether each stays one value.
+    JsonRows(bool, bool), One, None,
+    /// A routine. Its rows are taken apart into so many columns, or with 0 are one value each.
+    User(u64) }
+
+/// Letters stand for types: `t`ext, `i`nteger, `I` bigint, `n`umeric, `f`loat8, `b`oolean, `j`sonb, `d`ate, `z` timestamptz,
+/// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
+/// `=` gives the type of the first argument.
+struct Sig { name: str, takes: str, gives: str, f: Fun }
+const SIGS: [(str, str, str, Fun); 364] = [
+    ("jsonb_object_field", "jt", "j", .JsonGet), ("json_object_field", "Jt", "J", .JsonGet), ("jsonb_object_field_text", "jt", "t", .JsonGetText), ("json_object_field_text", "Jt", "t", .JsonGetText),
+    ("jsonb_array_element", "ji", "j", .JsonAt), ("json_array_element", "Ji", "J", .JsonAt), ("jsonb_array_element_text", "ji", "t", .JsonAtText), ("json_array_element_text", "Ji", "t", .JsonAtText),
+    ("jsonb_contains", "jj", "b", .JsonContains), ("jsonb_exists", "jt", "b", .JsonHasKey), ("jsonb_exists_any", "jT", "b", .JsonHasAny),
+    ("jsonb_exists_all", "jT", "b", .JsonHasAll), ("jsonb_concat", "jj", "j", .JsonJoin), ("jsonb_delete_path", "jT", "j", .JsonCut),
+    ("information_schema._pg_char_max_length", "oi", "i", .TypeFact(0)),
+    ("information_schema._pg_char_octet_length", "oi", "i", .TypeFact(1)),
+    ("information_schema._pg_numeric_precision", "oi", "i", .TypeFact(2)),
+    ("information_schema._pg_numeric_precision_radix", "oi", "i", .TypeFact(3)),
+    ("information_schema._pg_numeric_scale", "oi", "i", .TypeFact(4)),
+    ("information_schema._pg_datetime_precision", "oi", "i", .TypeFact(5)),
+    ("pg_relation_is_updatable", "cb", "i", .Updatable), ("pg_is_other_temp_schema", "o", "b", .OtherTemp), ("pg_my_temp_schema", "", "o", .OwnTemp), ("has_parameter_privilege", "a*", "b", .RightSetting),
+    ("to_tsvector", "t", "W", .VectorOf), ("to_tsvector", "Kt", "W", .VectorOf), ("to_tsvector", "J", "W", .VectorOf), ("to_tsvector", "j", "W", .VectorOf),
+    ("to_tsvector", "KJ", "W", .VectorOf), ("to_tsvector", "Kj", "W", .VectorOf),
+    ("json_to_tsvector", "Jj", "W", .VectorOf), ("json_to_tsvector", "KJj", "W", .VectorOf), ("jsonb_to_tsvector", "jj", "W", .VectorOf), ("jsonb_to_tsvector", "Kjj", "W", .VectorOf),
+    ("to_tsquery", "t", "Q", .QueryOf), ("to_tsquery", "Kt", "Q", .QueryOf), ("plainto_tsquery", "t", "Q", .QueryPlain), ("plainto_tsquery", "Kt", "Q", .QueryPlain),
+    ("phraseto_tsquery", "t", "Q", .QueryPhrase), ("phraseto_tsquery", "Kt", "Q", .QueryPhrase),
+    ("websearch_to_tsquery", "t", "Q", .QueryWeb), ("websearch_to_tsquery", "Kt", "Q", .QueryWeb), ("get_current_ts_config", "", "K", .WordConfig),
+    ("ts_lexize", "Dt", "T", .Lexize), ("ts_match_vq", "WQ", "b", .WordsMatch),
+    ("setweight", "WB", "W", .VectorWeigh), ("setweight", "WBT", "W", .VectorWeigh), ("strip", "W", "W", .VectorStrip), ("length", "W", "i", .VectorLength),
+    ("tsvector_to_array", "W", "T", .VectorWords), ("array_to_tsvector", "T", "W", .VectorMake),
+    ("ts_delete", "Wt", "W", .VectorDrop), ("ts_delete", "WT", "W", .VectorDrop), ("ts_filter", "WU", "W", .VectorKeep), ("tsvector_concat", "WW", "W", .VectorJoin),
+    ("tsquery_and", "QQ", "Q", .QueryBoth), ("tsquery_or", "QQ", "Q", .QueryEither),
+    ("tsquery_phrase", "QQ", "Q", .QueryNext), ("tsquery_phrase", "QQi", "Q", .QueryNext), ("tsquery_not", "Q", "Q", .QueryNot), ("numnode", "Q", "i", .QuerySize), ("querytree", "Q", "t", .QueryTree),
+    ("ts_headline", "tQ", "t", .Highlight), ("ts_headline", "KtQ", "t", .Highlight), ("ts_headline", "tQt", "t", .Highlight), ("ts_headline", "KtQt", "t", .Highlight),
+    ("ts_rank", "WQ", "g", .Rank), ("ts_rank", "WQi", "g", .Rank), ("ts_rank", "wWQ", "g", .Rank), ("ts_rank", "wWQi", "g", .Rank),
+    ("ts_rank_cd", "WQ", "g", .RankCovers), ("ts_rank_cd", "WQi", "g", .RankCovers), ("ts_rank_cd", "wWQ", "g", .RankCovers), ("ts_rank_cd", "wWQi", "g", .RankCovers),
+    ("similar_to_escape", "t", "t", .SimilarTo), ("similar_to_escape", "tt", "t", .SimilarTo), ("like_escape", "tt", "t", .LikeEscape), ("pg_input_is_valid", "tt", "b", .InputValid), ("pg_basetype", "R", "R", .BaseType),
+    ("substring", "tt", "t", .RegexpSubstr), ("substring", "ttt", "t", .RegexpSubstr), ("textcat", "tt", "t", .Join),
+    ("array_ndims", "r", "i", .ArrayNdims), ("array_dims", "r", "t", .ArrayDims), ("array_prepend", "er", "=", .ArrayPrepend),
+    ("array_positions", "re", "q", .ArrayPositions), ("array_position", "rei", "i", .ArrayPosition), ("array_replace", "ree", "=", .ArrayReplace),
+    ("array_fill", "aq", "L", .ArrayFill), ("array_fill", "aqq", "L", .ArrayFill), ("trim_array", "ri", "=", .ArrayTrim), ("array_shuffle", "r", "=", .ArrayShuffle),
+    ("array_sample", "ri", "=", .ArraySample), ("array_reverse", "r", "=", .ArrayReverse),
+    ("array_sort", "r", "=", .ArraySort), ("array_sort", "rb", "=", .ArraySort), ("array_sort", "rbb", "=", .ArraySort), ("width_bucket", "er", "i", .ArrayBucket),
+    ("string_to_array", "ttt", "T", .StringToArray), ("quote_nullable", "t", "t", .QuoteNullable),
+    ("current_role", "", "N", .CurrentUser),
+    ("array_lower", "ri", "i", .ArrayLower),
+    ("pg_get_function_sqlbody", "o", "t", .SqlBody),
+    ("pg_is_in_recovery", "", "b", .No), ("acldefault", "to", "T", .AclDefault),
+    ("float8_accum", "rf", "=", .FloatAccum), ("float8_avg", "r", "f", .FloatMean),
+    ("getdatabaseencoding", "", "N", .OwnEncoding), ("pg_char_to_encoding", "N", "i", .EncodingNumber),
+    ("pg_get_statisticsobjdef", "o", "t", .StatisticsDef), ("pg_collation_is_visible", "o", "b", .ThingVisible), ("pg_operator_is_visible", "o", "b", .ThingVisible),
+    ("pg_statistics_obj_is_visible", "o", "b", .ThingVisible), ("pg_ts_config_is_visible", "o", "b", .ThingVisible), ("pg_ts_dict_is_visible", "o", "b", .ThingVisible),
+    ("pg_conversion_is_visible", "o", "b", .ThingVisible), ("pg_opclass_is_visible", "o", "b", .ThingVisible), ("pg_opfamily_is_visible", "o", "b", .ThingVisible),
+    ("pg_get_functiondef", "o", "t", .FunctionDef), ("pg_get_triggerdef", "o", "t", .TriggerDef), ("pg_get_function_identity_arguments", "o", "t", .IdentityOf),
+    ("pg_trigger_depth", "", "i", .TriggerDepth), ("to_regclass", "t", "c", .ToReg), ("to_regtype", "t", "R", .ToReg), ("to_regnamespace", "t", "A", .ToReg),
+    ("to_regrole", "t", "9", .ToReg), ("to_regproc", "t", "F", .ToReg), ("to_regprocedure", "t", "G", .ToReg),
+    ("pg_event_trigger_table_rewrite_oid", "", "o", .RewriteTable), ("pg_event_trigger_table_rewrite_reason", "", "i", .RewriteReason),
+    ("lastval", "", "I", .Lastval),
+    ("current_schemas", "b", "T", .CurrentSchemas),
+    ("length", "y", "i", .ByteLength), ("octet_length", "y", "i", .ByteLength), ("octet_length", "t", "i", .ByteLength), ("encode", "yt", "t", .Encode), ("decode", "tt", "y", .Decode), ("sha256", "y", "y", .Sha256),
+    ("extract", "tS", "n", .Extract), ("extract", "tm", "n", .Extract), ("extract", "tZ", "n", .Extract), ("date_part", "tS", "f", .DatePart), ("date_part", "tm", "f", .DatePart), ("date_part", "tZ", "f", .DatePart),
+    ("date_trunc", "tzt", "z", .DateTrunc),     ("current_setting", "tb", "t", .Setting), ("set_config", "ttb", "t", .SetSetting), ("pg_advisory_lock", "I", "v", .Lock), ("pg_advisory_lock", "ii", "v", .Lock),
+    ("pg_try_advisory_lock", "I", "b", .TryLock), ("pg_try_advisory_lock", "ii", "b", .TryLock), ("pg_advisory_xact_lock", "I", "v", .LockXact), ("pg_advisory_xact_lock", "ii", "v", .LockXact),
+    ("pg_try_advisory_xact_lock", "I", "b", .TryLockXact), ("pg_try_advisory_xact_lock", "ii", "b", .TryLockXact), ("pg_advisory_unlock", "I", "b", .Unlock), ("pg_advisory_unlock", "ii", "b", .Unlock),
+    ("pg_advisory_unlock_all", "", "v", .UnlockAll), ("pg_advisory_lock_shared", "I", "v", .LockShared), ("pg_advisory_lock_shared", "ii", "v", .LockShared),
+    ("pg_try_advisory_lock_shared", "I", "b", .TryLockShared), ("pg_try_advisory_lock_shared", "ii", "b", .TryLockShared),
+    ("pg_advisory_xact_lock_shared", "I", "v", .LockXactShared), ("pg_advisory_xact_lock_shared", "ii", "v", .LockXactShared),
+    ("pg_try_advisory_xact_lock_shared", "I", "b", .TryLockXactShared), ("pg_try_advisory_xact_lock_shared", "ii", "b", .TryLockXactShared),
+    ("pg_advisory_unlock_shared", "I", "b", .UnlockShared), ("pg_advisory_unlock_shared", "ii", "b", .UnlockShared),
+    ("pg_get_triggerdef", "ob", "t", .TriggerDef), ("pg_get_function_result", "o", "t", .ResultOf), ("pg_get_function_arguments", "o", "t", .ArgumentsOf),
+    ("pg_get_ruledef", "o", "t", .RuleDef), ("pg_get_ruledef", "ob", "t", .RuleDef), ("pg_get_viewdef", "c", "t", .ViewDef), ("pg_get_viewdef", "cb", "t", .ViewDef),
+    ("pg_get_viewdef", "ci", "t", .ViewDef),
+    ("trunc", "ni", "n", .TruncTo), ("format", "t", "t", .Format), ("format", "ta*", "t", .Format), ("to_char", "pt", "t", .TimeText), ("to_char", "zt", "t", .TimeText),
+    ("row_json", "", "J", .RowJson), ("row_json", "a*", "J", .RowJson),
+    ("json_build_object", "", "J", .TextObject), ("json_build_array", "", "J", .TextArray), ("jsonb_build_array", "", "j", .JsonBuildArray), ("regexp_like", "tt", "b", .Match),
+    ("lower", "t", "t", .Lower), ("upper", "t", "t", .Upper), ("length", "t", "i", .Length), ("char_length", "t", "i", .Length), ("btrim", "t", "t", .Btrim), ("btrim", "tt", "t", .Btrim),
+    ("ltrim", "t", "t", .Ltrim), ("ltrim", "tt", "t", .Ltrim), ("rtrim", "t", "t", .Rtrim), ("rtrim", "tt", "t", .Rtrim), ("substring", "ti", "t", .Substr), ("substring", "tii", "t", .Substr),
+    ("substr", "ti", "t", .Substr), ("substr", "tii", "t", .Substr), ("replace", "ttt", "t", .Replace), ("concat", "a*", "t", .Concat),
+    ("num_nulls", "a*", "i", .CountNulls), ("num_nonnulls", "a*", "i", .CountValues), ("concat_ws", "ta*", "t", .ConcatWs),
+    ("left", "ti", "t", .Left), ("right", "ti", "t", .Right), ("position", "tt", "i", .Strpos), ("strpos", "tt", "i", .Strpos), ("split_part", "tti", "t", .SplitPart), ("repeat", "ti", "t", .Repeat),
+    ("reverse", "t", "t", .Reverse), ("lpad", "ti", "t", .Lpad), ("lpad", "tit", "t", .Lpad), ("rpad", "ti", "t", .Rpad), ("rpad", "tit", "t", .Rpad), ("md5", "t", "t", .Md5),
+    ("starts_with", "tt", "b", .StartsWith), ("initcap", "t", "t", .Initcap), ("chr", "i", "t", .Chr), ("ascii", "t", "i", .Ascii), ("quote_ident", "t", "t", .QuoteIdent), ("quote_literal", "t", "t", .QuoteLiteral),
+    ("regexp_replace", "ttt", "t", .RegexpReplace), ("regexp_replace", "tttt", "t", .RegexpReplace), ("string_to_array", "tt", "T", .StringToArray),
+    ("abs", "6", "6", .Abs), ("abs", "g", "g", .Abs), ("json_extract_path", "Jt*", "J", .JsonPath), ("json_extract_path_text", "Jt*", "t", .JsonPathText),
+    ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round),
+    ("round", "ni", "n", .RoundTo),
+    ("ceil", "n", "n", .Ceil), ("ceil", "f", "f", .Ceil), ("ceiling", "n", "n", .Ceil), ("ceiling", "f", "f", .Ceil), ("floor", "n", "n", .Floor),
+    ("floor", "f", "f", .Floor), ("trunc", "n", "n", .Trunc), ("trunc", "f", "f", .Trunc),
+    ("sqrt", "f", "f", .Sqrt), ("sqrt", "n", "n", .Sqrt), ("power", "ff", "f", .Power), ("power", "nn", "n", .Power), ("pow", "ff", "f", .Power),
+    ("pow", "nn", "n", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("ln", "n", "n", .Ln), ("exp", "n", "n", .Exp),
+    ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
+    ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("localtimestamp", "", "p", .Plus(.LocalNow)), ("localtime", "", "m", .Plus(.LocalTime)),
+    ("current_time", "", "Z", .Plus(.TimeNow)), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Plus(.Asked)),
+    ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
+    ("date_trunc", "tz", "z", .DateTrunc), ("date_trunc", "tp", "p", .DateTrunc), ("extract", "tz", "n", .Extract), ("extract", "tp", "n", .Extract), ("extract", "td", "n", .Extract), ("date_part", "tz", "f", .DatePart),
+    ("date_part", "tp", "f", .DatePart), ("to_timestamp", "f", "z", .ToTimestamp), ("timezone", "tz", "p", .AtZone), ("timezone", "tp", "z", .AtZone),
+    ("timezone", "tZ", "Z", .AtZone), ("timezone", "Sz", "p", .AtZone), ("timezone", "Sp", "z", .AtZone), ("timezone", "SZ", "Z", .AtZone),
+    ("timezone", "z", "p", .AtZone), ("timezone", "p", "z", .AtZone), ("timezone", "Z", "Z", .AtZone),
+    ("gen_random_uuid", "", "u", .NewUuid), ("version", "", "t", .Version), ("current_database", "", "N", .CurrentDatabase), ("current_catalog", "", "N", .CurrentDatabase), ("current_user", "", "N", .CurrentUser),
+    ("session_user", "", "N", .SessionUser), ("current_schema", "", "N", .CurrentSchema), ("pg_typeof", "a", "R", .PgTypeof),
+    ("jsonb_build_object", "a*", "j", .JsonBuildObject), ("jsonb_build_object", "", "j", .JsonBuildObject), ("json_build_object", "a*", "J", .TextObject), ("jsonb_build_array", "a*", "j", .JsonBuildArray),
+    ("json_build_array", "a*", "J", .TextArray), ("to_jsonb", "a", "j", .ToJson), ("to_json", "a", "J", .AsJson), ("jsonb_typeof", "j", "t", .JsonTypeof), ("json_typeof", "J", "t", .JsonTypeof),
+    ("jsonb_array_length", "j", "i", .JsonArrayLength), ("json_array_length", "J", "i", .JsonArrayLength), ("jsonb_set", "jTj", "j", .JsonSet), ("jsonb_set", "jTjb", "j", .JsonSet),
+    ("jsonb_extract_path_text", "jt*", "t", .JsonPathText), ("jsonb_extract_path", "jt*", "j", .JsonPath), ("array_to_string", "rt", "t", .ArrayToString), ("array_to_string", "rtt", "t", .ArrayToString),
+    ("array_length", "ri", "i", .ArrayLength), ("array_upper", "ri", "i", .ArrayUpper), ("cardinality", "r", "i", .Cardinality),
+    ("array_append", "re", "=", .ArrayAppend), ("array_cat", "rr", "=", .ArrayJoin), ("array_position", "re", "i", .ArrayPosition),
+    ("nextval", "c", "I", .Nextval), ("currval", "c", "I", .Currval), ("setval", "cI", "I", .Setval), ("setval", "cIb", "I", .Setval), ("pg_get_serial_sequence", "tt", "t", .SerialSequence),
+    ("pg_table_is_visible", "o", "b", .Visible), ("pg_type_is_visible", "o", "b", .TypeVisible), ("pg_function_is_visible", "o", "b", .FunctionVisible),
+    ("pg_get_userbyid", "o", "N", .UserName), ("format_type", "oi", "t", .FormatType),
+    ("pg_get_expr", "to", "t", .Expression), ("pg_get_expr", "tob", "t", .Expression), ("pg_encoding_to_char", "i", "N", .Encoding), ("pg_get_indexdef", "o", "t", .IndexDef), ("pg_get_indexdef", "oib", "t", .IndexDef),
+    ("pg_get_constraintdef", "o", "t", .ConstraintDef), ("pg_get_constraintdef", "ob", "t", .ConstraintDef), ("obj_description", "ot", "t", .NoteOf),
+    ("obj_description", "o", "t", .NoteOf), ("col_description", "oi", "t", .NoteOf), ("array_remove", "re", "=", .ArrayRemove), ("shobj_description", "ot", "t", .NoteOf),
+    ("pg_relation_is_publishable", "c", "b", .Publishable), ("pg_get_statisticsobjdef_columns", "o", "t", .StatisticsList),
+    ("pg_partition_ancestors", "c", "c", .Nothing), ("pg_partition_root", "c", "c", .PartRoot), ("pg_get_partkeydef", "o", "t", .PartKey),
+    ("pg_get_partition_constraintdef", "o", "t", .PartRule), ("pg_table_size", "c", "I", .TableSize), ("pg_total_relation_size", "c", "I", .TableSize),
+    ("pg_relation_size", "c", "I", .TableSize), ("pg_database_size", "N", "I", .DatabaseSize), ("pg_size_pretty", "I", "t", .SizePretty),
+    ("pg_notify", "tt", "v", .Notify), ("pg_notification_queue_usage", "", "f", .SignalRoom),
+    ("pg_backend_pid", "", "i", .Backend), ("current_setting", "t", "t", .Setting), ("has_table_privilege", "a*", "b", .RightTable),
+    ("has_any_column_privilege", "a*", "b", .RightAnyColumn), ("has_column_privilege", "a*", "b", .RightColumn),
+    ("has_schema_privilege", "a*", "b", .RightSchema), ("has_database_privilege", "a*", "b", .RightDatabase), ("has_function_privilege", "a*", "b", .RightFunction), ("has_sequence_privilege", "a*", "b", .RightSequence),
+    ("has_type_privilege", "a*", "b", .RightType), ("has_language_privilege", "a*", "b", .RightLanguage), ("pg_has_role", "a*", "b", .HasRole), ("row_security_active", "a", "b", .RowsSecure),
+]
+fn letter(t: Ty) -> str {
+    if t.array { return "r" }
+    match t.kind {
+        .Text | .Varchar => "t", .Name => "N", .Char => "t", .Int2 | .Int4 => "i", .Int8 => "I", .Numeric => "n", .Float8 => "f", .Bool => "b", .Jsonb => "j",
+        .Json => "J", .Date => "d", .Timestamp => "p", .Timestamptz => "z", .Timetz => "Z",
+        .Bpchar => "t", .Float4 => "f",
+        .Oid => "o", .Regclass => "c", .Regtype => "R", .Uuid => "u", .Bytea => "y", .Time => "m", .Interval => "S", .Citext => "C", _ => "?",
+    }
+}
+fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
+    match l {
+        't' => ty(.Text), 'N' => ty(.Name), 'i' => ty(.Int4), 'I' => ty(.Int8), 'n' => ty(.Numeric), 'f' => ty(.Float8), 'b' => ty(.Bool), 'j' => ty(.Jsonb), 'J' => ty(.Json), 'd' => ty(.Date),
+        'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
+        'Z' => ty(.Timetz), 'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
+        'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
+        'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet),
+        '5' => ty(.Cidr), '8' => path_type(), '0' => ty(.Lsn), '6' => ty(.Int2), '1' => ty(.Xid), '2' => ty(.Xid8), '3' => ty(.Snapshot), '7' => ty(.Varbit),
+        'L' => first.base().list(), 'l' => ty(.Ltree), 'h' => array_of(.Ltree), 'k' => ty(.Lquery), 'H' => array_of(.Lquery), 'x' => ty(.Ltxtquery), 'E' => ty(.Isbn), 'X' => ty(.Isbn13), _ => given,
+    }
+}
+/// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.
+/// One that takes them as they are goes before one that needs them changed.
+/// Arrays and items of them in types that go together: the same with all of them of one type, or `.None` if there is none.
+fn of_one_item(given: Vec<Ty>) -> Option<Vec<Ty>> {
+    if !given.any({ t => t.array }) { return .Some(given.clone()) }
+    let whole = common_type([if t.array { t.item() } else { t } for t in given if !t.is(.Unknown)]) ?? return .None
+    .Some([if t.is(.Unknown) { t } else if t.array { if t.item() == whole { t } else { whole.list() } } else { whole } for t in given])
+}
+fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
+    if name is "array_append" | "array_prepend" | "array_cat" | "array_position" | "array_positions" | "array_remove" | "array_replace" {
+        let some: Vec<Ty> = if name == "array_position" && given.len() == 3 { [given[0], given[1]] } else { given.clone() }
+        let .Some(alike) = of_one_item(some) else { return .None }
+        if some.len() < given.len() { alike.push(given[2]) }
+        if alike != given { return find_function(name, alike) }
+    }
+    // With one `numeric` among integers all of them are, as long as there is a function for that.
+    if given.any({ t => t.is(.Numeric) }) && given.any({ t => t.is_int() }) && !given.any({ t => t.is(.Float8) || t.is(.Float4) }) {
+        let alike = [if t.is_int() { ty(.Numeric) } else { t } for t in given]
+        for i in 0..known_functions() {
+            if !is_called(i, name) { continue }
+            let (_, takes, gives, f) = known_function(i)
+            if !takes.contains("a") { if fits(takes, alike, 0) is .Some(types) { return .Some((f, move types, type_for(gives.byte(0), ty(.Text), types[0]))) } }
+        }
+    }
+    let all = [i for i in 0..known_functions() if is_called(i, name)]
+    for round in 0..3 {
+        for i in all {
+            let (_, takes, gives, f) = known_function(i)
+            if fits(takes, given, round) is .Some(types) {
+                let first = if types.len() > 0 { types[0] } else { ty(.Text) }
+                // An array that stands behind one of its items.
+                if takes.starts_with("er") { first = types[1] }
+                return .Some((f, move types, type_for(gives.byte(0), ty(.Text), first)))
+            }
+        }
+    }
+    .None
+}
+/// What a function with so many arguments is called, for showing it.
+fn function_title(f: Fun, many: u64) -> str {
+    let near = ""
+    for i in 0..known_functions() {
+        let (n, takes, _, g) = known_function(i)
+        if g != f { continue }
+        if takes.len() == many { return n.clone() }
+        if near == "" { near = n.clone() }
+    }
+    if near != "" { return near }
+    match f {
+        .Extract => "EXTRACT", .ToJson => "to_jsonb", .AsJson => "to_json", .AtZone => "timezone", .RangePart => "range_part", .RangeMake => "range", .Slice => "slice",
+        .Concat => "concat", .JsonBuildObject => "jsonb_build_object", .JsonBuildArray => "jsonb_build_array", .CurrentUser => "CURRENT_USER", .ToReg => "to_reg",
+        _ => "function",
+    }
+}
+fn has_function(name: str) -> bool { for i in 0..known_functions() { if is_called(i, name) { return true } }; false }
+fn fits(takes: str, given: Vec<Ty>, round: u64) -> Option<Vec<Ty>> {
+    let l: [u8] = takes
+    let repeats = l.len() > 0 && l[l.len() - 1] == '*'
+    let fixed = if repeats { l.len() - 1 } else { l.len() }
+    if given.len() != fixed && !(repeats && given.len() > fixed) { return .None }
+    let out: Vec<Ty> = []
+    let first = if given.len() > 0 { given[0] } else { ty(.Text) }
+    if takes.starts_with("er") && given.len() > 1 { first = given[1] }
+    for i in 0..given.len() {
+        let want = l[std.num.min(i, fixed - 1)]
+        let have = given[i]
+        let target = type_for(want, have, first)
+        let good = if want == 'a' { true } else if want == 'r' { have.array } else if have == target { true } else if have.is(.Unknown) { round > 0 || target.is(.Text) } else if round == 0 { have.is_text() && target.is_text() || have.is(.Int2) && target.is(.Int4) } else {
+            // `floor(7)` is that of a float in Postgres, and `round(7)` too.
+            turns_into(have, target) && (round == 2 || target.kind != .Numeric || !have.is_int())
+        }
+        if !good { return .None }
+        out.push(if want == 'a' && have.is(.Unknown) { ty(.Text) } else { target })
+    }
+    .Some(move out)
+}
+
+/// Whether Postgres turns one type into another without being asked.
+fn turns_into(from: Ty, to: Ty) -> bool {
+    let (a, b) = (from.base(), to.base())
+    if a == b || a.is(.Unknown) { return true }
+    if a.is_vector() && b == a.item().list() { return true }
+    if a.array && b.array { return turns_into(a.item(), b.item()) }
+    if a.array || b.array { return false }
+    if a.is_text() && b.is_text() { return true }
+    if (a.is_int() || a.is_oid()) && b.is_oid() { return true }
+    if a.is_oid() && b.is(.Int8) { return true }
+    match (a.kind, b.kind) {
+        (.Int2, .Int4 | .Int8 | .Numeric | .Float8 | .Float4) => true,
+        (.Int4, .Int8 | .Numeric | .Float8 | .Float4) => true,
+        (.Int8, .Numeric | .Float8 | .Float4) => true,
+        (.Numeric, .Float8 | .Float4) => true,
+        (.Float4, .Float8) | (.Bpchar, .Text | .Varchar) | (.Cidr, .Inet) | (.Bit, .Varbit) | (.Varbit, .Bit) | (.Time, .Timetz) => true,
+        (.Date, .Timestamp | .Timestamptz) => true,
+        (.Timestamp, .Timestamptz) => true,
+        (.Citext, .Text | .Varchar) | (.Time, .Interval) => true,
+        _ => false,
+    }
+}
+/// Whether a value of one type can be stored in a column of another.
+fn stores_into(from: Ty, to: Ty) -> bool {
+    let (a, b) = (from.base(), to.base())
+    if turns_into(a, b) { return true }
+    if a.array && b.array { return stores_into(a.item(), b.item()) }
+    if a.array || b.array { return !a.array && b.array == false || (a.array && b.is_text()) }
+    if a.is_number() && b.is_number() { return true }
+    if b.is_text() || (b.is(.Bpchar) && a.is_text()) { return true }
+    if a.is(.Record) && b.is(.Record) && a.id == 0 { return true }
+    match (a.kind, b.kind) {
+        (.Isbn, .Isbn13) | (.Isbn13, .Isbn) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
+        (.Json, .Jsonb) | (.Jsonb, .Json) | (.Timestamptz, .Timestamp | .Date | .Time) | (.Timestamp, .Date | .Time) | (.Text | .Varchar, .Citext) | (.Interval, .Time) => true,
+        _ => false,
+    }
+}
+/// Whether `CAST` takes one type to another.
+fn casts_into(from: Ty, to: Ty) -> bool {
+    let (a, b) = (from.base(), to.base())
+    if a.is(.Bpchar) || b.is(.Bpchar) { return true }
+    if a.is(.Record) && b.is(.Record) { return a.id == 0 || a.id == b.id }
+    if a.is_text() || b.is_text() { return true }
+    if a.array && b.array { return casts_into(a.item(), b.item()) }
+    if a.array || b.array { return false }
+    if turns_into(a, b) { return true }
+    if a.is_number() && b.is_number() { return true }
+    if a.is_oid() && (b.is_int() || b.is_oid()) { return true }
+    match (a.kind, b.kind) {
+        (.Isbn, .Isbn13) | (.Isbn13, .Isbn) | (.Xid8, .Xid) | (.Int4 | .Int8, .Bit) | (.Bit, .Int4 | .Int8) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
+        (.Json, .Jsonb) | (.Jsonb, .Json) | (.Timestamptz, .Timestamp | .Date) | (.Timestamp, .Date) | (.Int4, .Bool) | (.Bool, .Int4)
+        | (.Jsonb, .Int2 | .Int4 | .Int8 | .Numeric | .Float8 | .Bool) | (.Timestamptz | .Timestamp, .Time) | (.Interval, .Time) => true,
+        _ => false,
+    }
+}
+/// Whether lists of the one can stand for lists of the other. Those of texts all can.
+priv fn list_turns(a: Ty, b: Ty) -> bool {
+    if !a.array || !b.array { return false }
+    let (x, y) = (a.item(), b.item())
+    let texts = [Kind.Text, .Varchar, .Bpchar, .Name]
+    if x.is(.Name) && y.is(.Varchar) { return false }
+    (texts.any({ k => x.is(k) }) && texts.any({ k => y.is(k) })) || turns_into(x, y)
+}
+/// The type that values of all these types can be shown in, or `.None`.
+fn common_type(ts: Vec<Ty>) -> Option<Ty> {
+    let out = ty(.Unknown)
+    if ts.len() > 0 && ts[0].domain != 0 && !ts.any({ t => t != ts[0] }) { return .Some(ts[0]) }
+    for whole in ts {
+        let t = whole.base()
+        if out.is(.Unknown) {
+            out = t
+        } else if t == out || t.is(.Unknown) || (turns_into(t, out) && !(t.is_text() && out.is(.Name))) || list_turns(t, out) {
+        } else if turns_into(out, t) || list_turns(out, t) {
+            out = t
+        } else {
+            return .None
+        }
+    }
+    .Some(if out.is(.Unknown) { ty(.Text) } else { out })
+}
+
+fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)> {
+    if star { return if name == "count" { .Some((.CountAll, [], ty(.Int8))) } else { .None } }
+    if given.len() == 2 {
+        return match name {
+            "string_agg" => .Some((.StringAgg, [ty(.Text), ty(.Text)], ty(.Text))),
+            "jsonb_object_agg" | "json_object_agg" => .Some((.JsonObjectAgg, given.clone(), ty(if name == "jsonb_object_agg" { .Jsonb } else { .Json }))),
+            _ => if stat_named(name) is .Some(s) {
+                let f = ty(.Float8)
+                if s.of_two() && turns_into(given[0], f) && turns_into(given[1], f) { .Some((.Stats(s), [f, f], if s is .Count { ty(.Int8) } else { f })) } else { .None }
+            } else { .None },
+        }
+    }
+    if given.len() != 1 { return .None }
+    let t = if given[0].is(.Unknown) { ty(.Text) } else { given[0] }
+    match name {
+        "count" => .Some((.Count, [t], ty(.Int8))),
+        "min" | "max" => if brought_by(t.kind) != "" || t.is(.Bool) || !t.sorts() || t.is(.Jsonb) || t.is(.Uuid) || t.is(.Bit) || t.is(.Varbit) || t.is(.Macaddr) || t.is(.Range) {
+            .None
+        } else {
+            .Some((if name == "min" { .Min } else { .Max }, [t], if t.is(.Varchar) { ty(.Text) } else { t }))
+        },
+        "sum" | "avg" if t.is(.Float4) => .Some((if name == "sum" { .SumFloat } else { .AvgFloat }, [ty(.Float8)], ty(if name == "sum" { .Float4 } else { .Float8 }))),
+        "any_value" => .Some((.Any, [t], t)),
+        "bit_and" | "bit_or" | "bit_xor" => if t.is_int() || t.is(.Bit) || t.is(.Varbit) { .Some((match name { "bit_and" => .BitAnd, "bit_or" => .BitOr, _ => .BitXor }, [t], t)) } else { .None },
+        "sum" | "avg" if t.is(.Interval) || t.is(.Time) => .Some((if name == "sum" { .SumSpan } else { .AvgSpan }, [ty(.Interval)], ty(.Interval))),
+        "sum" => if t.is(.Int2) || t.is(.Int4) {
+            .Some((.SumInt, [t], ty(.Int8)))
+        } else if t.is(.Int8) || t.is(.Numeric) {
+            .Some((.SumNumeric, [ty(.Numeric)], ty(.Numeric)))
+        } else if t.is(.Float8) {
+            .Some((.SumFloat, [t], t))
+        } else {
+            .None
+        },
+        "avg" => if t.is(.Float8) { .Some((.AvgFloat, [t], t)) } else if t.is_number() { .Some((.AvgNumeric, [ty(.Numeric)], ty(.Numeric))) } else { .None },
+        "array_agg" => .Some((if t.array { .ArraysAgg } else { .ArrayAgg }, [t], t.item().list())),
+        "json_agg" => .Some((.JsonAgg, [t], ty(.Json))),
+        "jsonb_agg" => .Some((.JsonAgg, [t], ty(.Jsonb))),
+        "bool_and" | "every" => if t.is(.Bool) { .Some((.Every, [t], t)) } else { .None },
+        "bool_or" => if t.is(.Bool) { .Some((.Some, [t], t)) } else { .None },
+        _ => if stat_named(name) is .Some(s) {
+            if s.of_two() {
+                .None
+            } else if t.is(.Float4) || t.is(.Float8) {
+                .Some((.Stats(s), [ty(.Float8)], ty(.Float8)))
+            } else if t.is_number() {
+                .Some((.Stats(s), [ty(.Numeric)], ty(.Numeric)))
+            } else {
+                .None
+            }
+        } else { .None },
+    }
+}
+fn is_sum(name: str) -> bool {
+    match name {
+        "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => true,
+        _ => stat_named(name).is_some(),
+    }
+}

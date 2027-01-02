@@ -1,0 +1,274 @@
+namespace microcyte
+// Constraints that are looked at when the transaction ends.
+
+/// Whether a constraint is looked at when the transaction ends, and not before.
+fn Ctx.is_late(c: Ctx, state: str, oid: i64) -> bool {
+    if !state.contains("d") { return false }
+    let out = state.contains("D")
+    for (which, late) in c.deferral { if which == 0 || which == oid { out = late } }
+    out
+}
+fn Ctx.owe(mut c: Ctx, l: Later) { if !c.later.contains(l) { c.later.push(l) } }
+/// The row that this transaction took away from the time that a row needs.
+priv fn Table.gone_from(t: Table, f: Foreign, row: Vec<Value>, me: u64) -> Option<u64> {
+    if !f.state.contains("P") { return .None }
+    let n = f.columns.len() - 1
+    let .Array(time) = row[f.columns[n]] else { return .None }
+    let own = key_at(row, f.columns.slice(0, n))
+    for p in 0..t.rows.len() {
+        if t.row_gone(p) != me { continue }
+        let values = t.values_at(p)
+        if values[f.target_columns[n]] is .Array(was) && ranges_meet(was, time) && key_at(values, f.target_columns.slice(0, n)) == own { return .Some(p) }
+    }
+    .None
+}
+/// Looks at all rows of a table for one constraint.
+fn Ctx.prove(mut c: Ctx, db: Db, l: Later) needs { Machine } fails { SqlError } {
+    let .Some(at) = db.table_of(l.table, c.me) else { return }
+    let t = db.tables[at]
+    if t.indexes.find_index({ i => i.constraint && i.constraint_oid == l.constraint }) is .Some(i) {
+        if t.indexes[i].state.contains("x") {
+            let trial = c.clash_test(db, t, i)?
+            // The newest first, since those are the ones that Postgres looks at.
+            for back in 1..=t.rows.len() {
+                let p = t.rows.len() - back
+                if !t.sees(p, c.me) { continue }
+                if c.clash(db, t, trial, t.values_at(p), .Some(p), false)? is .Some(q) {
+                    fail clash_error(t, i, c.excluded_key(db, t, i, t.values_at(p)), c.excluded_key(db, t, i, t.values_at(q)))
+                }
+            }
+            return
+        }
+        for r_ in 0..t.rows.len() { let r = t.row(r_);
+            if !r.there(c.me) { continue }
+            c.step(1)?
+            let .Some(key) = t.indexes[i].key(r.values) else { continue }
+            if r.made != 0 { for p in t.find(t.indexes[i], key) { let by = t.disputed(p, c.me); if by != 0 { c.awaits(db, by)? } } }
+            if [p for p in t.find(t.indexes[i], key) if t.sees(p, c.me)].len() > 1 { fail c.duplicate(db, at, i, r.values) }
+        }
+        return
+    }
+    let .Some(j) = t.foreign.find_index({ f => f.oid == l.constraint }) else { return }
+    let f = t.foreign[j]
+    let .Some(there) = db.table_of(f.target, c.me) else { return }
+    let turns = key_turns(db, t, f, c.me)
+    for r_ in 0..t.rows.len() { let r = t.row(r_);
+        if !r.there(c.me) { continue }
+        c.step(1)?
+        let .Some(key) = turned_key(db, r.values, f.columns, turns, c.me)? else {
+            if f.state.contains("f") && f.columns.any({ k => !r.values[k].is_null() }) {
+                fail no_such_key(t, f, "MATCH FULL does not allow mixing of null and nonnull key values.")
+            }
+            continue
+        }
+        if c.held_in(db, there, f, r.values, key, r.made != 0)? { continue }
+        let parent = db.tables[there]
+        if l.parent && parent.gone_from(f, r.values, c.me) is .Some(k) { fail still_there(db, Shift { at: there, old: [parent.values_at(k)], new: .None }, 0, at, f, c) }
+        if l.parent {
+            fail SqlError { code: "23503", msg: "update or delete on table \"${parent.name}\" violates foreign key constraint \"${f.name}\" on table \"${t.name}\"",
+                detail: "Key${if c.tells(db, parent, [parent.columns[k].name.clone() for k in f.target_columns]) { " (${column_list(parent, f.target_columns)})=(${std.text.join([show_typed(db, r.values[k], t.columns[k].ty, c.me) for k in f.columns], ", ")})" } else { "" }} is still referenced from table \"${t.name}\".",
+                table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
+        }
+        fail no_such_key(t, f, "${c.lost_key(db, t, f.columns, r.values)} is not present in table \"${parent.name}\".")
+    }
+}
+/// Looks at what was put off: all of it, or only what may not wait any longer.
+fn Ctx.settle(mut c: Ctx, mut db: Db, all: bool) needs { Machine } fails { SqlError } {
+    c.fire_waiting(mut db, all)?
+    let left: Vec<Later> = []
+    for l in c.later.clone() {
+        let state = if db.table_of(l.table, c.me) is .Some(at) {
+            let t = db.tables[at]
+            if t.foreign.find_index({ f => f.oid == l.constraint }) is .Some(i) {
+                t.foreign[i].state.clone()
+            } else if t.indexes.find_index({ i => i.constraint_oid == l.constraint }) is .Some(i) {
+                t.indexes[i].state.clone()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        if !all && c.is_late(state, l.constraint) { left.push(l) } else { c.prove(db, l)? }
+    }
+    c.later = move left
+}
+/// `SET CONSTRAINTS`
+fn Ctx.set_constraints(mut c: Ctx, mut db: Db, names: Vec<Name>, deferred: bool) -> Answer needs { Machine } fails { SqlError } {
+    if names.len() == 0 { c.deferral = [(0, deferred)] }
+    for n in names {
+        let found = false
+        for s in db.spaces(n, c.me) {
+            for t in db.tables {
+                if t.schema != s || !t.there(c.me) { continue }
+                let hits: Vec<(i64, str)> = [(f.oid, f.state.clone()) for f in t.foreign if f.name == n.name]
+                for i in t.indexes { if i.constraint && i.name == n.name { hits.push((i.constraint_oid, i.state.clone())) } }
+                for x in db.triggers(t.oid, c.me) { if x.constraint != 0 && x.name == n.name { hits.push((x.constraint, x.state())) } }
+                for (oid, state) in hits {
+                    if !state.contains("d") { fail bad("42809", "constraint \"${n.name}\" is not deferrable") }
+                    c.deferral.push((oid, deferred))
+                    found = true
+                }
+            }
+            if found { break }
+        }
+        if !found { fail bad("42704", "constraint \"${n.shown()}\" does not exist") }
+    }
+    if !deferred { c.settle(mut db, false)? }
+    done("SET CONSTRAINTS")
+}
+
+/// Rows that are gone, or have become others.
+struct Shift { at: u64, old: Vec<Vec<Value>>, new: Option<Vec<Vec<Value>>> }
+/// The keys that went away in a table, with the row that had each.
+priv fn Ctx.lost_keys(mut c: Ctx, db: Db, m: Shift, f: Foreign, any: bool) -> std.Map<Vec<u8>, u64> needs { Machine } fails { SqlError } {
+    let out = std.Map.new<Vec<u8>, u64>()
+    let places = key_places(db, m.at, f, c.me)
+    let whole = db.table_of(f.target, c.me) ?? m.at
+    for k in 0..m.old.len() {
+        c.step(1)?
+        let .Some(key) = key_at(m.old[k], places) else { continue }
+        if m.new is .Some(rows) && key_at(rows[k], places) is .Some(now) && now == key { continue }
+        if any || !exists_with(db, whole, f.target_columns, key, c.me) { out.insert(move key, k) }
+    }
+    out
+}
+/// Where the key that a foreign key points at is in a table, which can be a partition of the one that it names.
+priv fn key_places(db: Db, at: u64, f: Foreign, me: u64) -> Vec<u64> {
+    if db.tables[at].oid == f.target { return f.target_columns.clone() }
+    let .Some(whole) = db.table_of(f.target, me) else { return f.target_columns.clone() }
+    places_in(db.tables[whole], db.tables[at], f.target_columns)
+}
+/// The rows of a table that point at one of these keys, each with the place of that key. Those that another transaction is at are waited
+/// for, unless this is only looked at when the transaction ends: then the other one looks too.
+priv fn Ctx.pointing(mut c: Ctx, db: Db, at: u64, f: Foreign, lost: std.Map<Vec<u8>, u64>, late: bool) -> Vec<(u64, u64)> needs { Machine } fails { SqlError } {
+    let out: Vec<(u64, u64)> = []
+    if lost.len() == 0 { return out }
+    c.step(db.tables[at].rows.len())?
+    let turns = key_turns(db, db.tables[at], f, c.me)
+    for p in 0..db.tables[at].rows.len() {
+        let by = if late { 0 } else { db.tables[at].disputed(p, c.me) }
+        if by == 0 && !db.tables[at].sees(p, c.me) { continue }
+        let .Some(key) = turned_key(db, db.tables[at].values_at(p), f.columns, turns, c.me)? else { continue }
+        if lost.get_cloned(key) is .Some(k) { if by != 0 { c.awaits(db, by)? }; out.push((p, k)) }
+    }
+    out
+}
+priv fn still_there(db: Db, m: Shift, k: u64, child: u64, f: Foreign, c: Ctx) -> SqlError {
+    let me = c.me
+    let parent = db.tables[m.at]
+    // Where the constraint was made, when this is a partition of that.
+    let (at, mine) = (child, f.clone())
+    while db.part_of(db.tables[at].oid, me) is .Some(o) {
+        let .Some(up) = db.table_of(o.numbers[0], me) else { break }
+        let .Some(j) = db.tables[up].foreign.find_index({ g => g.target == f.target && places_in(db.tables[up], db.tables[child], g.columns) == f.columns }) else { break }
+        at = up
+        mine = db.tables[up].foreign[j].clone()
+    }
+    let t = db.tables[at]
+    let key = c.lost_key(db, parent, key_places(db, m.at, f, me), m.old[k])
+    let strict = (if m.new.is_none() { f.on_delete } else { f.on_update }) is .Restrict
+    SqlError { code: if strict { "23001" } else { "23503" }, msg: "update or delete on table \"${parent.name}\" violates ${if strict { "RESTRICT setting of " } else { "" }}foreign key constraint \"${mine.name}\" on table \"${t.name}\"",
+        detail: "$key is ${if strict { "" } else { "still " }}referenced from table \"${t.name}\".", table: t.name.clone(), space: t.schema, constraint: mine.name.clone() }
+}
+/// Rows are gone or have changed. What pointed at them follows, or stops the statement. Gives what triggers have to hear of.
+fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, move new: Option<Vec<Vec<Value>>>) -> Vec<Wake> needs { Machine } fails { SqlError } {
+    if c.joint.is_some() { c.put_off_shift(at, move old, move new); return [] }
+    let wakes: Vec<Wake> = []
+    let work: Vec<Shift> = [Shift { at, old: move old, new: move new }]
+    // Those that may not lose their row, asked once everything else has happened: by then they can be gone too.
+    let asked: Vec<(u64, u64, u64)> = []
+    let n: u64 = 0
+    while n < work.len() {
+        let oids = db.wholes(db.tables[work[n].at].oid, c.me)
+        for i in 0..db.tables.len() {
+            if !db.tables[i].there(c.me) { continue }
+            for j in 0..db.tables[i].foreign.len() {
+                if c.copies() || !oids.contains(db.tables[i].foreign[j].target) || db.tables[i].foreign[j].state.contains("e") { continue }
+                let f = db.tables[i].foreign[j].clone()
+                if f.state.contains("P") {
+                    if c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }) } else { asked.push((n, i, j)) }
+                    continue
+                }
+                let deleted = work[n].new.is_none()
+                let what = if deleted { f.on_delete } else { f.on_update }
+                let lost = c.lost_keys(db, work[n], f, !(what is .NoAction))?
+                let hit = c.pointing(db, i, f, lost, what is .NoAction && c.is_late(f.state, f.oid))?
+                if hit.len() == 0 { continue }
+                if what is .NoAction && c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }); continue }
+                if what is .NoAction { asked.push((n, i, j)); continue }
+                // The default can be the very key that goes away.
+                if what is .SetDefault { asked.push((n, i, j)) }
+                if what is .Restrict { fail still_there(db, work[n], hit[0].1, i, f, c) }
+                let before: Vec<Vec<Value>> = []
+                let after: Vec<Vec<Value>> = []
+                let only = if f.only.len() > 0 && deleted { f.only.clone() } else { f.columns.clone() }
+                for (p, k) in hit {
+                    let row = db.tables[i].values_at(p)
+                    before.push(row.clone())
+                    if what is .Cascade {
+                        if work[n].new is .Some(rows) {
+                            for x in 0..f.columns.len() {
+                                let from = key_places(db, work[n].at, f, c.me)[x]
+                                let given = Bound { node: .Const(rows[k][from].clone()), ty: db.tables[work[n].at].columns[from].ty }
+                                let node = assignable(db, move given, db.tables[i].columns[f.columns[x]], Pos {}, c.me)?
+                                row[f.columns[x]] = c.eval(db, node, [])?
+                            }
+                        }
+                    } else if what is .SetNull { for x in only { row[x] = .Null } } else {
+                        for x in only { let node = default_node(db, db.tables[i].oid, db.tables[i].columns[x], c.me)?; row[x] = c.eval(db, node, [])? }
+                    }
+                    after.push(move row)
+                }
+                let gone = deleted && what is .Cascade
+                c.takes(db, i, ROW_EXCLUSIVE)?
+                let w = c.watch(db, i, if gone { ON_DELETE } else { ON_UPDATE }, [db.tables[i].columns[x].name.clone() for x in only])
+                c.for_statement(mut db, w, i, 0, [], [])?
+                if w.has(0, true) {
+                    let (all, next, places) = (std.mem.take(mut before), std.mem.take(mut after), std.mem.take(mut hit))
+                    for k in 0..places.len() {
+                        let p = places[k].0
+                        if !db.tables[i].sees(p, c.me) { continue }
+                        let given: Option<Vec<Value>> = if gone { .None } else { .Some(next[k].clone()) }
+                        let .Some(row) = c.before_row(mut db, w, i, .Some(all[k].clone()), move given)? else { continue }
+                        c.untouched(db, i, p, if gone { "deleted" } else { "updated" })?
+                        hit.push(places[k])
+                        before.push(all[k].clone())
+                        after.push(move row)
+                    }
+                }
+                for k in 0..hit.len() {
+                    let p = hit[k].0
+                    c.needs_place(db, i, p, if gone { TO_REMOVE } else { db.tables[i].force_of_change(before[k], after[k]) })?
+                    db.remove(i, p, c.me)
+                }
+                if gone && w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: [] }) }
+                if deleted && what is .Cascade { work.push(Shift { at: i, old: move before, new: .None }); continue }
+                let checks = check_nodes(db, db.tables[i], c.me)?
+                let made = made_nodes(db, db.tables[i], c.me)?
+                for k in 0..after.len() { let row = after[k].clone(); c.make_columns(db, made, mut row)?; after[k] = move row }
+                for k in 0..after.len() {
+                    let row = after[k].clone()
+                    c.sound(db, i, checks, row)?
+                    if c.rival(mut db, i, row, [])? is .Some((k, _)) { fail c.duplicate(db, i, k, row) }
+                    let place = db.insert(i, move row, c.me)
+                    db.follows(i, hit[k].0)
+                    c.carries(mut db, i, hit[k].0, i, place)
+                }
+                c.points_somewhere(db, i, after, before)?
+                if w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: after.clone() }) }
+                work.push(Shift { at: i, old: move before, new: .Some(move after) })
+            }
+        }
+        n += 1
+    }
+    for (m, i, j) in asked {
+        let f = db.tables[i].foreign[j].clone()
+        if f.state.contains("P") { if c.time_lost(db, work[m], i, f)? is .Some(k) { fail still_there(db, work[m], k, i, f, c) }; continue }
+        let lost = c.lost_keys(db, work[m], f, false)?
+        let hit = c.pointing(db, i, f, lost, c.is_late(f.state, f.oid))?
+        if hit.len() > 0 && c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }); continue }
+        if hit.len() > 0 { fail still_there(db, work[m], hit[0].1, i, f, c) }
+    }
+    wakes
+}

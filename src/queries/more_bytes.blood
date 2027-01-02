@@ -1,0 +1,176 @@
+namespace microcyte
+// Functions of bytes and letters: encodings, escapes, bits and the parts of a name. `more_call` picks them.
+
+fn words_of(v: Value) -> str { if v is .Text(s) | .Cased(s) | .Padded(s) { s.clone() } else { "" } }
+fn float_of(v: Value) -> f64 { if v is .Float(x) { x } else { 0.0 } }
+/// The bytes from a place on, counted from 1, as `substr` takes them.
+priv fn cut_bytes(b: Vec<u8>, from: i64, len: Option<i64>) -> Vec<u8> fails { SqlError } {
+    let end = b.len().to_i64()
+    if len is .Some(n) { if n < 0 { fail bad("22011", "negative substring length not allowed") }; end = std.num.min(end, from - 1 + n) }
+    let start = std.num.max(from - 1, 0)
+    if start >= end { return [] }
+    b[start.to_u64()..end.to_u64()].to_vec()
+}
+priv fn trim_bytes(b: Vec<u8>, set: Vec<u8>, front: bool, back: bool) -> Vec<u8> {
+    let from: u64 = 0
+    let to = b.len()
+    while front && from < to && set.contains(b[from]) { from += 1 }
+    while back && to > from && set.contains(b[to - 1]) { to -= 1 }
+    b[from..to].to_vec()
+}
+/// Encodings that text can come from and go to.
+priv fn encoding(name: str) -> u64 fails { SqlError } {
+    match lower(name).replace("-", "").replace("_", "") {
+        "utf8" | "unicode" => 1, "latin1" | "iso88591" => 2, "sqlascii" => 3,
+        _ => fail unsupported("the encoding \"$name\"", 0),
+    }
+}
+priv fn text_from(b: Vec<u8>, how: str) -> str fails { SqlError } {
+    let kind = encoding(how)?
+    if b.any({ x => x == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"${if kind == 2 { "LATIN1" } else { "UTF8" }}\": 0x00") }
+    if kind == 2 { let out = std.bytes.Bytes.new(); for x in b { push_utf8(mut out, x.to_u32()) }; return std.text.from_utf8_lossy(out.view_of()) }
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+}
+priv fn bytes_from(s: str, how: str) -> Vec<u8> fails { SqlError } {
+    let out: Vec<u8> = []
+    if encoding(how)? != 2 { out.push_bytes(s); return out }
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let u: u32 = d.c
+        let next = at + char_at(s[at..s.len()], 1)
+        if u > 255 {
+            fail bad("22P05", "character with byte sequence ${std.text.join([hex_pair(x) for x in std.bytes.of_str(s[at..next])], " ")} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"")
+        }
+        out.push(u.to_u8())
+        at = next
+    }
+    out
+}
+priv fn hex_pair(x: u8) -> str { let out: Vec<u8> = ['0', 'x']; out.push_hex(x.to_u64(), 2, .Lower); std.text.from_utf8_lossy(out) }
+/// A text as a constant that reads back as it.
+fn as_constant(s: str) -> str { let t = s.replace("'", "''"); if s.contains("\\") { "E'${t.replace("\\", "\\\\")}'" } else { "'$t'" } }
+
+priv fn four_hex(b: [u8], at: u64, many: u64) -> Option<u32> {
+    if at + many > b.len() { return .None }
+    let out: u32 = 0
+    for i in 0..many { let .Some(d) = hex_digit(b[at + i]) else { return .None }; out = out << 4 | d.to_u32() }
+    .Some(out)
+}
+/// `\0441`, `\+000441`, `\u0441` and `\U00000441` as the characters they stand for.
+priv fn unistr(s: str) -> str fails { SqlError } {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let half: u32 = 0
+    while at < b.len() {
+        if b[at] != '\\' { if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }; out.push_byte(b[at]); at += 1; continue }
+        if at + 1 < b.len() && b[at + 1] == '\\' { if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }; out.push_byte('\\'); at += 2; continue }
+        let mark = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        let (skip, many): (u64, u64) = match mark { '+' => (2, 6), 'u' => (2, 4), 'U' => (2, 8), _ => (1, 4) }
+        let .Some(u) = four_hex(b, at + skip, many) else {
+            fail SqlError { code: "42601", msg: "invalid Unicode escape", hint: "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX." }
+        }
+        at += skip + many
+        if half != 0 {
+            if !(u >= 0xdc00 && u < 0xe000) { fail bad("42601", "invalid Unicode surrogate pair") }
+            push_utf8(mut out, 0x10000 + ((half - 0xd800) << 10) + (u - 0xdc00))
+            half = 0
+            continue
+        }
+        if u >= 0xd800 && u < 0xdc00 { half = u; continue }
+        if u == 0 || u > 0x10ffff { fail bad("22023", "invalid Unicode code point: ${hex_wide(u)}") }
+        if u >= 0xdc00 && u < 0xe000 { fail bad("42601", "invalid Unicode surrogate pair") }
+        push_utf8(mut out, u)
+    }
+    if half != 0 { fail bad("42601", "invalid Unicode surrogate pair") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn hex_wide(u: u32) -> str { let out: Vec<u8> = []; out.push_hex(u.to_u64(), 4, .Upper); std.text.from_utf8_lossy(out) }
+
+priv fn not_a_name(s: str, detail: str) -> SqlError { SqlError { code: "22023", msg: "string is not a valid identifier: \"$s\"", detail: detail.clone() } }
+/// The parts of a name that stand between dots. `strict`: nothing may come after them.
+priv fn parse_ident(s: str, strict: bool) -> Vec<Value> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    let after_dot = false
+    while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }
+    while true {
+        if at < b.len() && b[at] == '"' {
+            let name: Vec<u8> = []
+            at += 1
+            while true {
+                if at >= b.len() { fail not_a_name(s, "String has unclosed double quotes.") }
+                if b[at] == '"' { if at + 1 < b.len() && b[at + 1] == '"' { name.push('"'); at += 2; continue }; at += 1; break }
+                name.push(b[at])
+                at += 1
+            }
+            if name.len() == 0 { fail not_a_name(s, "Quoted identifier must not be empty.") }
+            out.push(.Text(std.text.from_utf8_lossy(name)))
+        } else if at < b.len() && (is_letter(b[at]) && !is_digit(b[at]) || b[at] == '_' || b[at] >= 128) {
+            let from = at
+            while at < b.len() && (is_letter(b[at]) || is_digit(b[at]) || b[at] is '_' | '$' || b[at] >= 128) { at += 1 }
+            out.push(.Text(lower(s[from..at].clone())))
+        } else {
+            if at < b.len() && b[at] == '.' { fail not_a_name(s, "No valid identifier before \".\".") }
+            if after_dot { fail not_a_name(s, "No valid identifier after \".\".") }
+            fail bad("22023", "string is not a valid identifier: \"$s\"")
+        }
+        while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }
+        if at < b.len() && b[at] == '.' { after_dot = true; at += 1; while at < b.len() && b[at] is ' ' | '\n' | '\t' | '\r' { at += 1 }; continue }
+        if at < b.len() && strict { fail bad("22023", "string is not a valid identifier: \"$s\"") }
+        break
+    }
+    out
+}
+/// The functions Translate.
+fn translate_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (s, from, to) = (words_of(vs[0]), words_of(vs[1]), words_of(vs[2]))
+    let old = each_letter(from)
+    let new = each_letter(to)
+    let out = std.bytes.Bytes.new()
+    for x in each_letter(s) { if old.find_index({ y => y == x }) is .Some(i) { if i < new.len() { out.push_str(new[i]) } } else { out.push_str(x) } }
+    .Text(std.text.from_utf8_lossy(out.view_of()))
+}
+/// The functions Overlay.
+fn overlay_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let from = int_of(vs[2])
+    let bytes = vs[0] is .Bytes(_)
+    let (b, new) = (bytes_in(vs[0]), bytes_in(vs[1]))
+    let (s, by) = (words_of(vs[0]), words_of(vs[1]))
+    let long = if vs.len() > 3 { int_of(vs[3]) } else if bytes { new.len().to_i64() } else { std.text.char_count(by).to_i64() }
+    if from <= 0 { fail bad("22011", "negative substring length not allowed") }
+    if bytes {
+        let out = cut_bytes(b, 1, .Some(from - 1))?
+        out.push_bytes(new)
+        out.push_bytes(cut_bytes(b, from + long, .None)?)
+        return .Bytes(move out)
+    }
+    .Text("${s[0..char_at(s, from - 1)]}$by${s[char_at(s, from + long - 1)..s.len()]}")
+}
+/// The functions GetBit, SetBit.
+fn get_bit_call(f: More, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let n = int_of(vs[1])
+    let new = if vs.len() > 2 { int_of(vs[2]) } else { 0 }
+    let (b, strings) = (bytes_in(vs[0]), !(vs[0] is .Bytes(_)))
+    let most = if strings { b.len().to_i64() } else { b.len().to_i64() * 8 }
+    if n < 0 || n >= most { fail bad("2202E", if strings { "bit index $n out of valid range (0..${most - 1})" } else { "index $n out of valid range, 0..${most - 1}" }) }
+    if new != 0 && new != 1 { fail bad("22023", "new bit must be 0 or 1") }
+    if strings {
+        if f is .GetBit { return .Int((b[n.to_u64()] - '0').to_i64()) }
+        b[n.to_u64()] = '0' + new.to_u8()
+        return .Text(std.text.from_utf8_lossy(b))
+    }
+    let (at, mask): (u64, u8) = ((n / 8).to_u64(), (1u64 << (n % 8).to_u64()).to_u8())
+    if f is .GetBit { return .Int(if b[at] & mask != 0 { 1 } else { 0 }) }
+    b[at] = if new == 1 { b[at] | mask } else { b[at] & ~mask }
+    .Bytes(move b)
+}
+/// The characters of a text, one by one.
+priv fn each_letter(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() { let next = at + char_at(s[at..s.len()], 1); out.push(s[at..next].clone()); at = next }
+    out
+}

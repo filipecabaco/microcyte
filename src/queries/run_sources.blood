@@ -1,0 +1,463 @@
+namespace microcyte
+// Running: where rows come from, which is tables, joins, and functions that give rows.
+
+/// A condition of `WHERE`, tested as early as all it needs is there.
+struct Filter { reach: Reach, done: bool }
+fn Filter.fits(f: Filter, base: u64, width: u64) -> bool { !f.done && !f.reach.all && f.reach.high > 0 && f.reach.low >= base && f.reach.high <= base + width }
+
+fn Ctx.feed(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters: Vec<Filter>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if c.trace.is_none() || f is .Beside { .. } { return c.feed_rows(db, f, tests, mut filters)? }
+    let (base, width) = f.span()
+    let tried = c.tried
+    c.tried = 0
+    let back = c.tread("f$base.$width", false)
+    let rows = c.feed_rows(db, f, tests, mut filters)?
+    let looked = c.tried
+    c.note("", rows.len(), if f is .Join { .. } { 0 } else { looked })
+    c.tread_back(back)
+    c.tried = tried
+    rows
+}
+priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters: Vec<Filter>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let (base, width) = f.span()
+    let bare = c.bare
+    c.bare = false
+    let mine = match f {
+        .Join { kind, l, r, on, .. } => return c.join(db, kind, l, r, on, base, width, tests, mut filters)?,
+        _ => [i for i in 0..filters.len() if filters[i].fits(base, width)],
+    }
+    for i in mine { filters[i].done = true }
+    if f is .Table { at, .. } { c.reads_table(db, at)?; return c.scan(db, at, base, tests, mine, bare)? }
+    if f is .Family { members, whence, .. } { for m in members { c.reads_table(db, m.at)? }; return c.scan_all(db, members, whence, base, width, tests, mine, bare)? }
+    if f is .System { name, .. } && of_databases(name) {
+        let out: Vec<Vec<Value>> = []
+        let (from, to) = (c.first_base, std.num.min(c.last_base, c.databases.len()))
+        let at = from
+        while at < to {
+            c.first_base = at; c.last_base = std.num.min(at + AT_ONCE, to)
+            c.may_see(name)?
+            let rows = system_rows(c, db, name)
+            // Another query inside of this one sees all of them.
+            c.first_base = 0; c.last_base = 0xffffffff
+            c.base = base
+            for r in move rows { if c.passes(db, tests, mine, r)? { if bare { out.push([]) } else { c.hold(width + ROW_COST)?; out.push(move r) } } }
+            at += AT_ONCE
+        }
+        return out
+    }
+    let before = c.held
+    let rows: Vec<Vec<Value>> = match f {
+        .System { name, .. } => {
+            // With its own number at the end of each row.
+            let parts = name.split_once(" ") catch { _ => std.text.Pair { before: "", after: "" } }
+            let oid = std.num.parse_i64(parts.before) ?? 0
+            c.may_see(name)?
+            let rows = if name == "pg_stats" { c.stats_rows(db)? } else { system_rows(c, db, if oid == 0 { name.clone() } else { parts.after.clone() }) }
+            if oid != 0 { for r in 0..rows.len() { rows[r].push(.Int(oid)) } }
+            rows
+        }
+        .Query { query, .. } => c.query(db, query)?,
+        .With { id, .. } => {
+            if !c.with_rows.contains(id) {
+                let .Some(plan) = c.with_plans.get_cloned(id) else { fail bad("XX000", "a WITH query without a plan") }
+                let back = c.tread("w$id", true)
+                let rows = c.query(db, plan)?
+                c.tread_back(back)
+                c.with_rows.insert(id, move rows)
+            }
+            let rows = c.with_rows.get_cloned(id) ?? fail bad("XX000", "a WITH query without rows")
+            c.step(rows.len())?
+            rows
+        }
+        .Call { f, args, numbered, .. } => {
+            let given = c.set_rows(db, f, args, [])?
+            if numbered { for i in 0..given.len() { given[i].push(.Int(i.to_i64() + 1)) } }
+            given
+        }
+        _ => [],
+    }
+    // A row takes memory too, apart from its values. What was counted while they were made does not count twice.
+    let all = rows.len() * (width + ROW_COST)
+    let counted = c.held - std.num.min(before, c.held)
+    if all > counted { c.hold(all - counted)? }
+    if mine.len() == 0 { return rows }
+    c.base = base
+    let out: Vec<Vec<Value>> = []
+    for r in move rows { if c.passes(db, tests, mine, r)? { out.push(move r) } }
+    // Those that did not pass are gone. A system table is made anew each time it is read.
+    if f is .System { .. } { c.held = std.num.min(c.held, before + out.len() * (width + ROW_COST)) }
+    out
+}
+fn Ctx.passes(mut c: Ctx, db: Db, tests: Vec<Node>, which: Vec<u64>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+    c.step(1)?
+    c.tried += 1
+    for i in which { if !c.truth(db, tests[i], row)? { return false } }
+    true
+}
+/// The rows of a table that pass, found by an index where conditions name all of its columns.
+priv fn Ctx.scan(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>, bare: bool) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if db.tables[at].is_far() { return c.far_scan(db, at, base, tests, which)? }
+    let out: Vec<Vec<Value>> = []
+    if bare { for _ in c.rows_of(db, at, base, tests, which)? { out.push([]) }; return out }
+    for i in c.rows_of(db, at, base, tests, which)? { let row = db.tables[at].values_at(i); c.hold_row(row)?; out.push(move row) }
+    out
+}
+/// The same for tables that come from one, with the columns of that.
+priv fn Ctx.scan_all(mut c: Ctx, db: Db, members: Vec<Heir>, whence: u64, base: u64, width: u64, tests: Vec<Node>, which: Vec<u64>, bare: bool) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let own = width - (whence & 1) - (whence >> 1 & 1)
+    let early = [i for i in which if reach(tests[i]).high <= base + own]
+    let late = [i for i in which if !early.contains(i)]
+    let out: Vec<Vec<Value>> = []
+    for nth in 0..members.len() {
+        let m = members[nth]
+        let (had, tried) = (out.len(), c.tried)
+        let oid = db.tables[m.at].oid
+        if db.tables[m.at].is_far() { fail db.no_handler(oid, c.me) }
+        // Where the columns are at the same places, an index can help.
+        let straight = m.map.len() == 0
+        let places: Vec<u64> = if straight { c.rows_of(db, m.at, base, tests, early)? } else { c.look_back(db); [i for i in 0..db.tables[m.at].rows.len() if c.shows(db, m.at, i)] }
+        c.base = base
+        // All at once, so that no smaller lists are left behind.
+        if out.len() == 0 { out = Vec.with_capacity<Vec<Value>>(places.len()) }
+        for i in places {
+            if whence >= KEEPS && straight && c.leaves_out(db, m.at, i, whence)? { continue }
+            let row = m.lift(db.tables[m.at].values_at(i), own)
+            if !straight && !c.passes(db, tests, early, row)? { continue }
+            if whence >= KEEPS && !straight && c.leaves_out(db, m.at, i, whence)? { continue }
+            c.mark_row(db, m.at, i, whence, mut row)
+            if whence > 0 { if late.len() > 0 && !c.passes(db, tests, late, row)? { continue } }
+            if bare { out.push([]); continue }
+            c.hold_row(row)?
+            out.push(move row)
+        }
+        if c.trace.is_some() { let n = c.tried - tried; c.note(if members.len() == 1 { "" } else { ":$nth" }, out.len() - had, n) }
+    }
+    out
+}
+/// Where the rows are that pass.
+fn Ctx.rows_of(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<u64> needs { Machine } fails { SqlError } {
+    let out: Vec<u64> = []
+    let keys = c.index_keys(db, at, base, tests, which)?
+    c.base = base
+    if c.still.is_some() {
+        c.look_back(db)
+        if keys is .Some(places) { for i in places { if c.shows(db, at, i) && c.passes(db, tests, which, db.tables[at].values_at(i))? { out.push(i) } }; return out }
+        for i in 0..db.tables[at].rows.len() { if c.shows(db, at, i) && c.passes(db, tests, which, db.tables[at].values_at(i))? { out.push(i) } }
+        return out
+    }
+    // Only the columns that the conditions are about are taken out of each row.
+    let (low, high) = (std.u64.MAX, 0u64)
+    for i in which { let r = reach(tests[i]); if r.all { low = base; high = std.u64.MAX } else if r.high > 0 { low = std.num.min(low, r.low); high = std.num.max(high, r.high) } }
+    if which.len() > 0 && high != std.u64.MAX { high = if high > base { high - base } else { 0 } }
+    low = if low > base && low != std.u64.MAX { low - base } else { 0 }
+    if keys is .Some(places) {
+        for i in places { if db.tables[at].sees(i, c.me) && c.passes(db, tests, which, db.tables[at].some_values(i, low, high))? { out.push(i) } }
+        return out
+    }
+    if which.len() == 0 { out = Vec.with_capacity<u64>(db.tables[at].rows.len()) }
+    for i in 0..db.tables[at].rows.len() { if db.tables[at].sees(i, c.me) && c.passes(db, tests, which, db.tables[at].some_values(i, low, high))? { out.push(i) } }
+    out
+}
+priv fn Ctx.index_keys(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
+    if db.tables[at].indexes.len() == 0 { return .None }
+    let .Some(s) = db.tables[at].seek_for(base, tests, which) else { return .None }
+    c.sought(db, at, s)?
+}
+/// Adds to a row what tells where it is from.
+fn Ctx.mark_row(c: Ctx, db: Db, at: u64, p: u64, whence: u64, mut row: Vec<Value>) {
+    let _ = c.me
+    if whence & 1 != 0 { row.push(.Int(db.tables[at].oid)) }
+    if whence & 2 != 0 { row.push(.Array([.Int(db.tables[at].oid), .Int(db.tables[at].id_of(p).to_i64())])) }
+}
+
+priv fn Ctx.join(mut c: Ctx, db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64, tests: Vec<Node>, mut filters: Vec<Filter>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let own = [Filter { reach: reach(n), done: false } for n in on]
+    let none: Vec<Node> = []
+    let no_filters: Vec<Filter> = []
+    // A side that can be filled up with nulls must not be filtered by `WHERE` before that.
+    let left = if kind is .Inner | .Left { c.feed(db, l, tests, mut filters)? } else if kind is .Right { c.feed(db, l, on, mut own)? } else { c.feed(db, l, none, mut no_filters)? }
+    let right: Vec<Vec<Value>> = if r is .Beside { .. } {
+        []
+    } else if kind is .Inner | .Right {
+        c.feed(db, r, tests, mut filters)?
+    } else if kind is .Left {
+        c.feed(db, r, on, mut own)?
+    } else {
+        c.feed(db, r, none, mut no_filters)?
+    }
+    let (lb, lw) = l.span()
+    let (rb, rw) = r.span()
+    if r is .Beside { feed } {
+        let checks: Vec<Node> = []
+        if kind is .Inner { for i in 0..filters.len() { if filters[i].fits(base, width) { filters[i].done = true; checks.push(tests[i].clone()) } } }
+        for i in 0..own.len() { if !own[i].done { checks.push(on[i].clone()) } }
+        let out: Vec<Vec<Value>> = []
+        for x in left {
+            let here: Vec<Value> = Vec.filled<Value>(lb, .Null)
+            for v in x { here.push(v.clone()) }
+            c.outer.push(move here)
+            let found = c.feed(db, feed, none, mut no_filters)?
+            c.outer.truncate(c.outer.len() - 1)
+            c.base = base
+            c.step(found.len() + 1)?
+            let hit = false
+            for y in found {
+                let row = x.clone()
+                for v in y { row.push(v.clone()) }
+                let good = true
+                for n in checks { if !c.truth(db, n, row)? { good = false; break } }
+                if !good { continue }
+                hit = true
+                c.hold_row(row)?
+                out.push(move row)
+            }
+            if !hit && kind is .Left { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+        }
+        return out
+    }
+    // What decides whether two rows go together.
+    let rest: Vec<Node> = []
+    if kind is .Inner { for i in 0..filters.len() { if filters[i].fits(base, width) { filters[i].done = true; rest.push(tests[i].clone()) } } }
+    for i in 0..own.len() { if !own[i].done { rest.push(on[i].clone()) } }
+    // Of those, the ones that say that two columns are equal find the partners of a row at once.
+    let lk: Vec<Node> = []
+    let rk: Vec<Node> = []
+    let checks: Vec<Node> = []
+    for n in rest {
+        if n is .Compare { op, l: x, r: y } && op is .Eq {
+            let (a, b) = (reach(x), reach(y))
+
+            if inside(a, lb, lw) && inside(b, rb, rw) { lk.push(Node.And(x.clone(), x.clone())); rk.push(Node.And(y.clone(), y.clone())); continue }
+            if inside(b, lb, lw) && inside(a, rb, rw) { lk.push(Node.And(y.clone(), y.clone())); rk.push(Node.And(x.clone(), x.clone())); continue }
+        }
+        checks.push(n.clone())
+    }
+    let partners = std.Map.new<Vec<u8>, Vec<u64>>()
+    if lk.len() > 0 {
+        c.base = rb
+        for j in 0..right.len() {
+            c.step(1)?
+            let .Some(key) = c.join_key(db, rk, right[j])? else { continue }
+            if partners.index_of_slice_opt(key) is .Some(at) { partners.push_at(at, j) } else { partners.insert(move key, [j]) }
+        }
+    }
+    let everyone = if lk.len() == 0 { [j for j in 0..right.len()] } else { Vec.new<u64>() }
+    let used: Vec<bool> = if kind is .Right | .Full { Vec.filled<bool>(right.len(), false) } else { [] }
+    let out: Vec<Vec<Value>> = []
+    for x in left {
+        let hit = false
+        let own_partners: Vec<u64> = []
+        if lk.len() > 0 {
+            c.base = lb
+            if c.join_key(db, lk, x)? is .Some(key) { own_partners = partners.get_cloned(key) ?? [] }
+        }
+        c.base = base
+        let count = if lk.len() > 0 { own_partners.len() } else { everyone.len() }
+        c.step(count + 1)?
+        for k in 0..count {
+            let j = if lk.len() > 0 { own_partners[k] } else { everyone[k] }
+            let row: Vec<Value> = Vec.with_capacity<Value>(width)
+            for v in x { row.push(v.clone()) }
+            for v in right[j] { row.push(v.clone()) }
+            let good = true
+            for n in checks { if !c.truth(db, n, row)? { good = false; break } }
+            if !good { continue }
+            hit = true
+            if used.len() > 0 { used[j] = true }
+            c.hold_row(row)?
+            out.push(move row)
+        }
+        if !hit && kind is .Left | .Full { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+    }
+    for j in 0..used.len() {
+        if used[j] { continue }
+        c.hold(width + ROW_COST)?
+        let row: Vec<Value> = Vec.filled<Value>(lw, .Null)
+        for v in right[j] { row.push(v.clone()) }
+        out.push(move row)
+    }
+    out
+}
+priv fn Ctx.join_key(mut c: Ctx, db: Db, ns: Vec<Node>, row: Vec<Value>) -> Option<Vec<u8>> needs { Machine } fails { SqlError } {
+    let key: Vec<u8> = []
+    for n in ns {
+        let .And(x, _) = n else { continue }
+        let v = c.eval(db, x, row)?
+        if v.is_null() { return .None }
+        push_key(mut key, v)
+    }
+    .Some(move key)
+}
+
+fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if f is .User(width) {
+        let .User { oid, args: given, types, ty: gives, strict, many, shape, .. } = args[0] else { fail bad("XX000", "not a routine") }
+        let vs: Vec<Value> = []
+        for a in given { vs.push(c.eval(db, a, row)?) }
+        // One that gives a single row gives one of nulls.
+        if strict && vs.any({ v => v.is_null() }) { return if many { [] } else { spread([.Null], gives, width) } }
+        c.shape = shape.clone()
+        let out = c.call_reading(db, oid, move vs, types, gives)?
+        if out.len() == 0 && !many { out.push(if gives.is(.Void) { .Text("") } else { .Null }) }
+        c.step(out.len())?
+        if width == 0 && gives.is(.Record) {
+            // In a list of columns it stays one value.
+            return [[v.clone()] for v in out]
+        }
+        return spread(out, gives, width)
+    }
+    let vs: Vec<Value> = []
+    for a in args { vs.push(c.eval(db, a, row)?) }
+    if f is .One { return [[vs[0].clone()]] }
+    if f is .Slots(k) { return if c.planning { [] } else { c.slot_call(db, k, vs)? } }
+    if f is .JsonRows(many, whole) {
+        let got = c.json_rows(db, vs, many)?
+        let width = if vs[2] is .Loose(shape) { shape.len() } else { 0u64 }
+        return [if whole { [v.clone()] } else if v is .Array(xs) { xs.clone() } else { Vec.filled<Value>(width, .Null) } for v in got]
+    }
+    for v in vs { if v.is_null() { return [] } }
+    let out: Vec<Vec<Value>> = []
+    match f {
+        .Series if vs.len() > 2 && vs[2] is .Span(_) => {
+            let .Span(by) = vs[2] else { return [] }
+            let (from, to) = (if vs[0] is .Int(k) { k } else { 0 }, if vs[1] is .Int(k) { k } else { 0 })
+            let z = if vs.len() < 4 { Zone {} } else if vs[3] is .Bool(_) { db.zone.get() } else { zone_asked(vs[3], db.zone.get(), from)? }
+            let (days, rest) = by.days_and_rest()
+            if days == 0 && rest == 0 { fail bad("22023", "step size cannot equal zero") }
+            let at = from
+            let most = c.most_rows()
+            while (days >= 0 && at <= to) || (days < 0 && at >= to) {
+                if out.len() > most { fail too_many_files(c) }
+                c.step(1)?
+                c.hold(1 + ROW_COST)?
+                out.push([.Int(at)])
+                at = z.later(at, by)?
+            }
+        }
+        .Series if vs[0] is .Num(_) => {
+            let .Num(at) = vs[0] else { return [] }
+            let .Num(to) = vs[1] else { return [] }
+            let by = if vs.len() > 2 && vs[2] is .Num(d) { d } else { decimal.Decimal.ONE }
+            if by.is_zero() { fail bad("22023", "step size cannot equal zero") }
+            let most = c.most_rows()
+            while if by.is_negative() {
+                at.ge(to)
+            } else {
+                at.le(to)
+            } {
+                if out.len() > most { fail too_many_files(c) }
+                c.step(1)?
+                c.hold(1 + ROW_COST)?
+                out.push([.Num(at)])
+                at = numeric_add(at, by)?
+            }
+        }
+        .PathRows => {
+            let (found, wrong, _) = c.path_found(words_of(vs[0]), words_of(vs[1]), if vs.len() > 2 { words_of(vs[2]) } else { "" })?
+            if wrong is .Some(e) { if !(vs.len() > 3 && vs[3] is .Bool(true)) || !e.code.starts_with("22") { fail e.clone() } }
+            for j in found { out.push([.Text(j.show())]) }
+        }
+        .Backends => for i in 0..c.others("pg_stat_get_backend_idset")?.len() { out.push([.Int(i.to_i64() + 1)]) },
+        // A transaction here keeps no list of its savepoints that could be too short.
+        .Savepoints => out.push(if c.backend_fact(2, int_of(vs[0]))?.is_null() { [.Null, .Null] } else { [.Int(0), .Bool(false)] }),
+        .Grants => if vs[0] is .Array(xs) { for x in xs { for g in c.grants_in(words_of(x))? { out.push(g.clone()) } } },
+        .Caughts => if vs[0] is .Text(s) && vs[1] is .Text(p) {
+            let (i, all) = c.flagged(p, if vs.len() > 2 && vs[2] is .Text(w) { w } else { "" }, "regexp_matches", true)?
+            for h in c.hits(i, s, 0, if all { std.u64.MAX } else { 1 })? { out.push([h.words(s)]) }
+        },
+        .Splits => if vs[0] is .Text(s) && vs[1] is .Text(p) { for x in c.split_by(s, p, if vs.len() > 2 && vs[2] is .Text(w) { w } else { "" }, "regexp_split_to_table")? { out.push([x.clone()]) } },
+        .Series => {
+            let from: i64 = if vs[0] is .Int(k) { k } else { 0 }
+            let to: i64 = if vs[1] is .Int(k) { k } else { 0 }
+            let by: i64 = if vs.len() > 2 && vs[2] is .Int(n) { n } else { 1 }
+            if by == 0 { fail bad("22023", "step size cannot equal zero") }
+            let at = from
+            let most = c.most_rows()
+            while (by > 0 && at <= to) || (by < 0 && at >= to) {
+                if out.len() > most { fail too_many_files(c) }
+                c.step(1)?
+                c.hold(1 + ROW_COST)?
+                out.push([.Int(at)])
+                at = at.checked_add(by) ?? break
+            }
+        }
+        .Unnest if vs[0] is .Text(_) => if vs[0] is .Text(s) {
+            for x in read_vector(s)? {
+                let none = x.places.len() == 0
+                out.push([.Text(x.word.clone()), if none { .Null } else { .Array([Value.Int(p.0) for p in x.places]) },
+                    if none { .Null } else { .Array([text(match p.1 { 3 => "A", 2 => "B", 1 => "C", _ => "D" }) for p in x.places]) }])
+            }
+        },
+        .Split => if vs[1] is .Text(s) {
+            if vs[0] is .Text(n) {
+                if !(n is "default" | "pg_catalog.default") {
+                    if db.thing(.WordParser, read_name(n)?, 0, c.me).is_none() { fail bad("42704", "text search parser \"$n\" does not exist") }
+                    fail unsupported("a text search parser of its own", 0)
+                }
+            }
+            if vs[0] is .Int(n) { if n != 3722 { fail bad("XX000", "cache lookup failed for text search parser $n") } }
+            for (kind, word) in split_text(s) { c.step(1)?; out.push([.Int(kind), .Text(word.clone())]) }
+        },
+        .Debugged => if vs[0] is .Int(config) && vs[1] is .Text(s) {
+            let map = config_words(db, config, c.me)?
+            for (kind, word) in split_text(s) {
+                c.step(1)?
+                let k = kind.to_u64() - 1
+                let used: Vec<i64> = if map.find_index({ m => m.0 == kind }) is .Some(i) { map[i].1.clone() } else { [] }
+                let (by, gives): (Value, Value) = (.Null, .Null)
+                for d in used { if lexize(db, d, word, c.me)? is .Some(w) { by = .Int(d); gives = .Array(if w == "" { [] } else { [Value.Text(w.clone())] }); break } }
+                out.push([.Text(TOKENS[k].0.clone()), .Text(TOKENS[k].1.clone()), .Text(word.clone()), .Array([Value.Int(d) for d in used]), move by, move gives])
+            }
+        },
+        .Members(n) => for x in cells(vs[0]) { out.push(if x is .Array(fs) { [if i < fs.len() { fs[i].clone() } else { Value.Null } for i in 0..n] } else { Vec.filled<Value>(n, .Null) }) },
+        .Unnest => for x in cells(vs[0]) { out.push([x.clone()]) },
+        .Pieces => if call_function(mut c, db, .StringToArray, vs, [ty(.Text)])? is .Array(xs) { for x in xs { out.push([x.clone()]) } },
+        .Channels => for e in c.ears { out.push([.Text(e.clone())]) },
+        .Ancestors => if vs[0] is .Int(oid) { let all = db.wholes(oid, c.me); if all.len() > 1 || db.split_of(oid, c.me).is_some() { for x in all { out.push([.Int(x)]) } } },
+        .Tree => if vs[0] is .Int(oid) { if db.split_of(oid, c.me).is_some() || db.part_of(oid, c.me).is_some() { db.part_tree(oid, 0, c.me, mut out) } },
+        .Subscripts => if vs[1] is .Int(k) {
+            let sides = sides_of(vs[0], if vs[2] is .Int(0) { vector_of(.Int2) } else { array_of(.Int4) })
+            if k >= 1 && k.to_u64() <= sides.len() {
+                let (low, size) = sides[k.to_u64() - 1]
+                for i in 0..size { out.push([.Int(if vs[3] is .Bool(true) { low + size - 1 - i } else { low + i })]) }
+            }
+        },
+        .InputError => if vs[0] is .Text(s) && vs[1] is .Text(t) {
+            let none = Value.Null
+            out.push(if c.input_error(db, s, t)? is .Some(e) {
+                [.Text(e.msg.clone()), if e.detail == "" { none.clone() } else { .Text(e.detail.clone()) },
+                    if e.hint == "" { none.clone() } else { .Text(e.hint.clone()) }, .Text(e.code.clone())]
+            } else {
+                [.Null, .Null, .Null, .Null]
+            })
+        },
+        .SequenceData => if vs[0] is .Int(oid) { for q in c.sequences { if q.oid == oid { out.push([.Int(q.last), .Bool(q.called)]) } }; if out.len() == 0 { out.push([.Null, .Null]) } },
+        .Tokens => for i in 0..TOKENS.len() { out.push([.Int(i.to_i64() + 1), .Text(TOKENS[i].0.clone()), .Text(TOKENS[i].1.clone())]) },
+        .Options => if vs[0] is .Array(xs) {
+            for x in xs {
+                if x is .Text(s) {
+                    let w = s.split_once("=") catch { _ => std.text.Pair { before: s.clone(), after: "" } }
+                    out.push([.Text(w.before.clone()), .Text(w.after.clone())])
+                }
+            }
+        },
+        .Dropped | .Commands => return c.told_rows(f is .Dropped)?,
+        .Extensions => for (n, v, what) in EXTENSIONS { out.push([.Text(n.clone()), .Text(v.clone()), .Text(what.clone())]) },
+        .One | .None | .User(_) | .JsonRows(_, _) => {}
+        _ => {
+            let .Text(s) = vs[0] else { return out }
+
+            match (f, json_parts(s)?) {
+                (.JsonItems, .List(xs)) => for x in xs { out.push([.Text(x.clone())]) },
+                (.JsonItemsText, .List(xs)) => for x in xs { out.push([json_part_text(x)?]) },
+                (.JsonEach, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone()), .Text(e.1.clone())]) },
+                (.JsonEachText, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone()), json_part_text(e.1)?]) },
+                (.JsonKeys, .Object(fs)) => for e in fs { out.push([.Text(e.0.clone())]) },
+                (.JsonItems | .JsonItemsText, .Object(_)) => fail bad("22023", "cannot extract elements from an object"),
+                (.JsonItems | .JsonItemsText, _) => fail bad("22023", "cannot extract elements from a scalar"),
+                _ => fail bad("22023", "cannot call this function on a non-object"),
+            }
+        }
+    }
+    out
+}

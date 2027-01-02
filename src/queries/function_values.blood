@@ -1,0 +1,116 @@
+namespace microcyte
+// Functions of texts, numbers, JSON and ranges that take more than a line. `call_function` picks them.
+
+/// The functions Substr.
+fn substr_call(vs: Vec<Value>, s: str, n: i64) -> Value needs { Machine } fails { SqlError } {
+    let end = if vs.len() > 2 {
+        let len = int_of(vs[2])
+        if len < 0 { fail bad("22011", "negative substring length not allowed") }
+        n + len
+    } else { 4294967296 }
+    let from = char_at(s, n - 1)
+    let to = char_at(s, end - 1)
+    .Text(if to > from { s[from..to].clone() } else { "" })
+}
+/// The functions Lpad, Rpad.
+fn lpad_call(f: Fun, vs: Vec<Value>, s: str, n: i64) -> Value needs { Machine } fails { SqlError } {
+    let fill = if vs.len() > 2 { str_of(vs[2]) } else { " " }
+    let have = chars_in(s)
+    if n <= have { return .Text(s[0..char_at(s, n)].clone()) }
+    if fill == "" { return .Text(s.clone()) }
+    let need = n - have
+    if need.to_u64() > MAX_TEXT { fail bad("54000", "requested length too large") }
+    let more = fill.repeat((need / chars_in(fill) + 1).to_u64())
+    let more = more[0..char_at(more, need)].clone()
+    .Text(if f is .Lpad { "$more$s" } else { "$s$more" })
+}
+/// The functions Initcap.
+fn initcap_call(s: str) -> Value needs { Machine } fails { SqlError } {
+    let out = ""
+    let inside = false
+    for ch in std.bytes.of_str(std.text.lower(s)) {
+        let letter = is_letter(ch)
+        if letter && !inside && ch < 128 {
+            out.push(upper(std.text.from_utf8_lossy([ch])))
+        } else if ch < 128 {
+            out.push_byte(ch)
+        } else {
+            return fail unsupported("initcap of text that is not ASCII", 0)
+        }
+        inside = letter
+    }
+    .Text(move out)
+}
+/// The functions BitLeft, BitRight.
+fn bit_left_call(f: Fun, vs: Vec<Value>, n: i64, t: Ty) -> Value needs { Machine } fails { SqlError } {
+    // As in Postgres, only the low bits of the distance count.
+    let size: i64 = match t.kind { .Int2 | .Int4 => 32, _ => 64 }
+    let by = (n & (size - 1)).to_u32()
+    let v = int_of(vs[0])
+    if f is .BitRight { .Int(v >> by.to_i64()) } else {
+        let moved = v << by.to_i64()
+        .Int(match t.kind { .Int2 => (moved << 48) >> 48, .Int4 => (moved << 32) >> 32, _ => moved })
+    }
+}
+/// The functions NewUuid.
+fn new_uuid_call(mut c: Ctx) -> Value needs { Machine } fails { SqlError } {
+    let r = c.random()
+    let b = r[0..16].to_vec()
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let out: Vec<u8> = []
+    for i in 0..16 { if i is 4 | 6 | 8 | 10 { out.push('-') }; out.push_hex(b[i].to_u64(), 2, .Lower) }
+    .Text(std.text.from_utf8_lossy(out))
+}
+/// The functions JsonPath, JsonPathText.
+fn json_path_call(f: Fun, vs: Vec<Value>, s: str, t: Ty) -> Value needs { Machine } fails { SqlError } {
+    let j: Option<str> = .Some(s.clone())
+    let keys = if vs[1] is .Array(ks) { ks.clone() } else { vs.slice(1, vs.len()) }
+    for k in keys {
+        let .Some(here) = j else { break }
+        let w = str_of(k)
+        j = json_step(here, w, t.is(.Json))?
+    }
+    if j is .Some(x) { if f is .JsonPath { .Text(x.trim().clone()) } else { json_part_text(x)? } } else { .Null }
+}
+/// The functions JsonBuildObject.
+fn json_build_object_call(mut c: Ctx, db: Db, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    if vs.len() % 2 == 1 {
+        fail SqlError { code: "22023", msg: "argument list must have even number of elements", hint: "The arguments of json_build_object() must consist of alternating keys and values." }
+    }
+    let fs: Vec<Field> = []
+    for i in 0..vs.len() / 2 {
+        if vs[2 * i].is_null() { fail bad("22023", "argument ${2 * i + 1}: key must not be null") }
+        fs.push(Field { key: show_typed(db, vs[2 * i], types[2 * i], c.me), value: json_of(db, vs[2 * i + 1], types[2 * i + 1], c.me)? })
+    }
+    .Text(Json.Object(ordered(move fs)).show())
+}
+/// The functions RangeMeets, RangeHolds, RangeTouches, RangeBefore, RangeEndsIn, RangeStartsIn, RangeTimes.
+fn range_meets_call(f: Fun, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let (.Array(a), .Array(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
+    match f {
+        .RangeMeets => .Bool(ranges_meet(a, b)), .RangeHolds => .Bool(range_within(b, a)), .RangeTouches => .Bool(ranges_touch(a, b)),
+        .RangeBefore => .Bool(range_before(a, b)), .RangeEndsIn => .Bool(range_ends_in(a, b)), .RangeStartsIn => .Bool(range_starts_in(a, b)),
+        _ => range_common(a, b),
+    }
+}
+/// The functions RangeHoldsItem.
+fn range_holds_item_call(vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    let .Array(a) = vs[0] else { return .Null }
+    let .Array(b) = range_from(vs[1], vs[1], true, true, ty(.Numeric))? else { return .Null }
+    let whole = types[1]
+    if whole.is(.Int4) || whole.is(.Int8) || whole.is(.Date) {
+        let .Array(d) = range_from(vs[1], vs[1], true, true, whole)? else { return .Null }
+        return .Bool(range_within(d, a))
+    }
+    .Bool(range_within(b, a))
+}
+/// The functions EncodingNumber.
+fn encoding_number_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let all: Vec<str> = ["sqlascii", "eucjp", "euccn", "euckr", "euctw", "eucjis2004", "utf8", "muleinternal", "latin1", "latin2", "latin3", "latin4", "latin5",
+        "latin6", "latin7", "latin8", "latin9", "latin10", "win1256", "win1258", "win866", "win874", "koi8r", "win1251", "win1252", "iso88595", "iso88596",
+        "iso88597", "iso88598", "win1250", "win1253", "win1254", "win1255", "win1257", "koi8u"]
+    let name = lower(str_of(vs[0])).replace("_", "").replace("-", "").replace(" ", "")
+    let name = if name == "unicode" { "utf8" } else { name }
+    .Int(if all.find_index({ x => x == name }) is .Some(i) { i.to_i64() } else { -1 })
+}

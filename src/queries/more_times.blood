@@ -1,0 +1,120 @@
+namespace microcyte
+// Functions of dates, times and UUIDs that are only a calculation. `more_call` picks them.
+
+priv fn month_days(y: i64, m: i64) -> i64 { (if m == 12 { days_of(y + 1, 1, 1) } else { days_of(y, m + 1, 1) }) - days_of(y, m, 1) }
+/// The years, months and days between two times, as people count them.
+priv fn age(a: i64, b: i64) -> Span fails { SqlError } {
+    if is_endless(a) || is_endless(b) { if a == b { fail span_range() }; fail unsupported("an infinite interval", 0) }
+    if a < b { let s = age(b, a)?; return Span { months: -s.months, days: -s.days, us: -s.us } }
+    let (y1, m1, d1) = civil_of(floor_div(a, DAY_US))
+    let (y2, m2, d2) = civil_of(floor_div(b, DAY_US))
+    let us = floor_mod(a, DAY_US) - floor_mod(b, DAY_US)
+    let days = d1 - d2
+    let months = (y1 - y2) * 12 + m1 - m2
+    if us < 0 { us += DAY_US; days -= 1 }
+    // The month that is taken apart is the earlier one.
+    while days < 0 { days += month_days(y2, m2); months -= 1 }
+    Span { months, days, us }
+}
+priv fn make_days(y: i64, m: i64, d: i64) -> i64 fails { SqlError } {
+    let wide = bad("22008", "date field value out of range: $y-${pad(m, 2)}-${pad(d, 2)}")
+    if y < 0 || y > 9999 { fail unsupported("the year $y", 0) }
+    if y == 0 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { fail move wide }
+    days_of(y, m, d)
+}
+priv fn make_us(h: i64, m: i64, s: f64) -> i64 fails { SqlError } {
+    let shown = show_float(s)
+    if h < 0 || h > 24 || m < 0 || m > 59 || !(s >= 0.0 && s <= 60.0) || (h == 24 && (m > 0 || s > 0.0)) {
+        fail bad("22008", "time field value out of range: $h:${pad(m, 2)}:${if shown.len() < 2 { "0" } else { "" }}$shown")
+    }
+    (h * 60 + m) * 60_000_000 + std.f64.round_ties_even(s * 1000000.0).to_i64()
+}
+/// Whole days out of hours, and whole months out of days, all of them with the same sign.
+priv fn justified(s: Span, hours: bool, days: bool) -> Span fails { SqlError } {
+    let out = s
+    if hours { out.days += out.us / DAY_US; out.us = out.us % DAY_US }
+    if days { out.months += out.days / 30; out.days = out.days % 30 }
+    if days {
+        if out.months > 0 && (out.days < 0 || (hours && out.days == 0 && out.us < 0)) { out.days += 30; out.months -= 1 }
+        if out.months < 0 && (out.days > 0 || (hours && out.days == 0 && out.us > 0)) { out.days -= 30; out.months += 1 }
+    }
+    if hours {
+        if out.days > 0 && out.us < 0 { out.us += DAY_US; out.days -= 1 }
+        if out.days < 0 && out.us > 0 { out.us -= DAY_US; out.days += 1 }
+    }
+    out.add(Span {})?
+}
+priv fn truncated(s: Span, unit: str) -> Span fails { SqlError } {
+    let months: i64 = match unit { "millennium" => 12000, "century" => 1200, "decade" => 120, "year" => 12, "quarter" => 3, "month" => 1, _ => 0 }
+    if months > 0 { return Span { months: s.months / months * months } }
+    let step: i64 = match unit { "day" => DAY_US, "hour" => 3_600_000_000, "minute" => 60_000_000, "second" => 1_000_000, "milliseconds" => 1000, "microseconds" => 1, _ => 0 }
+    if unit == "week" { fail SqlError { code: "0A000", msg: "unit \"week\" not supported for type interval", detail: "Months usually have fractional weeks." } }
+    if step == 0 { fail bad("22023", "unit \"$unit\" not recognized for type interval") }
+    Span { months: s.months, days: s.days, us: if unit == "day" { 0 } else { s.us / step * step } }
+}
+/// The two ends, the earlier one first. One that is null comes last.
+priv fn two_ends(a: Value, b: Value, z: Zone) -> Option<(i64, Value)> fails { SqlError } {
+    let .Int(from) = a else { return if b is .Int(to) { .Some((to, .Null)) } else { .None } }
+    match b {
+        .Int(to) => .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }),
+        .Span(s) => { let to = z.later(from, s)?; .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }) }
+        _ => .Some((from, .Null)),
+    }
+}
+/// `OVERLAPS` of SQL, where what is not known can leave the answer open.
+priv fn overlap(vs: Vec<Value>, z: Zone) -> Value fails { SqlError } {
+    let .Some((a, b)) = two_ends(vs[0], vs[1], z)? else { return .Null }
+    let .Some((x, y)) = two_ends(vs[2], vs[3], z)? else { return .Null }
+    if a == x { return if b.is_null() || y.is_null() { .Null } else { .Bool(true) } }
+    let (from, to, other) = if a > x { (a, b, y) } else { (x, y, b) }
+    let .Int(end) = other else { return .Null }
+    if from < end { .Bool(true) } else if to.is_null() { .Null } else { .Bool(false) }
+}
+/// The functions Sleep.
+fn sleep_call(mut c: Ctx, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let most = 9_000_000_000_000_000.0
+    let us = match vs[0] {
+        .Span(s) => s.us + s.days * 86_400_000_000 + s.months * 2_592_000_000_000,
+        .Float(x) => if x > 0.0 { std.num.min(std.f64.trunc(x * 1_000_000.0), most).to_i64() } else { 0 },
+        _ => 0
+    }
+    c.nap(us)?
+    .Text("")
+}
+/// The functions DateBin.
+fn date_bin_call(vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let .Span(s) = vs[0] else { return .Null }
+    if s.months != 0 { fail bad("0A000", "timestamps cannot be binned into intervals containing months or years") }
+    let step = s.us.checked_add(s.days.checked_mul(DAY_US) ?? fail span_range()) ?? fail span_range()
+    if step <= 0 { fail bad("22008", "stride must be greater than zero") }
+    let (at, from) = (int_of(vs[1]), int_of(vs[2]))
+    if is_endless(at) { return .Int(at) }
+    if is_endless(from) { fail bad("22008", "origin out of range") }
+    .Int(from + floor_div(at - from, step) * step)
+}
+/// The functions UuidNew.
+fn uuid_new_call(mut c: Ctx, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let drawn = c.random()
+    // The clock itself, and its microseconds where they keep those of one connection in order.
+    let now = Machine.now()
+    let at = if vs.len() > 0 && vs[0] is .Span(s) { later(now, s)? } else { now }
+    let b: Vec<u8> = []
+    for i in 0..6u64 { b.push((at / 1000 >> (40 - 8 * i.to_i64()) & 255).to_u8()) }
+    b.push(0x70 | ((at % 1000 * 4) >> 8).to_u8())
+    b.push((at % 1000 * 4 & 255).to_u8())
+    for i in 0..8 { b.push(drawn[i]) }
+    b[8] = b[8] & 0x3f | 0x80
+    .Text(uuid_text(b))
+}
+/// The functions UuidVersion, UuidTime.
+fn uuid_version_call(f: More, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    let b = bytes_of_hex(words_of(vs[0]).replace("-", ""))?
+    if b.len() != 16 || b[8] & 0xc0 != 0x80 { return .Null }
+    let version = (b[6] >> 4).to_i64()
+    if f is .UuidVersion { return .Int(version) }
+    let n: i64 = 0
+    if version == 7 { for i in 0..6 { n = n << 8 | b[i].to_i64() }; return .Int(n * 1000) }
+    if version != 1 { return .Null }
+    for x in [b[6] & 0x0f, b[7], b[4], b[5], b[0], b[1], b[2], b[3]] { n = n << 8 | x.to_i64() }
+    .Int(n / 10 - 12_219_292_800_000_000)
+}

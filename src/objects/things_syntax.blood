@@ -1,0 +1,246 @@
+namespace microcyte
+// How the statements about smaller objects are written.
+
+/// Which class the words at hand name, as in `CREATE STATISTICS`.
+fn Parser.thing_class(mut p: Parser) -> Option<Class> {
+    if p.take("extension") { return .Some(.Extension) }
+    if p.take("statistics") { return .Some(.Statistics) }
+    if p.take("publication") { return .Some(.Publication) }
+    if p.take("collation") { return .Some(.Collation) }
+    if p.take("rule") { return .Some(.Rule) }
+    if p.take_all(["event", "trigger"]) { return .Some(.Event) }
+    if p.take_all(["text", "search", "configuration"]) { return .Some(.Config) }
+    if p.take_all(["text", "search", "dictionary"]) { return .Some(.Dictionary) }
+    if p.take_all(["text", "search", "parser"]) { return .Some(.WordParser) }
+    if p.take_all(["text", "search", "template"]) { return .Some(.WordTemplate) }
+    if p.take("conversion") { return .Some(.Conversion) }
+    if p.take_all(["access", "method"]) { return .Some(.Access) }
+    if p.take_all(["foreign", "data", "wrapper"]) { return .Some(.Wrapper) }
+    if p.take("server") { return .Some(.Server) }
+    if p.take("subscription") { return .Some(.Subscription) }
+    if p.sees_mapping() { p.i += 2; return .Some(.Mapping) }
+    if p.take_all(["operator", "family"]) { return .Some(.Family) }
+    if p.take_all(["operator", "class"]) { return .Some(.OpClass) }
+    .None
+}
+/// `(a = 1, b = 'x', c)`
+priv fn Parser.pairs(mut p: Parser) -> Vec<(str, str)> fails { SqlError } {
+    let out: Vec<(str, str)> = []
+    p.need("(")?
+    while true {
+        let name = p.label()?
+        out.push((move name, if p.take("=") { p.loose()? } else { "true" }))
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+/// A value that may be a word, a name, a text or a number.
+fn Parser.loose(mut p: Parser) -> str fails { SqlError } {
+    let token = p.words[p.i].token.clone()
+    if p.take("-") { let .Number(s) = p.words[p.i].token else { fail p.wrong() }; p.i += 1; return "-$s" }
+    match token { .Text(s) | .Number(s) => { p.i += 1; s.clone() }, _ => { let s = p.label()?; while p.take(".") { s = p.label()? }; s } }
+}
+fn Parser.create_thing(mut p: Parser, class: Class, replace: bool) -> Statement fails { SqlError } {
+    let at = p.pos().at
+    let s = ThingSpec { class, name: plain(""), replace, pos: at }
+    if replace && class != .Rule { fail bad_at("42601", "syntax error at or near \"${lower(thing_tag(class)).split(" ")[0]}\"", at) }
+    s.if_missing = class is .Extension | .Statistics | .Collation | .Server | .Mapping && p.if_missing()
+    match class {
+        .Wrapper | .Server | .Mapping => p.create_far(mut s)?,
+        .Dictionary | .Conversion | .Access | .Subscription => p.create_plumbing(mut s)?,
+        .WordParser | .WordTemplate => { s.name = p.table_name()?; s.options = p.pairs()? }
+        .Family | .OpClass => p.create_ops(mut s)?,
+        .Extension => {
+            s.name = plain(p.name()?)
+            let _ = p.take("with")
+            while true {
+                if p.take("schema") {
+                    s.texts.push("schema=${p.name()?}")
+                } else if p.take("version") {
+                    s.texts.push("version=${p.loose()?}")
+                } else if p.take("cascade") {
+                    s.cascade = true
+                } else {
+                    break
+                }
+            }
+        }
+        .Statistics => {
+            if !p.sees("(") && !p.sees("on") { s.name = p.table_name()? }
+            if p.sees("(") { s.texts = p.names()? }
+            p.need("on")?
+            while true {
+                if p.take("(") {
+                    let from = p.words[p.i].from_
+                    let x = p.expr()?
+                    if x is .Column { parts, .. } && parts.len() == 1 {
+                        s.parts.push(IndexPart { column: parts[0].clone() })
+                    } else {
+                        s.parts.push(IndexPart { column: "", x: .Some(move x), text: p.default_text(from) })
+                    }
+                    p.need(")")?
+                } else if p.sees_at(1, "(") {
+                    let from = p.words[p.i].from_
+                    let x = p.expr()?
+                    s.parts.push(IndexPart { column: "", x: .Some(move x), text: p.default_text(from) })
+                } else { s.parts.push(IndexPart { column: p.name()? }) }
+                if !p.take(",") { break }
+            }
+            p.need("from")?
+            if p.sees("(") || p.sees_at(1, "(") { fail bad("0A000", "CREATE STATISTICS only supports relation names in the FROM clause") }
+            s.table = p.table_name()?
+            if p.sees(",") { fail bad("0A000", "only a single relation is allowed in CREATE STATISTICS") }
+            if !p.sees(";") && p.words[p.i].token != .End { fail bad("0A000", "CREATE STATISTICS only supports relation names in the FROM clause") }
+        }
+        .Publication => {
+            s.name = plain(p.name()?)
+            if p.take("for") { if p.take_all(["all", "tables"]) { s.texts.push("all") } else { s.shared = p.shared()? } }
+            if p.take("with") { s.options = p.pairs()? }
+        }
+        .Collation => {
+            s.name = p.table_name()?
+            if p.take("from") { let n = p.table_name()?; s.texts.push(n.name.clone()) } else { s.options = p.pairs()? }
+        }
+        .Config => { s.name = p.table_name()?; s.options = p.pairs()? }
+        .Rule => {
+            s.name = plain(p.name()?)
+            p.need("as")?
+            p.need("on")?
+            let event = p.label()?
+            if !(event is "select" | "insert" | "update" | "delete") { p.i -= 1; fail p.wrong() }
+            p.need("to")?
+            s.table = p.table_name()?
+            s.texts.push(event)
+            let text = ""
+            if p.take("where") {
+                let from = p.words[p.i].from_
+                let x = p.expr()?
+                text = p.default_text(from)
+                s.parts.push(IndexPart { column: "", x: .Some(move x), text: text.clone() })
+            }
+            p.need("do")?
+            let instead = p.take("instead")
+            if !instead { let _ = p.take("also") }
+            if !p.take("nothing") {
+                let many = p.take("(")
+                while true {
+                    if many { while p.take(";") {} }
+                    if many && p.sees(")") { break }
+                    if !(p.sees("select") || p.sees("insert") || p.sees("update") || p.sees("delete") || p.sees("with") || p.sees("notify")) { fail p.wrong() }
+                    let deed = p.statement()?
+                    if deed is .With { .. } { fail unsupported("WITH in a rule", 0) }
+                    s.deeds.push(move deed)
+                    if !many { break }
+                    if !p.sees(")") { p.need(";")? }
+                }
+                if many { p.need(")")? }
+            }
+            s.texts.push(if instead { "INSTEAD" } else { "" })
+            s.texts.push(text)
+        }
+        _ => {
+            s.name = plain(p.name()?)
+            p.need("on")?
+            s.texts.push(p.label()?)
+            if p.take("when") {
+                while true {
+                    let what = p.label()?
+                    if what != "tag" { fail bad("42601", "unrecognized filter variable \"$what\"") }
+                    p.need("in")?
+                    p.need("(")?
+                    s.texts.push(upper(p.literal()?))
+                    while p.take(",") { s.texts.push(upper(p.literal()?)) }
+                    p.need(")")?
+                    if !p.take("and") { break }
+                }
+            }
+            p.need("execute")?
+            if !p.take("function") { p.need("procedure")? }
+            s.table = p.table_name()?
+            p.need("(")?
+            p.need(")")?
+        }
+    }
+    .MakeThing(move s)
+}
+/// `TABLE a (x, y) WHERE (z), b, TABLES IN SCHEMA s`
+priv fn Parser.shared(mut p: Parser) -> Vec<Sharing> fails { SqlError } {
+    let out: Vec<Sharing> = []
+    let schemas = false
+    while true {
+        if p.take_all(["tables", "in", "schema"]) { schemas = true } else if p.take("table") { schemas = false } else if out.len() == 0 { fail p.wrong() }
+        if schemas { out.push(Sharing { schema: if p.take("current_schema") { "" } else { p.name()? } }) } else {
+            let _ = p.take("only")
+            let s = Sharing { table: p.table_name()? }
+            let _ = p.take("*")
+            if p.sees("(") { s.columns = p.names()? }
+            if p.take("where") { p.need("(")?; let from = p.words[p.i].from_; s.where_ = .Some(p.expr()?); s.text = p.default_text(from); p.need(")")? }
+            out.push(move s)
+        }
+        if !p.take(",") { break }
+    }
+    out
+}
+fn Parser.drop_thing(mut p: Parser, class: Class) -> Statement fails { SqlError } {
+    let if_exists = p.if_exists()
+    if class is .Mapping {
+        p.need("for")?
+        let role = if p.take("user") { "" } else { p.user_name()? }
+        p.need("server")?
+        return .DropThing { class, names: [plain(role)], on: plain(p.name()?), if_exists, cascade: false }
+    }
+    if is_ops(class) { let name = p.table_name()?; p.need("using")?; return .DropThing { class, names: [move name], on: plain(p.name()?), if_exists, cascade: p.cascades() } }
+    let names: Vec<Name> = [if in_schema(class) { p.table_name()? } else { plain(p.name()?) }]
+    let on = plain("")
+    if class == .Rule { p.need("on")?; on = p.table_name()? } else { while p.take(",") { names.push(if in_schema(class) { p.table_name()? } else { plain(p.name()?) }) } }
+    .DropThing { class, names: move names, on: move on, if_exists, cascade: p.cascades() }
+}
+fn Parser.alter_thing(mut p: Parser, class: Class) -> Statement fails { SqlError } {
+    let at = p.pos().at
+    let if_exists = class == .Statistics && p.if_exists()
+    if class is .Mapping {
+        p.need("for")?
+        let role = if p.take("user") { "" } else { p.user_name()? }
+        p.need("server")?
+        let server = p.name()?
+        return .AlterThing { class, name: plain(role), on: plain(server), turn: p.alter_far(class)?, if_exists }
+    }
+    let name = if in_schema(class) { p.table_name()? } else { plain(p.name()?) }
+    let on = if class == .Rule { p.need("on")?; p.table_name()? } else if is_ops(class) { p.need("using")?; plain(p.name()?) } else { plain("") }
+    let turn: ThingTurn = if p.take_all(["rename", "to"]) { .Rename(p.name()?) } else if !(class is .Rule | .WordParser | .WordTemplate) && p.take_all(["owner", "to"]) { .Owner(p.user_name()?) } else if p.take_all(["set", "schema"]) { .Schema(p.name()?) } else {
+        match class {
+            .Extension => {
+                if p.take("add") || p.take("drop") {
+                    while !(p.words[p.i].token is .End) && !p.sees(";") { p.i += 1 }
+                    return .AlterThing { class, name: move name, on: move on, turn: .Note("members"), if_exists }
+                }
+                if !p.take("update") { fail unsupported("this ALTER EXTENSION", at) }
+                .Update(if p.take("to") { p.loose()? } else { "" })
+            }
+            .Statistics => {
+                p.need("set")?
+                p.need("statistics")?
+                let n: i64 = if p.take("default") {
+                    -1
+                } else {
+                    let minus = p.take("-")
+                    let .Number(d) = p.words[p.i].token else { fail p.wrong() }
+                    let v = std.num.parse_i64(d) ?? -1
+                    p.i += 1
+                    if minus { -v } else { v }
+                }
+                .Target(n)
+            }
+            .Publication => if p.take("add") { .Add(p.shared()?) } else if p.take("drop") { .Take(p.shared()?) } else { p.need("set")?; if p.sees("(") { .Options(p.pairs()?) } else { .Set(p.shared()?) } },
+            .Wrapper | .Server => p.alter_far(class)?,
+            .Dictionary | .Config | .Subscription => p.alter_plumbing(class)?,
+            .Family | .OpClass => p.alter_ops(class)?,
+            .WordParser | .WordTemplate => fail p.wrong(),
+            .Collation => { if p.take("refresh") { p.need("version")?; .Update("") } else { fail p.wrong() } }
+            .Event => if p.take("disable") { .Enable("D") } else { p.need("enable")?; .Enable(if p.take("replica") { "R" } else if p.take("always") { "A" } else { "O" }) },
+            _ => fail unsupported("this ALTER ${thing_tag(class)}", at),
+        }
+    }
+    .AlterThing { class, name: move name, on: move on, turn: move turn, if_exists }
+}

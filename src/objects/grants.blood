@@ -1,0 +1,311 @@
+namespace microcyte
+// `GRANT` and `REVOKE`.
+
+/// `rights` are words with the columns that they are for, and none are all rights. `option`: with the right to give them
+/// on, or only that one is taken back. `whole`: everything of this sort in the schemas that `names` are.
+pub struct GrantSpec {
+    give: bool, rights: Vec<(str, Vec<str>)>, sort: str, word: str = "", names: Vec<Name> = [], routines: Vec<RoutineRef> = [], whole: bool = false, to: Vec<str> = [],
+    option: bool = false, cascade: bool = false, by: Option<str> = .None,
+    /// Of `ALTER DEFAULT PRIVILEGES`: whose things, and in which schemas.
+    roles: Vec<str> = [], schemas: Vec<str> = [],
+}
+/// Something that rights can be granted on.
+priv struct Thing { sort: str, oid: i64, name: str, temp: bool = false }
+
+priv fn right_named(word: str) -> Option<u64> {
+    if word == "temp" { return .Some(A_TEMP) }
+    for i in 0..RIGHTS.len() { if lower(RIGHTS[i].2) == word { return .Some(RIGHTS[i].0) } }
+    .None
+}
+priv fn relation_sort(word: str) -> str { match word {
+    "r" => "relation", "f" => "function", "n" => "schema", "S" => "sequence", "T" => "type", "l" => "language", "d" => "database", "W" => "foreign-data wrapper",
+    "V" => "foreign server", _ => "column",
+} }
+/// The rights that are meant for a sort of thing, and those for single columns.
+fn GrantSpec.bits(g: GrantSpec, sort: str) -> (u64, Vec<(str, u64)>) fails { SqlError } {
+    let whole: u64 = if g.rights.len() == 0 { all_of(sort) } else { 0 }
+    let some_: Vec<(str, u64)> = []
+    for (w, columns) in g.rights {
+        let bit: u64 = if w == "all" {
+            if columns.len() > 0 { all_of("c") } else { all_of(sort) }
+        } else {
+            right_named(w) ?? fail bad("42601", "unrecognized privilege type \"$w\"")
+        }
+        if columns.len() > 0 && sort != "r" {
+            fail bad("0LP01", if sort == "S" { "sequence does not support column privileges" } else { "column privileges are only valid for relations" })
+        }
+        let fits = if columns.len() > 0 { all_of("c") } else { all_of(sort) }
+        if bit & fits != bit {
+            fail bad("0LP01", "invalid privilege type ${upper(w)} for ${if columns.len() > 0 { "column" } else if sort == "r" && w == "usage" { "table" } else { relation_sort(sort) }}")
+        }
+        for k in columns { some_.push((k.clone(), bit)) }
+        if columns.len() == 0 { whole = whole | bit }
+    }
+    (whole, move some_)
+}
+priv fn Ctx.things(c: Ctx, db: Db, g: GrantSpec) -> Vec<Thing> fails { SqlError } {
+    let out: Vec<Thing> = []
+    if g.whole {
+        for n in g.names {
+            let s = db.need_schema(n.name, c.me)?
+            match g.sort {
+                "r" => for t in db.tables { if t.schema == s && t.there(c.me) { out.push(Thing { sort: "r", oid: t.oid, name: t.name.clone(), temp: t.temp != 0 }) } },
+                "S" => for q in c.sequences { if there(db, q, c.me) && sequence_schema(db, q, c.me) == s { out.push(Thing { sort: "S", oid: q.oid, name: q.name.clone(), temp: q.temp != 0 }) } },
+                _ => for r in db.routines(c.me) { if r.schema == s && (g.word == "routine" || (g.word == "procedure") == r.procedure) { out.push(Thing { sort: "f", oid: r.oid, name: r.name.clone() }) } },
+            }
+        }
+        return out
+    }
+    for r in g.routines {
+        // Everyone may call the functions that are built in, too.
+        if r.name.schema is "" | "pg_catalog" && db.routines_named(r.name, c.me).len() == 0 && r.args is .Some(given) {
+            let many = given.len()
+            let there = false
+            for i in 0..known_functions() { let f = known_function(i); if f.0 == r.name.name && f.1.len() == many { there = true } }
+            if there { if g.give { continue }; fail unsupported("REVOKE on the built-in function \"${r.name.name}\"", 0) }
+        }
+        let x = c.need_routine(db, if g.word == "function" { "any function" } else { g.word }, r)?; out.push(Thing { sort: "f", oid: x.oid, name: x.name.clone() })
+    }
+    for n in g.names {
+        match g.sort {
+            "r" | "S" => {
+                if n.schema != "" { let _ = db.need_schema(n.schema, c.me)? }
+                if g.sort == "r" && db.table(n, c.me) is .Some(i) {
+                    out.push(Thing { sort: "r", oid: db.tables[i].oid, name: n.name.clone(), temp: db.tables[i].temp != 0 })
+                    continue
+                }
+                if c.sequence(db, n) is .Some(i) { out.push(Thing { sort: "S", oid: c.sequences[i].oid, name: n.name.clone(), temp: c.sequences[i].temp != 0 }); continue }
+                if db.index(n, c.me).is_some() { fail bad("42809", "\"${n.name}\" is an index") }
+                if g.sort == "S" && db.table(n, c.me).is_some() { fail bad("42809", "\"${n.name}\" is not a sequence") }
+                if n.schema is "" | "pg_catalog" && system_columns(n.name).is_some() { fail unsupported("GRANT and REVOKE on the system table \"${n.name}\"", 0) }
+                fail bad("42P01", "relation \"${n.shown()}\" does not exist")
+            }
+            "n" => out.push(Thing { sort: "n", oid: db.need_schema(n.name, c.me)?, name: n.name.clone() }),
+            "T" => {
+                // Everyone may use the types that are built in, so there is nothing to add.
+                if type_named(n.name).is_some() && n.schema is "" | "pg_catalog" { if g.give { continue }; fail unsupported("REVOKE on the built-in type \"${n.name}\"", 0) }
+                let o = db.objects[c.need_type(db, n, g.word)?]; out.push(Thing { sort: "T", oid: o.oid, name: o.name.clone() }) }
+            "d" => out.push(Thing { sort: "d", oid: 0, name: n.name.clone() }),
+            "W" | "V" => {
+                let o = db.need_thing(if g.sort == "W" { .Wrapper } else { .Server }, n, plain(""), c.me)?
+                out.push(Thing { sort: g.sort.clone(), oid: o.oid, name: n.name.clone() })
+            }
+            _ => {
+                if !(n.name is "sql" | "plpgsql") { fail bad("42704", "language \"${n.name}\" does not exist") }
+                out.push(Thing { sort: "l", oid: if n.name == "sql" { 14 } else { PLPGSQL }, name: n.name.clone() })
+            }
+        }
+    }
+    out
+}
+/// Everyone may `SET` what there is to set here, as none of it does anything to others, so a grant of that changes nothing.
+/// What would change something is refused: the limits of a database, and taking such a right away from someone.
+priv fn Ctx.grant_settings(c: Ctx, g: GrantSpec) fails { SqlError } {
+    for (w, _) in g.rights { if !(w is "set" | "alter" | "all") { fail bad("0LP01", "invalid privilege type ${upper(w)} for parameter") } }
+    for n in g.names {
+        // One with a point in its name is of an extension.
+        let own = n.name.contains(".") && !is_limit(n.name)
+        if own { continue }
+        if !c.settings.any({ s => lower(s.0) == lower(n.name) }) && !quiet_setting(n.name) { fail bad("42704", "unrecognized configuration parameter \"${n.name}\"") }
+        if c.who.limited { fail bad("42501", "permission denied for parameter ${n.name}") }
+        if is_limit(n.name) || !g.give || g.option || !(g.rights.len() == 1 && g.rights[0].0 == "set") {
+            fail unsupported("GRANT and REVOKE ON PARAMETER ${n.name} of anything but GRANT SET", 0)
+        }
+    }
+}
+/// `has_parameter_privilege`
+fn Ctx.may_set(c: Ctx, vs: Vec<Value>) -> Value fails { SqlError } {
+    let who = c.who.clone()
+    let rest = vs.clone()
+    if vs.len() > 2 {
+        let first = rest.remove(0) ?? return .Null
+        who = match first { .Int(n) => c.someone(n), .Text(s) | .Cased(s) => c.someone(c.role_number(s)?), _ => return .Null }
+    }
+    let (.Text(name) | .Cased(name), .Text(said) | .Cased(said)) = (rest[0].clone(), rest[1].clone()) else { return .Null }
+    let known = name.contains(".") || c.settings.any({ s => lower(s.0) == lower(name) }) || quiet_setting(name)
+    for part in said.split(",") {
+        let word = lower(part.trim())
+        let good = match word {
+            "set" => !who.limited || (known && !is_limit(name)),
+            "alter system" | "set with grant option" | "alter system with grant option" => !who.limited,
+            _ => fail bad("22023", "unrecognized privilege type: \"${part.trim()}\""),
+        }
+        if good { return .Bool(true) }
+    }
+    .Bool(false)
+}
+fn Ctx.grant(mut c: Ctx, mut db: Db, g: GrantSpec) -> Answer fails { SqlError } {
+    let out = done(if g.give { "GRANT" } else { "REVOKE" })
+    if g.by is .Some(b) && c.role_number(b)? != c.who.number { fail bad("0LP01", "grantor must be current user") }
+    let to: Vec<i64> = []
+    for n in g.to { to.push(if n == "public" { 0 } else { c.role_number(n)? }) }
+    if g.give && g.option && to.contains(0) { fail bad("0LP01", "grant options can only be granted to roles") }
+    if g.sort == "P" { c.grant_settings(g)?; return out }
+    for x in c.things(db, g)? {
+        if x.sort != "S" || g.sort == "S" { let _ = g.bits(x.sort)? }
+        // What can be granted on a table is more than what a sequence has, which Postgres lets pass.
+        let (bits, some_) = if x.sort == "S" && g.sort == "r" {
+            let (b, s) = (g.bits("S") catch { _ => { let (b, s) = g.bits("r")?; (b & all_of("S"), move s) } })
+            (b, move s)
+        } else {
+            g.bits(x.sort)?
+        }
+        if x.sort == "d" { c.grant_database(x.name, g, bits, to, mut out)?; continue }
+        if x.sort == "r" {
+            let t = db.tables[db.table_of(x.oid, c.me) ?? continue].clone()
+            for (k, _) in some_ { if t.column(k).is_none() { fail no_column(k, t.name) } }
+            for k in t.columns {
+                let more: u64 = 0
+                for (name, b) in some_ { if name == k.name { more = more | b } }
+                // What is taken back for a whole table is for its columns too.
+                if !g.give && db.granted(t.oid, k.name, c.me).is_some() { more = more | (bits & all_of("c")) }
+                if more != 0 { c.regrant(mut db, x, k.name, g, more, to, mut out)? }
+            }
+        }
+        if bits != 0 { c.regrant(mut db, x, "", g, bits, to, mut out)? }
+    }
+    out
+}
+/// Changes what is granted on one thing.
+priv fn Ctx.regrant(mut c: Ctx, mut db: Db, x: Thing, column: str, g: GrantSpec, bits: u64, to: Vec<i64>, mut out: Answer) fails { SqlError } {
+    let owner = db.owner_of(x.oid, c.me)
+    let list = db.acl(if column == "" { x.sort } else { "c" }, x.oid, column, c.me)
+    let whole = if column == "" { [] } else { db.acl("r", x.oid, "", c.me) }
+    let title = match x.sort { "r" => if db.table_of(x.oid, c.me) is .Some(i) { db.tables[i].titled() } else { "table ${x.name}" }, _ => "${sort_word(x.sort)} ${x.name}" }
+    let (by, may) = c.giver(owner, list, whole, all_of(if column == "" { x.sort } else { "c" }), title)?
+    let given = c.told_rights(bits, may, g, if column == "" { x.name } else { "$column\" of relation \"${x.name}" }, mut out)
+    if given == 0 { return }
+    let next = changed_acl(list, owner, by, to, given, g)?
+    db.keep_rights(x.sort, x.oid, column, owner, .Some(move next), x.temp, c.me)
+}
+/// On whose behalf rights are given, and which ones they may give.
+priv fn Ctx.giver(c: Ctx, owner: i64, list: Vec<Grant>, whole: Vec<Grant>, all: u64, title: str) -> (i64, u64) fails { SqlError } {
+    if !c.who.limited || c.who.roles.contains(owner) { return (owner, all) }
+    let (by, may): (i64, u64) = (c.who.number, 0)
+    for r in c.who.roles {
+        let has: u64 = 0
+        for x in list { if x.to == r { has = has | x.again } }
+        for x in whole { if x.to == r { has = has | x.again } }
+        if r != 0 && has & all != 0 && bits_in(has & all) > bits_in(may) { by = r; may = has & all }
+    }
+    if may == 0 && c.who.bits(list) | c.who.bits(whole) == 0 { fail no_right(title) }
+    (by, may)
+}
+/// Which of the rights can be given, and says so when that is not all of them.
+priv fn Ctx.told_rights(c: Ctx, bits: u64, may: u64, g: GrantSpec, name: str, mut out: Answer) -> u64 {
+    let given = bits & may
+    let _ = c.me
+    let (verb, code) = if g.give { ("were granted", "01007") } else { ("could be revoked", "01006") }
+    if given == 0 {
+        out.notices.push(warning(code, "no privileges $verb for \"$name\""))
+    } else if given != bits && g.rights.len() > 0 && !g.rights.any({ r => r.0 == "all" }) {
+        out.notices.push(warning(code, "not all privileges $verb for \"$name\""))
+    }
+    given
+}
+priv fn changed_acl(list: Vec<Grant>, owner: i64, by: i64, to: Vec<i64>, bits: u64, g: GrantSpec) -> Vec<Grant> fails { SqlError } {
+    let next = list.clone()
+    for t in to {
+        if g.give {
+            if g.option && by != owner && t != by {
+                // Nobody may get the right to give something from whom they gave it to.
+                let without = next.clone()
+                for x in next { if x.by == t { take_back(mut without, owner, x.to, t, bits, false, true) ?? () } }
+                let left: u64 = 0
+                for x in without { if x.to == by { left = left | x.again } }
+                if left & bits != bits { fail bad("0LP01", "grant options cannot be granted back to your own grantor") }
+            }
+            let again = if g.option { bits } else { 0 }
+            if next.find_index({ x => x.to == t && x.by == by }) is .Some(i) {
+                next[i].bits = next[i].bits | bits
+                next[i].again = next[i].again | again
+            } else {
+                next.push(Grant { to: t, by, bits, again })
+            }
+        } else { take_back(mut next, owner, t, by, bits, g.option, g.cascade)? }
+    }
+    next
+}
+/// Takes rights back that `by` gave, or only the right to give them on, and those that were given on with them.
+priv fn take_back(mut list: Vec<Grant>, owner: i64, to: i64, by: i64, bits: u64, option: bool, cascade: bool) fails { SqlError } {
+    let i = list.find_index({ x => x.to == to && x.by == by }) ?? return
+    let lost = list[i].again & bits
+    list[i].again = list[i].again & ~bits
+    if !option { list[i].bits = list[i].bits & ~bits }
+    if list[i].bits == 0 { let _ = try list.remove(i) }
+    if to == owner || lost == 0 { return }
+    for x in list { if x.to == to { lost = lost & ~x.again } }
+    if lost == 0 { return }
+    for x in list.clone() {
+        if x.by != to || x.bits & lost == 0 { continue }
+        if !cascade { fail SqlError { code: "2BP01", msg: "dependent privileges exist", hint: "Use CASCADE to revoke them too." } }
+        take_back(mut list, owner, x.to, to, lost, false, true)?
+    }
+}
+priv fn Ctx.grant_database(mut c: Ctx, name: str, g: GrantSpec, bits: u64, to: Vec<i64>, mut out: Answer) fails { SqlError } {
+    if name != c.database && !c.databases.any({ d => d.0 == name }) { fail bad("3D000", "database \"$name\" does not exist") }
+    let .Some(u) = c.users else { fail unsupported("GRANT ON DATABASE here", 0) }
+    let owner = u.owner_number(name)
+    let list = if u.acls.get_cloned(name) is .Some(g) { g.clone() } else { default_acl("d", owner, 0) }
+    let (by, may) = c.giver(owner, list, [], all_of("d"), "database $name")?
+    let given = c.told_rights(bits, may, g, name, mut out)
+    if given == 0 { return }
+    let next = changed_acl(list, owner, by, to, given, g)?
+    c.stage(acl_line(name, next))
+}
+/// Rights as Postgres writes them: `bob=r*w/ann`.
+/// The name at a place in an entry, and where it ends.
+priv fn acl_who(b: [u8], from: u64) -> (str, u64) {
+    let name = std.bytes.Bytes.new()
+    let k = from
+    let quoted = false
+    while k < b.len() && (quoted || b[k] != '=') {
+        if b[k] == '"' { if quoted && k + 1 < b.len() && b[k + 1] == '"' { name.push_byte('"'); k += 1 } else { quoted = !quoted } } else { name.push_byte(b[k]) }
+        k += 1
+    }
+    (std.text.from_utf8_lossy(name.view_of()), k)
+}
+/// What an entry of a list of rights says, as `aclexplode` takes it apart.
+fn Ctx.grants_in(c: Ctx, s: str) -> Vec<Vec<Value>> fails { SqlError } {
+    let wrong = bad("22P02", "invalid input syntax for type aclitem: \"$s\"")
+    let at: u64 = 0
+    let b: [u8] = s
+    let (to, k) = acl_who(b, 0)
+    at = k + 1
+    let bits: Vec<(u64, bool)> = []
+    while at < b.len() && b[at] != '/' {
+        let l = std.text.from_utf8_lossy(b[at..at + 1])
+        let i: u64 = 0
+        while i < RIGHTS.len() && RIGHTS[i].1 != l { i += 1 }
+        if i == RIGHTS.len() { fail move wrong }
+        let again = at + 1 < b.len() && b[at + 1] == '*'
+        bits.push((i, again))
+        at += if again { 2 } else { 1 }
+    }
+    if at >= b.len() { fail move wrong }
+    let (by, _) = acl_who(b, at + 1)
+    let by = c.numbered_role(by)?
+    let to = if to == "" { 0 } else { c.numbered_role(to)? }
+    [[.Int(by), .Int(to), .Text(RIGHTS[x.0].2.clone()), .Bool(x.1)] for x in bits]
+}
+/// A role by its name, or by the number that stands for one that is gone.
+priv fn Ctx.numbered_role(c: Ctx, name: str) -> i64 fails { SqlError } {
+    let n = std.num.parse_i64(name) ?? -1
+    if n >= 0 { return n }
+    if c.name_of(OWNER) == name { return OWNER }
+    c.role_number(name)?
+}
+fn Ctx.acl_texts(c: Ctx, g: Vec<Grant>) -> Vec<str> {
+    [{
+        let letters = ""
+        for i in 0..RIGHTS.len() { if x.bits & RIGHTS[i].0 != 0 { letters.push(RIGHTS[i].1); if x.again & RIGHTS[i].0 != 0 { letters.push("*") } } }
+        "${if x.to == 0 { "" } else { acl_name(c.name_of(x.to)) }}=$letters/${acl_name(c.name_of(x.by))}"
+    } for x in g]
+}
+priv fn acl_name(name: str) -> str {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_' || b >= 128) { return "\"${name.replace("\"", "\"\"")}\"" }
+    }
+    name.clone()
+}

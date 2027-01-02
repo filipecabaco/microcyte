@@ -1,0 +1,628 @@
+namespace microcyte
+// Text to tree: expressions.
+
+fn Parser.expr(mut p: Parser) -> Expr fails { SqlError } { let bare = std.mem.replace(mut p.bare, false); let x = p.level(0)?; p.bare = bare; x }
+
+/// How tightly a word binds as an operator between two expressions, or 0. In Postgres's order.
+priv fn Parser.strength(p: Parser) -> u64 {
+    match p.words[p.i].token {
+        // Where other words may follow, these belong to what follows.
+        .Word(w) if p.bare && !(w == "operator" || (w == "is" && (p.sees_at(1, "distinct") || p.sees_at(2, "distinct")))) => 0,
+        .Word(w) => match w {
+            "or" => 1, "and" => 2, "is" | "isnull" | "notnull" => 4,
+            "between" | "in" | "like" | "ilike" => 6,
+            "not" => if p.sees_at(1, "similar") || p.sees_at(1, "between") || p.sees_at(1, "in") || p.sees_at(1, "like") || p.sees_at(1, "ilike") { 6 } else { 0 },
+            "similar" => if p.sees_at(1, "to") { 6 } else { 0 }, "overlaps" => if p.sees_at(1, "(") { 6 } else { 0 }, "operator" => 7, "at" => 11, "collate" => 12,
+            _ => 0,
+        },
+        .Op(o) => match o {
+            "<" | ">" | "=" | "<=" | ">=" | "<>" => 5,
+            "+" | "-" => 8, "*" | "/" | "%" => 9, "^" => 10,
+            "[" => 14, "::" => 15,
+            "(" | ")" | "]" | "," | ";" | "." | ":" | ":=" => 0,
+            _ => 7,
+        },
+        _ => 0,
+    }
+}
+priv fn binary(op: str, move l: Expr, move r: Expr, pos: Pos) -> Expr { .Binary { op: op.clone(), l: move l, r: move r, pos } }
+
+fn Parser.deeper(mut p: Parser) fails { SqlError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail bad("54001", "the statement is nested more than $MAX_DEPTH levels deep") }
+}
+fn Parser.level(mut p: Parser, least: u64) -> Expr fails { SqlError } {
+    p.deeper()?
+    let others = p.height
+    p.height = 0
+    let x = p.prefix()?
+    p.higher(1)?
+    while true {
+        let s = p.strength()
+        if s == 0 || s <= least { break }
+        if s <= 2 { x = p.chain(move x, s)? } else { x = p.infix(move x, s)?; p.higher(1)? }
+    }
+    p.height = std.num.max(p.height, others)
+    p.depth -= 1
+    x
+}
+/// Another level on top of the highest so far. Whatever walks an expression goes as deep as it is high.
+fn Parser.higher(mut p: Parser, by: u64) fails { SqlError } {
+    p.height += by
+    if p.height > MAX_HEIGHT { fail bad("54001", "the statement has more than $MAX_HEIGHT operations inside each other") }
+}
+/// `a and b and c and d` as `(a and b) and (c and d)`, which is the same, and not high however many there are.
+priv fn Parser.chain(mut p: Parser, move first: Expr, s: u64) -> Expr fails { SqlError } {
+    let word = if s == 1 { "or" } else { "and" }
+    let all: Vec<(Expr, Pos)> = [(move first, p.pos())]
+    while p.strength() == s { let pos = p.pos(); p.i += 1; all.push((p.level(s)?, pos)) }
+    let levels: u64 = 0
+    while all.len() > 1 {
+        all.reverse()
+        let next: Vec<(Expr, Pos)> = []
+        while all.len() > 0 {
+            let (x, from) = all.pop() ?? fail p.wrong()
+            if all.len() == 0 { next.push((move x, from)); break }
+            let (y, pos) = all.pop() ?? fail p.wrong()
+            next.push((binary(word, move x, move y, pos), from))
+        }
+        all = move next
+        levels += 1
+    }
+    p.higher(levels)?
+    let (x, _) = all.pop() ?? fail p.wrong()
+    x
+}
+priv fn Parser.infix(mut p: Parser, move x: Expr, s: u64) -> Expr fails { SqlError } {
+    let pos = p.pos()
+
+    if p.take("isnull") { return .IsNull { x: move x, negated: false } }
+    if p.take("notnull") { return .IsNull { x: move x, negated: true } }
+    if p.take("is") {
+        let negated = p.take("not")
+        if p.take("null") || p.take("unknown") { return .IsNull { x: move x, negated } }
+        if p.take("true") { return .IsBool { x: move x, want: true, negated } }
+        if p.take("false") { return .IsBool { x: move x, want: false, negated } }
+        if p.take("distinct") { p.need("from")?; return .IsDistinct { l: move x, r: (p.level(4)?), negated: !negated, pos } }
+        fail p.wrong()
+    }
+    if s == 6 {
+        if p.take("overlaps") {
+            let other = p.level(6)?
+            let .Row { items: a, .. } = x else { fail bad_at("42601", "syntax error at or near \"overlaps\"", pos.at) }
+            let .Row { items: b, .. } = other else { fail bad_at("42601", "syntax error at or near \"overlaps\"", pos.at) }
+            if a.len() != 2 { fail bad_at("42601", "wrong number of parameters on left side of OVERLAPS expression", pos.at) }
+            if b.len() != 2 { fail bad_at("42601", "wrong number of parameters on right side of OVERLAPS expression", pos.at) }
+            return call("overlaps", [a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone()], pos)
+        }
+        let negated = p.take("not")
+        if p.take("similar") {
+            p.need("to")?
+            let args: Vec<Expr> = [p.level(6)?]
+            if p.take("escape") { args.push(p.level(6)?) }
+            return binary(if negated { "!~" } else { "~" }, move x, call("similar_to_escape", move args, pos), pos)
+        }
+        if p.take("between") {
+            let either = p.take("symmetric")
+            if !either { let _ = p.take("asymmetric") }
+            let low = p.level(6)?
+            p.need("and")?
+            let high = p.level(6)?
+            if either {
+                let out: Vec<Expr> = []
+                for (a, b) in [(low.clone(), high.clone()), (high.clone(), low.clone())] {
+                    out.push(if negated {
+                        binary("or", binary("<", x.clone(), a.clone(), pos), binary(">", x.clone(), b.clone(), pos), pos)
+                    } else {
+                        binary("and", binary(">=", x.clone(), a.clone(), pos), binary("<=", x.clone(), b.clone(), pos), pos)
+                    })
+                }
+                return binary(if negated { "and" } else { "or" }, out[0].clone(), out[1].clone(), pos)
+            }
+            return if negated { binary("or", binary("<", x.clone(), move low, pos), binary(">", move x, move high, pos), pos) } else {
+                binary("and", binary(">=", x.clone(), move low, pos), binary("<=", move x, move high, pos), pos)
+            }
+        }
+        if p.take("in") {
+            p.need("(")?
+            if p.starts_query(0) {
+                let query = (p.select()?)
+                p.need(")")?
+                return .InQuery { x: move x, query: move query, negated, pos }
+            }
+            let list = p.exprs()?
+            p.need(")")?
+            return .In { x: move x, list: move list, negated, pos }
+        }
+        let op = if p.take("like") { "~~" } else { p.need("ilike")?; "~~*" }
+        if negated { op = "!$op" }
+        if p.sees("any") || p.sees("some") || p.sees("all") { return p.each_of(op, move x, pos)? }
+        let pattern = p.level(6)?
+        if p.take("escape") { let args: Vec<Expr> = [move pattern, p.level(6)?]; pattern = call("like_escape", move args, pos) }
+        return binary(op, move x, move pattern, pos)
+    }
+    if p.take("collate") {
+        let which = p.label()?
+        if p.take(".") { which = p.label()? }
+        if which is "unicode" | "pg_unicode_fast" { fail unsupported("the collation \"$which\" in an expression", pos.at) }
+        if which != "C" && which != "default" && which != "POSIX" && which != "pg_c_utf8" && which != "ucs_basic" { p.strange.push((move which, pos.at)) }
+        return x
+    }
+    if p.take("at") {
+        if p.take("local") { return call(AT_ZONE, [move x], pos) }
+        p.need("time")?
+        p.need("zone")?
+        return call(AT_ZONE, [p.level(11)?, move x], pos)
+    }
+    if p.take("::") {
+        let (to, modifier, named) = p.type_name()?
+        return .Cast { x: move x, to, modifier, named: move named, pos }
+    }
+    if p.take("[") {
+        let low: Option<Expr> = if p.sees(":") { .None } else { .Some(p.expr()?) }
+        if p.take(":") {
+            let high: Option<Expr> = if p.sees("]") { .None } else { .Some(p.expr()?) }
+            p.need("]")?
+            return .Slice { x: move x, from_: move low, to: move high, pos }
+        }
+        p.need("]")?
+        let out: Expr = .Item { x: move x, i: low ?? Expr.Null, pos }
+        while p.take(".") { out = .Field { x: move out, name: if p.take("*") { "*" } else { p.label()? }, pos }; p.higher(1)? }
+        return out
+    }
+    let op = if p.take("operator") {
+        p.need("(")?
+        let space = ""
+        if !(p.words[p.i].token is .Op(_)) { space = p.label()?; p.need(".")? }
+        let .Op(o) = p.words[p.i].token else { fail p.wrong() }
+        let o = if space is "" | "pg_catalog" { o.clone() } else { "$space.$o" }
+        p.i += 1
+        p.need(")")?
+        o
+    } else {
+        let .Op(o) = p.words[p.i].token else { fail p.wrong() }
+        let o = o.clone()
+        p.i += 1
+        o
+    }
+    if p.sees("any") || p.sees("some") || p.sees("all") { return p.each_of(op, move x, pos)? }
+    binary(op, move x, p.level(s)?, pos)
+}
+/// `any (..)` or `all (..)` after an operator.
+priv fn Parser.each_of(mut p: Parser, op: str, move x: Expr, pos: Pos) -> Expr fails { SqlError } {
+    let all = p.take("all")
+    if !all { p.i += 1 }
+    p.need("(")?
+    if p.starts_query(0) {
+        let query = (p.select()?)
+        p.need(")")?
+        if op == "=" && !all { return .InQuery { x: move x, query: move query, negated: false, pos } }
+        if op == "<>" && all { return .InQuery { x: move x, query: move query, negated: true, pos } }
+        return .Quantified { op: op.clone(), x: move x, array: (Expr.ArrayQuery { query: move query, pos }), all, pos }
+    }
+    let array = p.expr()?
+    p.need(")")?
+    .Quantified { op: op.clone(), x: move x, array: move array, all, pos }
+}
+/// Whether what stands `from` words further, inside a parenthesis, is a query. `(select 1)` is one, and so is
+/// `(select 1) union ..`, but `(select 1) = 1` is an expression that starts with one.
+fn Parser.starts_query(p: Parser, from: u64) -> bool {
+    let i = from
+    while p.sees_at(i, "(") { i += 1 }
+    if !(p.sees_at(i, "select") || p.sees_at(i, "with") || p.sees_at(i, "values")) { return false }
+    let depth = i - from
+    let lowest = depth
+    while lowest > 0 && p.i + i < p.words.len() {
+        if p.sees_at(i, "(") { depth += 1 } else if p.sees_at(i, ")") {
+            depth -= 1
+            if depth < lowest {
+                lowest = depth
+                let goes_on = false
+                for w in [")", "union", "except", "intersect", "order", "limit", "offset", "fetch", "for"] { if p.sees_at(i + 1, w) { goes_on = true } }
+                if !goes_on { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { SqlError } {
+    let out = [p.expr()?]
+    while p.take(",") { out.push(p.expr()?) }
+    out
+}
+
+/// `[1, 2]` or `[[1, 2], [3, 4]]`, after `ARRAY`.
+priv fn Parser.array_items(mut p: Parser, pos: Pos) -> Expr fails { SqlError } {
+    p.need("[")?
+    let items: Vec<Expr> = []
+    if !p.sees("]") { while true { if p.sees("[") { let at = p.pos(); items.push(p.array_items(at)?) } else { items.push(p.expr()?) }; if !p.take(",") { break } } }
+    p.need("]")?
+    .ArrayList { items: move items, pos }
+}
+priv fn Parser.prefix(mut p: Parser) -> Expr fails { SqlError } {
+    let pos = p.pos()
+    if p.bare && p.sees("not") { fail p.wrong() }
+    if p.take("not") { return .Unary { op: "not", x: (p.level(3)?), pos } }
+    if p.take("-") {
+        // `-1` is one number, so that the smallest integers can be written.
+        if p.words[p.i].token is .Number(n) && !p.sees_at(1, "::") { let n = "-$n"; p.i += 1; return .Number(move n) }
+        return .Unary { op: "-", x: (p.level(13)?), pos }
+    }
+    if p.take("+") { return p.level(13)? }
+    if p.take("~") { return .Unary { op: "~", x: (p.level(7)?), pos } }
+    if p.words[p.i].token is .Op(o) && goes_first(o) { let op = o.clone(); p.i += 1; return .Unary { op: move op, x: (p.level(7)?), pos } }
+    if p.sees("operator") && p.sees_at(1, "(") {
+        p.i += 2
+        let space = ""
+        if !(p.words[p.i].token is .Op(_)) { space = p.label()?; p.need(".")? }
+        let .Op(o) = p.words[p.i].token else { fail p.wrong() }
+        let op = if space is "" | "pg_catalog" { o.clone() } else { "$space.$o" }
+        p.i += 1
+        p.need(")")?
+        return .Unary { op: move op, x: (p.level(7)?), pos }
+    }
+    let token = p.words[p.i].token.clone()
+    match token {
+        .Number(n) => { p.i += 1; .Number(n.clone()) }
+        .Text(s) => { p.i += 1; .Text(s.clone()) }
+        // `$1.x` is a field of an argument.
+        .Param(n) => { p.i += 1; let x = Expr.Param { n, pos }; while p.sees(".") && !p.sees_at(1, "*") { p.i += 1; x = .Field { x: move x, name: p.label()?, pos } }; x }
+        .Name(_) => if p.words[p.i + 1].token is .Text(_) { p.word_expr("", pos)? } else { p.column_or_call()? },
+        .End => fail p.wrong(),
+        .Op(o) => {
+            if o != "(" { fail p.wrong() }
+            if p.starts_query(1) {
+                p.i += 1
+                let query = (p.select()?)
+                p.need(")")?
+                return .Scalar { query: move query, pos }
+            }
+            p.i += 1
+            let x = p.expr()?
+            if p.take(",") {
+                let items: Vec<Expr> = [move x]
+                for y in p.exprs()? { items.push(y.clone()) }
+                p.need(")")?
+                return .Row { items: move items, pos }
+            }
+            p.need(")")?
+            while p.sees(".") {
+                p.i += 1
+                x = .Field { x: move x, name: if p.take("*") { "*" } else { p.label()? }, pos }
+                p.higher(1)?
+            }
+            x
+        }
+        .Word(w) => p.word_expr(w, pos)?,
+    }
+}
+priv fn Parser.word_expr(mut p: Parser, w: str, pos: Pos) -> Expr fails { SqlError } {
+    match w {
+        "null" => { p.i += 1; .Null }
+        "true" => { p.i += 1; .Bool(true) }
+        "false" => { p.i += 1; .Bool(false) }
+        "localtime" | "localtimestamp" | "current_time" | "current_timestamp" => {
+            p.i += 1
+            let now = call(w, [], pos)
+            if !p.take("(") { return now }
+            let n = p.digits()?
+                        p.need(")")?
+            let to = ty(match w { "localtime" => .Time, "localtimestamp" => .Timestamp, "current_time" => .Timetz, _ => .Timestamptz })
+            .Cast { x: move now, to, modifier: std.num.min(std.num.parse_i64(n) ?? fail p.wrong(), 6), named: plain(""), pos }
+        }
+        "current_date" | "current_user" | "session_user" | "user" | "current_role" | "current_catalog" => {
+            p.i += 1
+
+            call(if w == "user" { "current_user" } else { w }, [], pos)
+        }
+        "current_schema" if !p.sees_at(1, "(") && !p.sees_at(1, ".") => { p.i += 1; call(w, [], pos) }
+        "case" => {
+            p.i += 1
+            let on: Option<Expr> = if p.sees("when") { .None } else { .Some((p.expr()?)) }
+            let arms: Vec<Arm> = []
+            while p.take("when") {
+                let when = p.expr()?
+                p.need("then")?
+                arms.push(Arm { when: move when, then: p.expr()? })
+            }
+            if arms.len() == 0 { fail p.wrong() }
+            let other: Option<Expr> = if p.take("else") { .Some((p.expr()?)) } else { .None }
+            p.need("end")?
+            .Case { on: move on, arms: move arms, other: move other }
+        }
+        "cast" => {
+            p.i += 1
+            p.need("(")?
+            let x = p.expr()?
+            p.need("as")?
+            let (to, modifier, named) = p.type_name()?
+            p.need(")")?
+            .Cast { x: move x, to, modifier, named: move named, pos }
+        }
+        "exists" => {
+            p.i += 1
+            p.need("(")?
+            let query = (p.select()?)
+            p.need(")")?
+            .Exists { query: move query }
+        }
+        "array" => {
+            p.i += 1
+            if p.take("(") {
+                let query = (p.select()?)
+                p.need(")")?
+                return .ArrayQuery { query: move query, pos }
+            }
+            p.array_items(pos)?
+        }
+        "extract" => {
+            p.i += 1
+            p.need("(")?
+            let field = match p.words[p.i].token { .Text(s) => s.clone(), .Word(s) => s.clone(), _ => fail p.wrong() }
+            p.i += 1
+            p.need("from")?
+            let x = p.expr()?
+            p.need(")")?
+            call("extract", [.Text(move field), move x], pos)
+        }
+        "position" if p.sees_at(1, "(") => {
+            p.i += 2
+            let what = p.level(6)?
+            p.need("in")?
+            let text = p.expr()?
+            p.need(")")?
+            call("position", [move text, move what], pos)
+        }
+        "overlay" if p.sees_at(1, "(") => {
+            p.i += 2
+            let args: Vec<Expr> = [p.expr()?]
+            if p.take("placing") {
+                args.push(p.expr()?)
+                p.need("from")?
+                args.push(p.expr()?)
+                if p.take("for") { args.push(p.expr()?) }
+            } else {
+                while p.take(",") { args.push(p.expr()?) }
+            }
+            p.need(")")?
+            call("overlay", move args, pos)
+        }
+        "substring" if p.sees_at(1, "(") => {
+            p.i += 2
+            let args: Vec<Expr> = [p.expr()?]
+            if p.take("similar") {
+                let how: Vec<Expr> = [p.expr()?]
+                p.need("escape")?
+                how.push(p.expr()?)
+                args.push(call("similar_to_escape", move how, pos))
+            } else if p.take("from") { args.push(p.expr()?); if p.take("for") { args.push(p.expr()?) } } else if p.take("for") { args.push(.Number("1")); args.push(p.expr()?) } else {
+                while p.take(",") { args.push(p.expr()?) }
+            }
+            p.need(")")?
+            call("substring", move args, pos)
+        }
+        "trim" if p.sees_at(1, "(") => {
+            p.i += 2
+            let name = if p.take("leading") { "ltrim" } else if p.take("trailing") { "rtrim" } else { let _ = p.take("both"); "btrim" }
+            let first = if p.sees("from") { Expr.Text(" ") } else { p.expr()? }
+            let args: Vec<Expr> = if p.take("from") { [p.expr()?, move first] } else { let more: Vec<Expr> = [move first]; while p.take(",") { more.push(p.expr()?) }; more }
+            p.need(")")?
+            call(name, move args, pos)
+        }
+        "interval" if p.words[p.i + 1].token is .Text(_) || p.sees_at(1, "(") => {
+            p.i += 1
+            let digits = p.span_digits()?
+            let .Text(s) = p.words[p.i].token else { fail p.wrong() }
+            let s = s.clone()
+            p.i += 1
+            let modifier = p.span_modifier(digits)?
+            // `interval '1' day`: a bare number is of the last field.
+            if modifier >= 0 && modifier >> 16 != ALL_FIELDS && try { std.num.parse_f64(s.trim())?; true } catch { _ => false } {
+                for (n, bit) in FIELDS { if (modifier >> 16) & bit != 0 { s = "${s.split(" ")[0]} $n" } }
+            }
+            .Cast { x: (Expr.Text(move s)), to: ty(.Interval), modifier, named: plain(""), pos }
+        }
+        "row" if p.sees_at(1, "(") => {
+            p.i += 2
+            let items = if p.sees(")") { Vec.new<Expr>() } else { p.exprs()? }
+            p.need(")")?
+            .Row { items: move items, pos }
+        }
+        _ => {
+            // `date '2026-01-02'`
+            if p.words[p.i + 1].token is .Text(_) || w is "timestamp" | "time" | "double" | "character" | "bit" | "national" | "numeric" | "varchar" | "char" {
+                let (from, places) = (p.i, p.places.len())
+                let found: Option<(Ty, i64, Name)> = if is_reserved(w) { .None } else { try { .Some(p.type_name()?) } catch { _ => .None } }
+                if found is .Some((to, modifier, named)) && p.words[p.i].token is .Text(s) {
+                    let s = s.clone()
+                    p.i += 1
+                    return .Cast { x: (Expr.Text(move s)), to, modifier, named: named.clone(), pos }
+                }
+                p.i = from
+                p.places.truncate(places)
+            }
+            p.column_or_call()?
+        }
+    }
+}
+fn call(name: str, move args: Vec<Expr>, pos: Pos) -> Expr {
+    .Call { name: name.clone(), args: move args, star: false, distinct: false, order: [], filter: .None, pos }
+}
+
+/// Stands before the name of an argument that is given as `VARIADIC name => x`.
+const ALL_OF: str = "VARIADIC\u{1}"
+fn spread_name(name: str) -> Option<str> { if name.starts_with(ALL_OF) { .Some(name[ALL_OF.len()..name.len()].clone()) } else { .None } }
+/// Arguments, of which the last ones can have names.
+priv fn Parser.call_args(mut p: Parser) -> Vec<Expr> fails { SqlError } {
+    let out: Vec<Expr> = []
+    while true {
+        let pos = p.pos()
+        if p.sees("variadic") && !p.sees_at(1, ",") && !p.sees_at(1, ")") {
+            p.i += 1
+            if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
+                let name = p.label()?
+                p.i += 1
+                out.push(.Named { name: "$ALL_OF$name", x: p.expr()?, pos })
+            } else {
+                out.push(.Named { name: "VARIADIC", x: p.expr()?, pos })
+            }
+        } else if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
+            let name = p.label()?
+            p.i += 1
+            if out.any({ o => if o is .Named { name: n, .. } { n == name } else { false } }) { fail bad_at("42601", "argument name \"$name\" used more than once", pos.at) }
+            out.push(.Named { name: move name, x: p.expr()?, pos })
+        } else {
+            if out.len() > 0 && out[out.len() - 1] is .Named { .. } { fail bad_at("42601", "positional argument cannot follow named argument", pos.at) }
+            out.push(p.expr()?)
+        }
+        if !p.take(",") { break }
+    }
+    out
+}
+fn Parser.column_or_call(mut p: Parser) -> Expr fails { SqlError } {
+    let pos = p.pos()
+    // `left(..)` and `right(..)` are functions although their names are reserved.
+    let first = if p.sees_at(1, "(") && (p.sees("left") || p.sees("right")) { p.label()? } else { p.name()? }
+    let parts: Vec<str> = [move first]
+    while p.take(".") {
+        if p.take("*") { return .Star { table: .Some(parts[parts.len() - 1].clone()), pos } }
+        parts.push(p.label()?)
+    }
+    if !p.take("(") { return .Column { parts: move parts, pos } }
+    if parts.len() > 2 { fail bad_at("42601", "improper qualified name (too many dotted names): ${std.text.join(parts, ".")}", pos.at) }
+    for i in 0..parts.len() { if parts[i].contains(".") { parts[i] = parts[i].replace(".", DOT) } }
+    let name = if parts.len() == 2 && parts[0] != "pg_catalog" { "${parts[0]}.${parts[1]}" } else { parts[parts.len() - 1].clone() }
+    let star = p.take("*")
+    let distinct = p.take("distinct")
+    let args: Vec<Expr> = if star || p.sees(")") { [] } else { p.call_args()? }
+    let order = p.order_by()?
+    p.need(")")?
+    let filter: Option<Expr> = .None
+    if p.take("filter") {
+        p.need("(")?
+        p.need("where")?
+        filter = .Some((p.expr()?))
+        p.need(")")?
+    }
+    if p.sees("within") { fail unsupported("WITHIN GROUP", p.pos().at) }
+    let made = Expr.Call { name: move name, args: move args, star, distinct, order: move order, filter: move filter, pos }
+    if p.take("over") { .Over { call: move made, window: p.over()? } } else { made }
+}
+
+/// `(3)`, or all digits.
+priv fn Parser.span_digits(mut p: Parser) -> i64 fails { SqlError } {
+    if !p.take("(") { return ALL_DIGITS }
+    let .Number(n) = p.words[p.i].token else { fail p.wrong() }
+    let digits = std.num.parse_i64(n) ?? -1
+    if digits < 0 || digits > 6 { fail bad_at("22023", "a precision of an interval has to be from 0 to 6", p.pos().at) }
+    p.i += 1
+    p.need(")")?
+    digits
+}
+/// What may follow `interval`: `day to second(3)`. -1 when nothing does.
+priv fn Parser.span_modifier(mut p: Parser, digits: i64) -> i64 fails { SqlError } {
+    let digits = digits
+    let from = FIELDS.find_index({ f => p.sees(f.0) })
+    let .Some(first) = from else { return if digits == ALL_DIGITS { -1 } else { (ALL_FIELDS << 16) | digits } }
+    p.i += 1
+    let last = first
+    if p.take("to") {
+        let .Some(to) = FIELDS.find_index({ f => p.sees(f.0) }) else { fail p.wrong() }
+        if to <= first || (first < 2) != (to < 2) { fail p.wrong() }
+        p.i += 1
+        last = to
+    }
+    if last == 5 && digits == ALL_DIGITS { digits = p.span_digits()? }
+    let range: i64 = 0
+    for i in first..last + 1 { range = range | FIELDS[i].1 }
+    (range << 16) | digits
+}
+/// A type, with its modifier as Postgres numbers it. One that is not of every database is a `Named` one, with its name.
+fn Parser.type_name(mut p: Parser) -> (Ty, i64, Name) fails { SqlError } {
+    let pos = p.pos()
+    let from = p.words[p.i].from_
+    let bare = p.words[p.i].token is .Word(_)
+    let w = p.label()?
+    let schema = ""
+    if p.take(".") {
+        schema = move w
+        w = p.label()?
+        bare = false
+        if p.sees(".") { fail bad_at("0A000", "cross-database references are not implemented", pos.at) }
+    }
+    if bare {
+        if w == "double" { p.need("precision")?; w = "double precision" }
+        if w == "national" { if !p.take("character") { p.need("char")? }; w = "character" }
+        if w is "character" | "char" | "nchar" {
+            w = if p.take("varying") { "varchar" } else { "bpchar" }
+            if w == "bpchar" && !p.sees("(") { bare = false }
+        } else if w == "bpchar" {
+            bare = p.sees("(")
+        }
+        if w == "bit" && p.take("varying") { w = "varbit" }
+        if w == "dec" { w = "numeric" }
+    }
+    // `character` without a size is of one, which `bpchar` is not.
+    let one = w == "bpchar" && !bare && schema == "" && p.words[p.i - 1].token is .Word(x) && x != "bpchar"
+    let known: Option<Ty> = if schema is "" | "pg_catalog" { type_named(w) } else { .None }
+    let to = p.words[p.i - 1].to
+    let modifier: i64 = if one { 5 } else if w == "bit" && bare { 1 } else { -1 }
+    let refused = bad_at("42601", "type modifier is not allowed for type \"$w\"", pos.at)
+    if w == "interval" { let digits = p.span_digits()?; modifier = p.span_modifier(digits)? } else if p.take("(") {
+        let sizes: Vec<i64> = []
+        while true {
+            let minus = p.take("-")
+            let .Number(n) = p.words[p.i].token else { fail if known.is_none() { move refused } else { p.wrong() } }
+            sizes.push(if minus { -(std.num.parse_i64(n) ?? 1) } else { std.num.parse_i64(n) ?? -1 })
+            p.i += 1
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+        match w {
+            "varchar" | "bpchar" | "bit" | "varbit" => {
+                let word = match w { "bpchar" => "char", "varbit" => "varbit", o => o.clone() }
+                let bits = w is "bit" | "varbit"
+                let most: i64 = if bits { 83_886_080 } else { 10_485_760 }
+                if sizes.len() != 1 { fail bad_at("22023", "invalid type modifier", pos.at) }
+                if sizes[0] < 1 { fail bad_at("22023", "length for type $word must be at least 1", pos.at) }
+                if sizes[0] > most { fail bad_at("22023", "length for type $word cannot exceed $most", pos.at) }
+                modifier = if bits { sizes[0] } else { sizes[0] + 4 }
+            }
+            "float" if bare => {
+                if sizes[0] < 1 { fail bad_at("22023", "precision for type float must be at least 1 bit", pos.at) }
+                if sizes[0] > 53 { fail bad_at("22023", "precision for type float must be less than 54 bits", pos.at) }
+                known = .Some(ty(if sizes[0] < 25 { .Float4 } else { .Float8 }))
+            }
+            "numeric" | "decimal" => {
+                let scale = if sizes.len() > 1 { sizes[1] } else { 0 }
+                if sizes[0] < 1 || sizes[0] > 1000 { fail bad_at("22023", "NUMERIC precision ${sizes[0]} must be between 1 and 1000", pos.at) }
+                if scale < -1000 || scale > 1000 { fail bad_at("22023", "NUMERIC scale $scale must be between -1000 and 1000", pos.at) }
+                if scale > 28 { fail unsupported("a numeric scale of $scale", pos.at) }
+                modifier = ((sizes[0] << 16) | (scale & 0x7ff)) + 4
+            }
+            "timestamp" | "timestamptz" | "time" | "timetz" => {
+                if sizes.len() != 1 || sizes[0] < 0 || sizes[0] > 6 { fail bad_at("22023", "a precision of a timestamp has to be from 0 to 6", pos.at) }
+                modifier = sizes[0]
+            }
+            _ => fail move refused,
+        }
+    }
+    if bare && w is "timestamp" | "time" {
+        if p.sees("with") && p.sees_at(1, "time") {
+            p.i += 2
+            p.need("zone")?
+            known = .Some(ty(if w == "time" { .Timetz } else { .Timestamptz }))
+        } else if p.take("without") {
+            p.need("time")?
+            p.need("zone")?
+        }
+    }
+    let array = false
+    if p.sees("array") && !p.sees_at(1, "(") { p.i += 1; array = true; if p.take("[") { if p.words[p.i].token is .Number(_) { p.i += 1 }; p.need("]")? } }
+    while p.take("[") { if p.words[p.i].token is .Number(_) { p.i += 1 }; p.need("]")?; array = true }
+    let named = Name { schema: move schema, name: move w }
+    let .Some(t) = known else { p.places.push((from, to, named.clone())); return (Ty { kind: .Named, array }, -1, move named) }
+    t.array = array
+    (t, modifier, plain(""))
+}

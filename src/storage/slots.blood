@@ -1,0 +1,492 @@
+namespace microcyte
+// Replication slots. While a database has one, whatever a transaction confirms is kept in memory until the slot has read it. A slot lasts
+// as long as the connection that made it: one that stays would need its changes on disk, and is refused.
+
+/// The first place in the log that anyone sees.
+const FIRST_LSN: i64 = 0x100_0000
+/// What the number of a transaction begins with, as others know it.
+const FIRST_XID: i64 = 1000
+/// The most that is kept for slots that do not read. The slowest is lost then, as with `max_slot_wal_keep_size`.
+const SLOT_ROOM: u64 = 67_108_864
+
+/// `next` counts transactions, and is the first that it has not read.
+pub struct Tap { name: str, plugin: str, pid: i64, streams: bool = false, next: u64 = 0, confirmed: i64 = 0, start: i64 = 0, lost: bool = false, since: i64 = 0 }
+/// What a table was like when its rows changed. `key` is the primary key, and `known` what tells an old row by `how`: `d` the primary
+/// key, `i` an index, `f` all of it or `n` nothing. `up` are the tables that it is a part of, itself first.
+pub struct Shape { oid: i64, home: str, name: str, columns: Vec<Column>, key: Vec<u64>, known: Vec<u64>, how: str, up: Vec<i64> }
+/// `I`, `U`, `D`, `T` for truncated or `M` for a message. An old row is there when something has to be told by it.
+pub struct Happening { kind: u8, shape: u64 = 0, now: Vec<u8> = [], was: Vec<u8> = [], had: bool = false, others: Vec<u64> = [], flags: i64 = 0, word: str = "" }
+/// A transaction. `loose` is a message that belongs to none.
+pub struct Passage { number: i64 = 0, from_: i64 = 0, to: i64 = 0, when: i64 = 0, loose: bool = false, changes: Vec<Happening> = [], size: u64 = 0 }
+/// `deeds` begins with some that everyone has read, `gone` of them. `first` is the number of the one after those.
+pub struct News { slots: Vec<Tap> = [], shapes: Vec<Shape> = [], deeds: Vec<Passage> = [], gone: u64 = 0, first: u64 = 0, size: u64 = 0, said: Vec<Signal> = [] }
+
+fn Db.lsn(db: Db) -> i64 { FIRST_LSN + db.base + db.size.to_i64() }
+fn Db.last_xid(db: Db) -> i64 { FIRST_XID + db.last_tx.to_i64() }
+
+// -- what happens ------------------------------------------------------------
+
+/// A row in the place `at` of a table took the place of another.
+fn Db.follows(mut db: Db, table: u64, at: u64) { if db.watched && db.touched.len() > 0 { db.pairs.push((db.touched.len() - 1, table, at)) } }
+/// Tables were emptied. The flags are 1 for what depends on them and 2 for their sequences.
+fn Db.emptied(mut db: Db, tables: Vec<u64>, flags: i64) { if db.watched && tables.len() > 0 { db.cut.push((db.touched.len(), tables.clone(), flags)) } }
+
+priv fn Db.followed(db: Db, t: u64) -> bool { let x = db.tables[t]; x.temp == 0 && x.kind == "" && !x.state.contains("u") }
+fn Db.shape(db: Db, at: u64, me: u64) -> Shape {
+    let t = db.tables[at]
+    let key: Vec<u64> = if t.primary() is .Some(i) { t.indexes[i].columns.clone() } else { [] }
+    let (how, known): (str, Vec<u64>) = if t.state.contains("A") { ("f", [i for i in 0..t.columns.len()]) } else if t.state.contains("N") { ("n", []) }
+        else if t.state.contains("X") { ("i", if t.indexes.find_index({ i => i.state.contains("I") }) is .Some(i) { t.indexes[i].columns.clone() } else { [] }) } else {
+            ("d", key.clone())
+        }
+    Shape { oid: t.oid, home: db.schema_name(t.schema), name: t.name.clone(), columns: t.columns.clone(), key: move key, known: move known, how: move how, up: db.wholes(t.oid, me) }
+}
+priv fn alike(a: Shape, b: Shape) -> bool {
+    a.oid == b.oid && a.home == b.home && a.name == b.name && a.how == b.how && a.key == b.key && a.known == b.known && a.up == b.up && a.columns.len() == b.columns.len()
+        && ![i for i in 0..a.columns.len()].any({ i => a.columns[i].name != b.columns[i].name || a.columns[i].ty != b.columns[i].ty || a.columns[i].modifier != b.columns[i].modifier || a.columns[i].default != b.columns[i].default })
+}
+fn part_of_row(row: [u8], which: Vec<u64>) -> Vec<Value> { let all = values_of_row(row); [if i < all.len() { all[i].clone() } else { Value.Null } for i in which] }
+priv fn same_parts(a: [u8], b: [u8], which: Vec<u64>) -> bool {
+    let (x, y): (Vec<u8>, Vec<u8>) = ([], [])
+    for v in part_of_row(a, which) { push_value(mut x, v) }
+    for v in part_of_row(b, which) { push_value(mut y, v) }
+    x == y
+}
+/// Keeps what the transaction that is about to end did. Its rows are still as it left them.
+fn Db.note_down(mut db: Db, me: u64, from_: i64, when: i64) {
+    if db.news.len() == 0 { return }
+    let n = std.mem.take(mut db.news)
+    let olds: std.Map<(u64, u64), bool> = std.Map.new()
+    for (_, t, at) in db.pairs { olds.insert((t, at), true) }
+    let fresh: std.Map<(u64, u64), bool> = std.Map.new()
+    // Which shape a table has, as long as this goes on.
+    let shapes: std.Map<u64, u64> = std.Map.new()
+    let deed = Passage { number: FIRST_XID + me.to_i64(), from_, to: db.lsn(), when }
+    let said = std.mem.take(mut n[0].said)
+    let (p, q, r): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..db.touched.len() + 1 {
+        while q < db.cut.len() && db.cut[q].0 <= i {
+            let all: Vec<u64> = []
+            for t in db.cut[q].1 { if db.followed(t) { all.push(n[0].shape_of(db, t, me, mut shapes)) } }
+            if all.len() > 0 { deed.changes.push(Happening { kind: 'T', shape: all[0], others: move all, flags: db.cut[q].2 }) }
+            q += 1
+        }
+        while r < said.len() && said[r].at <= i { deed.changes.push(Happening { kind: 'M', now: said[r].bytes.clone(), word: said[r].channel.clone() }); r += 1 }
+        if i == db.touched.len() { break }
+        let (t, at) = db.touched[i]
+        let paired: Option<(u64, u64)> = .None
+        while p < db.pairs.len() && db.pairs[p].0 <= i { if db.pairs[p].0 == i { paired = .Some((db.pairs[p].1, db.pairs[p].2)) }; p += 1 }
+        if t >= db.tables.len() || !db.followed(t) { continue }
+        let (made, gone) = (db.tables[t].row_made(at) == me, db.tables[t].row_gone(at) == me)
+        let adds = made && !(gone && fresh.contains((t, at)))
+        if gone && made { fresh.insert((t, at), true) }
+        let shape = n[0].shape_of(db, t, me, mut shapes)
+        let s = n[0].shapes[shape]
+        if !adds {
+            if olds.contains((t, at)) { continue }
+            let had = s.known.len() > 0
+            deed.changes.push(Happening { kind: 'D', shape, was: if had { db.tables[t].raw(at).to_vec() } else { [] }, had })
+            continue
+        }
+        let now = db.tables[t].raw(at).to_vec()
+        let .Some((t0, at0)) = paired else { deed.changes.push(Happening { kind: 'I', shape, now: move now }); continue }
+        let was = db.tables[t0].raw(at0).to_vec()
+        let had = s.known.len() > 0 && (s.how == "f" || !same_parts(was, now, s.known))
+        deed.changes.push(Happening { kind: 'U', shape, now: move now, was: if had { move was } else { [] }, had })
+    }
+    n[0].keep(move deed)
+    db.news = move n
+}
+priv fn News.shape_of(mut n: News, db: Db, t: u64, me: u64, mut known: std.Map<u64, u64>) -> u64 {
+    if known.get_cloned(t) is .Some(i) { return i }
+    let s = db.shape(t, me)
+    let at = n.shapes.len()
+    while at > 0 && n.shapes[at - 1].oid != s.oid { at -= 1 }
+    let place = if at > 0 && alike(n.shapes[at - 1], s) { at - 1 } else { n.shapes.push(move s); n.shapes.len() - 1 }
+    known.insert(t, place)
+    place
+}
+fn News.keep(mut n: News, move d: Passage) {
+    d.size = 64
+    for c in d.changes { d.size += 64 + c.now.len() + c.was.len() + c.word.len() }
+    n.size += d.size
+    n.deeds.push(move d)
+    while n.size > SLOT_ROOM && n.gone + 1 < n.deeds.len() {
+        for i in 0..n.slots.len() { if n.slots[i].next <= n.first { n.slots[i].lost = true } }
+        n.drop_first()
+    }
+}
+priv fn News.drop_first(mut n: News) {
+    n.size -= std.num.min(n.size, n.deeds[n.gone].size)
+    n.deeds[n.gone] = Passage {}
+    n.gone += 1
+    n.first += 1
+}
+/// Lets go of what every slot has read.
+fn News.tidy(mut n: News) {
+    let least = n.first + n.deeds.len() - n.gone
+    for s in n.slots { if !s.lost && s.next < least { least = s.next } }
+    while n.first < least && n.gone < n.deeds.len() { n.drop_first() }
+    if n.gone < 32 || n.gone * 2 < n.deeds.len() { return }
+    let rest: Vec<Passage> = []
+    for i in n.gone..n.deeds.len() { rest.push(std.mem.replace(mut n.deeds[i], Passage {})) }
+    n.deeds = move rest
+    n.gone = 0
+}
+fn News.end(n: News) -> u64 { n.first + n.deeds.len() - n.gone }
+fn News.deed(n: News, number: u64) -> view Passage from { n } { n.deeds[n.gone + number - n.first] }
+
+/// The slots of a connection end with it, and after any error.
+fn Db.drop_slots(mut db: Db, pid: i64) {
+    if db.news.len() == 0 { return }
+    db.news[0].slots.retain({ s => s.pid != pid })
+    db.mind()
+}
+/// Without slots nothing is kept.
+fn Db.mind(mut db: Db) {
+    if db.news.len() > 0 { if db.news[0].slots.len() == 0 { db.news = [] } else { db.news[0].tidy() } }
+    db.watched = db.news.len() > 0
+}
+/// Messages of a transaction that wrote nothing else, or of none.
+fn Db.tell(mut db: Db, said: Vec<Signal>, loose: bool, when: i64) {
+    if db.news.len() == 0 { return }
+    let from_ = db.lsn()
+    db.base += 8
+    let deed = Passage { number: if loose { 0 } else { db.last_xid() }, from_, to: db.lsn(), when, loose }
+    for x in said { deed.changes.push(Happening { kind: 'M', now: x.bytes.clone(), word: x.channel.clone() }) }
+    db.news[0].keep(move deed)
+}
+
+// -- functions ---------------------------------------------------------------
+
+fn no_slot(name: str) -> SqlError { bad("42704", "replication slot \"$name\" does not exist") }
+fn slot_name_error(name: str) -> Option<SqlError> {
+    if name.len() == 0 { return .Some(bad("42602", "replication slot name \"$name\" is too short")) }
+    if name.len() > 63 { return .Some(bad("42622", "replication slot name \"$name\" is too long")) }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') {
+            return .Some(SqlError { code: "42602", msg: "replication slot name \"$name\" contains invalid character",
+                hint: "Replication slot names may only contain lower case letters, numbers, and the underscore character." })
+        }
+    }
+    .None
+}
+fn Ctx.may_replicate(c: Ctx) fails { SqlError } {
+    if !c.who.limited { return }
+    if c.users is .Some(u) && u.copies(c.who.name) { return }
+    fail SqlError { code: "42501", msg: "permission denied to use replication slots", detail: "Only roles with the REPLICATION attribute may use replication slots." }
+}
+/// Makes a slot that sees everything from now on.
+fn Ctx.make_slot(mut c: Ctx, db: Db, name: str, plugin: str) -> i64 fails { SqlError } {
+    c.may_replicate()?
+    if slot_name_error(name) is .Some(e) { fail e.clone() }
+    if c.news.len() > 0 && c.news[0].slots.any({ s => s.name == name }) { fail bad("42710", "replication slot \"$name\" already exists") }
+    if c.me != 0 && db.writer == c.me && db.touched.len() + db.pending.len() > 0 {
+        fail bad("25001", "cannot create logical replication slot in transaction that has performed writes")
+    }
+    if !(plugin is "wal2json" | "pgoutput" | "test_decoding") {
+        fail SqlError { code: "42501", msg: "library \"$plugin\" may not be used as an output plugin", hint: "microcyte has wal2json, pgoutput and test_decoding." }
+    }
+    // What another transaction did before this would be missing.
+    if db.goes_on(0, c.pid) != 0 { c.awaits(db, 0)? }
+    if c.news.len() == 0 { c.news = [News {}] }
+    let end = c.news[0].end()
+    c.news[0].slots.push(Tap { name: name.clone(), plugin: plugin.clone(), pid: c.pid, next: end, confirmed: db.lsn(), start: db.lsn(), since: c.from })
+    db.lsn()
+}
+fn Ctx.slot_at(c: Ctx, name: str) -> u64 fails { SqlError } {
+    c.may_replicate()?
+    if c.news.len() == 0 { fail no_slot(name) }
+    let i = c.news[0].slots.find_index({ s => s.name == name }) ?? fail no_slot(name)
+    let s = c.news[0].slots[i]
+    if s.pid != c.pid || s.streams { fail bad("55006", "replication slot \"$name\" is active for PID ${s.pid}") }
+    i
+}
+fn Ctx.drop_slot(mut c: Ctx, name: str) fails { SqlError } { let i = c.slot_at(name)?; let _ = c.news[0].slots.remove(i) ?? fail no_slot(name) }
+
+/// `pg_replication_slots`.
+fn Ctx.slot_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    if c.news.len() == 0 { return out }
+    for s in c.news[0].slots {
+        out.push([text(s.name), text(s.plugin), text("logical"), .Int(5 + (c.databases.find_index({ d => d.0 == c.database }) ?? 0).to_i64()), text(c.database), .Bool(true), .Bool(true), .Int(s.pid), .Null, .Int(db.last_xid() & 0xffff_ffff), if s.lost { .Null } else { .Int(s.start) }, .Int(s.confirmed),
+            text(if s.lost { "lost" } else { "reserved" }), .Int(SLOT_ROOM.to_i64() - std.num.min(c.news[0].size, SLOT_ROOM).to_i64()), .Bool(false), .Null, .Int(s.since), .Bool(s.lost), if s.lost { text("wal_removed") } else { .Null }, .Bool(false), .Bool(false)])
+    }
+    out
+}
+
+/// The functions that give rows: which one, by its number in `slot_function`.
+fn slot_function(name: str) -> Option<u8> {
+    .Some(match name {
+        "pg_logical_slot_get_changes" => 0, "pg_logical_slot_peek_changes" => 1, "pg_logical_slot_get_binary_changes" => 2, "pg_logical_slot_peek_binary_changes" => 3,
+        "pg_create_logical_replication_slot" => 4, "pg_replication_slot_advance" => 5, "pg_snapshot_xip" => 6, "pg_create_physical_replication_slot" => 7,
+        _ => return .None,
+    })
+}
+fn slot_function_name(f: u8) -> str { match f {
+    0 => "pg_logical_slot_get_changes", 1 => "pg_logical_slot_peek_changes", 2 => "pg_logical_slot_get_binary_changes", 3 => "pg_logical_slot_peek_binary_changes",
+    4 => "pg_create_logical_replication_slot", 5 => "pg_replication_slot_advance", 6 => "pg_snapshot_xip", _ => "pg_create_physical_replication_slot",
+} }
+/// What each takes, with the names, and how many it needs. The first four take any number of options after these.
+fn slot_takes(f: u8) -> (Vec<(str, Ty)>, u64) {
+    match f {
+        4 => ([("slot_name", ty(.Name)), ("plugin", ty(.Name)), ("temporary", ty(.Bool)), ("twophase", ty(.Bool)), ("failover", ty(.Bool))], 2),
+        5 => ([("slot_name", ty(.Name)), ("upto_lsn", ty(.Lsn))], 2),
+        6 => ([("", ty(.Snapshot))], 1),
+        7 => ([("slot_name", ty(.Name)), ("immediately_reserve", ty(.Bool)), ("temporary", ty(.Bool))], 1),
+        _ => ([("slot_name", ty(.Name)), ("upto_lsn", ty(.Lsn)), ("upto_nchanges", ty(.Int4))], 3),
+    }
+}
+fn slot_gives(f: u8) -> Vec<(str, Ty)> {
+    match f {
+        4 | 7 => [("slot_name", ty(.Name)), ("lsn", ty(.Lsn))], 5 => [("slot_name", ty(.Name)), ("end_lsn", ty(.Lsn))], 6 => [("pg_snapshot_xip", ty(.Xid8))],
+        _ => [("lsn", ty(.Lsn)), ("xid", ty(.Xid)), ("data", ty(if f < 2 { .Text } else { .Bytea }))],
+    }
+}
+fn Ctx.slot_call(mut c: Ctx, db: Db, f: u8, vs: Vec<Value>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if f == 6 { return if vs[0] is .Text(s) { [[.Int(n)] for n in snapshot_parts(s).2] } else { [] } }
+    if f < 4 { return c.slot_changes(db, f, vs)? }
+    if vs.any({ v => v.is_null() }) { return [] }
+    let name = words_of(vs[0])
+    if f == 7 { fail unsupported("a physical replication slot", 0) }
+    if f == 5 {
+        let .Int(upto) = vs[1] else { return [] }
+        if upto == 0 { fail bad("22023", "invalid target WAL LSN") }
+        let i = c.slot_at(name)?
+        let s = c.news[0].slots[i].clone()
+        if s.lost { fail lost_slot(name) }
+        let to = std.num.min(upto, db.lsn())
+        if to < s.confirmed { fail bad("55000", "cannot advance replication slot to ${show_lsn(to)}, minimum is ${show_lsn(s.confirmed)}") }
+        while s.next < c.news[0].end() && c.news[0].deed(s.next).to <= to { s.next += 1 }
+        s.confirmed = to
+        c.news[0].slots[i] = move s
+        return [[text(name), .Int(to)]]
+    }
+    if !(vs[2] is .Bool(true)) {
+        fail SqlError { code: "0A000", msg: "microcyte does not support a replication slot that is not temporary",
+            hint: "Pass true for \"temporary\". Such a slot lasts as long as its connection." }
+    }
+    if vs[3] is .Bool(true) { fail unsupported("a replication slot with two_phase", 0) }
+    if vs[4] is .Bool(true) { fail unsupported("a replication slot with failover", 0) }
+    let at = c.make_slot(db, name, words_of(vs[1]))?
+    [[text(name), .Int(at)]]
+}
+fn lost_slot(name: str) -> SqlError {
+    SqlError { code: "55000", msg: "can no longer access replication slot \"$name\"", detail: "This replication slot has been invalidated due to \"wal_removed\"." }
+}
+priv fn Ctx.slot_changes(mut c: Ctx, db: Db, f: u8, vs: Vec<Value>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    c.may_replicate()?
+    if vs[0].is_null() { fail bad("22004", "slot name must not be null") }
+    let asked: Vec<(str, Option<str>)> = []
+    if vs[3] is .Array(all) {
+        if all.len() % 2 != 0 { fail bad("0A000", "array must have even number of elements") }
+        for i in 0..all.len() / 2 { asked.push((words_of(all[2 * i]), if all[2 * i + 1].is_null() { .None } else { .Some(words_of(all[2 * i + 1])) })) }
+    } else if vs[3].is_null() { fail bad("22004", "options array must not be null") }
+    let name = words_of(vs[0])
+    let at = c.slot_at(name)?
+    let s = c.news[0].slots[at].clone()
+    if s.lost { fail lost_slot(name) }
+    if s.plugin == "pgoutput" && f < 2 {
+        fail bad("0A000",
+            "logical decoding output plugin \"pgoutput\" produces binary output, but function \"${slot_function_name(f)}(name,pg_lsn,integer,text[])\" expects textual data")
+    }
+    let asks = read_asks(s.plugin, asked) catch { e => { let e2 = e.clone(); if e2.context == "" { e2.context = "slot \"$name\", output plugin \"${s.plugin}\", in the startup callback" }; fail move e2 } }
+    let upto: i64 = if vs[1] is .Int(n) { n } else { db.lsn() }
+    let most: u64 = if vs[2] is .Int(n) && n > 0 { n.to_u64() } else { std.u64.MAX }
+    let out: Vec<Vec<Value>> = []
+    let n = std.mem.take(mut c.news)
+    defer { c.news = move n }
+    let teller = Teller { asks: move asks }
+    while s.next < n[0].end() {
+        let d = n[0].deed(s.next)
+        if d.to > upto { break }
+        s.next += 1
+        for (lsn, data) in teller.tell(mut c, db, n[0], d)? {
+            c.step(1)?
+            c.hold(data.len() / 24 + 3 + ROW_COST)?
+            out.push([.Int(lsn), .Int(d.number & 0xffff_ffff), if f < 2 { .Text(std.text.from_utf8_lossy(data)) } else { .Bytes(data.clone()) }])
+        }
+        s.confirmed = d.to
+        if out.len() >= most { break }
+    }
+    if f is 0 | 2 {
+        if s.next == n[0].end() { s.confirmed = std.num.max(s.confirmed, std.num.min(upto, db.lsn())) }
+        n[0].slots[at] = move s
+    }
+    out
+}
+
+// -- numbers of transactions and places in the log ----------------------------
+
+fn show_lsn(n: i64) -> str { let u = bits_of(n); "${upper(plain_hex(u >> 32))}/${upper(plain_hex(u & 0xffff_ffff))}" }
+priv fn plain_hex(n: u64) -> str {
+    if n == 0 { return "0" }
+    let out: Vec<u8> = []
+    let digits: u64 = 1
+    while digits < 16 && n >> (4 * digits) != 0 { digits += 1 }
+    out.push_hex(n, digits, .Lower)
+    std.text.from_utf8_lossy(out)
+}
+fn read_lsn(s: str) -> Option<i64> {
+    let parts = s.split("/")
+    if parts.len() != 2 { return .None }
+    let out: u64 = 0
+    for p in parts {
+        if p.len() == 0 || p.len() > 8 { return .None }
+        let n: u64 = 0
+        for c in std.bytes.of_str(p) { n = n << 4 | (hex_digit(c) ?? return .None) }
+        out = out << 32 | n
+    }
+    if out > 0x7fff_ffff_ffff_ffff { .None } else { .Some(out.to_i64()) }
+}
+/// The least that still ran, the first that had not begun, and those that ran.
+fn snapshot_parts(s: str) -> (i64, i64, Vec<i64>) {
+    let parts = s.split(":")
+    if parts.len() != 3 { return (0, 0, []) }
+    let all: Vec<i64> = []
+    for w in parts[2].split(",") { if w != "" { all.push(std.num.parse_i64(w) catch { _ => 0 }) } }
+    (std.num.parse_i64(parts[0]) catch { _ => 0 }, std.num.parse_i64(parts[1]) catch { _ => 0 }, move all)
+}
+fn read_snapshot(s: str) -> Option<str> {
+    let parts = s.split(":")
+    if parts.len() != 3 { return .None }
+    for p in parts { for c in std.bytes.of_str(p) { if !is_digit(c) && c != ',' { return .None } } }
+    let (low, high, all) = snapshot_parts(s)
+    if low <= 0 || high < low || parts[0].contains(",") || parts[1].contains(",") { return .None }
+    let out: Vec<i64> = []
+    let last = low
+    for x in all { if x < last || x >= high { return .None }; last = x; if out.len() == 0 || out[out.len() - 1] != x { out.push(x) } }
+    .Some("$low:$high:${std.text.join(["$x" for x in out], ",")}")
+}
+/// What is over, and what goes on.
+fn Ctx.snapshot(c: Ctx, db: Db) -> str {
+    let next = db.last_xid() + 1
+    let all = [FIRST_XID + me.to_i64() for (me, _) in db.open_ones()]
+    all.sort_by({ (a: i64, b: i64) -> std.Ordering => a.cmp(b) })
+    if all.len() == 0 { return "$next:$next:" }
+    let own = FIRST_XID + c.me.to_i64()
+    "${all[0]}:$next:${std.text.join(["$x" for x in all if x != own], ",")}"
+}
+fn Ctx.slot_value(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value fails { SqlError } {
+    match f {
+        .LsnNow => .Int(db.lsn()),
+        .LsnDiff => { let (.Int(a), .Int(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }; .Num(decimal.Decimal.from_i64(a - b)) }
+        .LsnPlus | .LsnMinus => {
+            let (.Int(at), .Num(d)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
+            let by = decimal.Decimal.to_i64_trunc(numeric_round(d, 0)?) ?? fail bad("22023", "pg_lsn out of range")
+            let n = try { if f is .LsnPlus { at.checked_add(by)? } else { at.checked_sub(by)? } } catch { _ => -1 }
+            if n < 0 { fail bad("22023", "pg_lsn out of range") }
+            .Int(n)
+        }
+        .SlotDrop => { c.drop_slot(words_of(vs[0]))?; .Text("") }
+        .Emit => {
+            let whole = vs[0] is .Bool(true)
+            let bytes: Vec<u8> = if vs[2] is .Bytes(b) { b.clone() } else { let out: Vec<u8> = []; out.push_bytes(words_of(vs[2])); out }
+            let s = Signal { channel: words_of(vs[1]), payload: "", pid: c.pid, told: true, at: db.touched.len(), bytes: move bytes }
+            c.hold(s.bytes.len() / 24 + 1)?
+            if whole { c.signals.push(move s); return .Int(db.lsn()) }
+            c.loose.push(move s)
+            .Int(db.lsn())
+        }
+        .XidNow => .Int(if c.me != 0 { FIRST_XID + c.me.to_i64() } else { db.last_xid() }),
+        .XidHad => if c.me != 0 && db.writer == c.me && db.touched.len() + db.pending.len() > 0 { .Int(FIRST_XID + c.me.to_i64()) } else { .Null },
+        .SnapNow => .Text(c.snapshot(db)),
+        .SnapMin => .Int(snapshot_parts(words_of(vs[0])).0),
+        .SnapMax => .Int(snapshot_parts(words_of(vs[0])).1),
+        .SnapSees => { let .Int(x) = vs[0] else { return .Null }; let (low, high, all) = snapshot_parts(words_of(vs[1])); .Bool(x < low || (x < high && !all.contains(x))) }
+        .XidAge => { let .Int(x) = vs[0] else { return .Null }; .Int(signed_word(bits_of((db.last_xid() + 1 & 0xffff_ffff) - x) & 0xffff_ffff)) }
+        _ => .Null,
+    }
+}
+
+/// Whether a text calls something that takes numbers, which only whoever writes may do.
+fn takes_numbers(w: str) -> bool {
+    let names = ["nextval", "setval", "pg_current_xact_id", "txid_current", "pg_logical_emit_message"]
+    if !names.any({ x => w.contains(x) }) { return false }
+    // Inside of a text or a comment a name calls nothing.
+    let out: Vec<u8> = []
+    let b: [u8] = w
+    let i: u64 = 0
+    while i < b.len() {
+        let two = i + 1 < b.len()
+        if b[i] == '$' && two && (b[i + 1] == '$' || b[i + 1] >= 'a' && b[i + 1] <= 'z') { return true }
+        if b[i] == '-' && two && b[i + 1] == '-' { while i < b.len() && b[i] != '\n' { i += 1 }; continue }
+        if b[i] == '/' && two && b[i + 1] == '*' {
+            let deep: u64 = 1
+            i += 2
+            while i < b.len() && deep > 0 {
+                if i + 1 < b.len() && b[i] == '/' && b[i + 1] == '*' {
+                    deep += 1
+                    i += 2
+                } else if i + 1 < b.len() && b[i] == '*' && b[i + 1] == '/' {
+                    deep -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b[i] == '"' { out.push(b[i]); i += 1; while i < b.len() && b[i] != '"' { out.push(b[i]); i += 1 }; i += 1; continue }
+        if b[i] == '\'' {
+            let escapes = i > 0 && b[i - 1] == 'e' && (i == 1 || !(b[i - 2] >= 'a' && b[i - 2] <= 'z' || b[i - 2] >= '0' && b[i - 2] <= '9' || b[i - 2] == '_'))
+            i += 1
+            while i < b.len() && b[i] != '\'' { i += if escapes && b[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            out.push(' ')
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    let left = std.text.from_utf8_lossy(out)
+    names.any({ x => left.contains(x) })
+}
+/// What a function about slots is called with, each in its place, and what it gives.
+fn Binder.slot_args(mut b: Binder, db: Db, f: u8, args: Vec<Expr>, name: str, shown: str, own: bool, pos: Pos) -> (Vec<Node>, Vec<OutColumn>) fails { SqlError } {
+    let (takes, least) = slot_takes(f)
+    let found: Vec<Option<Bound>> = [Option.None for _ in takes]
+    let more: Vec<Bound> = []
+    let spread: Option<Bound> = .None
+    let types: Vec<Ty> = []
+    let good = true
+    let at: u64 = 0
+    for a in args {
+        if a is .Named { name: n, x, .. } {
+            let v = b.expr(db, x)?
+            types.push(v.ty)
+            if n == "VARIADIC" { spread = .Some(move v); continue }
+            if takes.find_index({ t => t.0 == n }) is .Some(i) && found[i].is_none() { found[i] = .Some(move v) } else { good = false }
+            continue
+        }
+        let v = b.expr(db, a)?
+        types.push(v.ty)
+        if at < takes.len() { found[at] = .Some(move v) } else if f < 4 { more.push(move v) } else { good = false }
+        at += 1
+    }
+    for i in 0..takes.len() { if found[i] is .Some(v) { if !turns_into(v.ty, takes[i].1) { good = false } } else if i < least { good = false } }
+    for v in more { if !turns_into(v.ty, ty(.Text)) { good = false } }
+    if spread is .Some(v) { if f > 3 || more.len() > 0 || !(v.ty.is(.Unknown) || v.ty == array_of(.Text)) { good = false } }
+    if !good { fail no_function(name, types, pos) }
+    let nodes: Vec<Node> = []
+    for i in 0..takes.len() { nodes.push(if found[i] is .Some(v) { b.turn(db, v.clone(), takes[i].1)? } else { .Const(.Bool(false)) }) }
+    if f < 4 {
+        nodes.push(if spread is .Some(v) { b.turn(db, v.clone(), array_of(.Text))? } else {
+            let all: Vec<Node> = []
+            for v in more { all.push(b.turn(db, v.clone(), ty(.Text))?) }
+            .List(move all)
+        })
+    }
+    (move nodes, [OutColumn { name: if f == 6 && own { shown.clone() } else { n.clone() }, ty: t, modifier: -1 } for (n, t) in slot_gives(f)])
+}
+/// What `+` and `-` do with a place in the log.
+fn Binder.places(b: Binder, db: Db, op: str, x: Bound, y: Bound) -> Option<Bound> fails { SqlError } {
+    let (l, r) = (x.ty, y.ty)
+    let lsn = ty(.Lsn)
+    if !(op is "+" | "-") { return .None }
+    let apart = l.is(.Lsn) && op == "-" && (r.is(.Lsn) || r.is(.Unknown))
+    if apart { return .Some(Bound { node: .Call { f: .Plus(.LsnDiff), args: [x.node.clone(), b.turn(db, y.clone(), lsn)?], types: [lsn, lsn] }, ty: ty(.Numeric) }) }
+    let (place, by) = if l.is(.Lsn) { (x.clone(), y.clone()) } else if op == "+" { (y.clone(), x.clone()) } else { return .None }
+    if !(by.ty.is_number() || by.ty.is(.Unknown)) { return .None }
+    .Some(Bound { node: .Call { f: .Plus(if op == "+" { .LsnPlus } else { .LsnMinus }), args: [place.node.clone(), b.turn(db, by.clone(), ty(.Numeric))?], types: [lsn, ty(.Numeric)] }, ty: lsn })
+}

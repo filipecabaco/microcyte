@@ -1,0 +1,886 @@
+namespace microcyte
+// Functions and procedures as statements write them, and as the database keeps them.
+
+/// An argument. `mode` is `i`, `o`, `b` for both, `v` for the last one of many, or `t` for a column of the table that it gives.
+pub struct ArgSpec { name: str = "", mode: str = "i", ty: Ty, named: Name = Name { name: "" }, pos: u64 = 0, default: str = "" }
+pub struct RoutineSpec {
+    name: Name, pos: u64 = 0, replace: bool = false, procedure: bool = false, args: Vec<ArgSpec> = [], gives: Option<ArgSpec> = .None, many: bool = false, table: bool = false,
+    language: str = "", body: Option<str> = .None, atomic: i64 = 0,
+    /// Where the body begins in the statement, or 0 when it is not there as it is.
+    within: u64 = 0,
+    /// Those that were said, as `ALTER FUNCTION` has to know them.
+    looks: Vec<Look> = [],
+}
+pub enum Look { Volatile(i64), Strict(bool), Definer(bool), Leak(bool), Parallel(i64), Cost(str), Rows(str), Set { name: str, value: Option<str> }, ResetAll }
+/// A routine that is there already. Without arguments it has to be the only one of its name.
+pub struct RoutineRef { name: Name, args: Option<Vec<ArgSpec>> = .None, pos: u64 = 0 }
+pub enum RoutineDeed { Rename(str), Schema(str), Owner(str), Look(Vec<Look>) }
+pub struct TriggerSpec {
+    name: str, table: Name, replace: bool = false, constraint: bool = false, timing: i64 = 0, events: i64 = 0, columns: Vec<str> = [], each: bool = false, when: str = "", old: str = "", new: str = "",
+    call: Name, args: Vec<str> = [], pos: u64 = 0, late: i64 = 0,
+}
+
+// -- reading -----------------------------------------------------------------
+
+/// A type in an argument, which can be one that no column is of.
+fn Parser.arg_type(mut p: Parser) -> ArgSpec fails { SqlError } {
+    let pos = p.pos().at
+    let (t, _, named) = p.type_name()?
+    if p.take("%") { p.need("type")?; fail unsupported("%TYPE in the arguments of a function", pos) }
+    ArgSpec { ty: t, named: move named, pos }
+}
+/// Whether a name of an argument stands here, and its type after it.
+priv fn Parser.names_arg(p: Parser) -> bool {
+    if p.words[p.i].token is .Name(_) { return !(p.sees_at(1, ",") || p.sees_at(1, ")") || p.sees_at(1, ".") || p.sees_at(1, "[")) }
+    if p.sees("double") && p.sees_at(1, "precision") || p.sees("character") && p.sees_at(1, "varying") || p.sees("bit") && p.sees_at(1, "varying") { return false }
+    if p.sees("timestamp") || p.sees("time") { if p.sees_at(1, "with") || p.sees_at(1, "without") { return false } }
+    if p.i + 1 >= p.words.len() || !(p.words[p.i].token is .Word(_)) { return false }
+    match p.words[p.i + 1].token { .Name(_) => true, .Word(w) => !(w is "default" | "array" | "order"), _ => false }
+}
+priv fn Parser.arg(mut p: Parser) -> ArgSpec fails { SqlError } {
+    let mode = ""
+    for (word, letter) in [("inout", "b"), ("in", "i"), ("out", "o"), ("variadic", "v")] {
+        if mode == "" && p.sees(word) && !p.sees_at(1, ",") && !p.sees_at(1, ")") { p.i += 1; mode = letter.clone() }
+    }
+    if mode == "i" && p.take("out") { mode = "b" }
+    let name = if p.names_arg() { p.label()? } else { "" }
+    // The way can stand after the name too.
+    if mode == "" { for (word, letter) in [("inout", "b"), ("in", "i"), ("out", "o"), ("variadic", "v")] { if mode == "" && name != "" && p.take(word) { mode = letter.clone() } } }
+    let out = p.arg_type()?
+    out.name = move name
+    if mode != "" { out.mode = mode.clone() }
+    if p.take("default") || p.take("=") {
+        let from = p.words[p.i].from_
+        let _ = p.expr()?
+        out.default = p.default_text(from)
+    }
+    out
+}
+fn Parser.args(mut p: Parser) -> Vec<ArgSpec> fails { SqlError } {
+    let out: Vec<ArgSpec> = []
+    p.need("(")?
+    if p.take(")") || p.take_all(["*", ")"]) { return out }
+    while true {
+        let at = p.pos().at
+        if p.take_all(["order", "by"]) { fail unsupported("an aggregate over an ordered set", at) }
+        out.push(p.arg()?)
+        if p.sees("order") { continue }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    out
+}
+/// `f(int, text)`, or only `f`.
+fn Parser.routine_ref(mut p: Parser) -> RoutineRef fails { SqlError } {
+    let pos = p.pos().at
+    let name = p.table_name()?
+    RoutineRef { name: move name, args: if p.sees("(") { .Some(p.args()?) } else { .None }, pos }
+}
+fn Parser.literal(mut p: Parser) -> str fails { SqlError } {
+    let .Text(s) = p.words[p.i].token else { fail p.wrong() }
+    let s = s.clone()
+    p.i += 1
+    s
+}
+/// Where the text that stands here begins, without its quotes. 0 when it is written in another way.
+fn Parser.within(p: Parser) -> u64 {
+    let w = p.words[p.i].clone()
+    let .Text(s) = w.token else { return 0 }
+    if w.to - w.from_ < s.len() + 2 { return 0 }
+    let side = (w.to - w.from_ - s.len()) / 2
+    if p.sql[w.from_ + side..w.to - side] == s { w.from_ + side } else { 0 }
+}
+/// An error in a body as one in the statement with it.
+fn SqlError.inside(e: SqlError, within: u64) -> SqlError { let out = e.clone(); out.pos = if e.pos > 0 && within > 0 { e.pos + within } else { 0 }; out }
+priv fn Parser.look(mut p: Parser) -> Option<Look> fails { SqlError } {
+    if p.take("immutable") { return .Some(.Volatile(0)) }
+    if p.take("stable") { return .Some(.Volatile(1)) }
+    if p.take("volatile") { return .Some(.Volatile(2)) }
+    if p.take("strict") || p.take_all(["returns", "null", "on", "null", "input"]) { return .Some(.Strict(true)) }
+    if p.take_all(["called", "on", "null", "input"]) { return .Some(.Strict(false)) }
+    if p.sees("external") || p.sees("security") {
+        let _ = p.take("external")
+        p.need("security")?
+        let definer = p.take("definer")
+        if !definer { p.need("invoker")? }
+        return .Some(.Definer(definer))
+    }
+    if p.take("leakproof") { return .Some(.Leak(true)) }
+    if p.take_all(["not", "leakproof"]) { return .Some(.Leak(false)) }
+    if p.take("parallel") {
+        let pos = p.pos().at
+        return .Some(.Parallel(match p.label()? { "unsafe" => 0, "restricted" => 1, "safe" => 2, _ => fail bad_at("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", pos) }))
+    }
+    for w in ["cost", "rows"] {
+        if !p.take(w) { continue }
+        let n = p.digits()?
+        let n = n.clone()
+                return .Some(if w == "cost" { .Cost(move n) } else { .Rows(move n) })
+    }
+    if p.take("reset") { return .Some(if p.take("all") { .ResetAll } else { .Set { name: p.setting_name()?, value: .None } }) }
+    if p.take("set") {
+        let pos = p.pos().at
+        // `FROM CURRENT` takes what it is now, which is known only when it runs.
+        if p.sees_at(1, "from") { fail unsupported("SET ... FROM CURRENT", pos) }
+        let .Set { name, value, .. } = p.set()? else { fail p.wrong() }
+        return .Some(.Set { name: name.clone(), value: .Some(value.clone()) })
+    }
+    .None
+}
+fn Parser.create_routine(mut p: Parser, replace: bool, procedure: bool) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    let out = RoutineSpec { name: p.table_name()?, pos, replace, procedure, args: p.args()? }
+    if p.sees("returns") && !p.sees_at(1, "null") {
+        p.i += 1
+        if p.take("table") {
+            out.table = true
+            out.many = true
+            p.need("(")?
+            while true { let name = p.label()?; let a = p.arg_type()?; a.name = move name; a.mode = "t"; out.args.push(move a); if !p.take(",") { break } }
+            p.need(")")?
+        } else { out.many = p.take("setof"); out.gives = .Some(p.arg_type()?) }
+    }
+    while true {
+        let at = p.pos().at
+        if p.take("language") { out.language = match p.words[p.i].token { .Text(s) => lower(s), _ => p.label()? }; if p.words[p.i].token is .Text(_) { p.i += 1 }; continue }
+        if p.take("as") { out.within = p.within(); let body = p.literal()?; if p.sees(",") { fail unsupported("a function in C", at) }; out.body = .Some(move body); continue }
+        if p.take("window") { fail unsupported("CREATE FUNCTION ... WINDOW", at) }
+        if p.sees("transform") || p.sees("support") { fail unsupported("this CREATE FUNCTION", at) }
+        if p.take("return") {
+            let from = p.words[p.i].from_
+            let _ = p.expr()?
+            out.body = .Some("SELECT ${p.default_text(from)}")
+            out.atomic = 1
+            continue
+        }
+        if p.take_all(["begin", "atomic"]) {
+            let from = p.words[p.i].from_
+            let to = from
+            while !p.take("end") { let _ = p.statement()?; p.need(";")?; to = p.words[p.i - 1].to }
+            out.body = .Some(p.sql[from..to].clone())
+            out.atomic = 2
+            continue
+        }
+        let .Some(l) = p.look()? else { break }
+        out.looks.push(move l)
+    }
+    .CreateRoutine(move out)
+}
+fn Parser.alter_routine(mut p: Parser, what: str) -> Statement fails { SqlError } {
+    if what != "aggregate" { if p.tie(what)? is .Some(st) { return st.clone() } }
+    let target = p.routine_ref()?
+    let deed: RoutineDeed = if p.take_all(["rename", "to"]) { .Rename(p.name()?) } else if p.take_all(["owner", "to"]) { .Owner(p.user_name()?) } else if p.take_all(["set", "schema"]) { .Schema(p.name()?) } else {
+        let looks: Vec<Look> = []
+        if what == "aggregate" { fail p.wrong() }
+        while p.look()? is .Some(l) { looks.push(l.clone()) }
+        if looks.len() == 0 { fail p.wrong() }
+        let _ = p.take("restrict")
+        .Look(move looks)
+    }
+    .AlterRoutine { what: what.clone(), target: move target, deed: move deed }
+}
+fn Parser.drop_routine(mut p: Parser, what: str) -> Statement fails { SqlError } {
+    let if_exists = p.if_exists()
+    let names: Vec<RoutineRef> = [p.routine_ref()?]
+    while p.take(",") { names.push(p.routine_ref()?) }
+    .DropRoutine { what: what.clone(), names: move names, if_exists, cascade: p.cascades() }
+}
+/// `DO 'body'`, where the language can stand on either side.
+fn Parser.do_block(mut p: Parser) -> Statement fails { SqlError } {
+    let language = "plpgsql"
+    let body: Option<str> = .None
+    let at: u64 = 0
+    while true {
+        if p.take("language") { language = match p.words[p.i].token { .Text(s) => { let s = lower(s); p.i += 1; s }, _ => p.label()? }; continue }
+        if p.words[p.i].token is .Text(_) && body.is_none() { at = p.within(); body = .Some(p.literal()?); continue }
+        break
+    }
+    .Do { body: body ?? fail p.wrong(), language: move language, at }
+}
+fn Parser.create_trigger(mut p: Parser, replace: bool, constraint: bool) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    let out = TriggerSpec { name: p.name()?, table: plain(""), call: plain(""), replace, constraint, pos }
+    if p.take("before") {} else if p.take("after") { out.timing = 1 } else if p.take_all(["instead", "of"]) { out.timing = 2 } else { fail p.wrong() }
+    while true {
+        let bit = if p.take("insert") { ON_INSERT } else if p.take("delete") { ON_DELETE } else if p.take("truncate") { ON_TRUNCATE } else { p.need("update")?; ON_UPDATE }
+        if out.events & bit != 0 { fail bad_at("42601", "duplicate trigger events specified", p.pos().at) }
+        out.events = out.events | bit
+        if bit == ON_UPDATE && p.take("of") { out.columns.push(p.name()?); while p.take(",") { out.columns.push(p.name()?) } }
+        if !p.take("or") { break }
+    }
+    p.need("on")?
+    out.table = p.table_name()?
+    if p.take("from") { let _ = p.table_name()? }
+    while true {
+        if p.take_all(["not", "deferrable"]) { continue }
+        if p.take("deferrable") { out.late = std.num.max(out.late, 1); continue }
+        if p.take("initially") { if p.take("deferred") { out.late = 2 } else { p.need("immediate")? }; continue }
+        break
+    }
+    if p.take("referencing") {
+        while p.sees("old") || p.sees("new") {
+            let old = p.take("old")
+            if !old { p.need("new")? }
+            if p.take("row") { fail bad_at("0A000", "ROW variable naming in the REFERENCING clause is not supported", p.pos().at) }
+            p.need("table")?
+            let _ = p.take("as")
+            if old { out.old = p.name()? } else { out.new = p.name()? }
+        }
+    }
+    if p.take("for") { let _ = p.take("each"); out.each = p.take("row"); if !out.each { p.need("statement")? } }
+    if p.take("when") {
+        p.need("(")?
+        let from = p.words[p.i].from_
+        let _ = p.expr()?
+        out.when = p.default_text(from)
+        p.need(")")?
+    }
+    p.need("execute")?
+    if !p.take("function") { p.need("procedure")? }
+    out.call = p.table_name()?
+    p.need("(")?
+    if !p.take(")") {
+        while true {
+            out.args.push(match p.words[p.i].token { .Text(s) | .Name(s) | .Word(s) | .Number(s) => s.clone(), _ => fail p.wrong() })
+            p.i += 1
+            if !p.take(",") { break }
+        }
+        p.need(")")?
+    }
+    .CreateTrigger(move out)
+}
+
+// -- keeping -----------------------------------------------------------------
+
+const ON_INSERT: i64 = 1
+const ON_DELETE: i64 = 2
+const ON_UPDATE: i64 = 4
+const ON_TRUNCATE: i64 = 8
+
+pub struct Arg { name: str, mode: str, ty: Ty, default: str = "" }
+/// `language` is 0 for SQL and 1 for PL/pgSQL. `atomic` is 1 for a body that is `RETURN`, and 2 for `BEGIN ATOMIC`.
+/// `volatile` goes from 0 to 2, and `parallel` too, from unsafe on. `touches`: the body itself can change something.
+/// `calls` are the names that stand before brackets in the body, since those can change something as well.
+pub struct Routine {
+    oid: i64 = 0, schema: i64 = 0, name: str = "", procedure: bool = false, language: i64 = 0, volatile: i64 = 2, strict: bool = false, definer: bool = false, leak: bool = false, parallel: i64 = 0, atomic: i64 = 0,
+    many: bool = false, gives: Ty, touches: bool = false, args: Vec<Arg> = [], body: str = "", cost: str = "", rows: str = "", settings: Vec<(str, str)> = [], calls: Vec<str> = [],
+}
+priv const SEPARATOR: str = "\u{1f}"
+priv fn joined_texts(xs: Vec<str>) -> str { std.text.join(xs, SEPARATOR) }
+priv fn parted(s: str) -> Vec<str> { if s == "" { [] } else { [x.clone() for x in s.split(SEPARATOR)] } }
+priv fn yes(b: bool) -> i64 { if b { 1 } else { 0 } }
+fn Routine.object(r: Routine) -> Object {
+    let numbers: Vec<i64> = [yes(r.procedure), r.language, r.volatile, yes(r.strict), yes(r.definer), yes(r.leak), r.parallel, r.atomic, yes(r.many), r.gives.code(), yes(r.gives.array), yes(r.touches)]
+    let texts: Vec<str> = [r.body.clone(), r.cost.clone(), r.rows.clone(), joined_texts([a.0.clone() for a in r.settings]), joined_texts([a.1.clone() for a in r.settings]), joined_texts(r.calls)]
+    for a in r.args { numbers.push(a.mode.byte(0).to_i64()); numbers.push(a.ty.code()); numbers.push(yes(a.ty.array)); texts.push(a.name.clone()); texts.push(a.default.clone()) }
+    Object { class: .Function, oid: r.oid, schema: r.schema, name: r.name.clone(), texts: move texts, numbers: move numbers }
+}
+fn Object.routine(o: Object, db: Db) -> Routine {
+    let n = o.numbers
+    let names = parted(o.texts[3])
+    // A setting can be empty, and so can all of them.
+    let values = [x.clone() for x in o.texts[4].split(SEPARATOR)]
+    let args: Vec<Arg> = []
+    for i in 0..(n.len() - 12) / 3 {
+        args.push(Arg { name: o.texts[6 + 2 * i].clone(), mode: match n[12 + 3 * i] { 105 => "i", 111 => "o", 98 => "b", 118 => "v", _ => "t" },
+            ty: db.type_coded(n[13 + 3 * i], n[14 + 3 * i] != 0) ?? ty(.Unknown), default: o.texts[7 + 2 * i].clone() })
+    }
+    Routine { oid: o.oid, schema: o.schema, name: o.name.clone(), procedure: n[0] != 0, language: n[1], volatile: n[2], strict: n[3] != 0, definer: n[4] != 0, leak: n[5] != 0, parallel: n[6], atomic: n[7], many: n[8] != 0,
+        gives: db.type_coded(n[9], n[10] != 0) ?? ty(.Unknown), touches: n[11] != 0, args: move args, body: o.texts[0].clone(), cost: o.texts[1].clone(), rows: o.texts[2].clone(),
+        settings: [(names[i].clone(), values[i].clone()) for i in 0..names.len()], calls: parted(o.texts[5]) }
+}
+fn Db.routine(db: Db, oid: i64, me: u64) -> Option<Routine> { if db.object(.Function, oid, me) is .Some(i) { .Some(db.objects[i].routine(db)) } else { .None } }
+/// What a call gives it, and what comes back.
+fn Routine.takes(r: Routine) -> Vec<Arg> { [a.clone() for a in r.args if a.mode is "i" | "b" | "v"] }
+fn Routine.outs(r: Routine) -> Vec<Arg> { [a.clone() for a in r.args if a.mode is "o" | "b" | "t"] }
+/// The columns of what it gives, when that is a row: those of its arguments, or of the type.
+fn Routine.columns(r: Routine, db: Db, me: u64) -> Vec<(str, Ty, i64)> {
+    let outs = r.outs()
+    if outs.len() > 0 { return [(if outs[i].name == "" { "column${i + 1}" } else { outs[i].name.clone() }, outs[i].ty, -1) for i in 0..outs.len()] }
+    if r.gives.is(.Record) { db.fields(r.gives.id, me) } else { [] }
+}
+/// Does away with one, with all that needs it, and says what else that was.
+fn Ctx.drop_routine_oid(mut c: Ctx, mut db: Db, oid: i64) -> Vec<str> needs { Machine } fails { SqlError } {
+    let also: Vec<str> = []
+    let .Some(r) = db.routine(oid, c.me) else { return also }
+    for u in c.routine_users(db, r) { for l in c.lose_user(mut db, u)? { also.push(l.clone()) } }
+    db.drop_objects_on(oid, c.me)
+    db.drop_object(.Function, oid, c.me)
+    also
+}
+fn Routine.trigger(r: Routine) -> bool { r.gives.id == 2279 }
+fn Routine.shown_as(r: Routine, db: Db, me: u64) -> str { "${if r.procedure { "procedure" } else { "function" }} ${db.spelled(r.shown(db, me), me)}" }
+/// `f(integer,text)`, as errors name it.
+fn Routine.signature(r: Routine) -> str { "${r.name}(${std.text.join([a.ty.name() for a in r.takes()], ",")})" }
+/// The same with its schema where that is not looked through.
+fn Routine.shown(r: Routine, db: Db, me: u64) -> str {
+    let near = db.search.contains(r.schema)
+    "${if near { "" } else { "${quote_name(db.schema_name(r.schema))}." }}${quote_name(r.name)}(${std.text.join([a.ty.name() for a in r.takes()], ",")})"
+}
+fn Db.routines(db: Db, me: u64) -> Vec<Routine> { [o.routine(db) for o in db.objects if o.class is .Function && o.there(me)] }
+/// The number of the routine that a text names, with its arguments or without.
+fn Db.read_routine(db: Db, s: str, whole: bool, me: u64) -> i64 fails { SqlError } {
+    if s == "-" { return 0 }
+    let from = std.bytes.find_byte(s, 0, s.len(), '(')
+    if whole && from >= s.len() { fail bad("22P02", "expected a left parenthesis") }
+    let n = read_name(s[0..std.num.min(from, s.len())].clone())?
+    let all = db.routines_named(n, me)
+    if !whole && all.len() == 0 && handler_number(n.name) != 0 { return handler_number(n.name) }
+    if whole {
+        if !s.trim().ends_with(")") { fail bad("22P02", "expected a right parenthesis") }
+        let inner = s.trim()[from + 1..s.trim().len() - 1].clone()
+        let types: Vec<Ty> = []
+        if inner.trim() != "" { for w in split_top(inner) { types.push(db.read_type(w, me)?.base()) } }
+        for r in all { if [a.ty for a in r.takes()] == types { return r.oid } }
+        fail bad("42883", "function \"$s\" does not exist")
+    }
+    if all.len() > 1 { fail bad("42725", "more than one function named \"$s\"") }
+    if all.len() == 0 { fail bad("42883", "function \"$s\" does not exist") }
+    all[0].oid
+}
+/// A text at its commas, except for those in brackets.
+priv fn split_top(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1 } else if c == ',' && depth == 0 { out.push(s[from..i].trim().clone()); from = i + 1 }
+    }
+    out.push(s[from..s.len()].trim().clone())
+    out
+}
+fn Db.has_routine(db: Db, n: Name, me: u64) -> bool {
+    if !db.objects.any({ o => o.class is .Function && o.name == n.name }) { return false }
+    let spaces = db.spaces(n, me)
+    db.objects.any({ o => o.class is .Function && o.name == n.name && o.there(me) && spaces.contains(o.schema) })
+}
+fn Db.routines_named(db: Db, n: Name, me: u64) -> Vec<Routine> {
+    let out: Vec<Routine> = []
+    let all = [i for i in 0..db.objects.len() if db.objects[i].class is .Function && db.objects[i].name == n.name && db.objects[i].there(me)]
+    if all.len() == 0 { return out }
+    for s in db.spaces(n, me) { for i in all { if db.objects[i].schema == s {
+        let r = db.objects[i].routine(db)
+        // One further on is hidden by one with the same arguments.
+        let types = [a.ty for a in r.takes()]
+        if !out.any({ x => [a.ty for a in x.takes()] == types }) { out.push(move r) }
+    } } }
+    out
+}
+
+/// Whether a text changes something when it runs, and which functions it names.
+fn deeds_of(sql: str) -> (bool, Vec<str>) {
+    let words = lex(sql) catch { _ => return (true, []) }
+    let touches = false
+    let calls: Vec<str> = []
+    for i in 0..words.len() {
+        match words[i].token {
+            .Word(w) | .Name(w) => {
+                if i + 1 < words.len() && words[i + 1].token is .Op("(") && !calls.contains(w) { calls.push(w.clone()) }
+                if w is "insert" | "update" | "delete" | "create" | "drop" | "alter" | "truncate" | "execute" | "refresh" | "lock" | "comment" | "grant" | "revoke" | "nextval" | "setval" | "call" | "do" | "merge" | "into" | "reindex" | "import" | "share" {
+                    touches = true
+                }
+            }
+            _ => {}
+        }
+    }
+    (touches, move calls)
+}
+/// Whether something that these names mean can change the database.
+fn Db.may_write(db: Db, names: Vec<str>, me: u64) -> bool {
+    if names.len() == 0 || !db.objects.any({ o => o.class is .Function }) { return false }
+    let all = names.clone()
+    let i: u64 = 0
+    while i < all.len() {
+        for o in db.objects {
+            if !(o.class is .Function) || o.name != all[i] || !o.there(me) { continue }
+            // One that says that it changes nothing is held to that.
+            if o.numbers[0] == 0 && o.numbers[2] < 2 { continue }
+            if o.numbers[11] != 0 { return true }
+            for x in parted(o.texts[5]) { if !all.contains(x) { all.push(x.clone()) } }
+        }
+        i += 1
+    }
+    false
+}
+fn Db.writes(db: Db, r: Routine, me: u64) -> bool { r.procedure || (r.volatile == 2 && (r.touches || db.may_write(r.calls, me))) }
+
+// -- what a call means --------------------------------------------------------
+
+/// What a type that stands for others is for this call. `any` is what the first one of them was given.
+fn stands_for(t: Ty, any: Ty) -> Ty {
+    match t.id { 2283 | 2776 | 3500 | 5077 | 5079 | 5080 => if t.array { any.list() } else { any }, 2277 | 5078 => any.list(), _ => t }
+}
+fn is_any(t: Ty) -> bool { t.id is 2283 | 2776 | 2277 | 3500 | 5077 | 5078 | 5079 | 5080 }
+/// A routine that a call can mean: what its arguments become, what it gives, and which of them were given in which place.
+pub struct Match { r: Routine, types: Vec<Ty>, gives: Ty, places: Vec<Option<u64>>, any: Ty, spread: bool }
+/// `names` are those of the arguments that were given by name, after `plain` that were not.
+fn suits_call(r: Routine, given: Vec<Ty>, names: Vec<str>, easy: Vec<(Ty, Ty)>) -> Option<(Match, u64)> {
+    let takes = r.takes()
+    let many = takes.len() > 0 && takes[takes.len() - 1].mode == "v"
+    // With `VARIADIC` the last one is all of them at once.
+    let called: Option<str> = if names.len() > 0 { spread_name(names[names.len() - 1]) } else { .None }
+    let whole = called.is_some() || (names.len() == 1 && names[0] == "VARIADIC")
+    let names: Vec<str> = if called is .Some(n) { let all = names.clone(); all[all.len() - 1] = n.clone(); move all } else if whole { [] } else { names.clone() }
+    let bare = given.len() - names.len()
+    // A domain counts as what it is over, and only comes first where it is taken itself.
+    let exact = given
+    let given: Vec<Ty> = [if g.domain != 0 { g.base() } else { g } for g in exact]
+    // Once as it says, and once with the last one for any number.
+    for spread in [false, true] {
+        if spread && (!many || names.len() > 0 || given.len() < takes.len()) { continue }
+        if !spread && (given.len() > takes.len() || (whole && !(many && (called.is_some() || given.len() == takes.len()))) || (many && !whole && names.len() == 0 && given.len() == takes.len())) {
+            continue
+        }
+        let places: Vec<Option<u64>> = [if i < bare { .Some(i) } else { .None } for i in 0..takes.len()]
+        let good = true
+        for k in 0..names.len() {
+            let .Some(at) = takes.find_index({ a => a.name == names[k] }) else { good = false; break }
+            // One that takes any number of them is only meant by its name with `VARIADIC`.
+            if places[at].is_some() || (takes[at].mode == "v" && called.is_none()) { good = false; break }
+            places[at] = .Some(bare + k)
+        }
+        if !good { continue }
+        if !spread { for i in 0..takes.len() { if places[i].is_none() && takes[i].default == "" { good = false } } }
+        if !good { continue }
+        let any = ty(.Unknown)
+        let wanted: Vec<Ty> = [if spread && i + 1 >= takes.len() { takes[takes.len() - 1].ty.item() } else { takes[i].ty } for i in 0..(if spread { given.len() } else { takes.len() })]
+        if spread { places = [.Some(i) for i in 0..given.len()] }
+        for i in 0..wanted.len() {
+            if !is_any(wanted[i]) { continue }
+            let .Some(k) = places[i] else { continue }
+            let g = given[k]
+            if g.is(.Unknown) { continue }
+            let own = if wanted[i].id is 2277 | 5078 { if !g.array { good = false }; g.item() } else { g }
+            if any.is(.Unknown) {
+                any = own
+            } else if any != own {
+                if wanted[i].id is 5077 | 5078 | 5079 && turns_into(own, any) {
+                } else if wanted[i].id is 5077 | 5078 | 5079 && turns_into(any, own) {
+                    any = own
+                } else {
+                    good = false
+                }
+            }
+        }
+        if any.is(.Unknown) { any = ty(.Text) }
+        let same: u64 = 0
+        for i in 0..wanted.len() {
+            wanted[i] = stands_for(wanted[i], any)
+            let .Some(k) = places[i] else { continue }
+            if wanted[i].is(.Record) && wanted[i].id == 0 && given[k].is(.Record) && given[k].id != 0 {
+                wanted[i] = given[k].base()
+                same += 1
+            } else if given[k].base() == wanted[i].base() {
+                same += if exact[k].domain != 0 && exact[k].domain == wanted[i].domain { 5 } else { 4 }
+            } else if given[k].is(.Unknown) {
+                same += if wanted[i].is_text() { 2 } else { 0 }
+            } else if turns_into(given[k], wanted[i]) || (wanted[i].item().is(.Bpchar) && given[k].item().is_text() && given[k].array == wanted[i].array) || easy.contains((given[k].base(), wanted[i].base())) || given[k].is(.Record) && given[k].id == 0 && wanted[i].is(.Record) {
+                same += 1
+            } else {
+                good = false
+            }
+        }
+        if !good { continue }
+        // One that takes just as many comes before one with defaults or for any number.
+        let rank = same * 4 + (if spread { 0 } else if given.len() == takes.len() { 2 } else { 1 })
+        let gives = stands_for(r.gives, any)
+        return .Some((Match { r: r.clone(), types: move wanted, gives, places: move places, any, spread }, rank))
+    }
+    .None
+}
+/// The routine that a call means, or `.None` when there is none of that name for these arguments.
+fn Db.call_of(db: Db, n: Name, given: Vec<Ty>, names: Vec<str>, pos: u64, me: u64) -> Option<Match> fails { SqlError } {
+    let best: Option<(Match, u64)> = .None
+    let twice = false
+    let easy = db.easy_casts(me)
+    for r in db.routines_named(n, me) {
+        let .Some((m, rank)) = suits_call(r, given, names, easy) else { continue }
+        if best is .Some((_, high)) { if rank < high { continue }; twice = rank == high } else { twice = false }
+        best = .Some((m.clone(), rank))
+    }
+    if twice {
+        fail SqlError { code: "42725", msg: "function ${n.shown()}(${type_names(given)}) is not unique", pos, hint: "Could not choose a best candidate function. You might need to add explicit type casts." }
+    }
+    if best is .Some((m, _)) { .Some(m.clone()) } else { .None }
+}
+
+// -- defining ----------------------------------------------------------------
+
+fn Db.arg_meant(db: Db, a: ArgSpec, me: u64) -> Ty fails { SqlError } {
+    if a.ty.kind is .Named && a.named.schema is "" | "pg_catalog" && a.named.name == "void" && !a.ty.array { return ty(.Void) }
+    db.meant(a.ty, a.named, a.pos, me)?
+}
+priv fn Routine.look(mut r: Routine, c: Ctx, l: Look) fails { SqlError } {
+    match l {
+        .Volatile(n) => r.volatile = n, .Strict(b) => r.strict = b, .Definer(b) => r.definer = b, .Leak(b) => r.leak = b, .Parallel(n) => r.parallel = n,
+        .Cost(n) => r.cost = n.clone(),
+        .Rows(n) => { if !r.many { fail bad("22023", "ROWS is not applicable when function does not return a set") }; r.rows = n.clone() }
+        .ResetAll => r.settings = [],
+        .Set { name, value } => {
+            let name = lower(name)
+            r.settings.retain({ s => s.0 != name })
+            if value is .Some(v) {
+                if !(c.settings.any({ s => lower(s.0) == name }) || name.contains(".") || quiet_setting(name)) {
+                    fail bad("42704", "unrecognized configuration parameter \"$name\"")
+                }
+                r.settings.push((name.clone(), if has_form(name) { fitted(name, v)? } else { v.clone() }))
+            }
+        }
+    }
+}
+fn Ctx.create_routine(mut c: Ctx, mut db: Db, s: RoutineSpec) -> Answer needs { Machine } fails { SqlError } {
+    let tag = if s.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }
+    let schema = db.home(s.name, c.me)?
+    let r = Routine { schema, name: s.name.name.clone(), procedure: s.procedure, gives: ty(.Void), many: s.many, atomic: s.atomic }
+    let defaults = false
+    for i in 0..s.args.len() {
+        let a = s.args[i]
+        let t = db.arg_meant(a, c.me)?
+        if t.is(.Void) || t.id == 2279 || t.id == 3838 {
+            fail bad_at("42P13", if t.is(.Void) { "functions cannot accept arguments of type void" } else { "functions cannot accept arguments of type ${t.name()}" }, a.pos)
+        }
+        if a.name != "" {
+            for k in 0..i {
+                let b = s.args[k]
+                if b.name == a.name && !((a.mode == "i" || a.mode == "v") && b.mode is "o" | "t" || (b.mode == "i" || b.mode == "v") && a.mode is "o" | "t") {
+                    fail bad_at("42P13", "parameter name \"${a.name}\" used more than once", a.pos)
+                }
+            }
+        }
+        if a.mode == "v" {
+            if !t.array && t.id != 2277 && t.id != 5078 { fail bad_at("42P13", "VARIADIC parameter must be an array", a.pos) }
+            if s.args.view_of()[i + 1..s.args.len()].any({ b => b.mode is "i" | "b" | "v" }) {
+                fail bad_at("42P13", "VARIADIC parameter must be the last input parameter", a.pos)
+            }
+        }
+        let text = ""
+        if a.mode is "i" | "b" | "v" {
+            if a.default != "" {
+                defaults = true
+                text = db.fixed_text(a.default, c.me)?
+                let b = binder(c.me)
+                b.scopes.push(Scope {})
+                let x = b.expr(db, parse_expr(text)?)?
+                if !is_any(t) && !stores_into(x.ty, t) { fail bad("42804", "argument of DEFAULT must be type ${t.name()}, not type ${x.ty.name()}") }
+            } else if defaults { fail bad_at("42P13", "input parameters after one with a default value must also have defaults", a.pos) }
+        } else if a.default != "" { fail bad_at("42P13", "only input parameters can have default values", a.pos) }
+        r.args.push(Arg { name: a.name.clone(), mode: a.mode.clone(), ty: t, default: move text })
+    }
+    let outs = r.outs()
+    // What is given is either said, or what the arguments for it make.
+    let own: Ty = if outs.len() == 1 && !s.table { outs[0].ty } else if s.table && outs.len() == 1 { outs[0].ty } else { ty(.Record) }
+    if s.gives is .Some(g) {
+        r.gives = db.arg_meant(g, c.me)?
+        if outs.len() > 0 && r.gives.base() != own.base() {
+            fail bad("42P13",
+                if outs.len() == 1 {
+                    "function result type must be ${own.name()} because of OUT parameters"
+                } else {
+                    "function result type must be record because of OUT parameters"
+                })
+        }
+    } else if outs.len() > 0 { r.gives = own } else if !s.procedure { fail bad("42P13", "function result type must be specified") }
+    if s.procedure && s.gives.is_some() { fail bad("42601", "syntax error at or near \"RETURNS\"") }
+    if is_any(r.gives) && !r.args.any({ a => is_any(a.ty) && a.mode is "i" | "b" | "v" }) {
+        fail SqlError { code: "42P13", msg: "cannot determine result data type",
+            detail: "A result of type ${r.gives.name()} requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange." }
+    }
+    let body = s.body.clone() ?? fail bad("42P13", "no function body specified")
+    let language = if s.language == "" { if s.atomic == 0 { fail bad("42P13", "no language specified") }; "sql" } else { s.language.clone() }
+    r.language = match language {
+        "sql" => 0, "plpgsql" => 1, "c" | "internal" => fail unsupported("a function in the language \"$language\"", s.pos),
+        _ => fail SqlError { code: "42704", msg: "language \"$language\" does not exist",
+            hint: if language is "plperl" | "plpython3u" | "pltcl" { "Use CREATE EXTENSION to load the language into the database." } else { "" } },
+    }
+    c.may_speak(db, language)?
+    let many = if r.language == 0 { "SQL" } else { "PL/pgSQL" }
+    if r.args.any({ a => a.ty.is(.Unknown) && !a.ty.array }) {
+        fail bad(if r.language == 0 { "42P13" } else { "0A000" },
+            if r.language == 0 { "SQL functions cannot have arguments of type unknown" } else { "PL/pgSQL functions cannot accept type unknown" })
+    }
+    if r.gives.is(.Unknown) && !r.gives.array { fail bad(if r.language == 0 { "42P13" } else { "0A000" }, "$many functions cannot return type unknown") }
+    if r.language == 0 && r.args.any({ a => a.mode != "o" && a.ty.is(.Record) && a.ty.id == 0 }) { fail bad("42P13", "SQL functions cannot have arguments of type record") }
+    if r.language == 0 && (r.trigger() || r.gives.id == 3838) { fail bad("42P13", "SQL functions cannot return type ${r.gives.name()}") }
+    r.body = move body
+    for l in s.looks { r.look(c, l)? }
+    let (touches, calls) = deeds_of(r.body)
+    r.touches = touches
+    r.calls = move calls
+    // The one that it takes the place of has to give the same.
+    let types = [a.ty for a in r.takes()]
+    for o in db.routines(c.me) {
+        if o.schema != schema || o.name != r.name || [a.ty for a in o.takes()] != types { continue }
+        if !s.replace { fail bad("42723", "function \"${r.name}\" already exists with same argument types") }
+        if o.procedure != r.procedure || o.sums() {
+            fail SqlError { code: "42809", msg: "cannot change routine kind",
+                detail: "\"${r.name}\" is ${if o.sums() { "an aggregate function" } else if o.procedure { "a procedure" } else { "a function" }}." }
+        }
+        if o.gives != r.gives || o.many != r.many || [a.ty for a in o.outs()] != [a.ty for a in r.outs()] {
+            fail SqlError { code: "42P13",
+                msg: if o.procedure { "cannot change whether a procedure has output parameters" } else { "cannot change return type of existing function" },
+                detail: if o.gives.is(.Record) && r.gives.is(.Record) { "Row type defined by OUT parameters is different." } else { "" },
+                hint: "Use DROP FUNCTION ${o.signature()} first." }
+        }
+        let (old, new) = (o.takes(), r.takes())
+        for i in 0..old.len() {
+            if old[i].name != "" && old[i].name != new[i].name {
+                fail SqlError { code: "42P13", msg: "cannot change name of input parameter \"${old[i].name}\"", hint: "Use DROP FUNCTION ${o.signature()} first." }
+            }
+            if old[i].default != "" && new[i].default == "" {
+                fail SqlError { code: "42P13", msg: "cannot remove parameter defaults from existing function", hint: "Use DROP FUNCTION ${o.signature()} first." }
+            }
+        }
+        r.oid = o.oid
+    }
+    let quiet = c.settings.any({ s => s.0 == "check_function_bodies" && lower(s.1) is "off" | "false" | "no" | "0" })
+    if r.oid == 0 { r.oid = db.new_oid() }
+    let oid = r.oid
+    c.codes.retain({ x => x.0 != oid })
+    db.put_object(r.object(), c.me)
+    if !quiet { c.check_routine(mut db, r, s.within)? }
+    done(tag)
+}
+/// The routine that a statement names.
+fn Ctx.need_routine(c: Ctx, db: Db, what: str, ref_: RoutineRef) -> Routine fails { SqlError } {
+    if ref_.name.schema != "" { let _ = db.need_schema(ref_.name.schema, c.me)? }
+    let all = db.routines_named(ref_.name, c.me)
+    let missing = if what is "function" | "any function" { "function" } else { what.clone() }
+    if ref_.args is .Some(given) {
+        let types: Vec<Ty> = []
+        let whole: Vec<Ty> = []
+        for a in given { let t = db.arg_meant(a, c.me)?; whole.push(t); if a.mode is "i" | "b" | "v" { types.push(t) } }
+        for r in all {
+            if [a.ty for a in r.takes()] != types && !(r.procedure && [a.ty for a in r.args] == whole) { continue }
+            if what is "function" | "any function" && r.procedure { fail bad("42809", "${r.signature()} is not a function") }
+            if what == "aggregate" && !r.sums() { fail bad("42809", "function ${r.signature()} is not an aggregate") }
+            if what == "function" && r.sums() { fail bad("42809", "\"${r.name}\" is an aggregate function") }
+            if what == "procedure" && !r.procedure { fail bad("42809", "${r.signature()} is not a procedure") }
+            return r.clone()
+        }
+        fail bad("42883", "$missing ${ref_.name.shown()}(${std.text.join([t.name() for t in types], ",")}) does not exist")
+    }
+    let fit = [r.clone() for r in all if what == "routine" || r.procedure == (what == "procedure")]
+    if fit.len() == 0 { fail bad("42883", "could not find a $missing named \"${ref_.name.shown()}\"") }
+    if fit.len() > 1 {
+        fail SqlError { code: "42725", msg: "$missing name \"${ref_.name.shown()}\" is not unique", hint: "Specify the argument list to select the $missing unambiguously." }
+    }
+    fit[0].clone()
+}
+fn Ctx.alter_routine(mut c: Ctx, mut db: Db, what: str, target: RoutineRef, deed: RoutineDeed) -> Answer fails { SqlError } {
+    let r = c.need_routine(db, what, target)?
+    let types = [a.ty for a in r.takes()]
+    match deed {
+        .Owner(name) => { c.hand_over(mut db, "f", r.oid, name, false)?; return done("ALTER ${upper(what)}") }
+        .Rename(to) => {
+            if db.routines(c.me).any({ o => o.schema == r.schema && o.name == to && [a.ty for a in o.takes()] == types }) {
+                fail bad("42723", "function ${Routine.named(r, to)} already exists in schema \"${db.schema_name(r.schema)}\"")
+            }
+            c.stays_known(db, r)?
+            r.name = to.clone()
+        }
+        .Schema(to) => {
+            let there = db.need_schema(to, c.me)?
+            if there == CATALOG || there == INFORMATION { fail bad("42501", "permission denied for schema $to") }
+            if there != r.schema && db.routines(c.me).any({ o => o.schema == there && o.name == r.name && [a.ty for a in o.takes()] == types }) {
+                fail bad("42723", "function ${r.signature()} already exists in schema \"$to\"")
+            }
+            if there != r.schema { c.stays_known(db, r)? }
+            r.schema = there
+        }
+        .Look(looks) => for l in looks { r.look(c, l)? },
+    }
+    db.put_object(r.object(), c.me)
+    done("ALTER ${upper(what)}")
+}
+fn Routine.named(r: Routine, to: str) -> str { let o = r.clone(); o.name = to.clone(); o.signature() }
+/// Defaults, checks, views and the like have the name of a function in their text.
+priv fn Ctx.stays_known(c: Ctx, db: Db, r: Routine) fails { SqlError } {
+    for u in c.routine_users(db, r) { if !u.loss.numbered() { fail unsupported("a new name for a function that ${u.what} needs", 0) } }
+}
+/// `needs` is what it needs, when that is not the function itself.
+pub struct RoutineUser { oid: i64, what: str, loss: RoutineLoss, needs: str = "" }
+/// Whether it knows the function by its number, and not by its name.
+priv fn RoutineLoss.numbered(l: RoutineLoss) -> bool { l is .Trigger { .. } | .Event(_) | .Sum(_) | .Operator(_) | .Cast(_) | .Class(_) }
+/// Drops something that needed a function, and says what that was and what went with it.
+priv fn Ctx.lose_user(mut c: Ctx, mut db: Db, u: RoutineUser) -> Vec<str> needs { Machine } fails { SqlError } {
+    let also: Vec<str> = [db.spelled("drop cascades to ${u.what}", c.me)]
+    if u.loss is .Operator(o) {
+        for l in c.drop_oper_oid(mut db, o)? { also.push(l.clone()) }
+    } else if u.loss is .Cast(o) {
+        for l in c.drop_cast_oid(mut db, o)? { also.push(l.clone()) }
+    } else {
+        c.lose(mut db, u.loss)?
+    }
+    also
+}
+pub enum RoutineLoss { Trigger { oid: i64 }, Default { table: i64, name: str }, Column { table: i64, name: str }, Constraint { table: i64, name: str },
+    Index { table: i64, name: str }, Relation(i64), Domain { of: i64, name: str }, Policy(i64), Event(i64), Sum(i64), Operator(i64), Cast(i64), Class(i64) }
+priv fn names_routine(text: str, name: str) -> bool {
+    if !text.contains(name) { return false }
+    let (_, calls) = deeds_of(text)
+    calls.contains(name)
+}
+/// What there is only as long as a routine is.
+fn Ctx.routine_users(c: Ctx, db: Db, r: Routine) -> Vec<RoutineUser> {
+    let out: Vec<RoutineUser> = []
+    // With another one of this name that a call can mean, the text does not say which.
+    let n = r.name
+    for t in db.tables {
+        if !t.there(c.me) { continue }
+        let shown = relation_name(db, t.oid, c.me)
+        if t.kind != "" { if names_routine(t.view, n) { out.push(RoutineUser { oid: t.oid, what: "${t.word()} $shown", loss: .Relation(t.oid) }) }; continue }
+        for k in t.columns {
+            if names_routine(k.default, n) {
+                out.push(RoutineUser { oid: t.oid, what: "default value for column ${k.name} of table $shown", loss: .Default { table: t.oid, name: k.name.clone() } })
+            }
+            if names_routine(k.made_of, n) { out.push(RoutineUser { oid: t.oid, what: "column ${k.name} of table $shown", loss: .Column { table: t.oid, name: k.name.clone() } }) }
+        }
+        for k in t.checks {
+            if names_routine(k.text, n) {
+                out.push(RoutineUser { oid: k.oid, what: "constraint ${k.name} on table $shown", loss: .Constraint { table: t.oid, name: k.name.clone() } })
+            }
+        }
+        for x in t.indexes {
+            if names_routine(x.filter, n) || x.texts.any({ s => names_routine(s, n) }) {
+                out.push(RoutineUser { oid: x.oid, what: "index ${quote_name(x.name)}", loss: .Index { table: t.oid, name: x.name.clone() } })
+            }
+        }
+    }
+    for o in db.objects {
+        if !o.there(c.me) { continue }
+        if o.class is .Policy && (names_routine(o.texts[1], n) || names_routine(o.texts[2], n)) {
+            out.push(RoutineUser { oid: o.oid, what: policy_title(db, o.policy(), c.me), loss: .Policy(o.oid) })
+        }
+        if o.class is .Function && o.numbers[1] == AGGREGATE { let a = o.routine(db); if a.needs(r.oid) { out.push(RoutineUser { oid: o.oid, what: "function ${a.shown(db, c.me)}", loss: .Sum(o.oid) }) } }
+        if o.class is .Event && o.numbers[1] == r.oid { out.push(RoutineUser { oid: o.oid, what: "event trigger ${quote_name(o.name)}", loss: .Event(o.oid) }) }
+        if o.class is .Trigger && o.numbers[0] == r.oid {
+            out.push(RoutineUser { oid: o.oid, what: "trigger ${o.name} on table ${relation_name(db, o.on, c.me)}", loss: .Trigger { oid: o.oid } })
+        }
+        if o.class is .Type && o.numbers[0] == A_DOMAIN {
+            for k in 0..(o.texts.len() - 1) / 2 {
+                if names_routine(o.texts[2 + 2 * k], n) {
+                    out.push(RoutineUser { oid: o.numbers[5 + 2 * k], what: "constraint ${quote_name(o.texts[1 + 2 * k])} on domain ${type_mark(o.oid)}",
+                        loss: .Domain { of: o.oid, name: o.texts[1 + 2 * k].clone() } })
+                }
+            }
+        }
+    }
+    for u in c.worked_by(db, r.oid) { out.push(u.clone()) }
+    out.sort_by({ (a: RoutineUser, b: RoutineUser) -> std.Ordering => a.oid.cmp(b.oid) })
+    out
+}
+fn Ctx.drop_routines(mut c: Ctx, mut db: Db, what: str, names: Vec<RoutineRef>, if_exists: bool, cascade: bool) -> Answer needs { Machine } fails { SqlError } {
+    let out = done("DROP ${upper(what)}")
+    let all: Vec<Routine> = []
+    for n in names {
+        let r = c.need_routine(db, what, n) catch { e => {
+            if e.code == "42809" && e.msg.ends_with("is an aggregate function") {
+                fail SqlError { code: "42809", msg: e.msg.clone(), hint: "Use DROP AGGREGATE to drop aggregate functions." }
+            }
+            if !if_exists || !(e.code is "42883" | "3F000" | "42704") { fail move e }
+            out.notices.push(if e.code == "42883" {
+                "$what ${n.name.shown()}(${if n.args is .Some(a) { std.text.join([(db.arg_meant(x, c.me) catch { _ => ty(.Unknown) }).name() for x in a], ",") } else { "" }}) does not exist, skipping"
+            } else {
+                "${e.msg}, skipping"
+            })
+            continue
+        } }
+        if !all.any({ o => o.oid == r.oid }) { all.push(move r) }
+    }
+    let also: Vec<str> = []
+    for r in all {
+        let users = c.routine_users(db, r)
+        // Whether they mean this one or another of the same name cannot be told, unless there is no other.
+        if users.any({ u => !u.loss.numbered() }) && db.routines(c.me).any({ o => o.name == r.name && o.oid != r.oid }) { users.retain({ u => u.loss.numbered() }) }
+        users.retain({ u => if u.loss is .Sum(oid) { !all.any({ x => x.oid == oid }) } else { true } })
+        if users.len() > 0 && !cascade {
+            let more: Vec<RoutineUser> = []
+            for u in users {
+                more.push(u.clone())
+                let at: Option<u64> = match u.loss { .Operator(o) => db.object(.Operator, o, c.me), .Cast(o) => db.object(.Cast, o, c.me), _ => .None }
+                if at is .Some(i) { for w in c.oper_users(db, db.objects[i]) { if !more.any({ x => x.what == w.what && x.needs == w.needs }) { more.push(w.clone()) } } }
+            }
+            users = move more
+            fail in_use("function ${r.shown(db, c.me)}", all.len(), std.text.join(["${u.what} depends on ${if u.needs == "" { "function ${r.shown(db, c.me)}" } else { u.needs }}" for u in users], "\n"))
+        }
+        for u in users { for l in c.lose_user(mut db, u)? { also.push(l.clone()) } }
+        db.drop_objects_on(r.oid, c.me)
+        db.drop_object(.Function, r.oid, c.me)
+    }
+    say_also(mut out, also)
+    out
+}
+fn Ctx.lose(mut c: Ctx, mut db: Db, loss: RoutineLoss) needs { Machine } fails { SqlError } {
+    let on = match loss { .Default { table, .. } | .Column { table, .. } | .Constraint { table, .. } | .Index { table, .. } => table, _ => 0 }
+    let full = plain("")
+    if db.table_of(on, c.me) is .Some(i) {
+        full = Name { schema: if db.tables[i].temp != 0 { "pg_temp" } else { db.schema_name(db.tables[i].schema) }, name: db.tables[i].name.clone() }
+    }
+    match loss {
+        .Trigger { oid } => c.lose_trigger(mut db, oid),
+        .Policy(oid) => c.lose_policy(mut db, oid),
+        .Sum(oid) => { let _ = c.drop_routine_oid(mut db, oid)? }
+        .Operator(oid) => { let _ = c.drop_oper_oid(mut db, oid)? }
+        .Cast(oid) => { let _ = c.drop_cast_oid(mut db, oid)? }
+        .Class(oid) => drop_class(mut db, oid, c.me),
+        .Event(oid) => { db.drop_objects_on(oid, c.me); db.drop_object(.Event, oid, c.me) }
+        .Relation(o) => { let _ = c.drop_oids(mut db, [o]) }
+        .Default { name, .. } => { let _ = c.alter_table(mut db, one_change(full, .SetDefault { name: name.clone(), value: .None, text: "" }))? }
+        .Column { name, .. } => { let _ = c.alter_table(mut db, one_change(full, .DropColumn { name: name.clone(), if_exists: false, cascade: true }))? }
+        .Constraint { name, .. } => { let _ = c.alter_table(mut db, one_change(full, .DropConstraint { name: name.clone(), if_exists: false, cascade: true }))? }
+        .Index { name, .. } => { let _ = c.drop_indexes(mut db, [Name { schema: full.schema.clone(), name: name.clone() }], false, true)? }
+        .Domain { of, name } => {
+            let .Some(i) = db.type_object(of, c.me) else { return }
+            let whole = Name { schema: db.schema_name(db.objects[i].schema), name: db.objects[i].name.clone() }
+            let _ = c.alter_type(mut db, whole, .DropCheck { name: name.clone(), if_exists: false }, "domain")?
+        }
+    }
+}
+
+// -- showing -----------------------------------------------------------------
+
+fn Routine.args_text(r: Routine, db: Db, defaults: bool, me: u64) -> str {
+    let out: Vec<str> = []
+    for a in r.args {
+        if a.mode == "t" { continue }
+        let mode = match a.mode { "o" => "OUT ", "b" => "INOUT ", "v" => "VARIADIC ", _ => if r.procedure { "IN " } else { "" } }
+        out.push("$mode${if a.name == "" { "" } else { "${quote_name(a.name)} " }}${db.spelled(format_type(a.ty, -1), me)}${if defaults && a.default != "" { " DEFAULT ${db.spelled(bracketed_default(a), me)}" } else { "" }}")
+    }
+    std.text.join(out, ", ")
+}
+priv fn bracketed_default(a: Arg) -> str {
+    if (parse_expr(a.default) ?? Expr.Null) is .Text(_) { "${bracketed(a.default)}::${format_type(a.ty, -1)}" } else { bracketed(a.default) }
+}
+fn Routine.result_text(r: Routine, db: Db, me: u64) -> str {
+    if r.procedure { return "" }
+    let table: Vec<Arg> = [a.clone() for a in r.args if a.mode == "t"]
+    if table.len() > 0 { return "TABLE(${std.text.join(["${quote_name(a.name)} ${db.spelled(format_type(a.ty, -1), me)}" for a in table], ", ")})" }
+    "${if r.many { "SETOF " } else { "" }}${db.spelled(format_type(r.gives, -1), me)}"
+}
+/// The body of one that is a statement and not a text. Empty for others.
+fn Routine.sql_body(r: Routine) -> str {
+    if r.atomic == 1 { "RETURN ${bracketed(r.body[7..r.body.len()].clone())}" } else if r.atomic == 2 { "BEGIN ATOMIC\n ${r.body}\nEND" } else { "" }
+}
+fn Routine.definition(r: Routine, db: Db, me: u64) -> str {
+    let out = "CREATE OR REPLACE ${if r.procedure { "PROCEDURE" } else { "FUNCTION" }} ${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}(${r.args_text(db, true, me)})\n"
+    if !r.procedure { out.push(" RETURNS ${r.result_text(db, me)}\n") }
+    out.push(" LANGUAGE ${if r.language == 0 { "sql" } else { "plpgsql" }}\n")
+    let looks: Vec<str> = []
+    if r.volatile < 2 { looks.push(if r.volatile == 0 { "IMMUTABLE" } else { "STABLE" }) }
+    if r.parallel > 0 { looks.push(if r.parallel == 1 { "PARALLEL RESTRICTED" } else { "PARALLEL SAFE" }) }
+    if r.strict { looks.push("STRICT") }
+    if r.definer { looks.push("SECURITY DEFINER") }
+    if r.leak { looks.push("LEAKPROOF") }
+    if r.cost != "" && r.cost != "100" { looks.push("COST ${r.cost}") }
+    if r.rows != "" && r.rows != "1000" { looks.push("ROWS ${r.rows}") }
+    if looks.len() > 0 { out.push(" ${std.text.join(looks, " ")}\n") }
+    for (name, value) in r.settings {
+        out.push(" SET ${quote_name(name)} TO ${if name == "search_path" { if value == "" { "''" } else { std.text.join(["'${n.replace("'", "''")}'" for n in names_in(value, ',') ?? [value.clone()]], ", ") } } else { "'${value.replace("'", "''")}'" }}\n")
+    }
+    if r.atomic > 0 { out.push("${r.sql_body()}\n"); return out }
+    let mark = if r.procedure { "$$procedure$$" } else { "$$function$$" }
+    while r.body.contains(mark) { mark = "${mark[0..mark.len() - 1]}x$$" }
+    out.push("AS $mark${r.body}$mark\n")
+    out
+}

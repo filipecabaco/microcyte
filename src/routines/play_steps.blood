@@ -1,0 +1,902 @@
+namespace microcyte
+// PL/pgSQL: running the steps of a function.
+
+/// Goes from step to step until the routine is over.
+fn Ctx.play(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails { SqlError } {
+    let before = c.held
+    while !f.over && f.at < f.code.steps.len() {
+        c.step(1)?
+        let at = f.at
+        f.taken = 0
+        f.asked = 0
+        f.doing = ""
+        f.whole = false
+        // The step is taken out while it runs, and put back whatever happens.
+        let s = std.mem.replace(mut f.code.steps[at], .Nothing)
+        f.at = at + 1
+        let ran: Result<(), SqlError> = try c.act(db, mut f, s)
+        f.code.steps[at] = move s
+        if ran is .Err(e) { f.at = at; fail e.clone() }
+        if f.got.len() > 0 { f.got = []; f.got_at = [] }
+        // What a step held is gone, but for what it gives and what loops go through.
+        c.held = before + f.out.len() * std.num.max(f.shape.len(), 1)
+        for w in f.loops { if w is .Rows { columns, left, .. } { c.held += left.len() * (columns.len() + ROW_COST) } }
+        if c.found.len() > 0 { c.found = std.Map.new() }
+        // The rows that a trigger can read by name are there until its end.
+        if c.with_plans.len() > 0 { c.with_plans = std.Map.new() }
+        if c.named.len() == 0 && c.with_rows.len() > 0 { c.with_rows = std.Map.new() }
+    }
+    c.leave_loops(mut f, 0)
+}
+/// Ends the loops inside of so many. A loop over a cursor opened it, and closes it too.
+priv fn Ctx.leave_loops(mut c: Ctx, mut f: Frame, left: u64) {
+    while f.loops.len() > left {
+        let w = f.loops.pop() ?? Walk.Bare
+        let .Through { name, var_, fresh, .. } = w else { continue }
+        c.cursors.retain({ k => k.name != name })
+        if fresh && var_ < c.vars.len() { c.vars[var_].value = .Null }
+    }
+}
+/// The place of a cursor's variable, and the name in it.
+priv fn Ctx.cursor_var(c: Ctx, g: Goal) -> (u64, Option<str>) fails { SqlError } {
+    let .Some((i, field)) = find_var(c.vars, g.parts) else { fail bad("42601", "\"${std.text.join(g.parts, ".")}\" is not a known variable") }
+    if field.is_some() || !c.vars[i].ty.is(.Refcursor) { let e = not_cursor(g); e.pos = 0; fail move e }
+    (i, if c.vars[i].value is .Text(n) { .Some(n.clone()) } else { .None })
+}
+/// Where the cursor that a variable names is among those that are open.
+priv fn Ctx.cursor_at(c: Ctx, g: Goal) -> u64 fails { SqlError } {
+    let (i, name) = c.cursor_var(g)?
+    let .Some(n) = name else { fail bad("22004", "cursor variable \"${c.vars[i].name}\" is null") }
+    c.cursors.find_index({ k => k.name == n }) ?? fail no_cursor(n)
+}
+/// The next row of the loop over a cursor.
+priv fn Ctx.onward(mut c: Ctx, db: Db, mut f: Frame, name: str, row: str) -> bool needs { Machine } fails { SqlError } {
+    let k = c.cursors.find_index({ x => x.name == name }) ?? fail no_cursor(name)
+    let places = c.cursors[k].go(.Forward(1), false)?
+    if places.len() == 0 { return false }
+    let (columns, values) = (c.cursors[k].columns.clone(), c.cursors[k].rows[places[0]].clone())
+    c.store_row(db, mut f, [Goal { parts: [row.clone()] }], columns, .Some(move values))?
+    true
+}
+/// Whether the next question was answered before.
+priv fn Frame.knows(f: Frame) -> bool { f.taken < f.got.len() && f.got_at[f.taken] == f.asked }
+/// What a statement answers: what came of it already, or what it finds, unless others have to run it.
+priv fn Ctx.ask(mut c: Ctx, db: Db, mut f: Frame, st: Statement) -> Answer needs { Machine } fails { SqlError } {
+    f.asked += 1
+    if f.taken < f.got.len() && f.got_at[f.taken] == f.asked - 1 { f.taken += 1; return f.got[f.taken - 1].clone() }
+    if st is .Listen(_) | .Notify(_) { return c.signal(st)? }
+    if st is .Select(q) {
+        c.first = false
+        let b = c.binder()
+        let plan = b.select(db, q)?
+        known(db, mut plan, c.me)?
+        if !query_writes(plan) {
+            c.base = 0
+            let rows = c.query(db, plan)?
+            return Answer { tag: "SELECT ${rows.len()}", columns: plan.columns.clone(), rows: move rows, has_rows: true }
+        }
+    }
+    if st is .Explain(_) && f.r.volatile < 2 && !f.r.procedure { fail bad("0A000", "EXPLAIN is not allowed in a non-volatile function") }
+    if st is .Explain(x) && x.st is .Select(q) && !x.generic {
+        let got: Result<Option<Answer>, SqlError> = try c.explained(db, x, q)
+        c.sketch = .None
+        c.trace = .None
+        if got? is .Some(a) { return a.clone() }
+    }
+    f.wants = .Some(st.clone())
+    f.got_at.push(f.asked - 1)
+    fail bad(PAUSE, "")
+}
+priv fn Ctx.phrase_answer(mut c: Ctx, db: Db, mut f: Frame, x: Phrase) -> Answer needs { Machine } fails { SqlError } {
+    f.doing = x.text.clone()
+    f.from_ = x.at
+    f.whole = false
+    let st: Statement = .Select(if x.query is .Some(q) { q.clone() } else if x.x is .Some(e) { only(e) } else { fail bad("XX000", "an empty expression") })
+    let a = c.ask(db, mut f, st)?
+    if a.columns.len() != 1 { fail bad("42601", "query \"${x.text}\" returned ${a.columns.len()} columns") }
+    if a.rows.len() > 1 { fail bad("21000", "query \"${x.text}\" returned more than one row") }
+    a
+}
+/// The value of an expression, with its type.
+priv fn Ctx.value(mut c: Ctx, db: Db, mut f: Frame, x: Phrase) -> (Value, Ty) needs { Machine } fails { SqlError } {
+    if x.x is .Some(e) && !f.knows() {
+        f.doing = x.text.clone()
+        f.from_ = x.at
+        f.whole = false
+        if c.settled(db, f, x, e, ty(.Unknown), -1) is .Some((node, t)) { f.asked += 1; c.base = 0; return (c.eval(db, node, [])?, t) }
+        let b = c.binder()
+        b.scopes.push(Scope {})
+        let v = b.expr(db, e)?
+        if !node_writes(v.node) {
+            f.asked += 1
+            let t = v.whole()
+            c.base = 0
+            return (c.eval(db, as_loose(v), [])?, if t.is(.Unknown) { ty(.Text) } else { t })
+        }
+    }
+    let a = c.phrase_answer(db, mut f, x)?
+    (if a.rows.len() == 0 { .Null } else { a.rows[0][0].clone() }, a.columns[0].ty)
+}
+/// The value of an expression as one of another type, as an assignment makes it.
+priv fn Ctx.value_as(mut c: Ctx, db: Db, mut f: Frame, x: Phrase, to: Ty, modifier: i64) -> Value needs { Machine } fails { SqlError } {
+    if x.x is .Some(e) && !f.knows() {
+        f.doing = x.text.clone()
+        f.from_ = x.at
+        f.whole = false
+        if !to.is(.Unknown) { if c.settled(db, f, x, e, to, modifier) is .Some((node, _)) { f.asked += 1; c.base = 0; return c.eval(db, node, [])? } }
+        let b = c.binder()
+        b.scopes.push(Scope {})
+        let v = b.expr(db, e)?
+        if !node_writes(v.node) {
+            f.asked += 1
+            c.base = 0
+            if v.ty.is(.Record) && !to.is(.Record) && db.cast_for(v.ty, to, c.me).is_none() || !db.stores(v.ty, to, c.me) {
+                let t = v.ty
+                let got = c.eval(db, as_record(v), [])?
+                return c.becomes(db, got, t, to, modifier)?
+            }
+            let node = convert(db, move v, to, modifier, false, c.me)?
+            return c.eval(db, node, [])?
+        }
+    }
+    let (v, t) = c.value(db, mut f, x)?
+    c.becomes(db, v, t, to, modifier)?
+}
+/// Makes a value one of another type. Where there is no cast it goes through its text.
+fn Ctx.becomes(mut c: Ctx, db: Db, v: Value, from: Ty, to: Ty, modifier: i64) -> Value needs { Machine } fails { SqlError } {
+    if from.base() == to && modifier < 0 { return v.clone() }
+    if v.is_null() && to.domain == 0 { return .Null }
+    c.base = 0
+    if !v.is_null() && (from.is(.Record) && !to.is(.Record) && db.cast_for(from, to, c.me).is_none() || !db.stores(from, to, c.me)) {
+        if to.is(.Record) { fail SqlError { code: "42804", msg: "cannot assign non-composite value to a record variable" } }
+        let read = read_typed(db, show_typed(db, v, from, c.me), to.base(), c.me)?
+        let node = convert(db, bound(.Const(move read), to.base()), to, modifier, false, c.me)?
+        return c.eval(db, node, [])?
+    }
+    let node = convert(db, bound(.Const(v.clone()), from.base()), to, modifier, false, c.me)?
+    c.eval(db, node, [])?
+}
+priv fn Ctx.truth_of(mut c: Ctx, db: Db, mut f: Frame, x: Phrase) -> bool needs { Machine } fails { SqlError } { c.value_as(db, mut f, x, ty(.Bool), -1)? is .Bool(true) }
+priv fn Ctx.whole_number(mut c: Ctx, db: Db, mut f: Frame, x: Phrase, what: str) -> i64 needs { Machine } fails { SqlError } {
+    let .Int(n) = c.value_as(db, mut f, x, ty(.Int4), -1)? else { fail bad("22004", "$what of FOR loop cannot be null") }
+    n
+}
+priv fn Ctx.set_found(mut c: Ctx, hit: bool) { c.vars[0].value = .Bool(hit) }
+
+priv fn Ctx.bound_in(mut c: Ctx, db: Db, mut f: Frame, x: Option<Phrase>) -> Option<i64> needs { Machine } fails { SqlError } {
+    let .Some(p) = x else { return .None }
+    let .Int(n) = c.value_as(db, mut f, p, ty(.Int4), -1)? else { fail bad("22004", "array subscript in assignment must not be null") }
+    .Some(n)
+}
+/// Puts a value where a name says.
+priv fn Ctx.store(mut c: Ctx, db: Db, mut f: Frame, g: Goal, v: Value, from: Ty) needs { Machine } fails { SqlError } {
+    let .Some((i, field)) = find_var(c.vars, g.parts) else { fail bad_at("42601", "\"${std.text.join(g.parts, ".")}\" is not a known variable", 0) }
+    if c.vars[i].constant { fail bad("22005", "variable \"${c.vars[i].name}\" is declared CONSTANT") }
+    let k: Option<u64> = .None
+    if field is .Some(name) {
+        if !c.vars[i].shaped {
+            fail SqlError { code: "55000", msg: "record \"${c.vars[i].name}\" is not assigned yet", detail: "The tuple structure of a not-yet-assigned record is indeterminate." }
+        }
+        k = .Some(c.vars[i].fields.find_index({ x => x.0 == name }) ?? fail bad("42703", "record \"${c.vars[i].name}\" has no field \"$name\""))
+    }
+    let (to, modifier): (Ty, i64) = if k is .Some(j) { (c.vars[i].fields[j].1, c.vars[i].fields[j].2) } else { (c.vars[i].ty, c.vars[i].modifier) }
+    let new: Value = .Null
+    if g.places.len() > 0 {
+        if !to.array { fail bad("42804", "cannot subscript type ${to.name()} because it does not support subscripting") }
+        let wide = g.places.any({ s => s.whole })
+        let (lows, highs): (Vec<Option<i64>>, Vec<Option<i64>>) = ([], [])
+        for s in g.places {
+            lows.push(if s.whole { c.bound_in(db, mut f, s.low)? } else { .Some(1) })
+            highs.push(c.bound_in(db, mut f, s.high)?)
+        }
+        let old: Value = if k is .Some(j) { if c.vars[i].value is .Array(vs) { vs[j].clone() } else { .Null } } else { c.vars[i].value.clone() }
+        new = if wide {
+            let part = c.becomes(db, v, from, to.base(), modifier)?
+            c.put_slice(old, to, [(lows[j].clone(), highs[j].clone()) for j in 0..lows.len()], part)?
+        } else {
+            let part = c.becomes(db, v, from, to.item(), modifier)?
+            c.put_cell(old, to, [h ?? 1 for h in highs], part)?
+        }
+    } else if k.is_none() && c.vars[i].record {
+        if v.is_null() { c.vars[i].value = .Null; if !c.vars[i].shaped && from.id != 0 { c.vars[i].fields = db.fields(from.id, c.me); c.vars[i].shaped = true }; return }
+        if !from.is(.Record) { fail bad("42804", "cannot assign non-composite value to a record variable") }
+        if v is .Loose(parts) {
+            c.vars[i].fields = [(loose_name(parts, k), parts[k].0, -1) for k in 0..parts.len()]
+            c.vars[i].shaped = true
+            c.vars[i].ty = ty(.Record)
+            c.vars[i].value = .Array([x.1.clone() for x in parts])
+            return
+        }
+        if from.id == 0 { fail unsupported("a row of values in a record", 0) }
+        c.vars[i].fields = db.fields(from.id, c.me)
+        c.vars[i].shaped = true
+        c.vars[i].ty = Ty { kind: .Record, id: from.id }
+        c.vars[i].value = v.clone()
+        return
+    } else { new = c.becomes(db, v, from, to, modifier)? }
+    if new.is_null() && c.vars[i].not_null { fail bad("22004", "null value cannot be assigned to variable \"${c.vars[i].name}\" declared NOT NULL") }
+    let .Some(j) = k else { c.vars[i].value = move new; return }
+    let all: Vec<Value> = if c.vars[i].value is .Array(vs) { vs.clone() } else { Vec.filled<Value>(c.vars[i].fields.len(), .Null) }
+    all[j] = move new
+    c.vars[i].value = .Array(move all)
+}
+/// Puts a row into variables, or into one that takes a row. `.None` is no row, and makes all of them null.
+priv fn Ctx.store_row(mut c: Ctx, db: Db, mut f: Frame, goals: Vec<Goal>, columns: Vec<OutColumn>, row: Option<Vec<Value>>) needs { Machine } fails { SqlError } {
+    if goals.len() == 1 && goals[0].places.len() == 0 && find_var(c.vars, goals[0].parts) is .Some((i, .None)) && (c.vars[i].record || c.vars[i].ty.is(.Record)) {
+        if c.vars[i].constant { fail bad("22005", "variable \"${c.vars[i].name}\" is declared CONSTANT") }
+        // A single column that is such a row already is the row.
+        if columns.len() == 1 && columns[0].ty.is(.Record) && columns[0].ty.id != 0 && (c.vars[i].record || c.vars[i].ty.id == columns[0].ty.id) {
+            let v: Value = if row is .Some(r) { r[0].clone() } else { .Null }
+            c.store(db, mut f, goals[0], v, columns[0].ty)?
+            return
+        }
+        if c.vars[i].record {
+            c.vars[i].fields = [(k.name.clone(), k.ty, k.modifier) for k in columns]
+            c.vars[i].shaped = true
+            c.vars[i].ty = ty(.Record)
+            c.vars[i].value = if row is .Some(r) { .Array(r.clone()) } else { .Null }
+            return
+        }
+        let .Some(r) = row else { c.vars[i].value = .Null; return }
+        // Those that are missing are null, and those that are too many are left out.
+        let out: Vec<Value> = []
+        for k in 0..c.vars[i].fields.len() { let (_, t, m) = c.vars[i].fields[k].clone(); out.push(if k < r.len() { c.becomes(db, r[k], columns[k].ty, t, m)? } else { .Null }) }
+        c.vars[i].value = .Array(move out)
+        return
+    }
+    for k in 0..goals.len() {
+        let v: Value = if row is .Some(r) { if k < r.len() { r[k].clone() } else { .Null } } else { .Null }
+        c.store(db, mut f, goals[k], v, if k < columns.len() { columns[k].ty } else { ty(.Unknown) })?
+    }
+}
+/// Puts what a statement answered into variables, and says whether there was anything.
+priv fn Ctx.keep(mut c: Ctx, db: Db, mut f: Frame, a: Answer, into: Vec<Goal>, strict: bool) needs { Machine } fails { SqlError } {
+    if a.rows.len() != 1 { f.whole = false }
+    if strict && a.rows.len() == 0 { fail bad("P0002", "query returned no rows") }
+    if a.rows.len() > 1 && (strict || !(a.tag.starts_with("SELECT") || a.tag == "EXPLAIN")) {
+        fail SqlError { code: "P0003", msg: "query returned more than one row", hint: "Make sure the query returns a single row, or use LIMIT 1." }
+    }
+    c.store_row(db, mut f, into, a.columns, if a.rows.len() > 0 { .Some(a.rows[0].clone()) } else { .None })?
+}
+priv fn count_of(tag: str) -> i64 { let parts = tag.split(" "); std.num.parse_i64(parts[parts.len() - 1]) catch { _ => 0 } }
+/// The statement that a text is, with values for `$$1` and on.
+priv fn Ctx.dynamic(mut c: Ctx, db: Db, mut f: Frame, sql: Phrase, using: Vec<Phrase>, scroll: Option<bool>) -> (Answer, bool) needs { Machine } fails { SqlError } {
+    let .Text(text) = c.value_as(db, mut f, sql, ty(.Text), -1)? else { fail bad("22004", "query string argument of EXECUTE is null") }
+    let params: Vec<(Ty, Value)> = []
+    for x in using { let (v, t) = c.value(db, mut f, x)?; params.push((t, move v)) }
+    let bare = lower(text.trim())
+    for w in ["commit", "rollback", "begin", "savepoint", "release", "start transaction", "end", "abort"] {
+        if bare == w || bare.starts_with("$w ") || bare.starts_with("$w;") { fail bad("0A000", "EXECUTE of transaction commands is not implemented") }
+    }
+    f.doing = text.clone()
+    f.from_ = 0
+    f.whole = true
+    let all = parse(text)?
+    if all.len() != 1 { fail if all.len() == 0 { bad("42601", "cannot EXECUTE an empty statement") } else { unsupported("EXECUTE of several statements at once", 0) } }
+    // A name in it means nothing of this routine.
+    let mine = std.mem.replace(mut c.params, params.clone())
+    let vars = std.mem.take(mut c.vars)
+    // For a cursor it has to be known which rows they are.
+    let (st, back): (Statement, bool) = if scroll is .Some(_) {
+        match all[0] {
+            .Select(q) => (.Select(c.with_spots(db, q)), walks_back(q)), .Locking { query, .. } => (.Select(c.with_spots(db, query)), false),
+            other => {
+                if !(other is .Insert { .. } | .Update { .. } | .Delete { .. }) {
+                    c.vars = move vars
+                    c.params = move mine
+                    f.whole = false
+                    fail bad("42P11", "cannot open ${command(other)} query as cursor")
+                }
+                (other.clone(), false)
+            },
+        }
+    } else {
+        (all[0].clone(), false)
+    }
+    let got: Result<Answer, SqlError> = try c.ask(db, mut f, st)
+    c.vars = move vars
+    if got is .Err(e) && e.code == PAUSE { f.wants = .Some(.Dynamic { st: move st, params: move params }) }
+    c.params = move mine
+    (got?, back)
+}
+/// The rows of a cursor, and whether it can go back in them.
+priv fn Ctx.cursor_rows(mut c: Ctx, db: Db, mut f: Frame, s: Source2) -> (Answer, bool) needs { Machine } fails { SqlError } {
+    match s {
+        .Dynamic { sql, using } => c.dynamic(db, mut f, sql, using, .Some(true))?,
+        .Query(x) => {
+            f.doing = x.text.clone()
+            f.from_ = x.at
+            f.whole = true
+            if x.st is .Some(st) {
+                if st is .With { parts, .. } && command(st) == "SELECT" && parts.len() > 0 { fail unsupported("a cursor for a WITH that changes data", 0) }
+                fail bad("42P11", "cannot open ${command(st)} query as cursor")
+            }
+            let q = if x.query is .Some(q) { q.clone() } else if x.x is .Some(e) { only(e) } else { fail bad("XX000", "an empty query") }
+            let back = !x.locks && walks_back(q)
+            (c.ask(db, mut f, .Select(c.with_spots(db, q)))?, back)
+        }
+    }
+}
+priv fn Ctx.rows_of_source(mut c: Ctx, db: Db, mut f: Frame, s: Source2) -> Answer needs { Machine } fails { SqlError } {
+    match s {
+        .Dynamic { sql, using } => (c.dynamic(db, mut f, sql, using, .None)?).0,
+        .Query(x) => {
+            f.doing = x.text.clone()
+            f.from_ = x.at
+            f.whole = true
+            let st: Statement = if x.st is .Some(st) {
+                st.clone()
+            } else {
+                .Select(if x.query is .Some(q) { q.clone() } else if x.x is .Some(e) { only(e) } else { fail bad("XX000", "an empty query") })
+            }
+            c.ask(db, mut f, st)?
+        }
+    }
+}
+/// A row of an answer as what the routine gives.
+priv fn Ctx.as_result(mut c: Ctx, db: Db, f: Frame, columns: Vec<OutColumn>, row: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    if !f.gives.is(.Record) { return c.becomes(db, row[0], columns[0].ty, f.gives, -1)? }
+    if columns.len() == 1 && f.gives.id != 0 && db.stores_by_cast(columns[0].ty, f.gives, c.me) { return c.becomes(db, row[0], columns[0].ty, f.gives, -1)? }
+    if columns.len() == 1 && columns[0].ty.is(.Record) && columns[0].ty.id == f.gives.id && f.gives.id != 0 { return row[0].clone() }
+    if f.shape.len() == 0 {
+        if row.len() == 1 && columns[0].ty.is(.Record) { return row[0].clone() }
+        return .Loose([(columns[k].ty.base(), row[k].clone(), columns[k].name.clone()) for k in 0..row.len()])
+    }
+    let out: Vec<Value> = []
+    for k in 0..row.len() { out.push(c.becomes(db, row[k], columns[k].ty, f.shape[k].1, f.shape[k].2)?) }
+    .Array(move out)
+}
+/// Whether the columns of an answer are what the routine says that it gives.
+priv fn fits_result(db: Db, f: Frame, columns: Vec<OutColumn>, me: u64) -> str {
+    if columns.len() == 1 && db.stores_by_cast(columns[0].ty, f.gives, me) { return "" }
+    if !f.gives.is(.Record) {
+        if columns.len() != 1 { return "Final statement must return exactly one column." }
+        return if stores_into(columns[0].ty, f.gives) { "" } else { "Actual return type is ${columns[0].ty.name()}." }
+    }
+    if columns.len() == 1 && columns[0].ty.is(.Record) && f.gives.id == columns[0].ty.id { return "" }
+    if f.shape.len() == 0 { return "" }
+    if columns.len() < f.shape.len() { return "Final statement returns too few columns." }
+    if columns.len() > f.shape.len() { return "Final statement returns too many columns." }
+    for k in 0..columns.len() {
+        if !stores_into(columns[k].ty, f.shape[k].1) { return "Final statement returns ${columns[k].ty.name()} instead of ${f.shape[k].1.name()} at column ${k + 1}." }
+    }
+    ""
+}
+/// What the arguments that are for giving hold, as what the routine gives.
+priv fn Ctx.from_outs(c: Ctx, f: Frame) -> Value {
+    let all: Vec<Value> = []
+    let i: u64 = 1
+    for a in f.r.args { if a.mode is "o" | "b" | "t" { all.push(c.vars[i].value.clone()) }; i += 1 }
+    if all.len() == 1 && !f.gives.is(.Record) { all[0].clone() } else { .Array(move all) }
+}
+/// Text literals at the end of a function in SQL are of the type that it gives.
+/// A lone `ROW(...)` without a type is the row itself: what is in it, when that is as much as the routine gives.
+priv fn bare_row(st: Statement, f: Frame) -> Option<Statement> {
+    if !f.gives.is(.Record) || f.gives.id != 0 || f.shape.len() == 0 { return .None }
+    let .Select(q) = st else { return .None }
+    let .Core(core) = q.body else { return .None }
+    if core.items.len() != 1 || core.distinct || q.order.len() > 0 { return .None }
+    let .Row { items, .. } = core.items[0].x else { return .None }
+    if items.len() != f.shape.len() { return .None }
+    let out = core.clone()
+    out.items = [Item { x: x.clone(), name: .Some("?column?") } for x in items]
+    let all = q.clone()
+    all.body = .Core(move out)
+    .Some(.Select(move all))
+}
+priv fn typed_last(st: Statement, f: Frame) -> Statement { as_given(st, f.gives, [s.1 for s in f.shape]) }
+/// The last statement of a function that gives this, or rows with such `parts`, where text that was never given a type gets one.
+fn as_given(st: Statement, gives: Ty, parts: Vec<Ty>) -> Statement {
+    let .Select(q) = st else { return st.clone() }
+    let .Core(core) = q.body else { return st.clone() }
+    let out = core.clone()
+    if out.items.len() == 1 && gives.is(.Record) && gives.id != 0 && out.items[0].x is .Row { .. } {
+        let x = out.items[0].x.clone()
+        if out.items[0].name.is_none() { out.items[0].name = .Some("row") }
+        out.items[0].x = .Cast { x: move x, to: gives, modifier: -1, named: plain(""), pos: Pos {} }
+        let all = q.clone()
+        all.body = .Core(move out)
+        return .Select(move all)
+    }
+    let kinds: Vec<Ty> = if gives.is(.Record) { parts.clone() } else { [gives] }
+    if out.items.len() != kinds.len() { return st.clone() }
+    for i in 0..kinds.len() {
+        if out.items[i].x is .Text(_) | .Null && !kinds[i].is(.Void) {
+            let x = out.items[i].x.clone()
+            if out.items[i].name.is_none() { out.items[i].name = .Some("?column?") }
+            out.items[i].x = .Cast { x: move x, to: kinds[i], modifier: -1, named: plain(""), pos: Pos {} }
+        }
+    }
+    let whole = q.clone()
+    whole.body = .Core(move out)
+    .Select(move whole)
+}
+
+priv fn Ctx.act(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    match s {
+        .Nothing => {}
+        .Enter => f.loops.push(.Bare),
+        .Declare { .. } => c.declare(db, mut f, s)?,
+        .Alias { name, block, of } => {
+            if has_name(c.vars, of).is_none() && !of.starts_with("$$") { fail bad("42704", "variable \"$of\" does not exist") }
+            let real = if of.starts_with("$$") {
+                let n = std.num.parse_u64(of[1..of.len()]) ?? 0
+                let takes = f.r.takes()
+                if n == 0 || n > takes.len() { fail bad("42704", "variable \"$of\" does not exist") }
+                if takes[n - 1].name == "" { of.clone() } else { takes[n - 1].name.clone() }
+            } else {
+                of.clone()
+            }
+            c.vars.push(Var { name: name.clone(), block: block.clone(), ty: ty(.Text), of: move real })
+        }
+        .Assign { .. } => c.assign(db, mut f, s)?,
+        .Unless { x, to } => if !c.truth_of(db, mut f, x)? { f.at = to },
+        .Jump(to) => f.at = to,
+        .Trim(d) => { c.leave_loops(mut f, d.loops); c.vars.truncate(d.vars + f.fixed); f.tries.truncate(d.tries); f.caught.truncate(d.caught) }
+        .Count { name, block, from_, to, by, back, out } => {
+            let low = c.whole_number(db, mut f, from_, "lower bound")?
+            let high = c.whole_number(db, mut f, to, "upper bound")?
+            let step: i64 = if by is .Some(x) { c.whole_number(db, mut f, x, "BY value")? } else { 1 }
+            if step <= 0 { fail bad("22023", "BY value of FOR loop must be greater than zero") }
+            if if back { low < high } else { low > high } { c.set_found(false); f.at = out; return }
+            c.vars.push(Var { name: name.clone(), block: block.clone(), ty: ty(.Int4), value: .Int(low) })
+            f.loops.push(.Count { at: low, to: high, by: if back { -step } else { step }, var_: c.vars.len() - 1 })
+        }
+        .Rows { into, from_, out, .. } => {
+            let a = c.rows_of_source(db, mut f, from_)?
+            // Postgres reads them through a cursor without a name.
+            c.unnamed += 1
+            if a.rows.len() == 0 { c.store_row(db, mut f, into, a.columns, .None)?; c.set_found(false); f.at = out; return }
+            let left = a.rows.clone()
+            left.reverse()
+            let first = left.pop() ?? []
+            c.store_row(db, mut f, into, a.columns, .Some(move first))?
+            f.loops.push(.Rows { into: into.clone(), columns: a.columns.clone(), left: move left })
+        }
+        .Each { .. } => c.each_of(db, mut f, s)?,
+        .Again(_) => c.again(db, mut f, s)?,
+        .Run { .. } => c.run_step(db, mut f, s)?,
+        .Execute { sql, using, into, strict } => {
+            let (a, _) = c.dynamic(db, mut f, sql, using, .None)?
+            f.count = count_of(a.tag)
+            if into.len() > 0 { if !a.has_rows { fail bad("42601", "INTO used with a command that cannot return data") }; c.keep(db, mut f, a, into, strict)? }
+        }
+        .Return(_) => c.return_step(db, mut f, s)?,
+        .Give(x) => {
+            let v: Value = if x is .Some(p) {
+                if f.r.outs().len() > 0 { fail bad("42804", "RETURN NEXT cannot have a parameter in function with OUT parameters") }
+                c.value_as(db, mut f, p, f.gives, -1)?
+            } else { if f.r.outs().len() == 0 { fail bad("42601", "RETURN NEXT must have a parameter") }; c.from_outs(f) }
+            c.hold(1)?
+            f.out.push(move v)
+        }
+        .GiveRows(_) => c.give_rows(db, mut f, s)?,
+        .Last { .. } => c.last_step(db, mut f, s)?,
+        .Raise { level, code, format, args, options } => c.raise(db, mut f, level, code, format, args, options)?,
+        .Rethrow => {
+            if f.caught.len() == 0 { fail bad("0Z002", "RAISE without parameters cannot be used outside an exception handler") }
+            f.rethrown = true
+            fail f.caught[f.caught.len() - 1].clone()
+        }
+        .Assert { x, why } => {
+            if c.truth_of(db, mut f, x)? { return }
+            let said = "assertion failed"
+            if why is .Some(p) { if c.value_as(db, mut f, p, ty(.Text), -1)? is .Text(w) { said = w.clone() } }
+            fail bad("P0004", said)
+        }
+        .Diagnose { stacked, items } => for (to, what) in items {
+            let (line, at) = f.code.lines[f.at - 1].clone()
+            let e = if stacked {
+                if f.caught.len() == 0 { fail bad("0Z002", "GET STACKED DIAGNOSTICS cannot be used outside an exception handler") }
+                db.spoken(f.caught[f.caught.len() - 1], c.me)
+            } else {
+                bad("", "")
+            }
+            let v: Value = match what {
+                "row_count" => .Int(f.count), "pg_routine_oid" => .Int(f.r.oid), "pg_context" => .Text("PL/pgSQL function ${db.spelled(f.r.signature(), c.me)} line $line at $at"),
+                "returned_sqlstate" => .Text(e.code.clone()), "message_text" => .Text(e.msg.clone()), "pg_exception_detail" => .Text(e.detail.clone()),
+                "pg_exception_hint" => .Text(e.hint.clone()), "pg_exception_context" => .Text(e.context.clone()),
+                "column_name" => .Text(e.column.clone()), "constraint_name" => .Text(e.constraint.clone()), "table_name" => .Text(e.table.clone()),
+                "schema_name" => .Text(e.schema.clone()), _ => .Text(e.datatype.clone()),
+            }
+            c.store(db, mut f, to, v, if v is .Int(_) { ty(.Int8) } else { ty(.Text) })?
+        },
+        .Try(at) => f.tries.push(Attempt { at, vars: c.vars.len(), loops: f.loops.len(), caught: f.caught.len(), assigned: c.assigned.len(), waiting: c.waiting.len(), settings: c.settings.clone(),
+            mark: db.mark(c.me), claims: next_claim(c.claims), who: c.who.clone(), login: c.login.clone(), staged: c.staged.len(), opened: c.opened,
+            signals: c.signals.len(), hearings: c.hearings.len() }),
+        .Leave => { f.tries.truncate(f.tries.len() - 1) }
+        .Catch { codes, next } => {
+            let code = f.caught[f.caught.len() - 1].code.clone()
+            // A code that ends in zeros stands for its whole class. Others take all but a failed assertion.
+            let hit = codes.any({ w => if w == "" { code != "P0004" } else { w == code || (w.ends_with("000") && code.starts_with(w[0..2])) } })
+            if !hit { f.at = next }
+        }
+        .Caught => { f.caught.truncate(f.caught.len() - 1); c.vars.truncate(c.vars.len() - 2) }
+        .Call { .. } => c.call_step(db, mut f, s)?,
+        .Open { .. } => c.open_cursor(db, mut f, s)?,
+        .Take { .. } => c.take_cursor(db, mut f, s)?,
+        .Shut(cursor) => { let k = c.cursor_at(cursor)?; let n = c.cursors[k].number; c.cursors.retain({ x => x.number != n }) }
+        .NoCase => fail SqlError { code: "20000", msg: "case not found", hint: "CASE statement is missing ELSE part." },
+        .Fell => {
+            f.over = true
+            if f.r.many || f.r.oid == 0 || (f.r.outs().len() == 0 && (f.r.procedure || f.gives.is(.Void) || f.r.gives.id == 3838)) { return }
+            if f.r.outs().len() > 0 { let v = c.from_outs(f); f.out.push(move v); return }
+            f.at -= 1
+            f.fell = true
+            fail bad("2F005", "control reached end of ${if f.r.trigger() { "trigger procedure" } else { "function" }} without RETURN")
+        }
+    }
+}
+priv fn Ctx.declare(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Declare { name, block, ty: t, named, modifier, like, whole, array, constant, not_null, default } = s else { return }
+    let v = Var { name: name.clone(), block: block.clone(), ty: t, modifier, constant, not_null }
+    if like.len() > 0 {
+        let n = Name { schema: if like.len() > (if whole { 1 } else { 2 }) { like[0].clone() } else { "" }, name: if whole || like.len() < 2 { like[like.len() - 1].clone() } else { like[like.len() - 2].clone() } }
+        if !whole && find_var(c.vars, like) is .Some((i, field)) {
+            if field is .Some(w) {
+                for (x, t, m) in c.vars[i].fields { if x == w { v.ty = t; v.modifier = m } }
+            } else {
+                v.ty = c.vars[i].ty
+                v.modifier = c.vars[i].modifier
+                v.record = c.vars[i].record
+                v.fields = c.vars[i].fields.clone()
+            }
+        } else if whole { v.ty = if db.table(n, c.me) is .Some(at) { Ty { kind: .Record, id: db.tables[at].oid } } else { db.type_in(n, c.me) ?? fail bad("42P01", "relation \"${n.shown()}\" does not exist") } } else {
+            if like.len() < 2 { fail bad("42704", "variable \"${like[0]}\" does not exist") }
+            let at = db.table(n, c.me) ?? fail bad("42P01", "relation \"${n.shown()}\" does not exist")
+            let k = db.tables[at].column(like[like.len() - 1]) ?? fail no_column(like[like.len() - 1], n.name)
+            v.ty = db.tables[at].columns[k].ty
+            v.modifier = db.tables[at].columns[k].modifier
+        }
+        if array { v.ty = v.ty.list() }
+    } else { v.ty = db.meant(t, named, 0, c.me)? }
+    if v.ty.is(.Record) { v.record = v.ty.id == 0; v.fields = db.fields(v.ty.id, c.me); v.shaped = v.ty.id != 0 }
+    if v.ty.is(.Unknown) && default is .Some(x) { let (value, t) = c.value(db, mut f, x)?; v.ty = t; v.value = move value; c.vars.push(move v); return }
+    c.vars.push(move v)
+    let i = c.vars.len() - 1
+    if default is .Some(x) {
+        // It is not there yet for its own default.
+        let mine = c.vars.pop() ?? Var { name: "", ty: ty(.Text) }
+        if mine.record {
+            let (value, t) = c.value(db, mut f, x)?
+            mine.constant = false
+            c.vars.push(move mine)
+            c.store(db, mut f, Goal { parts: [name.clone()] }, value, t)?
+            c.vars[i].constant = constant
+            return
+        }
+        mine.value = c.value_as(db, mut f, x, mine.ty, mine.modifier)?
+        if not_null && mine.value.is_null() { fail bad("22004", "null value cannot be assigned to variable \"$name\" declared NOT NULL") }
+        c.vars.push(move mine)
+    } else if c.vars[i].ty.domain != 0 { c.vars[i].value = c.becomes(db, .Null, ty(.Unknown), c.vars[i].ty, -1)? }
+}
+priv fn Ctx.assign(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Assign { to, x } = s else { return }
+    if to.places.len() == 0 && find_var(c.vars, to.parts) is .Some((i, field)) && !c.vars[i].constant {
+        if field.is_none() && !c.vars[i].record {
+            let (t, m) = (c.vars[i].ty, c.vars[i].modifier); let v = c.value_as(db, mut f, x, t, m)?
+            if v.is_null() && c.vars[i].not_null { fail bad("22004", "null value cannot be assigned to variable \"${c.vars[i].name}\" declared NOT NULL") }
+            c.vars[i].value = move v
+            return
+        }
+        if field.is_none() && x.query is .Some(_) {
+            let a = c.phrase_row(db, mut f, x)?
+            c.store_row(db, mut f, [to.clone()], a.columns, if a.rows.len() > 0 { .Some(a.rows[0].clone()) } else { .None })?
+            return
+        }
+        // A record takes the names of what is put in it.
+        if field.is_none() && x.x is .Some(e) && !f.knows() {
+            f.doing = x.text.clone()
+            f.from_ = x.at
+            let b = c.binder()
+            b.scopes.push(Scope {})
+            let v = b.expr(db, e)?
+            if v.is_row() && v.items.len() > 0 && !node_writes(v.node) {
+                let row: Vec<Value> = []
+                c.base = 0
+                for y in v.items { row.push(c.eval(db, as_record(y), [])?) }
+                let columns = [OutColumn { name: if k < v.names.len() { v.names[k].clone() } else { "f${k + 1}" }, ty: if v.row[k].is(.Unknown) { ty(.Text) } else { v.row[k] }, modifier: -1 } for k in 0..v.items.len()]
+                c.store_row(db, mut f, [to.clone()], columns, .Some(move row))?
+                return
+            }
+        }
+    }
+    let (v, t) = c.value(db, mut f, x)?
+    c.store(db, mut f, to, v, t)?
+}
+priv fn Ctx.each_of(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Each { into, x, out, slice } = s else { return }
+    let (v, t) = c.value(db, mut f, x)?
+    if v.is_null() { fail bad("22004", "FOREACH expression must not be null") }
+    if !t.array { fail bad("42804", "FOREACH expression must yield an array, not type ${t.name()}") }
+    let sides = sides_of(v, t)
+    if slice > sides.len() && (sides.len() > 0 || slice > 6) { fail bad("2202E", "slice dimension ($slice) is out of the valid range 0..${sides.len()}") }
+    if find_var(c.vars, into.parts) is .Some((i, .None)) && !c.vars[i].record {
+        if slice > 0 && !c.vars[i].ty.array { fail bad("42804", "FOREACH ... SLICE loop variable must be of an array type") }
+        if slice == 0 && c.vars[i].ty.array { fail bad("42804", "FOREACH loop variable must not be of an array type") }
+    }
+    let left = cells(v)
+    if left.len() == 0 { c.set_found(false); f.at = out; return }
+    let of = if slice > 0 { t.base() } else { t.item() }
+    if slice > 0 {
+        let inner = sides.slice(sides.len() - slice, sides.len())
+        let n: u64 = 1
+        for s in inner { n *= s.1.to_u64() }
+        left = [grid([(s.0, s.1) for s in inner], [left[j].clone() for j in i * n..(i + 1) * n]) for i in 0..left.len() / n]
+    }
+    left.reverse()
+    let first = left.pop() ?? Value.Null
+    c.store(db, mut f, into, first, of)?
+    f.loops.push(.Each { into: into.clone(), ty: of, left: move left })
+}
+priv fn Ctx.again(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Again(body) = s else { return }
+    let w = f.loops.pop() ?? Walk.Bare
+    match move w {
+        .Bare => {}
+        .Through { name, var_, fresh, row } => {
+            f.loops.push(.Through { name: name.clone(), var_, fresh, row: row.clone() })
+            if c.onward(db, mut f, name, row)? { f.at = body; return }
+            c.leave_loops(mut f, f.loops.len() - 1)
+            c.set_found(true)
+        }
+        .Count { at, to, by, var_ } => {
+            // The variable can have been changed, which changes nothing about the loop.
+            let next = at + by
+            if if by > 0 { next > to } else { next < to } { c.set_found(true); return }
+            c.vars[var_].value = .Int(next)
+            f.loops.push(.Count { at: next, to, by, var_ })
+            f.at = body
+        }
+        .Rows { into, columns, left } => {
+            let rest = move left
+            let row = rest.pop() ?? { c.set_found(true); return }
+            c.store_row(db, mut f, into, columns, .Some(move row))?
+            f.loops.push(.Rows { into: move into, columns: move columns, left: move rest })
+            f.at = body
+        }
+        .Each { into, ty: t, left } => {
+            let rest = move left
+            let v = rest.pop() ?? { c.set_found(true); return }
+            c.store(db, mut f, into, v, t)?
+            f.loops.push(.Each { into: move into, ty: t, left: move rest })
+            f.at = body
+        }
+    }
+}
+priv fn Ctx.run_step(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Run { st, text, at, into, strict, quiet } = s else { return }
+    f.doing = text.clone()
+    f.from_ = at
+    f.whole = true
+    let a = c.ask(db, mut f, st)?
+    if f.code.sql { return }
+    f.count = count_of(a.tag)
+    if quiet { f.count = a.rows.len().to_i64(); c.set_found(a.rows.len() > 0); return }
+    if into.len() > 0 {
+        if !a.has_rows { fail bad("42601", "INTO used with a command that cannot return data") }
+        c.keep(db, mut f, a, into, strict)?
+        if a.tag.starts_with("SELECT") { f.count = std.num.min(f.count, 1) }
+        c.set_found(a.rows.len() > 0)
+        return
+    }
+    let inner = beyond_with(st)
+    if a.has_rows && inner is .Select(_) {
+        fail SqlError { code: "42601", msg: "query has no destination for result data", hint: "If you want to discard the results of a SELECT, use PERFORM instead." }
+    }
+    if a.has_rows { fail bad("42601", "query has no destination for result data") }
+    if inner is .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } { c.set_found(f.count > 0) }
+}
+priv fn Ctx.return_step(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Return(x) = s else { return }
+    if f.r.many || (f.r.outs().len() == 0 && (f.r.procedure || f.gives.is(.Void))) || (x.is_none() && f.gives.id == 3838) { f.over = true; return }
+    if f.r.outs().len() > 0 { let v = c.from_outs(f); f.out.push(move v); f.over = true; return }
+    let .Some(p) = x else { fail bad("42601", "missing expression at or near \";\"") }
+    if f.r.trigger() || f.gives.id == 3838 {
+        let (v, t) = c.value(db, mut f, p)?
+        if !v.is_null() && !t.is(.Record) { fail bad("42804", "cannot return non-composite value from function returning composite type") }
+        if t.is(.Record) && v is .Text(_) | .Loose(_) { fail unsupported("a row of values that a trigger returns", 0) }
+        f.out.push(move v)
+        f.over = true
+        return
+    }
+    if f.gives.is(.Record) && f.gives.id == 0 && p.query.is_none() {
+        let v = c.value_as(db, mut f, p, f.gives, -1)?
+        if v is .Loose(parts) && f.shape.len() > 0 {
+            if parts.len() != f.shape.len() {
+                fail SqlError { code: "42804", msg: "returned record type does not match expected record type",
+                    detail: "Number of returned columns (${parts.len()}) does not match expected column count (${f.shape.len()})." }
+            }
+            for k in 0..parts.len() {
+                if parts[k].0.base() != f.shape[k].1.base() {
+                    fail SqlError { code: "42804", msg: "returned record type does not match expected record type",
+                        detail: "Returned type ${parts[k].0.name()} does not match expected type ${f.shape[k].1.name()} in column \"${f.shape[k].0}\" (position ${k + 1})." }
+                }
+            }
+            f.out.push(.Array([x.1.clone() for x in parts]))
+        } else { f.out.push(move v) }
+        f.over = true
+        return
+    }
+    if f.gives.is(.Record) && p.query is .Some(_) {
+        let a = c.phrase_row(db, mut f, p)?
+        let v: Value = if a.rows.len() == 0 { .Null } else { c.as_result(db, f, a.columns, a.rows[0])? }
+        f.out.push(move v)
+        f.over = true
+        return
+    }
+    let v = c.value_as(db, mut f, p, f.gives, -1)?
+    f.out.push(move v)
+    f.over = true
+}
+priv fn Ctx.give_rows(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .GiveRows(from) = s else { return }
+    let a = c.rows_of_source(db, mut f, from)?
+    if !a.has_rows { fail bad("42601", "cannot open a query that returns no rows") }
+    let want: u64 = if f.gives.is(.Record) { f.shape.len() } else { 1 }
+    let whole = a.columns.len() == 1 && a.columns[0].ty.is(.Record) && a.columns[0].ty.id == f.gives.id && f.gives.id != 0
+    if !whole {
+        if a.columns.len() != want {
+            fail SqlError { code: "42804", msg: "structure of query does not match function result type",
+                detail: "Number of returned columns (${a.columns.len()}) does not match expected column count ($want)." }
+        }
+        for k in 0..want {
+            let t = if f.gives.is(.Record) { f.shape[k].1 } else { f.gives }
+            if a.columns[k].ty.base() != t.base() {
+                fail SqlError { code: "42804", msg: "structure of query does not match function result type",
+                    detail: "Returned type ${a.columns[k].ty.name()} does not match expected type ${t.name()} in column \"${if f.gives.is(.Record) { f.shape[k].0.clone() } else { a.columns[k].name.clone() }}\" (position ${k + 1})." }
+            }
+        }
+    }
+    c.hold(a.rows.len() * want)?
+    for r in a.rows { let v = c.as_result(db, f, a.columns, r)?; f.out.push(move v) }
+    f.count = a.rows.len().to_i64()
+    c.set_found(a.rows.len() > 0)
+}
+priv fn Ctx.last_step(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Last { st, .. } = s else { return }
+    let bare = bare_row(st, f)
+    let a = c.ask(db, mut f, if bare is .Some(s) { s.clone() } else { typed_last(st, f) })?
+    f.over = true
+    if bare.is_some() {
+        for k in 0..a.columns.len() {
+            if a.columns[k].ty.base() != f.shape[k].1.base() && !a.columns[k].ty.is(.Unknown) {
+                fail SqlError { code: "42804", msg: "function return row and query-specified return row do not match",
+                    detail: "Returned type ${a.columns[k].ty.name()} at ordinal position ${k + 1}, but query expects ${f.shape[k].1.name()}." }
+            }
+        }
+    } else if a.columns.len() == 1 && a.columns[0].ty.is(.Record) && !a.columns[0].ty.array && a.columns[0].ty.id == 0 && f.gives.is(.Record) && f.gives.id == 0 && f.shape.len() > 0 && !f.shape[0].1.is(.Record) && a.rows.len() > 0 {
+        let parts: Vec<Value> = match a.rows[0][0] { .Array(xs) => xs.clone(), .Loose(xs) => [x.1.clone() for x in xs], _ => [] }
+        if parts.len() > 0 {
+            let xs = parts
+            if xs.len() != f.shape.len() {
+                fail SqlError { code: "42804", msg: "function return row and query-specified return row do not match",
+                    detail: "Returned row contains ${xs.len()} attribute${if xs.len() == 1 { "" } else { "s" }}, but query expects ${f.shape.len()}." }
+            }
+        }
+        fail unsupported("a row without a type as all that a function gives, other than SELECT ROW(...),", 0)
+    }
+    if f.gives.is(.Void) { return }
+    if !a.has_rows {
+        fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${f.gives.name()}",
+            detail: "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING." }
+    }
+    let why = fits_result(db, f, a.columns, c.me)
+    if why != "" { fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${f.gives.name()}", detail: move why } }
+    for r in a.rows { let v = c.as_result(db, f, a.columns, r)?; f.out.push(move v); if !f.r.many { break } }
+    if !f.r.many && f.out.len() == 0 { f.out.push(.Null) }
+}
+priv fn Ctx.call_step(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Call { x, text } = s else { return }
+    f.doing = text.clone()
+    f.from_ = 0
+    f.whole = true
+    let a = c.ask(db, mut f, .CallRoutine(x.clone()))?
+    if !a.has_rows { return }
+    // What it gives goes into the variables that it was given.
+    let .Call { name, args, .. } = x else { return }
+    let _ = name
+    let goals: Vec<Goal> = []
+    let k: u64 = 0
+    for i in 0..args.len() {
+        if a.outs.contains(i) {
+            let y = match args[i] { .Named { x, .. } => x.clone(), o => o.clone() }
+            if y is .Column { parts, .. } {
+                c.store(db, mut f, Goal { parts: parts.clone() }, a.rows[0][k], a.columns[k].ty)?
+            } else {
+                fail bad("42601", "procedure parameter \"${a.columns[k].name}\" is an output parameter but corresponding argument is not writable")
+            }
+            k += 1
+        }
+    }
+    let _ = goals
+}
+priv fn Ctx.open_cursor(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Open { cursor, args, from_, wrong, scroll, row, block, out } = s else { return }
+    let (i, had) = c.cursor_var(cursor)?
+    if had is .Some(n) && c.cursors.any({ k => k.name == n }) { fail bad("42P03", "cursor \"$n\" already in use") }
+    if c.vars[i].constant && had.is_none() { fail bad("22005", "variable \"${c.vars[i].name}\" is declared CONSTANT") }
+    if wrong != "" { fail bad("42P11", "cannot open $wrong query as cursor") }
+    let more: Vec<Var> = []
+    for a in args {
+        let t = db.meant(a.ty, a.named, 0, c.me)?
+        let v = c.value_as(db, mut f, a.x, t, a.modifier)?
+        more.push(Var { name: a.name.clone(), block: c.vars[i].name.clone(), ty: t, modifier: a.modifier, value: move v })
+    }
+    // Only the query sees them.
+    let depth = c.vars.len()
+    for v in more { c.vars.push(v.clone()) }
+    let got: Result<(Answer, bool), SqlError> = try c.cursor_rows(db, mut f, from_)
+    c.vars.truncate(depth)
+    let (answer, back) = got?
+    let a = move answer
+    if !a.has_rows { f.whole = false; fail bad("42P11", "cannot open ${a.tag.split(" ")[0]} query as cursor") }
+    let (simple, spots) = a.take_spots()
+    let name = had.clone() ?? ""
+    while name == "" || c.cursors.any({ k => k.name == name }) { c.unnamed += 1; name = "<unnamed portal ${c.unnamed}>" }
+    c.vars[i].value = .Text(name.clone())
+    c.opened += 1
+    c.cursors.push(Cursor { name: name.clone(), sql: f.doing.clone(), columns: a.columns.clone(), rows: std.mem.take(mut a.rows), hold: false,
+        scroll: if scroll is .Some(on) { on } else { back }, number: c.opened, since: c.now, spots: move spots, simple })
+    if row == "" { return }
+    f.doing = ""
+    c.vars.push(Var { name: row.clone(), block: block.clone(), ty: ty(.Record), record: true })
+    f.loops.push(.Through { name: name.clone(), var_: i, fresh: had.is_none(), row: row.clone() })
+    if !c.onward(db, mut f, name, row)? { c.leave_loops(mut f, f.loops.len() - 1); c.set_found(false); f.at = out }
+}
+priv fn Ctx.take_cursor(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fails { SqlError } {
+    let .Take { cursor, how, count, into, moves } = s else { return }
+    let _ = c.cursor_at(cursor)?
+    let real = how
+    if count is .Some(x) {
+        let .Int(n) = c.value_as(db, mut f, x, ty(.Int4), -1)? else { fail bad("22004", "relative or absolute cursor position is null") }
+        real = match how { .Forward(sign) => .Forward(sign * n), .Absolute(_) => .Absolute(n), .Relative(_) => .Relative(n) }
+    }
+    f.doing = ""
+    let k = c.cursor_at(cursor)?
+    let places = c.cursors[k].go(real, moves)?
+    f.count = places.len().to_i64()
+    if !moves {
+        let columns = c.cursors[k].columns.clone()
+        let row: Option<Vec<Value>> = if places.len() > 0 { .Some(c.cursors[k].rows[places[0]].clone()) } else { .None }
+        c.store_row(db, mut f, into, columns, row)?
+    }
+    c.set_found(f.count > 0)
+}
+priv fn Ctx.phrase_row(mut c: Ctx, db: Db, mut f: Frame, x: Phrase) -> Answer needs { Machine } fails { SqlError } {
+    f.doing = x.text.clone()
+    f.from_ = x.at
+    let q = x.query.clone() ?? fail bad("XX000", "not a query")
+    let a = c.ask(db, mut f, .Select(move q))?
+    if a.rows.len() > 1 { fail bad("21000", "query \"${x.text}\" returned more than one row") }
+    a
+}
+priv fn Ctx.raise(mut c: Ctx, db: Db, mut f: Frame, level: str, code: str, format: Option<str>, args: Vec<Phrase>, options: Vec<(str, Phrase)>) needs { Machine } fails { SqlError } {
+    let e = bad(if code != "" { code } else { "P0001" }, "")
+    if format is .Some(text) {
+        let shown: Vec<str> = []
+        for x in args { let (v, t) = c.value(db, mut f, x)?; shown.push(if v.is_null() { "<NULL>" } else { show_typed(db, v, t, c.me) }) }
+        let parts = text.replace("%%", "\u{3}").split("%")
+        for i in 0..parts.len() { e.msg.push(parts[i]); if i < shown.len() { e.msg.push(shown[i]) } }
+        e.msg = e.msg.replace("\u{3}", "%")
+    }
+    for (what, x) in options {
+        let .Text(s) = c.value_as(db, mut f, x, ty(.Text), -1)? else { fail bad("22004", "RAISE statement option cannot be null") }
+        match what {
+            "errcode" => e.code = if s.len() == 5 && condition_code(s).is_none() { s.clone() } else { condition_code(s) ?? fail bad("42704", "unrecognized exception condition \"$s\"") },
+            "message" => { if format is .Some(_) && code == "" { fail bad("42601", "RAISE option already specified: MESSAGE") }; e.msg = s.clone() }
+            "detail" => e.detail = s.clone(), "hint" => e.hint = s.clone(), "column" => e.column = s.clone(), "constraint" => e.constraint = s.clone(),
+            "datatype" => e.datatype = s.clone(), "table" => e.table = s.clone(),
+            _ => e.schema = s.clone(),
+        }
+    }
+    if e.msg == "" { e.msg = e.code.clone() }
+    f.doing = ""
+    f.whole = false
+    if level == "exception" { fail move e }
+    if level is "log" | "debug" { return }
+    let (line, at) = f.code.lines[f.at - 1].clone()
+    let where_ = "PL/pgSQL ${if f.r.oid == 0 { "inline_code_block" } else { "function ${f.r.signature()}" }} line $line at $at"
+    c.said.push(std.text.join([match level { "warning" => "WARNING", "info" => "INFO", _ => "NOTICE" }, if code == "" && !options.any({ o => o.0 == "errcode" }) { match level { "warning" => "01000", _ => "00000" } } else { e.code.clone() }, e.msg.clone(), e.detail.clone(), e.hint.clone(), where_],
+        SAID))
+}

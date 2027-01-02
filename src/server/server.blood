@@ -1,0 +1,315 @@
+namespace microcyte
+// The server: one thread, one queue of ready sockets, and the databases that someone is connected to.
+// The others are files and nothing else. A connection that has nothing to do keeps no buffers.
+
+const LISTENER: u64 = std.u64.MAX
+/// Another thread has left a letter.
+const LETTER: u64 = std.u64.MAX - 1
+/// A client that does not read its answers is left alone until it does.
+const FULL: u64 = 4_194_304
+/// A connection with more to do than this, in microseconds, lets the others go first after each statement.
+const TURN_TIME: i64 = 20_000
+
+enum Phase { Hello, Proving, Ready, Running, Skipping, Copying, Streaming }
+struct Conn {
+    fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, phase: Phase = .Hello, writing: bool = false, closing: bool = false,
+    session: Session, secret: i64 = 0, slot: u64 = 0, sql: str = "",
+    /// It waits for the transaction of another connection to end.
+    parked: bool = false,
+    /// The connection that it waited for when it was last looked at.
+    behind: i64 = 0,
+    /// Since when it waits for that, or for its client. The time of its entry in `Server.timers`, or 0.
+    since_when: i64 = 0, timer: i64 = 0,
+    /// It lets others go first, and has more to do.
+    yields: bool = false,
+    portals: Map<str, Portal>,
+    /// The portal that is being run, and how many rows were asked for. Its answer ends without `ReadyForQuery`.
+    executing: Option<(str, u64)> = .None,
+    /// The end of its message waits for another transaction, as in `wind_up`.
+    ending: Option<(bool, str)> = .None,
+    /// What is left to do of its statement, once nobody uses the database that it drops, and until when it waits for that.
+    owed: Option<(Answer, Errand, i64)> = .None,
+    /// Whether the last message was one for prepared statements.
+    extended: bool = false,
+    /// What its statement asks of the databases around.
+    around: Around = .Nothing,
+    /// Whether it asks who is connected.
+    nosy: bool = false,
+    /// What others sent to it.
+    mail: Vec<Signal> = [],
+    /// The database whose port it came in through. Empty for the port that all share.
+    own: str = "",
+    /// It has shown a password, or is about to.
+    proved: bool = false, login: Option<std.Box<Login>> = .None,
+    /// The number of its user. A later user with the same name has another one.
+    number: i64 = 0,
+    /// When it came.
+    since: i64 = 0,
+    /// It belongs to another thread, which has to be told all that it said.
+    moves: Option<(u64, Vec<u8>)> = .None,
+    /// There is one if it is for replication.
+    wal: Vec<Flow> = [],
+}
+/// A database in memory, and how many are connected to it.
+/// `ears` are the connections that listen to something.
+/// `db` has one, or none while it is closed. `used` is when it was asked something last, and `timed` that it has an entry in
+/// `Server.timers`.
+struct Slot { name: str, db: Vec<Db>, users: u64, ears: Vec<i32> = [], used: i64 = 0, timed: bool = false }
+fn Slot.asleep(s: Slot) -> bool { s.db.len() == 0 }
+/// A list with one, and no room for more.
+fn just(move db: Db) -> Vec<Db> { let out = Vec.with_capacity<Db>(1); out.push(move db); out }
+pub struct Server {
+    dir: str, shared: Shared, slots: Vec<Slot> = [], priv spare: Vec<u64> = [], priv open: Map<str, u64>, conns: Conns, by_pid: Map<i64, i32>, priv next_pid: i64 = 1,
+    /// Connections that wait, in the order in which they came.
+    priv parked: Vec<i32> = [],
+    /// Connections with something to send that nothing arrived on.
+    woken: Vec<i32> = [],
+    /// Connections that have more to do after the others had their turn. When to look at some again, the earliest first. The
+    /// numbers below 0 are of slots: -1 is the first one.
+    later: Vec<i32> = [], timers: std.BinaryHeap<(i64, i32)>,
+    /// Connections that did not say yet who they are, and when they came.
+    strangers: Vec<(i32, i64)> = [], port: u64, priv listener: i32 = -1,
+    /// Which thread this is, and of how many. After how many microseconds without work something may rest, or 0. Which version of the users it has.
+    me: u64 = 0, width: u64 = 1, nap: i64 = 0, priv seen: u64 = 0,
+    /// The listener of each port that belongs to a database, and those not listened to yet.
+    priv doors: Map<i32, str>, priv door_of: Map<str, i32>, priv fresh: Vec<i32> = [],
+    /// Databases whose port another program has, which are tried again.
+    barred: Vec<(str, u64)> = [],
+}
+
+fn Server.new(dir: str, port: u64, sync: std.os.SyncMode) -> Server needs { Machine } fails { SqlError } {
+    let secret = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }
+    Server { dir: dir.clone(), shared: Shared { secret: move secret, sync, users: Users.load(dir)? }, open: Map.new(), conns: Conns.new(), by_pid: Map.new(), port,
+        doors: Map.new(), door_of: Map.new(), timers: std.BinaryHeap.new() }
+}
+/// Makes it one of several threads. Their connections have different numbers, which say whose they are.
+fn Server.on_thread(mut s: Server, me: u64, width: u64, nap: i64) {
+    s.me = me
+    s.width = width
+    s.nap = nap
+    s.next_pid = s.first_pid()
+    s.shared.users.turn = me.to_i64()
+    s.shared.users.step = width.to_i64()
+}
+fn Server.first_pid(s: Server) -> i64 { (s.me + s.width).to_i64() }
+
+// -- databases ---------------------------------------------------------------
+
+fn Server.enter(mut s: Server, name: str) -> u64 needs { Machine } fails { SqlError } {
+    if s.open.contains(name.clone()) { let i = s.open.get(name) ?? 0; s.slots[i].users += 1; return i }
+    if !Machine.hold(name) { fail bad("55006", "database \"$name\" is being created or dropped") }
+    let got: Result<Db, SqlError> = try {
+        if !has_database(s.dir, name) { fail bad("3D000", "database \"$name\" does not exist") }
+        Db.open(name, path_of(s.dir, name))?
+    }
+    if got is .Err(_) { Machine.let_go(name) }
+    let slot = Slot { name: name.clone(), db: just(got?), users: 1 }
+    let at = s.spare.pop() ?? s.slots.len()
+    // The entry of the one that was there before counts for this one.
+    if at == s.slots.len() { s.slots.push(move slot) } else { slot.timed = s.slots[at].timed; s.slots[at] = move slot }
+    s.open.insert(name.clone(), at)
+    at
+}
+/// How many are connected to a database.
+fn Server.users_of(s: Server, name: str) -> i64 { if s.open.get_cloned(name) is .Some(i) { s.slots[i].users.to_i64() } else { 0 } }
+fn Server.leave(mut s: Server, at: u64) needs { Machine } {
+    s.slots[at].users -= 1
+    if s.slots[at].users > 0 { return }
+    // When this fails, the longer log is still there.
+    if !s.slots[at].asleep() { s.slots[at].db[0].shrink(false) catch { _ => () } }
+    let name = s.slots[at].name.clone()
+    let _ = s.open.remove(name)
+    Machine.let_go(name)
+    s.slots[at].db = []
+    s.slots[at].name = ""
+    s.spare.push(at)
+}
+
+/// Listens on the port that all databases share.
+fn Server.listen(mut s: Server) needs { Machine } fails { std.sys.IoError } { s.listener = Machine.listen(s.port)? }
+priv fn Server.open_door(mut s: Server, name: str, port: u64) needs { Machine } fails { std.sys.IoError } {
+    let fd = Machine.listen(port)?
+    let home = home_of(name, s.width)
+    if home == s.me { s.keep_door(name, fd) } else { Machine.post(home, .Door { name: name.clone(), fd }) }
+}
+fn Server.keep_door(mut s: Server, name: str, fd: i32) {
+    s.doors.insert(fd, name.clone())
+    s.door_of.insert(name.clone(), fd)
+    s.fresh.push(fd)
+}
+fn Server.close_door(mut s: Server, name: str) needs { Machine } {
+    let home = home_of(name, s.width)
+    if home != s.me { Machine.post(home, .Shut(name.clone())); return }
+    let fd = s.door_of.remove(name) ?? return
+    let _ = s.doors.remove(fd)
+    s.fresh.retain({ f => f != fd })
+    Machine.unlisten(fd)
+}
+/// Opens the ports of all databases of this thread. What it returns could not be opened: another program has the port.
+fn Server.open_doors(mut s: Server) -> Vec<(str, u64)> needs { Machine } fails { SqlError } {
+    let shut: Vec<(str, u64)> = []
+    let .Some(p) = Machine.take_ports() else { return shut }
+    let mine: Vec<(str, u64)> = []
+    for (name, port) in p.of.entries() { if home_of(name, s.width) == s.me { mine.push((name.clone(), port)) } }
+    Machine.put_ports(move p)
+    for (name, port) in mine {
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        if got is .Err(e) {
+            if e.kind != port_taken() {
+                fail bad("53000", "could not listen on port $port: ${e.kind}. Every database takes an open file: raise the limit with `ulimit -n`, or start with `--ports none`")
+            }
+            shut.push((name.clone(), port))
+        }
+    }
+    s.barred = shut.clone()
+    shut
+}
+/// Tries the ports again that another program had.
+fn Server.retry_doors(mut s: Server) needs { Machine } {
+    for (name, port) in std.mem.take(mut s.barred) {
+        // The database may be gone by now, or be a later one with another port.
+        if Machine.port_of(name) != port { continue }
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        if got is .Err(_) { s.barred.push((name.clone(), port)) }
+    }
+}
+priv fn port_taken() -> std.sys.IoKind { .Other { code: std.os.EADDRINUSE } }
+/// Gives a new database its port, which is listened to and written down before the database is there.
+priv fn Server.new_door(mut s: Server, name: str) needs { Machine } fails { SqlError } {
+    let .Some(p) = Machine.take_ports() else { return }
+    defer Machine.put_ports(move p)
+    let tried: u64 = 0
+    while true {
+        let port = p.next() ?? fail full(p)
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        match got {
+            .Ok(_) => { p.give(port, .Some(name.clone())) catch { e => { s.close_door(name); fail move e } }; return }
+            // Another program has it.
+            .Err(e) => { if e.kind != port_taken() { fail disk("listen on port $port", e) }; if port == tried { fail full(p) }; if tried == 0 { tried = port }; p.at = port }
+        }
+    }
+}
+priv fn full(p: Ports) -> SqlError {
+    SqlError { code: "53400", msg: "no port is free for another database", hint: "All ports from ${p.first} to ${p.last} are taken. Start microcyte with a wider range in --ports." }
+}
+priv fn Server.end_door(mut s: Server, name: str) needs { Machine } fails { SqlError } {
+    s.close_door(name)
+    let .Some(p) = Machine.take_ports() else { return }
+    defer Machine.put_ports(move p)
+    let port = p.of.get(name) ?? 0
+    if port != 0 { p.give(port, .None)? }
+}
+/// What a statement can ask for of other databases: nothing, whether some exist that it names, or for all that there are.
+enum Around { Nothing, Named, All }
+priv fn around(sql: str) -> Around {
+    let w = lower(sql)
+    if ["pg_database", "microcyte_ports", "pg_db_role_setting", "has_database_privilege"].any({ x => w.contains(x) }) { return .All }
+    if ["on database", "alter database", "in database"].any({ x => w.contains(x) }) { return .Named }
+    .Nothing
+}
+/// `execute x` asks for what x does.
+fn Conn.looks(mut c: Conn, sql: str) {
+    c.around = around(sql)
+    c.nosy = asks_busy(sql) || (lower(sql).contains("execute") && c.session.prepared.entries().any({ x => x.1.named && asks_busy(x.1.sql) }))
+    if !(c.around is .All) && lower(sql).contains("execute") {
+        for (_, x) in c.session.prepared.entries() { if x.named { let more = around(x.sql); if more is .All || c.around is .Nothing { c.around = move more } } }
+    }
+}
+/// Finds what the next statement can ask for of the databases that its connection sees.
+fn Server.look_around(mut s: Server, c: Conn) needs { Machine } fails { SqlError } {
+    s.shared.busy = if c.nosy || c.session.curious { .Some(s.busy(c)) } else { .None }
+    if c.around is .Nothing { return }
+    let by = c.session.acting()
+    let names: Vec<str> = [c.own.clone()]
+    if c.own == "" {
+        let all: Vec<str> = []
+        // Reading the names of all databases takes long when there are many.
+        if c.around is .All { all = all_databases(s.dir)? } else {
+            for x in lex(c.sql) catch { _ => [] } {
+                if x.token is .Word(w) | .Name(w) | .Text(w) { if !all.contains(w) && w != "" && w.len() < 64 && has_database(s.dir, w) { all.push(w.clone()) } }
+            }
+        }
+        all.retain({ d => s.shared.users.reaches(by, d) })
+        names = move all
+    }
+    // There can be a million, so that each is there only once.
+    let out = Vec.with_capacity<(str, u64, i64)>(names.len())
+    for n in move names { let (port, owner) = (Machine.port_of(n), s.shared.users.owner_number(n)); out.push((move n, port, owner)) }
+    s.shared.databases = move out
+}
+
+fn Server.errand(mut s: Server, mut c: Conn, e: Errand, mut a: Answer) needs { Machine } fails { SqlError } {
+    let at = c.slot
+    let by = c.session.acting()
+    let all = s.shared.users.is_super(by)
+    match e {
+        .None => {}
+        .Create { name, template, owner } => {
+            if !all && !(s.shared.users.of.get_cloned(by) is .Some(x) && x.creates) { fail bad("42501", "permission denied to create database") }
+            let to = by.clone()
+            if owner is .Some(o) && o != "" { to = o.clone() }
+            if to != by && !s.shared.users.of.contains(to.clone()) { fail bad("42704", "role \"$to\" does not exist") }
+            if to != by && !all && !s.shared.users.becomes(by, s.shared.users.number_of(to) ?? 0) { fail bad("42501", "must be able to SET ROLE \"$to\"") }
+            if template is .Some(t) && !(t is "template0" | "template1") && !s.shared.users.reaches(by, t) { fail bad("42501", "permission denied to copy database \"$t\"") }
+            check_database(s.dir, name, template)?
+            if !Machine.hold(name) { fail bad("55006", "database \"$name\" is being created or dropped") }
+            defer Machine.let_go(name)
+            s.new_door(name)?
+            // Its owner comes first, so that it never belongs to the one of an earlier database with this name.
+            let made: Result<(), SqlError> = try { s.shared.users.give(name, if s.shared.users.open() { .None } else { .Some(move to) })?; create_database(s.dir, name, template)? }
+            if made is .Err(e) { s.end_door(name) catch { _ => () }; fail e.clone() }
+        }
+        .Own { name, to } => {
+            if !all { fail bad("42501", "must be owner of database $name") }
+            if !has_database(s.dir, name) { fail bad("3D000", "database \"$name\" does not exist") }
+            let new = if to == "" { by.clone() } else { to.clone() }
+            if s.shared.users.open() && new == by { return }
+            if !s.shared.users.of.contains(new.clone()) { fail bad("42704", "role \"$new\" does not exist") }
+            s.shared.users.give(name, .Some(move new))?
+        }
+
+        .Drop { name, if_exists } => {
+            if !has_database(s.dir, name) {
+                if if_exists { a.notices.push("database \"$name\" does not exist, skipping"); return }
+                fail bad("3D000", "database \"$name\" does not exist")
+            }
+            if !all && !s.shared.users.who(by, name).roles.contains(DATABASE_OWNER) { fail bad("42501", "must be owner of database $name") }
+            if s.shared.users.look_of(name, "@template") != "" { fail bad("42809", "cannot drop a template database") }
+            if s.slots[at].name == name { fail bad("55006", "cannot drop the currently open database") }
+            if !Machine.hold(name) { fail bad("55006", "database \"$name\" is being accessed by other users") }
+            defer Machine.let_go(name)
+            drop_database(s.dir, name)?
+            s.end_door(name)?
+            s.shared.users.give(name, .None)?
+        }
+        .Shrink => s.slots[at].db[0].shrink(true)?,
+        _ => {}
+    }
+}
+
+// -- without sockets -----------------------------------------------------------
+
+/// Gives a connection what its client sent, and does what can be done with it. False when the connection is over; what is
+/// left of its answers can still be taken.
+fn Server.feed(mut s: Server, id: i32, data: [u8]) -> bool needs { Machine } {
+    let .Some(c) = s.conns.remove(id) else { return false }
+    c.inbox.push_bytes(data)
+    if s.overfull(c) { c.closing = true }
+    if !c.parked { s.work(mut c) }
+    let open = !c.closing
+    s.conns.insert(id, move c)
+    open
+}
+/// Takes answers of a connection, as many bytes as there is room for.
+fn Server.take(mut s: Server, id: i32, mut into: [u8]) -> u64 {
+    let .Some(c) = s.conns.remove(id) else { return 0 }
+    let n = std.num.min(into.len(), c.outbox.len())
+    let from = c.outbox.view_range(0, n)
+    for i in 0..n { into[i] = from[i] }
+    c.outbox.consume(n)
+    if c.outbox.len() == 0 { c.outbox = std.bytes.Bytes.new() }
+    s.conns.insert(id, move c)
+    n
+}
+fn Server.quit(mut s: Server, id: i32) needs { Machine } { if s.conns.remove(id) is .Some(c) { s.part(mut c) } }
+

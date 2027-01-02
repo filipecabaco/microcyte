@@ -1,0 +1,429 @@
+namespace microcyte
+// The functions of Postgres that are only a calculation with their arguments. `SIGS` has those that the server itself leans on.
+
+@derive(Copy, Eq) pub enum More {
+    // Numbers.
+    Sin, Cos, Tan, Cot, Asin, Acos, Atan, Atan2, SinD, CosD, TanD, CotD, AsinD, AcosD, AtanD, Atan2D, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh,
+    Cbrt, Degrees, Radians, Pi, Erf, Erfc, Gamma, LnGamma, Log10, LogBase, Div, Gcd, Lcm, Factorial, Scale, MinScale, TrimScale, WidthBucket, RandomIn, RandomNormal, BitCount, ToHex, ToBinary, ToOctal,
+    // Text and bytes.
+    Quoted, QuotedOrNull, Translate, Overlay, Unistr, ParseIdent, BitLength, CutBytes, FindBytes, TrimBytes, TrimBytesFront, TrimBytesBack, ReverseBytes, Md5Bytes, Sha224, Sha384, Sha512, Crc32, Crc32c,
+    GetByte, SetByte, GetBit, SetBit, TextFrom, BytesFrom, Recode, IntBytes, BytesInt,
+    RegexpMatch, RegexpCount, RegexpInstr, RegexpLike, RegexpSplit, RegexpPart,
+    // Times.
+    LocalNow, LocalTime, TimeNow, Age, AgeNow, MakeDate, MakeTime, MakeMoment, MakeZoned, MakeSpan, JustifyHours, JustifyDays, JustifySpan, DateBin, DateAdd, DateTake, IsFinite, TruncSpan, TimeOfDay, Overlaps,
+    UuidNew, UuidVersion, UuidTime,
+    // JSON.
+    ArrayJson, JsonPairs, JsonbPairs, JsonPretty, JsonStrip, JsonStripText, JsonInsert, JsonSetLax,
+    // Addresses.
+    Abbrev, Host, HostMask, NetMask, Network, Broadcast, MaskLength, SetMask, AddressFamily, NetMerge, SameFamily,
+    // The server.
+    ClientEncoding, SizeBytes, ValueSize,
+    // By a pattern.
+    NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
+    PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
+    // Replication.
+    /// A column of `pg_stat_activity`, and nothing at all.
+    Backend(u8), Forget,
+    LsnNow, LsnDiff, LsnPlus, LsnMinus, SlotDrop, Emit, XidNow, XidHad, SnapNow, SnapMin, SnapMax, SnapSees, XidAge, Asked, EndBackend, CancelBackend, Sleep, SleepUntil, Blockers,
+    /// Whether two rows are the same in every detail.
+    SameImage,
+    /// A value as it goes over the wire in binary.
+    Sent,
+}
+
+priv const MORE: [(str, str, str, Fun); 331] = [
+    ("pg_stat_get_backend_dbid", "i", "o", .Plus(.Backend(0))), ("pg_stat_get_backend_pid", "i", "i", .Plus(.Backend(2))), ("pg_stat_get_backend_userid", "i", "o", .Plus(.Backend(4))),
+    ("pg_stat_get_backend_client_addr", "i", "4", .Plus(.Backend(7))), ("pg_stat_get_backend_client_port", "i", "i", .Plus(.Backend(9))),
+    ("pg_stat_get_backend_start", "i", "z", .Plus(.Backend(10))), ("pg_stat_get_backend_xact_start", "i", "z", .Plus(.Backend(11))),
+    ("pg_stat_get_backend_activity_start", "i", "z", .Plus(.Backend(12))), ("pg_stat_get_backend_wait_event_type", "i", "t", .Plus(.Backend(14))),
+    ("pg_stat_get_backend_wait_event", "i", "t", .Plus(.Backend(15))), ("pg_stat_get_backend_activity", "i", "t", .Plus(.Backend(20))),
+    ("pg_stat_clear_snapshot", "", "v", .Plus(.Forget)),
+    ("boolsend", "b", "y", .Plus(.Sent)), ("int2send", "6", "y", .Plus(.Sent)), ("int4send", "i", "y", .Plus(.Sent)), ("int8send", "I", "y", .Plus(.Sent)),
+    ("textsend", "t", "y", .Plus(.Sent)), ("varcharsend", "t", "y", .Plus(.Sent)), ("byteasend", "y", "y", .Plus(.Sent)), ("float4send", "g", "y", .Plus(.Sent)),
+    ("float8send", "f", "y", .Plus(.Sent)), ("numeric_send", "n", "y", .Plus(.Sent)), ("uuid_send", "u", "y", .Plus(.Sent)), ("date_send", "d", "y", .Plus(.Sent)),
+    ("time_send", "m", "y", .Plus(.Sent)), ("timestamp_send", "p", "y", .Plus(.Sent)), ("timestamptz_send", "z", "y", .Plus(.Sent)),
+    ("interval_send", "S", "y", .Plus(.Sent)), ("oidsend", "o", "y", .Plus(.Sent)), ("json_send", "J", "y", .Plus(.Sent)), ("jsonb_send", "j", "y", .Plus(.Sent)),
+    ("array_send", "a", "y", .Plus(.Sent)), ("record_send", "a", "y", .Plus(.Sent)),
+    ("pg_sleep", "f", "v", .Plus(.Sleep)), ("pg_sleep_for", "S", "v", .Plus(.Sleep)), ("pg_sleep_until", "z", "v", .Plus(.SleepUntil)), ("pg_blocking_pids", "i", "q", .Plus(.Blockers)),
+    ("pg_terminate_backend", "i", "b", .Plus(.EndBackend)),
+    ("pg_terminate_backend", "iI", "b", .Plus(.EndBackend)),
+    ("pg_cancel_backend", "i", "b", .Plus(.CancelBackend)),
+    ("pg_current_wal_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_current_wal_flush_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_current_wal_insert_lsn", "", "0", .Plus(.LsnNow)),
+    ("pg_wal_lsn_diff", "00", "n", .Plus(.LsnDiff)),
+    ("pg_drop_replication_slot", "N", "v", .Plus(.SlotDrop)),
+    ("pg_logical_emit_message", "btt", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "bty", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "bttb", "0", .Plus(.Emit)),
+    ("pg_logical_emit_message", "btyb", "0", .Plus(.Emit)),
+    ("pg_current_xact_id", "", "2", .Plus(.XidNow)),
+    ("txid_current", "", "I", .Plus(.XidNow)),
+    ("pg_current_xact_id_if_assigned", "", "2", .Plus(.XidHad)),
+    ("txid_current_if_assigned", "", "I", .Plus(.XidHad)),
+    ("pg_current_snapshot", "", "3", .Plus(.SnapNow)),
+    ("pg_snapshot_xmin", "3", "2", .Plus(.SnapMin)),
+    ("pg_snapshot_xmax", "3", "2", .Plus(.SnapMax)),
+    ("pg_visible_in_snapshot", "23", "b", .Plus(.SnapSees)),
+    ("age", "1", "i", .Plus(.XidAge)),
+    ("hashtext", "t", "i", .Plus(.Hashed(0))), ("hashtextextended", "tI", "I", .Plus(.Hashed(1))),
+    ("hashint4", "i", "i", .Plus(.Hashed(2))), ("hashint4extended", "iI", "I", .Plus(.Hashed(3))),
+    ("hashint8", "I", "i", .Plus(.Hashed(4))), ("hashint8extended", "II", "I", .Plus(.Hashed(5))),
+    ("hashint2", "i", "i", .Plus(.Hashed(6))), ("hashint2extended", "iI", "I", .Plus(.Hashed(7))),
+    ("hashoid", "o", "i", .Plus(.Hashed(8))), ("hashoidextended", "oI", "I", .Plus(.Hashed(9))),
+    ("hashname", "N", "i", .Plus(.Hashed(10))), ("hashnameextended", "NI", "I", .Plus(.Hashed(11))),
+    ("hashbool", "b", "i", .Plus(.Hashed(12))), ("hashboolextended", "bI", "I", .Plus(.Hashed(13))),
+    ("hashfloat8", "f", "i", .Plus(.Hashed(14))), ("hashfloat8extended", "fI", "I", .Plus(.Hashed(15))),
+    ("hashfloat4", "f", "i", .Plus(.Hashed(16))), ("hashfloat4extended", "fI", "I", .Plus(.Hashed(17))),
+    ("hashbytea", "y", "i", .Plus(.Hashed(18))), ("hashbyteaextended", "yI", "I", .Plus(.Hashed(19))),
+    ("hashdate", "d", "i", .Plus(.Hashed(20))), ("hashdateextended", "dI", "I", .Plus(.Hashed(21))),
+    ("uuid_hash", "u", "i", .Plus(.Hashed(22))), ("uuid_hash_extended", "uI", "I", .Plus(.Hashed(23))),
+    ("timestamp_hash", "p", "i", .Plus(.Hashed(24))), ("timestamp_hash_extended", "pI", "I", .Plus(.Hashed(25))),
+    ("timestamptz_hash", "z", "i", .Plus(.Hashed(26))), ("timestamptz_hash_extended", "zI", "I", .Plus(.Hashed(27))),
+    ("time_hash", "m", "i", .Plus(.Hashed(28))), ("time_hash_extended", "mI", "I", .Plus(.Hashed(29))),
+    ("hash_array", "r", "i", .Plus(.Hashed(30))), ("hash_array_extended", "rI", "I", .Plus(.Hashed(31))),
+    ("hash_record", "a", "i", .Plus(.Hashed(32))), ("hash_record_extended", "aI", "I", .Plus(.Hashed(33))),
+    ("hashbpchar", "a", "i", .Plus(.Hashed(34))), ("hashbpcharextended", "aI", "I", .Plus(.Hashed(35))),
+    ("jsonb_path_exists", "j8", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists", "j8j", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists", "j8jb", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8j", "b", .Plus(.PathExists)),
+    ("jsonb_path_exists_tz", "j8jb", "b", .Plus(.PathExists)),
+    ("jsonb_path_match", "j8", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match", "j8j", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match", "j8jb", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8j", "b", .Plus(.PathMatch)),
+    ("jsonb_path_match_tz", "j8jb", "b", .Plus(.PathMatch)),
+    ("jsonb_path_query_array", "j8", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array", "j8j", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array", "j8jb", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8j", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_array_tz", "j8jb", "j", .Plus(.PathArray)),
+    ("jsonb_path_query_first", "j8", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first", "j8j", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first", "j8jb", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8j", "j", .Plus(.PathFirst)),
+    ("jsonb_path_query_first_tz", "j8jb", "j", .Plus(.PathFirst)),
+    ("pg_reload_conf", "", "b", .Plus(.Reload)),
+    ("sin", "f", "f", .Plus(.Sin)), ("cos", "f", "f", .Plus(.Cos)), ("tan", "f", "f", .Plus(.Tan)), ("cot", "f", "f", .Plus(.Cot)), ("asin", "f", "f", .Plus(.Asin)),
+    ("acos", "f", "f", .Plus(.Acos)), ("atan", "f", "f", .Plus(.Atan)),
+    ("atan2", "ff", "f", .Plus(.Atan2)), ("sind", "f", "f", .Plus(.SinD)), ("cosd", "f", "f", .Plus(.CosD)), ("tand", "f", "f", .Plus(.TanD)), ("cotd", "f", "f", .Plus(.CotD)), ("asind", "f", "f", .Plus(.AsinD)),
+    ("acosd", "f", "f", .Plus(.AcosD)), ("atand", "f", "f", .Plus(.AtanD)), ("atan2d", "ff", "f", .Plus(.Atan2D)), ("sinh", "f", "f", .Plus(.Sinh)), ("cosh", "f", "f", .Plus(.Cosh)), ("tanh", "f", "f", .Plus(.Tanh)),
+    ("asinh", "f", "f", .Plus(.Asinh)), ("acosh", "f", "f", .Plus(.Acosh)), ("atanh", "f", "f", .Plus(.Atanh)), ("cbrt", "f", "f", .Plus(.Cbrt)),
+    ("degrees", "f", "f", .Plus(.Degrees)), ("radians", "f", "f", .Plus(.Radians)),
+    ("pi", "", "f", .Plus(.Pi)), ("erf", "f", "f", .Plus(.Erf)), ("erfc", "f", "f", .Plus(.Erfc)), ("gamma", "f", "f", .Plus(.Gamma)), ("lgamma", "f", "f", .Plus(.LnGamma)), ("div", "nn", "n", .Plus(.Div)),
+    ("gcd", "ii", "i", .Plus(.Gcd)), ("gcd", "II", "I", .Plus(.Gcd)), ("gcd", "nn", "n", .Plus(.Gcd)), ("lcm", "ii", "i", .Plus(.Lcm)), ("lcm", "II", "I", .Plus(.Lcm)), ("lcm", "nn", "n", .Plus(.Lcm)),
+    ("factorial", "I", "n", .Plus(.Factorial)), ("scale", "n", "i", .Plus(.Scale)), ("min_scale", "n", "i", .Plus(.MinScale)), ("trim_scale", "n", "n", .Plus(.TrimScale)),
+    ("width_bucket", "fffi", "i", .Plus(.WidthBucket)), ("width_bucket", "nnni", "i", .Plus(.WidthBucket)), ("random", "ii", "i", .Plus(.RandomIn)),
+    ("random", "II", "I", .Plus(.RandomIn)), ("random", "nn", "n", .Plus(.RandomIn)),
+    ("random_normal", "", "f", .Plus(.RandomNormal)), ("random_normal", "f", "f", .Plus(.RandomNormal)), ("random_normal", "ff", "f", .Plus(.RandomNormal)),
+    ("bit_count", "y", "I", .Plus(.BitCount)), ("bit_count", "7", "I", .Plus(.BitCount)), ("to_hex", "i", "t", .Plus(.ToHex)), ("to_hex", "I", "t", .Plus(.ToHex)),
+    ("to_bin", "i", "t", .Plus(.ToBinary)), ("to_bin", "I", "t", .Plus(.ToBinary)),
+    ("to_oct", "i", "t", .Plus(.ToOctal)), ("to_oct", "I", "t", .Plus(.ToOctal)),
+    ("log", "f", "f", .Plus(.Log10)), ("log10", "f", "f", .Plus(.Log10)), ("log", "n", "n", .Plus(.Log10)), ("log10", "n", "n", .Plus(.Log10)), ("log", "nn", "n", .Plus(.LogBase)), ("dlog10", "f", "f", .Plus(.Log10)),
+    ("dexp", "f", "f", .Exp), ("dlog1", "f", "f", .Ln), ("dsqrt", "f", "f", .Sqrt), ("dpow", "ff", "f", .Power), ("dround", "f", "f", .Round), ("dtrunc", "f", "f", .Trunc),
+
+    ("translate", "ttt", "t", .Plus(.Translate)), ("overlay", "tti", "t", .Plus(.Overlay)), ("overlay", "ttii", "t", .Plus(.Overlay)), ("overlay", "yyi", "y", .Plus(.Overlay)), ("overlay", "yyii", "y", .Plus(.Overlay)),
+    ("unistr", "t", "t", .Plus(.Unistr)), ("casefold", "t", "t", .Lower), ("parse_ident", "t", "T", .Plus(.ParseIdent)), ("parse_ident", "tb", "T", .Plus(.ParseIdent)), ("character_length", "t", "i", .Length),
+    ("bit_length", "t", "i", .Plus(.BitLength)), ("bit_length", "y", "i", .Plus(.BitLength)), ("bit_length", "7", "i", .Length), ("length", "7", "i", .Length), ("octet_length", "7", "i", .Plus(.ValueSize)),
+    ("quote_literal", "a", "t", .Plus(.Quoted)), ("quote_nullable", "a", "t", .Plus(.QuotedOrNull)),
+    ("substr", "yi", "y", .Plus(.CutBytes)), ("substr", "yii", "y", .Plus(.CutBytes)), ("substring", "yi", "y", .Plus(.CutBytes)), ("substring", "yii", "y", .Plus(.CutBytes)), ("position", "yy", "i", .Plus(.FindBytes)),
+    ("btrim", "yy", "y", .Plus(.TrimBytes)), ("ltrim", "yy", "y", .Plus(.TrimBytesFront)), ("rtrim", "yy", "y", .Plus(.TrimBytesBack)), ("reverse", "y", "y", .Plus(.ReverseBytes)), ("md5", "y", "t", .Plus(.Md5Bytes)),
+    ("sha224", "y", "y", .Plus(.Sha224)), ("sha384", "y", "y", .Plus(.Sha384)), ("sha512", "y", "y", .Plus(.Sha512)), ("crc32", "y", "I", .Plus(.Crc32)), ("crc32c", "y", "I", .Plus(.Crc32c)),
+    ("get_byte", "yi", "i", .Plus(.GetByte)), ("set_byte", "yii", "y", .Plus(.SetByte)), ("get_bit", "yI", "i", .Plus(.GetBit)), ("get_bit", "7i", "i", .Plus(.GetBit)),
+    ("set_bit", "yIi", "y", .Plus(.SetBit)), ("set_bit", "7ii", "=", .Plus(.SetBit)),
+    ("convert_from", "yN", "t", .Plus(.TextFrom)), ("convert_to", "tN", "y", .Plus(.BytesFrom)), ("convert", "yNN", "y", .Plus(.Recode)),
+    ("regexp_match", "tt", "T", .Plus(.RegexpMatch)), ("regexp_match", "ttt", "T", .Plus(.RegexpMatch)), ("regexp_count", "tt", "i", .Plus(.RegexpCount)),
+    ("regexp_count", "tti", "i", .Plus(.RegexpCount)), ("regexp_count", "ttit", "i", .Plus(.RegexpCount)),
+    ("regexp_instr", "tt", "i", .Plus(.RegexpInstr)), ("regexp_instr", "tti", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttii", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttiii", "i", .Plus(.RegexpInstr)),
+    ("regexp_instr", "ttiiit", "i", .Plus(.RegexpInstr)), ("regexp_instr", "ttiiiti", "i", .Plus(.RegexpInstr)), ("regexp_like", "tt", "b", .Plus(.RegexpLike)), ("regexp_like", "ttt", "b", .Plus(.RegexpLike)),
+    ("regexp_split_to_array", "tt", "T", .Plus(.RegexpSplit)), ("regexp_split_to_array", "ttt", "T", .Plus(.RegexpSplit)),
+    ("regexp_substr", "tt", "t", .Plus(.RegexpPart)), ("regexp_substr", "tti", "t", .Plus(.RegexpPart)),
+    ("regexp_substr", "ttii", "t", .Plus(.RegexpPart)), ("regexp_substr", "ttiit", "t", .Plus(.RegexpPart)), ("regexp_substr", "ttiiti", "t", .Plus(.RegexpPart)),
+    ("regexp_replace", "ttti", "t", .RegexpReplace), ("regexp_replace", "tttii", "t", .RegexpReplace), ("regexp_replace", "tttiit", "t", .RegexpReplace),
+
+    ("age", "pp", "S", .Plus(.Age)), ("age", "zz", "S", .Plus(.Age)), ("age", "p", "S", .Plus(.AgeNow)), ("age", "z", "S", .Plus(.AgeNow)),
+    ("make_date", "iii", "d", .Plus(.MakeDate)), ("make_time", "iif", "m", .Plus(.MakeTime)),
+    ("make_timestamp", "iiiiif", "p", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiif", "z", .Plus(.MakeZoned)),
+    ("make_timestamptz", "iiiiift", "z", .Plus(.MakeZoned)), ("make_interval", "iiiiiif", "S", .Plus(.MakeSpan)),
+    ("justify_hours", "S", "S", .Plus(.JustifyHours)), ("justify_days", "S", "S", .Plus(.JustifyDays)), ("justify_interval", "S", "S", .Plus(.JustifySpan)),
+    ("date_bin", "Spp", "p", .Plus(.DateBin)), ("date_bin", "Szz", "z", .Plus(.DateBin)),
+    ("date_add", "zS", "z", .Plus(.DateAdd)), ("date_add", "zSt", "z", .Plus(.DateAdd)), ("date_subtract", "zS", "z", .Plus(.DateTake)), ("date_subtract", "zSt", "z", .Plus(.DateTake)),
+    ("isfinite", "d", "b", .Plus(.IsFinite)), ("isfinite", "z", "b", .Plus(.IsFinite)), ("isfinite", "p", "b", .Plus(.IsFinite)),
+    ("isfinite", "S", "b", .Plus(.IsFinite)), ("date_trunc", "tS", "S", .Plus(.TruncSpan)), ("timeofday", "", "t", .Plus(.TimeOfDay)),
+    ("overlaps", "pppp", "b", .Plus(.Overlaps)), ("overlaps", "zzzz", "b", .Plus(.Overlaps)), ("overlaps", "mmmm", "b", .Plus(.Overlaps)),
+    ("overlaps", "pSpS", "b", .Plus(.Overlaps)), ("overlaps", "zSzS", "b", .Plus(.Overlaps)),
+    ("overlaps", "pppS", "b", .Plus(.Overlaps)), ("overlaps", "pSpp", "b", .Plus(.Overlaps)), ("overlaps", "zzzS", "b", .Plus(.Overlaps)), ("overlaps", "zSzz", "b", .Plus(.Overlaps)),
+    ("uuidv4", "", "u", .NewUuid), ("uuidv7", "", "u", .Plus(.UuidNew)), ("uuidv7", "S", "u", .Plus(.UuidNew)), ("uuid_extract_version", "u", "i", .Plus(.UuidVersion)),
+    ("uuid_extract_timestamp", "u", "z", .Plus(.UuidTime)),
+
+    ("array_to_json", "r", "J", .AsJson), ("array_to_json", "rb", "J", .Plus(.ArrayJson)), ("json_object", "T", "J", .Plus(.JsonPairs)),
+    ("json_object", "TT", "J", .Plus(.JsonPairs)), ("jsonb_object", "T", "j", .Plus(.JsonbPairs)), ("jsonb_object", "TT", "j", .Plus(.JsonbPairs)),
+    ("jsonb_pretty", "j", "t", .Plus(.JsonPretty)), ("jsonb_strip_nulls", "j", "j", .Plus(.JsonStrip)), ("jsonb_strip_nulls", "jb", "j", .Plus(.JsonStrip)),
+    ("json_strip_nulls", "J", "J", .Plus(.JsonStripText)), ("json_strip_nulls", "Jb", "J", .Plus(.JsonStripText)), ("jsonb_insert", "jTj", "j", .Plus(.JsonInsert)),
+    ("jsonb_insert", "jTjb", "j", .Plus(.JsonInsert)),
+    ("jsonb_set_lax", "jTj", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjb", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjbt", "j", .Plus(.JsonSetLax)),
+
+    ("abbrev", "5", "t", .Plus(.Abbrev)), ("abbrev", "4", "t", .Plus(.Abbrev)), ("host", "4", "t", .Plus(.Host)), ("hostmask", "4", "4", .Plus(.HostMask)),
+    ("netmask", "4", "4", .Plus(.NetMask)), ("network", "4", "5", .Plus(.Network)),
+    ("broadcast", "4", "4", .Plus(.Broadcast)), ("masklen", "4", "i", .Plus(.MaskLength)), ("set_masklen", "4i", "4", .Plus(.SetMask)),
+    ("set_masklen", "5i", "5", .Plus(.SetMask)), ("family", "4", "i", .Plus(.AddressFamily)),
+    ("inet_merge", "44", "5", .Plus(.NetMerge)), ("inet_same_family", "44", "b", .Plus(.SameFamily)),
+    ("to_char", "nt", "t", .Plus(.NumberText)), ("to_char", "it", "t", .Plus(.NumberText)), ("to_char", "It", "t", .Plus(.NumberText)),
+    ("to_char", "ft", "t", .Plus(.NumberText)), ("to_char", "gt", "t", .Plus(.RealText)), ("to_char", "St", "t", .Plus(.SpanText)),
+    ("to_number", "tt", "n", .Plus(.NumberFrom)), ("to_date", "tt", "d", .Plus(.DayFrom)), ("to_timestamp", "tt", "z", .Plus(.MomentFrom)),
+    ("pg_client_encoding", "", "N", .Plus(.ClientEncoding)), ("pg_size_bytes", "t", "I", .Plus(.SizeBytes)),
+]
+
+/// Every function by its place, those of `SIGS` first.
+fn known_functions() -> u64 { SIGS.len() + MORE.len() }
+fn is_called(i: u64, name: str) -> bool { if i < SIGS.len() { SIGS[i].0 == name } else { MORE[i - SIGS.len()].0 == name } }
+fn known_function(i: u64) -> (str, str, str, Fun) { if i < SIGS.len() { SIGS[i] } else { MORE[i - SIGS.len()] } }
+
+/// Whether it gives something else each time, or depends on the time or the settings.
+/// Whether two values are written the same, and not only equal: 1.0 and 1.00 are not.
+fn same_image(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) | (_, .Null) => false,
+        (.Num(x), .Num(y)) => x.to_str() == y.to_str(),
+        (.Float(x), .Float(y)) => x.to_bits() == y.to_bits(),
+        (.Cased(x), .Cased(y)) | (.Padded(x), .Padded(y)) | (.Text(x), .Text(y)) => x == y,
+        (.Span(x), .Span(y)) => x.us == y.us && x.days == y.days && x.months == y.months,
+        (.Grid { sides: s, items: x }, .Grid { sides: t, items: y }) => s == t && x.len() == y.len() && ![i for i in 0..x.len()].any({ i => !same_image(x[i], y[i]) }),
+        (.Grid { .. }, _) | (_, .Grid { .. }) => false,
+        (.Array(_) | .Loose(_), .Array(_) | .Loose(_)) => {
+            let (x, y) = (parts_of(a), parts_of(b))
+            x.len() == y.len() && ![i for i in 0..x.len()].any({ i => !same_image(x[i], y[i]) })
+        }
+        _ => compare(a, b) == .Equal,
+    }
+}
+priv fn parts_of(v: Value) -> Vec<Value> { if v is .Loose(xs) { [x.1.clone() for x in xs] } else { cells(v) } }
+fn More.wavers(f: More) -> bool {
+    f is .Asked | .Sleep | .SleepUntil | .Blockers | .Backend(_) | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .LocalNow | .LocalTime | .TimeNow | .MakeZoned | .MomentFrom | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew
+}
+
+// -- addresses ---------------------------------------------------------------
+
+/// An address whose bits after the network are all 0 or all 1. Or only the mask, or its opposite.
+priv fn masked(b: Vec<u8>, bits: u64, f: More) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        let left = if bits > i * 8 { std.num.min(bits - i * 8, 8) } else { 0 }
+        let host: u8 = (255u64 >> left).to_u8()
+        out.push(match f { .HostMask => host, .NetMask => ~host, .Broadcast => b[i] | host, _ => b[i] & ~host })
+    }
+    out
+}
+priv fn address_call(f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value fails { SqlError } {
+    let (b, bits) = address_parts(bytes_in(vs[0]))
+    let most = b.len() * 8
+    match f {
+        .Host => { let shown = show_address(address(b, most), ty(.Inet)); .Text(move shown) }
+        .Abbrev => {
+            if types[0].is(.Inet) { return .Text(show_address(bytes_in(vs[0]), ty(.Inet))) }
+            if most == 128 { return .Text(show_address(bytes_in(vs[0]), ty(.Cidr)).replace("::/", "/")) }
+            let keep = std.num.max((bits + 7) / 8, 1)
+            .Text("${std.text.join(["${b[i]}" for i in 0..keep], ".")}/$bits")
+        }
+        .HostMask | .NetMask => .Bytes(address(masked(b, bits, f), most)),
+        .Broadcast | .Network => .Bytes(address(masked(b, bits, f), bits)),
+        .MaskLength => .Int(bits.to_i64()),
+        .SetMask => {
+            let n = int_of(vs[1])
+            if n < -1 || n > most.to_i64() { fail bad("22023", "invalid mask length: $n") }
+            let to = if n == -1 { most } else { n.to_u64() }
+            .Bytes(address(if types[0].is(.Cidr) { masked(b, to, .Network) } else { b.clone() }, to))
+        }
+        .AddressFamily => .Int(if most == 32 { 4 } else { 6 }),
+        _ => {
+            let (o, more) = address_parts(bytes_in(vs[1]))
+            if f is .SameFamily { return .Bool(o.len() == b.len()) }
+            if o.len() != b.len() { fail bad("22023", "cannot merge addresses from different families") }
+            let same = std.num.min(bits, more)
+            while masked(b, same, .Network) != masked(o, same, .Network) { same -= 1 }
+            .Bytes(address(masked(b, same, .Network), same))
+        }
+    }
+}
+
+/// `10 MB` in bytes.
+priv fn size_bytes(s: str) -> i64 fails { SqlError } {
+    let t = std.text.trim(s)
+    let at: u64 = 0
+    while at < t.len() && (is_digit(t.byte(at)) || t.byte(at) is '.' | '-' | '+') { at += 1 }
+    let wrong = bad("22023", "invalid size: \"$s\"")
+    if at == 0 { fail move wrong }
+    let n: decimal.Decimal = try { parse_numeric(t[0..at])? } catch { _ => fail move wrong }
+    let unit = lower(std.text.trim(t[at..t.len()]))
+    let by: i64 = match unit { "" | "b" | "bytes" => 1, "kb" => 1024, "mb" => 1048576, "gb" => 1073741824, "tb" => 1099511627776, "pb" => 1125899906842624,
+        _ => fail SqlError { code: "22023", msg: "invalid size: \"$s\"", detail: "Invalid size unit: \"${std.text.trim(t[at..t.len()])}\".", hint: "Valid units are \"bytes\", \"B\", \"kB\", \"MB\", \"GB\", \"TB\", and \"PB\"." } }
+    let all = decimal.Decimal.checked_mul(n, decimal.Decimal.from_i64(by)) ?? fail bad("22003", "bigint out of range")
+    decimal.Decimal.to_i64_trunc(numeric_round(all, 0)?) ?? fail bad("22003", "bigint out of range")
+}
+
+fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    match f {
+        .Pi => .Float(PI),
+        .Reload => .Bool(true),
+        .Sent => { let o = std.bytes.Bytes.new(); push_binary(mut o, db, vs[0], types[0].base(), c.me)?; .Bytes(o.view_of().to_vec()) }
+        .Sleep => sleep_call(mut c, vs)?,
+        .Asked => .Int(c.asked),
+        .SleepUntil => { if vs[0] is .Int(t) { let now = c.clock(); if c.napped < c.naps.len() { c.nap(1)? } else { c.nap(t - now)? } }; .Text("") }
+        .Blockers => c.blockers(int_of(vs[0]))?,
+        .Backend(k) => c.backend_fact(k, int_of(vs[0]))?,
+        // What it shows is as new as the statement.
+        .Forget => .Text(""),
+        .SameImage => same_image_call(vs, types)?,
+        .EndBackend => c.kill(true, vs)?, .CancelBackend => c.kill(false, vs)?,
+        .LsnNow | .LsnDiff | .LsnPlus | .LsnMinus | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .SnapMin | .SnapMax | .SnapSees | .XidAge => c.slot_value(db, f, vs, types)?,
+        .Hashed(_) => {
+            let n = hash_value(db, vs[0], types[0].base(), if vs.len() > 1 { bits_of(int_of(vs[1])) } else { 0 }, c.me)?
+            .Int(if vs.len() > 1 { signed(n) } else { signed_word(n) })
+        }
+        .PathExists => c.path_call("exists", vs)?, .PathMatch => c.path_call("match", vs)?, .PathArray => c.path_call("array", vs)?, .PathFirst => c.path_call("first", vs)?,
+        .Sin | .Cos | .Tan | .Cot | .Asin | .Acos | .Atan | .Atan2 | .SinD | .CosD | .TanD | .CotD | .AsinD | .AcosD | .AtanD | .Atan2D | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Cbrt | .Degrees | .Radians | .Erf | .Erfc | .Gamma | .LnGamma
+            => .Float(of_float(f, float_of(vs[0]), if vs.len() > 1 { float_of(vs[1]) } else { 0.0 })?),
+        .Log10 => log10_call(vs)?,
+        .LogBase => if vs[0] is .Num(b) && vs[1] is .Num(d) { .Num(numeric_log(b, d)?) } else { .Null },
+        .Div => {
+            let .Num(a) = vs[0] else { return .Null }
+            let .Num(b) = vs[1] else { return .Null }
+            if b.is_zero() { fail bad("22012", "division by zero") }
+            .Num(try { decimal.Decimal.div_rounded(a, b, 0, .TowardZero)? } catch { _ => fail too_precise() })
+        }
+        .Gcd | .Lcm => gcd_call(f, vs, types)?,
+        .Factorial => {
+            let n = int_of(vs[0])
+            if n < 0 { fail bad("22003", "factorial of a negative number is undefined") }
+            let out = decimal.Decimal.ONE
+            for i in 2..n + 1 { out = decimal.Decimal.checked_mul(out, decimal.Decimal.from_i64(i)) ?? fail too_precise() }
+            .Num(out)
+        }
+        .Scale => if vs[0] is .Num(d) { .Int(d.scale().to_i64()) } else { .Null },
+        .MinScale => if vs[0] is .Num(d) { .Int(least_scale(d).scale().to_i64()) } else { .Null },
+        .TrimScale => if vs[0] is .Num(d) { .Num(least_scale(d)) } else { .Null },
+        .WidthBucket => width_bucket_call(vs)?,
+        .RandomIn => random_in_call(mut c, vs)?,
+        .RandomNormal => {
+            let (x, y) = (c.draw(), c.draw())
+            let u = ((x >> 11).to_f64() + 1.0) / 9007199254740993.0
+            let z = std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.cos(2.0 * PI * ((y >> 11).to_f64() / 9007199254740992.0))
+            .Float((if vs.len() > 0 { float_of(vs[0]) } else { 0.0 }) + z * (if vs.len() > 1 { float_of(vs[1]) } else { 1.0 }))
+        }
+        .BitCount => bit_count_call(vs)?,
+        .ToHex => .Text(digits_in(int_of(vs[0]), types[0].kind, 4)), .ToBinary => .Text(digits_in(int_of(vs[0]), types[0].kind, 1)), .ToOctal => .Text(digits_in(int_of(vs[0]), types[0].kind, 3)),
+
+        .Translate => translate_call(vs)?,
+        .Overlay => overlay_call(vs)?,
+        .Unistr => .Text(unistr(words_of(vs[0]))?),
+        .Quoted | .QuotedOrNull => if vs[0].is_null() { text("NULL") } else { .Text(as_constant(if vs[0] is .Bool(b) { if b { "true" } else { "false" } } else { show_typed(db, vs[0], types[0], c.me) })) },
+        .ParseIdent => .Array(parse_ident(words_of(vs[0]), vs.len() < 2 || !(vs[1] is .Bool(false)))?),
+        .BitLength => .Int(bytes_in(vs[0]).len().to_i64() * 8),
+        .ValueSize => .Int((words_of(vs[0]).len().to_i64() + 7) / 8),
+        .CutBytes => .Bytes(cut_bytes(bytes_in(vs[0]), int_of(vs[1]), if vs.len() > 2 { .Some(int_of(vs[2])) } else { .None })?),
+        .FindBytes => {
+            let (b, what) = (bytes_in(vs[0]), bytes_in(vs[1]))
+            let at = std.bytes.find(b, 0, b.len(), what)
+            .Int(if what.len() > 0 && at == b.len() { 0 } else { at.to_i64() + 1 })
+        }
+        .TrimBytes => .Bytes(trim_bytes(bytes_in(vs[0]), bytes_in(vs[1]), true, true)),
+        .TrimBytesFront => .Bytes(trim_bytes(bytes_in(vs[0]), bytes_in(vs[1]), true, false)),
+        .TrimBytesBack => .Bytes(trim_bytes(bytes_in(vs[0]), bytes_in(vs[1]), false, true)),
+        .ReverseBytes => { let b = bytes_in(vs[0]); b.reverse(); .Bytes(move b) }
+        .Md5Bytes => { let out: Vec<u8> = []; for x in std.crypto.md5(bytes_in(vs[0])) { out.push_hex(x.to_u64(), 2, .Lower) }; .Text(std.text.from_utf8_lossy(out)) }
+        .Sha224 => .Bytes(digest(bytes_in(vs[0]), "sha224")?), .Sha384 => .Bytes(std.crypto.sha384(bytes_in(vs[0])).to_vec()), .Sha512 => .Bytes(std.crypto.sha512(bytes_in(vs[0])).to_vec()),
+        .Crc32 => .Int(std.hash.crc32(bytes_in(vs[0])).to_i64()), .Crc32c => .Int(std.hash.crc32c(bytes_in(vs[0])).to_i64()),
+        .GetByte | .SetByte => {
+            let (b, n) = (bytes_in(vs[0]), int_of(vs[1]))
+            if n < 0 || n >= b.len().to_i64() { fail bad("2202E", "index $n out of valid range, 0..${b.len().to_i64() - 1}") }
+            if f is .GetByte { return .Int(b[n.to_u64()].to_i64()) }
+            b[n.to_u64()] = (int_of(vs[2]) & 255).to_u8()
+            .Bytes(move b)
+        }
+        .GetBit | .SetBit => get_bit_call(f, vs)?,
+        .TextFrom => .Text(text_from(bytes_in(vs[0]), words_of(vs[1]))?),
+        .BytesFrom => .Bytes(bytes_from(words_of(vs[0]), words_of(vs[1]))?),
+        .Recode => .Bytes(bytes_from(text_from(bytes_in(vs[0]), words_of(vs[1]))?, words_of(vs[2]))?),
+        .IntBytes | .BytesInt => .Null,
+        .RegexpMatch | .RegexpCount | .RegexpInstr | .RegexpLike | .RegexpSplit | .RegexpPart => c.regexp_call(f, vs)?,
+
+        .LocalNow => .Int(db.zone.get().local(c.now)),
+        .LocalTime => .Int(floor_mod(db.zone.get().local(c.now), DAY_US)),
+        .TimeNow => db.zone.get().time_of_day(c.now),
+        .Age | .AgeNow => {
+            let home = db.zone.get()
+            let z = if types[0].is(.Timestamptz) { home } else { Zone {} }
+            .Span(if f is .Age { age(z.local(int_of(vs[0])), z.local(int_of(vs[1])))? } else { age(floor_div(home.local(c.now), DAY_US) * DAY_US, z.local(int_of(vs[0])))? })
+        }
+        .MakeDate => .Int(make_days(int_of(vs[0]), int_of(vs[1]), int_of(vs[2]))?),
+        .MakeTime => .Int(make_us(int_of(vs[0]), int_of(vs[1]), float_of(vs[2]))?),
+        .MakeMoment | .MakeZoned => {
+            let local = make_days(int_of(vs[0]), int_of(vs[1]), int_of(vs[2]))? * DAY_US + make_us(int_of(vs[3]), int_of(vs[4]), float_of(vs[5]))?
+            if f is .MakeMoment { return .Int(local) }
+            let home = db.zone.get()
+            .Int((if vs.len() > 6 { zone_made(words_of(vs[6]), home, local)? } else { home }).moment(local))
+        }
+        .MakeSpan => {
+            let n = [int_of(vs[i]) for i in 0..6]
+            let s = float_of(vs[6])
+            if !(std.f64.abs(s) < 9.0e12) { fail span_range() }
+            .Span(Span { months: n[0] * 12 + n[1], days: n[2] * 7 + n[3], us: (n[4] * 60 + n[5]) * 60_000_000 + std.f64.round_ties_even(s * 1000000.0).to_i64() }.add(Span {})?)
+        }
+        .JustifyHours | .JustifyDays | .JustifySpan => if vs[0] is .Span(s) { .Span(justified(s, !(f is .JustifyDays), !(f is .JustifyHours))?) } else { .Null },
+        .DateBin => date_bin_call(vs)?,
+        .DateAdd | .DateTake => {
+            let at = int_of(vs[0])
+            let z = if vs.len() > 2 { zone_asked(vs[2], db.zone.get(), at)? } else { db.zone.get() }
+            if vs[1] is .Span(s) { .Int(z.later(at, if f is .DateAdd { s } else { s.neg()? })?) } else { .Null }
+        }
+        .IsFinite => .Bool(!(vs[0] is .Int(n) && is_endless(n))),
+        .TruncSpan => if vs[1] is .Span(s) { .Span(truncated(s, lower(words_of(vs[0])))?) } else { .Null },
+        .TimeOfDay => { let now = c.clock(); .Text(c.time_text(db, now, true, "Dy Mon DD HH24:MI:SS.US YYYY TZ")?) }
+        .Overlaps => overlap(vs, if types[0].is(.Timestamptz) { db.zone.get() } else { Zone {} })?,
+        .UuidNew => uuid_new_call(mut c, vs)?,
+        .UuidVersion | .UuidTime => uuid_version_call(f, vs)?,
+
+        .ArrayJson => array_json_call(mut c, db, vs, types)?,
+        .JsonPairs => {
+            let ps = pairs(vs)?
+            .Text("{${std.text.join(["${json_quote(p.0)} : ${if p.1.is_null() { "null" } else { json_quote(words_of(p.1)) }}" for p in ps], ", ")}}")
+        }
+        .JsonbPairs => {
+            let ps = pairs(vs)?
+            .Text(Json.Object(ordered([Field { key: p.0.clone(), value: if p.1.is_null() { .Null } else { .Str(words_of(p.1)) } } for p in ps])).show())
+        }
+        .JsonPretty => { let out = std.bytes.Bytes.new(); Json.parse(words_of(vs[0]))?.pretty(mut out, 0); .Text(std.text.from_utf8_lossy(out.view_of())) }
+        .JsonStrip => .Text(Json.parse(words_of(vs[0]))?.stripped(vs.len() > 1 && vs[1] is .Bool(true)).show()),
+        .JsonStripText => .Text(json_without_nulls(words_of(vs[0]), vs.len() > 1 && vs[1] is .Bool(true))?),
+        .JsonInsert => .Text(json_insert(Json.parse(words_of(vs[0]))?, cells(vs[1]), 0, Json.parse(words_of(vs[2]))?, vs.len() > 3 && vs[3] is .Bool(true))?.show()),
+        .JsonSetLax => json_set_lax_call(mut c, db, vs, types)?,
+        .Abbrev | .Host | .HostMask | .NetMask | .Network | .Broadcast | .MaskLength | .SetMask | .AddressFamily | .NetMerge | .SameFamily => address_call(f, vs, types)?,
+        .NumberText => .Text(number_text(vs[0], words_of(vs[1]), 15)?), .RealText => .Text(number_text(vs[0], words_of(vs[1]), 6)?),
+        .SpanText => if vs[0] is .Span(s) { .Text(moment_text(0, .Some(s), words_of(vs[1]), 0, "")?) } else { .Null },
+        .NumberFrom => .Num(number_from(words_of(vs[0]), words_of(vs[1]))?),
+        .DayFrom | .MomentFrom => .Int(moment_from(words_of(vs[0]), words_of(vs[1]), f is .DayFrom, db.zone.get())?),
+        .ClientEncoding => text("UTF8"),
+        .SizeBytes => .Int(size_bytes(words_of(vs[0]))?),
+    }
+}
+/// The functions SameImage.
+fn same_image_call(vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    let (x, y) = (parts_of(vs[0]), parts_of(vs[1]))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x.len() + y.len() == types.len() {
+            let (l, r) = (types[i], types[x.len() + i])
+            if l != r && !l.is(.Unknown) && !r.is(.Unknown) {
+                fail bad("42804", "cannot compare dissimilar column types ${l.name()} and ${r.name()} at record column ${i + 1}")
+            }
+        }
+        if !same_image(x[i], y[i]) { return .Bool(false) }
+    }
+    if x.len() != y.len() { fail bad("42804", "cannot compare record types with different numbers of columns") }
+    .Bool(true)
+}

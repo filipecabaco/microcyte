@@ -1,0 +1,145 @@
+namespace microcyte
+// Expressions as Postgres shows them: each literal says its type, and a side of an operator that is turned into
+// another type for it says so too. Only for what is over one table, such as checks, indexes and defaults.
+
+/// Which style `dressed` writes is told by `pretty`. What cannot be read is shown as it is.
+fn dressed(db: Db, t: Option<Table>, sql: str, pretty: bool, me: u64) -> str {
+    let e = parse_expr(sql) catch { _ => return sql.clone() }
+    flatter(show_expr(dress(db, t, e, me), 0, if pretty { .Pretty } else { .Plain }))
+}
+/// Outside of a query nothing is indented.
+fn flatter(shown: str) -> str {
+    if !shown.contains("\n            WHEN ") { return shown.clone() }
+    (if shown.starts_with("CASE") { "\n$shown" } else { shown.clone() }).replace("\n            ", "\n    ").replace("\n        END", "\nEND").replace("(CASE", "(\nCASE").replace(", CASE", ",\nCASE").replace(" CASE", "\nCASE")
+}
+fn dress(db: Db, t: Option<Table>, e: Expr, me: u64) -> Expr {
+    let b = Binder { me }
+    if t is .Some(x) { b.scopes.push(table_scope(x, x.name)) } else { b.scopes.push(Scope {}) }
+    b.dressing(db, e)
+}
+/// The type of a part, and the unknown one when it has none.
+priv fn Binder.kind_of(mut b: Binder, db: Db, e: Expr) -> Ty {
+    if e is .Text(_) | .Null { return ty(.Unknown) }
+    let x = b.expr(db, e) catch { _ => return ty(.Unknown) }
+    x.ty
+}
+priv fn typed(move x: Expr, to: Ty) -> Expr { .Cast { x: move x, to, modifier: -1, named: plain(""), pos: Pos {} } }
+/// A part that is used as this type. `said` when Postgres shows that it is turned into it.
+priv fn Binder.dressed_as(mut b: Binder, db: Db, e: Expr, want: Ty, said: bool) -> Expr {
+    if want.is(.Unknown) { return b.dressing(db, e) }
+    match e {
+        .Text(_) | .Null => return typed(e.clone(), want),
+        .ArrayList { items, pos } => if want.array {
+            let out: Vec<Expr> = []
+            for i in items { out.push(b.dressed_as(db, i, if i is .ArrayList { .. } { want } else { want.item() }, said)) }
+            return .ArrayList { items: move out, pos }
+        },
+        _ => {}
+    }
+    let inner = b.dressing(db, e)
+    if !said { return inner }
+    let is_ = b.kind_of(db, e)
+    if is_.is(.Unknown) || is_.base() == want.base() { return inner }
+    let turns = (is_.is(.Varchar) && want.is(.Text)) || (want.is(.Numeric) && is_.is_int()) || (want.is(.Float8) && (is_.is_int() || is_.is(.Numeric)))
+    if turns && !is_.array { typed(move inner, want.base()) } else { inner }
+}
+/// What the two sides of an operator are used as.
+priv fn sides(op: str, l: Ty, r: Ty) -> (Ty, Ty) {
+    let none = ty(.Unknown)
+    let text = ty(.Text)
+    if label_sides(op, l, r) is .Some(both) { return both }
+    if op is "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" { return (if l.is(.Varchar) || l.is(.Unknown) { text } else { none }, text) }
+    if l.kind is .Json | .Jsonb && !l.array {
+        if op is "->" | "->>" | "?" && r.is(.Unknown) { return (none, text) }
+        if op is "#>" | "#>>" | "?|" | "?&" | "#-" && r.is(.Unknown) { return (none, text.list()) }
+        if op is "@>" | "<@" | "=" | "<>" | "||" && r.is(.Unknown) { return (none, l) }
+        return (none, none)
+    }
+    if op == "||" && !l.array && !r.array && (l.is(.Unknown) || l.is_text()) && (r.is(.Unknown) || r.is_text()) { return (text, text) }
+    if op is "=" | "<>" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "||" | "&&" | "@>" | "<@" {
+        if l.is(.Unknown) && r.is(.Unknown) { return (text, text) }
+        let moment = l.kind is .Date | .Timestamp | .Timestamptz | .Time && !l.array
+        if op is "+" | "-" && moment && r.is(.Unknown) { return (none, if op == "+" { ty(.Interval) } else { l }) }
+        let (a, b) = (if l.is(.Varchar) { text } else { l }, if r.is(.Varchar) { text } else { r })
+        if b.is(.Unknown) { return (a, a) }
+        if a.is(.Unknown) { return (b, b) }
+        if a == b { return (a, b) }
+        if a.is(.Float8) || b.is(.Float8) { if a.is_number() && b.is_number() { return (ty(.Float8), ty(.Float8)) } }
+        if a.is(.Numeric) || b.is(.Numeric) { if a.is_number() && b.is_number() { return (ty(.Numeric), ty(.Numeric)) } }
+    }
+    (none, none)
+}
+priv fn Binder.dressing(mut b: Binder, db: Db, e: Expr) -> Expr {
+    match e {
+        .Unary { op, x, pos } => .Unary { op: op.clone(), x: b.dressing(db, x), pos },
+        .Binary { op, l, r, pos } => {
+            if op is "and" | "or" { return .Binary { op: op.clone(), l: b.dressing(db, l), r: b.dressing(db, r), pos } }
+            let (a, z) = sides(op, b.kind_of(db, l), b.kind_of(db, r))
+            .Binary { op: op.clone(), l: b.dressed_as(db, l, a, true), r: b.dressed_as(db, r, z, true), pos }
+        }
+        .In { x, list, negated, pos } => {
+            let of = b.kind_of(db, x)
+            let same = if list.len() > 0 { b.kind_of(db, list[0]) } else { ty(.Unknown) }
+            let (a, z) = sides("=", of, same)
+            if list.len() == 1 { return .Binary { op: if negated { "<>" } else { "=" }, l: b.dressed_as(db, x, a, true), r: b.dressed_as(db, list[0], z, true), pos } }
+            // Strings of a limited length are compared as texts, all at once.
+            let wide = of.is(.Varchar) && same.is(.Unknown)
+            let items: Vec<Expr> = []
+            for i in list { items.push(b.dressed_as(db, i, if wide { ty(.Varchar) } else { z }, true)) }
+            if !wide { return .In { x: b.dressed_as(db, x, a, true), list: move items, negated, pos } }
+            .Quantified { op: if negated { "<>" } else { "=" }, x: b.dressed_as(db, x, a, true), array: typed(.ArrayList { items: move items, pos }, ty(.Text).list()), all: negated, pos }
+        }
+        .Call { name, args, star, distinct, order, filter, pos } => {
+            let out: Vec<Expr> = []
+            if name is "coalesce" | "greatest" | "least" {
+                let of = b.kind_of(db, e)
+                for a in args { out.push(b.dressed_as(db, a, of, true)) }
+            } else if name == "nullif" && args.len() == 2 {
+                let (a, z) = sides("=", b.kind_of(db, args[0]), b.kind_of(db, args[1]))
+                out = [b.dressed_as(db, args[0], a, true), b.dressed_as(db, args[1], z, true)]
+            } else if name is "nextval" | "currval" | "setval" | "extract" { return e.clone() } else {
+                let types: Vec<Ty> = []
+                for a in args { types.push(b.kind_of(db, if a is .Named { x, .. } { x } else { a })) }
+                let own: Option<Match> = db.call_of(called_name(name), types, [], 0, b.me) catch { _ => .None }
+                let takes: Vec<Ty> = if find_function(if name == AT_ZONE { "timezone" } else { name }, types) is .Some((_, t, _)) {
+                    t.clone()
+                } else if own is .Some(m) {
+                    m.types.clone()
+                } else if db.extra_function(called_name(name), types, b.me) is .Some((_, t, _)) {
+                    t.clone()
+                } else {
+                    types.clone()
+                }
+                for i in 0..args.len() { out.push(if args[i] is .Named { .. } || i >= takes.len() { b.dressing(db, args[i]) } else { b.dressed_as(db, args[i], takes[i], true) }) }
+            }
+            .Call { name: name.clone(), args: move out, star, distinct, order: order.clone(), filter: filter.clone(), pos }
+        }
+        .Cast { x, to, modifier, named, pos } => .Cast { x: if x is .Text(_) { x.clone() } else { b.dressing(db, x) }, to, modifier, named: named.clone(), pos },
+        .Case { on, arms, other } => {
+            let gives = b.kind_of(db, e)
+            let of = if on is .Some(x) { b.kind_of(db, x) } else { ty(.Unknown) }
+            let head: Option<Expr> = if on is .Some(x) { .Some(b.dressing(db, x)) } else { .None }
+            let all: Vec<Arm> = []
+            for a in arms { all.push(Arm { when: b.dressed_as(db, a.when, of, false), then: b.dressed_as(db, a.then, gives, true) }) }
+            let last: Expr = if other is .Some(x) { b.dressed_as(db, x, gives, true) } else { typed(.Null, gives) }
+            .Case { on: move head, arms: move all, other: .Some(move last) }
+        }
+        .ArrayList { .. } => { let of = b.kind_of(db, e); if of.array { b.dressed_as(db, e, of, true) } else { e.clone() } }
+        .Quantified { op, x, array, all, pos } => {
+            let (of, list) = (b.kind_of(db, x), b.kind_of(db, array))
+            let (a, _) = sides(op, of, if list.array { list.item() } else { ty(.Unknown) })
+            .Quantified { op: op.clone(), x: b.dressed_as(db, x, a, true), array: b.dressed_as(db, array, if a.is(.Unknown) { a } else { a.list() }, false), all, pos }
+        }
+        .IsNull { x, negated } => .IsNull { x: b.dressing(db, x), negated },
+        .IsBool { x, want, negated } => .IsBool { x: b.dressing(db, x), want, negated },
+        .IsDistinct { l, r, negated, pos } => {
+            let (a, z) = sides("=", b.kind_of(db, l), b.kind_of(db, r))
+            .IsDistinct { l: b.dressed_as(db, l, a, true), r: b.dressed_as(db, r, z, true), negated, pos }
+        }
+        .Item { x, i, pos } => .Item { x: b.dressing(db, x), i: b.dressing(db, i), pos },
+        .Slice { x, from_, to, pos } => .Slice { x: b.dressing(db, x), from_: if from_ is .Some(y) { .Some(b.dressing(db, y)) } else { .None }, to: if to is .Some(y) { .Some(b.dressing(db, y)) } else { .None }, pos },
+        .Field { x, name, pos } => .Field { x: b.dressing(db, x), name: name.clone(), pos },
+        .Row { items, pos } => { let out: Vec<Expr> = []; for i in items { out.push(b.dressing(db, i)) }; .Row { items: move out, pos } }
+        _ => e.clone(),
+    }
+}

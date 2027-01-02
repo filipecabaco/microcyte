@@ -1,0 +1,431 @@
+namespace microcyte
+// Finds what names mean and which types expressions have. Everything that can be wrong with a statement
+// before a row is read is found here, also when there are no rows.
+
+pub struct ScopeColumn { table: str, name: str, ty: Ty, modifier: i64, from_table: i64 = 0, number: i64 = 0, merged: bool = false, coll: i64 = 0,
+    /// The type of the whole row that it is from, when that is not a table and has one.
+    of_type: i64 = 0,
+    /// What it belongs to, when the one who asks may not read it.
+    shut: str = "",
+    /// For one that stands for both sides of a full join: where else it can be, when it is null here.
+    others: Vec<u64> = [],
+    /// The only value that a function gives, which is not a row of it.
+    lone: bool = false,
+    /// It is only there by its name.
+    hidden: bool = false,
+    /// It is from something in FROM that no outer join can leave without a row.
+    sure: bool = false,
+    /// The table and the column that it comes from, also through a query in FROM.
+    home: i64 = 0, place: i64 = 0 }
+/// The columns that a query can name. `star` lists those that `*` means. Once `grouped`, only `keys` are left of them.
+pub struct Scope {
+    columns: Vec<ScopeColumn> = [], star: Vec<u64> = [],
+    /// `USING (...) AS x`: the name, one of its columns, and where that is.
+    also: Vec<(str, str, Vec<u64>)> = [],
+    /// Tables and subqueries that have no columns.
+    empties: Vec<str> = [],
+    grouped: bool = false, inside_sum: bool = false, keys: Vec<Expr> = [], key_types: Vec<Bound> = [], key_columns: Vec<u64> = [], sums: Vec<Aggregate> = [], sum_exprs: Vec<Expr> = [],
+    /// Window functions stand in what a query answers and orders by. `window_exprs` are those that were found, each once.
+    takes_windows: bool = false, inside_window: bool = false, named_windows: Vec<NamedWindow> = [], window_specs: Vec<WindowSpec> = [], windows: Vec<WindowPlan> = [],
+    window_exprs: Vec<Expr> = [], window_types: Vec<Ty> = [], window_refs: Vec<Expr> = [],
+    /// Functions that give rows, which only what a query answers and orders by can have, and not inside of what `no_sets` says.
+    takes_sets: bool = false, no_sets: str = "", sets: Vec<SetTarget> = [],
+}
+/// `domain` is that of the column that it is, and `coll` its collation if that is not the one of its type. `row` has the types of a row of values, which is not of a type itself.
+pub struct Bound { node: Node, ty: Ty, modifier: i64 = -1, domain: i64 = 0, coll: i64 = 0, row: Vec<Ty> = [],
+    /// It is a literal of something that is stored and can be a moment, which means the same in every time zone.
+    lasting: bool = false,
+    /// What is in a row of values, and what the parts are called, when they have names.
+    items: Vec<Bound> = [], names: Vec<str> = [],
+    /// Whether there is no such row, for one that can be missing.
+    gone: Option<Node> = .None }
+/// Whether it is a row whose parts are at hand.
+fn Bound.opens(x: Bound) -> bool { x.is_row() && (x.node is .List(_) || (x.node is .Given(_) | .Sub { .. } && x.items.len() > 0)) }
+/// A row of values that is of no type: what it looks like as text.
+fn as_record(x: Bound) -> Node {
+    if !x.opens() { return x.node.clone() }
+    let text: Node = .Call { f: .RowText, args: [as_record(i) for i in x.items], types: x.row.clone() }
+    if x.gone is .Some(none) { .Case { arms: [(none.clone(), Node.Const(.Null))], other: move text } } else { move text }
+}
+priv fn both_types(first: Ty, rest: Vec<Ty>) -> Vec<Ty> { let out: Vec<Ty> = [first]; for t in rest { out.push(t) }; out }
+/// As above, but what comes out still knows its parts.
+fn as_loose(x: Bound) -> Node {
+    let named = x.names.len() == x.row.len() && x.names.any({ n => n != "" })
+    if !x.opens() {
+        // A routine with more than one thing to give has them in order, and its description has the names.
+        if !named || !x.is_row() || !(x.node is .User { .. }) { return x.node.clone() }
+        return .Call { f: .RowCalled, args: [x.node.clone(), .Const(.Array([.Text(n.clone()) for n in x.names]))], types: both_types(ty(.Record), x.row) }
+    }
+    let parts = [as_loose(i) for i in x.items]
+    let row: Node = if named {
+        parts.push(.Const(.Array([.Text(n.clone()) for n in x.names])))
+        .Call { f: .RowCalled, args: move parts, types: x.row.clone() }
+    } else { .Call { f: .RowOf, args: move parts, types: x.row.clone() } }
+    if x.gone is .Some(none) { .Case { arms: [(none.clone(), Node.Const(.Null))], other: move row } } else { move row }
+}
+/// A row as the object that JSON makes of it, or `.None` for one whose parts are not known here.
+fn row_object(x: Bound, binary: bool) -> Option<Node> {
+    if !x.is_row() || !(x.node is .List(_)) || x.items.len() == 0 || x.items.len() != x.row.len() { return .None }
+    let args: Vec<Node> = []
+    let types: Vec<Ty> = []
+    for i in 0..x.items.len() {
+        args.push(.Const(.Text(if i < x.names.len() { x.names[i].clone() } else { "f${i + 1}" })))
+        types.push(ty(.Text))
+        if x.items[i].is_row() { args.push(row_object(x.items[i], binary)?); types.push(ty(if binary { .Jsonb } else { .Json })) } else {
+            args.push(x.items[i].node.clone())
+            types.push(if x.row[i].is(.Unknown) { ty(.Text) } else { x.row[i] })
+        }
+    }
+    let .Some((f, _, _)) = find_function(if binary { "jsonb_build_object" } else { "row_json" }, types) else { return .None }
+    let out: Node = .Call { f, args: move args, types: move types }
+    .Some(if x.gone is .Some(none) { .Case { arms: [(none.clone(), Node.Const(.Null))], other: move out } } else { move out })
+}
+/// Whether two rows are compared as values, and not part by part: one of them is not written out, and nothing has to be turned into anything.
+fn as_values(x: Bound, y: Bound) -> bool {
+    x.node is .List(_) && y.node is .List(_) && x.names.len() + y.names.len() > 0 && x.items.len() == x.row.len() && y.items.len() == y.row.len() && x.row == y.row && !x.row.any({ t => t.is(.Unknown) || t.is(.Record) })
+}
+/// The type that a column has which is made of it.
+fn Bound.whole(x: Bound) -> Ty { Ty { kind: x.ty.kind, array: x.ty.array, id: x.ty.id, domain: x.domain } }
+fn Bound.is_row(x: Bound) -> bool { x.ty.is(.Record) && x.ty.id == 0 }
+fn Bound.is_null(x: Bound) -> bool { x.ty.is(.Unknown) && x.node is .Const(.Null) }
+/// A `WITH` query that is planned. `height` counts those that it reads.
+/// `mute`: it changes data and has no RETURNING.
+pub struct Named { name: str, id: u64, columns: Vec<OutColumn>, height: u64, mute: bool = false,
+    /// How often it was read.
+    reads: u64 = 0 }
+pub struct Binder { me: u64, scopes: Vec<Scope> = [], lowest: u64 = std.u64.MAX, ids: u64 = 0, named: Vec<Named> = [],
+    /// The height of the highest `WITH` query that was read.
+    reach: u64 = 0,
+    no_sums: str = "",
+    /// RETURNING asks for rows as they were and as they are, which come after all other columns.
+    both: bool = false,
+    /// What is said when a function is not one that always gives the same, where only such can be.
+    lasting: str = "", no_windows: str = "", params: Vec<(Ty, Value)> = [], planning: bool = false,
+    /// EXPLAIN wants the names of columns in the plan, and with `generic` parameters that stay what they are.
+    drawing: bool = false, generic: bool = false,
+    /// What a query that is to be stored looks at: tables, with the number of a column or 0. Which table each bare
+    /// column was found in, and what each `*` was, by where they stand. Only for one that is `noting`.
+    /// `stored`: how many stored queries it is inside of, whose names of columns are those of when they were made.
+    /// `vars` are the variables of the routine that it is in. With `conflict` 0 a name that is a column too is an error, with 1 the column, and with 2 the variable.
+    vars: Vec<Var> = [], conflict: u64 = 0,
+    /// With `slots` a variable stands for itself and not for what it has, so that an expression can be kept, unless it is `unfit`. `used` are those in it.
+    slots: bool = false, unfit: bool = false, used: Vec<(u64, Ty)> = [],
+    /// The query that may read itself, and how many expressions the place at hand is a subquery of inside it.
+    itself: Itself = Itself {}, asides: u64 = 0,
+    /// `fixed`: what it reads is an expression that is stored, as the default of a column.
+    fixed: bool = false, stored: u64 = 0, noting: bool = false, uses: Vec<(i64, i64)> = [], refs: Vec<(u64, str)> = [], stars: Vec<(u64, Vec<(str, str)>)> = [],
+    /// Where the name of a table stands for a whole row of it, and the number of its type.
+    wholes: Vec<(u64, str, i64)> = [],
+    /// What the columns of each `NATURAL JOIN` were that both sides had.
+    naturals: Vec<(u64, Vec<str>)> = [],
+    /// Whose rights count, and those of the owners of views. The tables whose policies are being read. Whether these may leave out rows.
+    /// `reads` are the tables of which a column was read, and `locks` says that the query locks what it reads.
+    who: Who = Who {}, crew: Vec<Who> = [], policing: Vec<i64> = [], secure: bool = true, reads: Vec<i64> = [], keeps: Vec<(u64, u64)> = [],
+    /// The views that it is inside of. `runs`: what it makes is to run, and not only to be looked at.
+    inside: Vec<i64> = [], runs: bool = false,
+    /// How many functions deep it is, whose queries were put where they are called.
+    within: u64 = 0,
+    /// An outer join can leave what is read now without a row.
+    outer: bool = false }
+
+priv fn no_operator(op: str, l: Ty, r: Ty, pos: Pos) -> SqlError {
+    let shown = match op { "~~" => "~~", _ => op }
+    // There may be such an operator in Postgres.
+    if comparison(op).is_none() {
+        for t in [l, r] {
+            if !t.array && t.kind is .Money | .Inet | .Cidr | .Macaddr | .Point | .Timetz | .Bit | .Varbit | .Range | .Opaque | .Record && !(t.is(.Record) && t.id >= FIRST_OID) {
+                return unsupported("the operator ${l.name()} $op ${r.name()}", pos.at)
+            }
+        }
+    }
+    SqlError { code: "42883", msg: "operator does not exist: ${l.name()} $shown ${r.name()}", pos: pos.at, hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
+}
+fn bound(move node: Node, t: Ty) -> Bound { Bound { node: move node, ty: t } }
+
+/// Makes an expression one of another type. The caller has asked whether that can be.
+fn convert(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me: u64) -> Node fails { SqlError } {
+    if to.domain != 0 {
+        if x.domain == to.domain || x.ty.domain == to.domain { return move x.node }
+        let size: i64 = if db.type_object(to.code(), me) is .Some(i) { db.objects[i].numbers[3] } else { -1 }
+        return .Call { f: .Guard, args: [turned(db, move x, to.base(), size, explicit, me)?], types: [to] }
+    }
+    // Something inside it may be of a domain.
+    if to.id >= FIRST_OID && !x.is_row() && x.ty.base() != to && !(x.node is .Const(.Null)) && db.vets(to) {
+        return .Call { f: .Guard, args: [turned(db, move x, to, modifier, explicit, me)?], types: [to] }
+    }
+    turned(db, move x, to, modifier, explicit, me)?
+}
+/// What takes a value of that type without being asked to.
+fn Binder.turn(b: Binder, db: Db, move x: Bound, to: Ty) -> Node fails { SqlError } { convert(db, move x, to, -1, false, b.me)? }
+/// Whether a literal of something that is stored can be a moment. Without a time zone it is one of UTC then, whoever reads it.
+priv fn may_be_moment(s: str) -> bool {
+    s.len() >= 6 && std.bytes.of_str(s).any({ c => is_digit(c) }) && (s.contains("-") || s.contains(" ") || s.contains("/") || s.contains(",") || s.contains(":"))
+}
+/// In `Db.making`: what is made is read in the zone of whoever uses it, so that nothing in it may depend on that.
+const ANYWHERE: str = "*"
+priv fn read_lasting(db: Db, s: str, to: Ty, me: u64) -> Value fails { SqlError } {
+    let here = db.zone.get()
+    let anywhere = db.making is .Some(text) && text == ANYWHERE
+    if here.is_utc() && !anywhere { return read_typed(db, s, to, me)? }
+    db.zone.set(Zone {})
+    let got: Result<Value, SqlError> = try read_typed(db, s, to, me)
+    db.zone.set(if here.is_utc() { Zone { ahead: 3600 } } else { here })
+    let other: Result<Value, SqlError> = try read_typed(db, s, to, me)
+    db.zone.set(here)
+    if db.making is .Some(text) && (anywhere || text == "" || text.contains(s) || s.contains("'")) && got is .Ok(v) && other is .Ok(w) && show_value(w, to) != show_value(v, to) {
+        fail SqlError { code: "0A000",
+            msg: "storing \"$s\" without its time zone is not supported by microcyte ${if anywhere { "in a rule" } else { "while TimeZone is not UTC" }}",
+            hint: "Write how far it is ahead of UTC behind it, as in '2026-01-02 03:04+05'." }
+    }
+    got?
+}
+priv fn turned(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me: u64) -> Node fails { SqlError } {
+    if x.node is .Param { n, ty: t } && t.is(.Unknown) { return .Param { n, ty: to } }
+    if x.is_row() && to.is(.Record) && to.id == 0 { return as_loose(x) }
+    if x.ty.base() == to && (modifier < 0 || modifier == x.modifier) { return move x.node }
+    if db.casts && !(x.ty.is(.Record) && x.ty.id == 0) && db.cast_for(x.ty, to, me) is .Some(o) { return cast_node(db, o, move x, to, modifier, explicit, me)? }
+    if x.is_row() {
+        if to.is(.Text) { return as_record(x) }
+        if !to.is(.Record) { fail unsupported("a row of values here", 0) }
+        let .List(nodes) = x.node else { fail unsupported("a row of values here", 0) }
+        let fields = db.fields(to.id, me)
+        if nodes.len() != fields.len() {
+            fail SqlError { code: "42846", msg: "cannot cast type record to ${to.name()}", detail: "Input has too ${if nodes.len() < fields.len() { "few" } else { "many" }} columns." }
+        }
+        let out: Vec<Node> = []
+        for i in 0..nodes.len() {
+            if !(if explicit { db.casts_to(x.row[i], fields[i].1, me) } else { db.stores(x.row[i], fields[i].1, me) }) {
+                fail SqlError { code: "42846", msg: "cannot cast type record to ${to.name()}",
+                    detail: "Cannot cast type ${x.row[i].name()} to ${fields[i].1.name()} in column ${i + 1}." }
+            }
+            out.push(convert(db, x.items[i].clone(), fields[i].1, fields[i].2, explicit, me)?)
+        }
+        return .List(move out)
+    }
+    if x.node is .Const(v) {
+        if v.is_null() { return .Const(.Null) }
+        if x.ty.is(.Unknown) && v is .Text(s) {
+            let read = if x.lasting { read_lasting(db, s, to, me)? } else { read_typed(db, s, to, me)? }
+            return .Const(if modifier < 0 { move read } else { fit(read, to, modifier, explicit)? })
+        }
+    }
+    .Cast { x: move x.node, from_: x.ty.base(), to, modifier, explicit }
+}
+/// Reads the name or oid of a table, type or schema.
+fn read_reg(db: Db, s: str, t: Ty, me: u64) -> Value fails { SqlError } {
+    if try { std.num.parse_i64(s)? } catch { _ => -1 } >= 0 { return parse_value(s, ty(.Oid))? }
+    if t.kind is .Regclass {
+        let n = read_name(s)?
+        return .Int(relation_oid(db, n, me) ?? fail bad("42P01", "relation \"${n.shown()}\" does not exist"))
+    }
+    if t.kind is .Regtype { return .Int(db.read_type(s, me)?.oid()) }
+    if t.kind is .Regconfig { return .Int(config_number(db, read_name(s)?, me)?) }
+    if t.kind is .Regdictionary { return .Int(dictionary_number(db, read_name(s)?, me)?) }
+    if t.kind is .Regproc | .Regprocedure { return .Int(db.read_routine(s, t.kind is .Regprocedure, me)?) }
+    if !(t.kind is .Regrole | .Regnamespace) { return parse_value(s, t)? }
+    if s == "-" { return .Int(0) }
+    let n = read_name(s)?
+    if n.schema != "" { fail bad("42602", "invalid name syntax") }
+    let name = n.name
+    match t.kind {
+        .Regrole => .Int(db.role_named(name) ?? fail bad("42704", "role \"$name\" does not exist")),
+        _ => .Int(db.schema(name, me) ?? fail bad("3F000", "schema \"$name\" does not exist")),
+    }
+}
+
+// -- names -------------------------------------------------------------------
+
+/// Finds a column, from the innermost query outwards.
+fn Binder.column(mut b: Binder, db: Db, parts: Vec<str>, pos: Pos) -> Bound fails { SqlError } {
+    let name = parts[parts.len() - 1].clone()
+    if name.starts_with(PLACE) { let at = name.split(PLACE); if at.len() == 3 { return b.found(std.num.parse_u64(at[1]) ?? 0, std.num.parse_u64(at[2]) ?? 0, pos)? } }
+    if b.no_sums == "DEFAULT expressions" { fail bad_at("0A000", "cannot use column reference in DEFAULT expression", pos.at) }
+    if b.no_sums == "partition bound" { fail bad_at("0A000", "cannot use column reference in partition bound expression", pos.at) }
+    let table = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }
+    let var_: Option<(u64, Option<str>)> = if b.stored == 0 { find_var(b.vars, parts) } else { .None }
+    if b.conflict == 2 && var_ is .Some((i, field)) { return b.var_at(i, field, pos)? }
+    let level = b.scopes.len()
+    while level > 0 {
+        level -= 1
+        let found: Option<u64> = .None
+        for i in 0..b.scopes[level].columns.len() {
+            let c = b.scopes[level].columns[i]
+            if c.name != name || (table == "" && c.merged) || (table != "" && c.table != table) { continue }
+            if found.is_some() { fail bad_at("42702", "column reference \"$name\" is ambiguous", pos.at) }
+            found = .Some(i)
+        }
+        if found is .Some(i) {
+            if var_.is_some() && b.conflict == 0 {
+                fail SqlError { code: "42702", msg: "column reference \"$name\" is ambiguous", detail: "It could refer to either a PL/pgSQL variable or a table column.", pos: pos.at }
+            }
+            if table == "" && b.scopes[level].columns[i].others.len() > 0 {
+                let all: Vec<u64> = [i]
+                for o in b.scopes[level].columns[i].others { all.push(o) }
+                return b.either(level, all)?
+            }
+            return b.found(level, i, pos)?
+        }
+        if table != "" && b.scopes[level].also.find_index({ x => x.0 == table && x.1 == name }) is .Some(k) {
+            let all = b.scopes[level].also[k].2.clone()
+            return if all.len() == 1 { b.found(level, all[0], pos)? } else { b.either(level, all)? }
+        }
+        if table != "" && b.scopes[level].also.any({ x => x.0 == table }) { fail bad_at("42703", "column $table.$name does not exist", pos.at) }
+        if var_.is_none() && table != "" && b.scopes[level].columns.any({ c => c.table == table }) {
+            if b.of_row(db, table, name, pos)? is .Some(x) { return x }
+            fail bad_at("42703", "column $table.$name does not exist", pos.at)
+        }
+    }
+    if var_ is .Some((i, field)) { return b.var_at(i, field, pos)? }
+    if is_system_column(name) {
+        if b.no_sums == "check constraints" && name != "tableoid" { fail bad_at("42P10", "system column \"$name\" reference in check constraint is invalid", pos.at) }
+        if b.no_sums == "column generation expressions" && name != "tableoid" { fail bad_at("42P10", "cannot use system column \"$name\" in column generation expression", pos.at) }
+    }
+    if table != "" { fail bad_at("42P01", "missing FROM-clause entry for table \"$table\"", pos.at) }
+    if b.whole_of(db, name, pos)? is .Some(row) { return row }
+    fail bad_at("42703", "column \"$name\" does not exist", pos.at)
+}
+priv fn Binder.var_at(mut b: Binder, i: u64, field: Option<str>, pos: Pos) -> Bound fails { SqlError } {
+    let v = b.vars[i]
+    if !b.slots || field.is_some() || v.record || v.ty.is(.Record) { b.unfit = true; return b.vars[i].bound(field, pos)? }
+    let out = Bound { node: .Param { n: SLOTS + i, ty: v.ty.base() }, ty: v.ty.base(), modifier: v.modifier, domain: v.ty.domain }
+    if !b.used.any({ u => u.0 == i }) { b.used.push((i, v.ty)) }
+    out
+}
+/// `t.f`, where `f` is a function that takes a row of `t`.
+priv fn Binder.of_row(mut b: Binder, db: Db, table: str, name: str, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let n = plain(name)
+    if !db.has_routine(n, b.me) { return .None }
+    let noting = std.mem.replace(mut b.noting, false)
+    let got: Result<Option<Bound>, SqlError> = try b.whole_of(db, table, pos)
+    b.noting = noting
+    let .Some(row) = got? else { return .None }
+    if !row.ty.is(.Record) || row.ty.id == 0 || db.call_of(n, [row.ty], [], pos.at, b.me)?.is_none() { return .None }
+    let .Some(row) = b.whole_of(db, table, pos)? else { return .None }
+    b.user_call(db, n, [move row], [], pos)?
+}
+/// Stands before the place of a column, for those that have a name that others have too.
+const PLACE: str = "\u{3}"
+/// The name of a column that is there when a row is, for rows that can be missing. No other has a `*` of its own.
+const THERE: str = "*"
+/// Stands before the name of a table for columns that came after a query of it was stored: only a whole row has them.
+const LATE: str = "\u{2}"
+/// A table of the query as a value: a row of its type, or of what a subquery answers. `.None` when there is none of this name.
+fn Binder.whole_of(mut b: Binder, db: Db, name: str, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let level = b.scopes.len()
+    while level > 0 {
+        level -= 1
+        let which: Vec<u64> = [i for i in 0..b.scopes[level].columns.len() if (b.scopes[level].columns[i].table == name || b.scopes[level].columns[i].table == "$LATE$name") && !b.scopes[level].columns[i].hidden]
+        if which.len() == 0 {
+            let all = [x.clone() for x in b.scopes[level].also if x.0 == name]
+            if all.len() == 0 {
+                if b.scopes[level].empties.contains(name) { b.may_be_gone(level, name, pos)?; return .Some(bound(.List([]), ty(.Record))) }
+                continue
+            }
+            if b.noting { fail unsupported("the whole row of a join in a query that is stored", pos.at) }
+            let out = bound(.List([]), ty(.Record))
+            let nodes: Vec<Node> = []
+            for (_, n, at) in all { let x = b.either(level, at)?; nodes.push(x.node.clone()); out.row.push(x.ty); out.names.push(n.clone()); out.items.push(move x) }
+            out.node = .List(move nodes)
+            return .Some(move out)
+        }
+        if which.len() == 1 && b.scopes[level].columns[which[0]].lone { return .Some(b.found(level, which[0], pos)?) }
+        if b.no_sums == "column generation expressions" {
+            fail SqlError { code: "42P17", msg: "cannot use whole-row variable in column generation expression",
+                detail: "This would cause the generated column to depend on its own value.", pos: pos.at }
+        }
+        let out = bound(.List([]), ty(.Record))
+        let nodes: Vec<Node> = []
+        let of = b.scopes[level].columns[which[0]].from_table
+        b.note_whole(pos, name, of, if of != 0 { of } else { b.scopes[level].columns[which[0]].of_type })
+        // It is the table that it depends on, and none of its columns.
+        let noting = std.mem.replace(mut b.noting, false)
+        let got: Result<(),
+        SqlError> = try { for i in which {
+            let x = b.found(level, i, pos)?
+            nodes.push(x.node.clone())
+            out.row.push(x.ty)
+            out.names.push(b.scopes[level].columns[i].name.clone())
+            out.items.push(move x)
+        } }
+        b.noting = noting
+        got?
+        // A table that is only being made has no type yet.
+        if of == 0 { of = b.scopes[level].columns[which[0]].of_type }
+        if of != 0 && db.fields(of, b.me).len() != which.len() { of = 0 }
+        // Next to another table there may be no such row at all, which nothing here tells apart from one of nulls.
+        if which.len() < b.scopes[level].columns.len() && !b.scopes[level].columns[which[0]].sure {
+            let gone: Node = .Const(.Bool(true))
+            if b.scopes[level].columns.find_index({ c => c.hidden && c.name == THERE && c.table == name }) is .Some(i) {
+                let mark = b.found(level, i, pos)?
+                gone = .IsNull { x: move mark.node, negated: false }
+            } else { for n in nodes { gone = .And(move gone, .IsNull { x: n.clone(), negated: false }) } }
+            if of != 0 { return .Some(bound(.Case { arms: [(move gone, Node.Const(.Null))], other: .List(move nodes) }, Ty { kind: .Record, id: of })) }
+            out.gone = .Some(move gone)
+        }
+        out.node = .List(move nodes)
+        if of != 0 { return .Some(bound(move out.node, Ty { kind: .Record, id: of })) }
+        return .Some(move out)
+    }
+    .None
+}
+/// A row without columns next to others could be missing, and nothing here would tell.
+priv fn Binder.may_be_gone(b: Binder, level: u64, name: str, pos: Pos) fails { SqlError } {
+    if b.scopes[level].columns.len() > 0 || b.scopes[level].empties.len() > 1 { fail unsupported("the whole row of \"$name\", which has no columns, next to others", pos.at) }
+}
+fn Binder.note_whole(mut b: Binder, pos: Pos, name: str, of: i64, kind: i64) { if b.noting { b.used(of, 0); b.wholes.push((pos.at, name.clone(), kind)) } }
+/// `t.*` where any number of values can stand. Everything else stays as it is.
+fn Binder.spread_stars(mut b: Binder, db: Db, xs: Vec<Expr>) -> Vec<Expr> fails { SqlError } {
+    if !xs.any({ x => x is .Star { .. } | .Field { name: "*", .. } }) { return xs.clone() }
+    let out: Vec<Expr> = []
+    for x in xs {
+        if x is .Field { x: of, name: "*", pos } { for n in b.part_names(db, of, pos)? { out.push(.Field { x: of.clone(), name: n.clone(), pos }) }; continue }
+        let .Star { table: .Some(t), pos } = x else { out.push(x.clone()); continue }
+        let names: Vec<str> = []
+        let level = b.scopes.len()
+        while level > 0 && names.len() == 0 { level -= 1; for c in b.scopes[level].columns { if c.table == t && !c.hidden { names.push(c.name.clone()) } } }
+        if names.len() == 0 && has_name(b.vars, t) is .Some(i) { b.unfit = true; names = [f.0.clone() for f in b.vars[i].fields] }
+        if names.len() == 0 { out.push(x.clone()); continue }
+        for n in names { out.push(.Column { parts: [t.clone(), n.clone()], pos }) }
+    }
+    let _ = db.next_oid
+    out
+}
+/// The names of what is in a composite value: `(x).*`.
+fn Binder.part_names(mut b: Binder, db: Db, x: Expr, pos: Pos) -> Vec<str> fails { SqlError } {
+    let noting = std.mem.replace(mut b.noting, false)
+    let got: Result<Bound, SqlError> = try b.expr(db, x)
+    b.noting = noting
+    let v = got?
+    if v.is_row() {
+        if v.names.len() == 0 { fail bad_at("42809", "type record is not composite", place(x).at) }
+        return v.names.clone()
+    }
+    if !v.ty.is(.Record) || v.ty.array { fail bad_at("42809", "type ${v.ty.name()} is not composite", if place(x).at == 0 { pos.at } else { place(x).at }) }
+    [f.0.clone() for f in db.fields(v.ty.id, b.me)]
+}
+/// The first of these columns that is not null.
+fn Binder.either(mut b: Binder, level: u64, all: Vec<u64>) -> Bound fails { SqlError } {
+    let out = b.found(level, all[0], Pos {})?
+    if all.len() == 1 { return out }
+    let nodes: Vec<Node> = []
+    for i in all { let x = b.found(level, i, Pos {})?; nodes.push(x.node.clone()) }
+    Bound { node: .Coalesce(move nodes), ty: out.ty, modifier: out.modifier, domain: out.domain }
+}
+fn Binder.found(mut b: Binder, level: u64, i: u64, pos: Pos) -> Bound fails { SqlError } {
+    b.lowest = std.num.min(b.lowest, level)
+    let up = b.scopes.len() - 1 - level
+    let c = b.scopes[level].columns[i].clone()
+    if c.shut != "" { fail no_right(c.shut) }
+    if c.from_table != 0 && !b.reads.contains(c.from_table) { b.reads.push(c.from_table) }
+    if b.noting { b.used(c.from_table, c.number); if pos.at != 0 && c.table != "" { b.refs.push((pos.at, c.table.clone())) } }
+    let at = i
+    if b.scopes[level].grouped && !b.scopes[level].inside_sum {
+        let .Some(key) = b.scopes[level].key_columns.find_index({ k => k == i }) else {
+            fail bad_at("42803", "column \"${if c.table == "" { c.name } else { "${c.table}.${c.name}" }}\" must appear in the GROUP BY clause or be used in an aggregate function", pos.at)
+        }
+        at = key
+    }
+    Bound { node: if up == 0 { Node.Col(at) } else { .Outer { up, i: at } }, ty: c.ty.base(), modifier: c.modifier, domain: c.ty.domain, coll: c.coll }
+}
+
+fn Binder.used(mut b: Binder, table: i64, number: i64) { if b.noting && table != 0 && !b.uses.contains((table, number)) { b.uses.push((table, number)) } }

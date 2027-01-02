@@ -66,4 +66,4 @@ No time passes during a statement, so timeouts do nothing; a statement ends afte
 threads and no ports of databases.
 
 `compare/wasm.mjs` in the repository is a complete host in under 60 lines to start from. It is for tests: it keeps everything in
-memory and loses it at the end. The comments in `src/web.blood` are the reference.
+memory and loses it at the end. The comments in `src/server/web.blood` are the reference.

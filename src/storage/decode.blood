@@ -1,0 +1,461 @@
+namespace microcyte
+// What a replication slot says about a transaction: as `pgoutput` does for subscribers and Supabase Realtime, as JSON like the
+// extension wal2json, or as text like `test_decoding`.
+
+/// What was asked of an output plugin.
+pub struct Asks {
+    plugin: str, xids: bool = false, stamps: bool = false, homes: bool = true, types: bool = true, sizes: bool = true, oids: bool = false, bare_domains: bool = false,
+    defaults: bool = false, key: bool = false, whole: bool = true, empties: bool = true, quoted: bool = false,
+    /// Bits of `insert`, `update`, `delete` and `truncate`.
+    actions: u8 = 15, without: Vec<(str, str)> = [], only: Vec<(str, str)> = [], hush: Vec<str> = [], hear: Vec<str> = [],
+    books: Vec<str> = [], binary: bool = false, messages: bool = false,
+}
+/// `told` are the shapes that the other side knows by now.
+pub struct Teller { home: Zone = Zone {}, asks: Asks, told: Vec<u64> = [], routes: std.Map<u64, Route> = std.Map.new() }
+/// How a publication shows a table: the table that stands for it, with the places of its columns in a row, and the rows that it has.
+pub struct Route { as_: Shape, places: Vec<u64>, test_: Vec<Node>, actions: u8, home: bool }
+
+priv fn said_yes(name: str, v: Option<str>) -> bool fails { SqlError } {
+    let .Some(s) = v else { return true }
+    let read: Value = parse_value(s, ty(.Bool)) catch { _ => fail bad("22023", "could not parse value \"$s\" for parameter \"$name\"") }
+    read is .Bool(true)
+}
+priv fn listed(s: str) -> Vec<str> { [std.text.trim(w).clone() for w in s.split(",") if std.text.trim(w) != ""] }
+/// Names of tables with their schemas. A backslash takes what a character means, and `*` stands for any.
+fn read_tables(name: str, s: str) -> Vec<(str, str)> fails { SqlError } {
+    let out: Vec<(str, str)> = []
+    let parts: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    let b: [u8] = s
+    for i in 0..b.len() + 1 {
+        if i > 0 && i < b.len() && b[i - 1] == '\\' && odd_slashes(b, i) {
+            let k = parts.len() - 1
+            if b[i] == '*' { parts[k].push_byte('\\') }
+            parts[k].push_byte(b[i])
+            continue
+        }
+        if i == b.len() || b[i] == ',' {
+            let words = [std.text.from_utf8_lossy(p.view_of()) for p in parts]
+            if words.len() == 2 && words[0] != "" && words[1] != "" {
+                out.push((words[0].clone(), words[1].clone()))
+            } else if words.any({ w => w != "" }) {
+                fail bad("22023", "could not parse value \"$s\" for parameter \"$name\"")
+            }
+            parts = [std.bytes.Bytes.new()]
+        } else if b[i] == '.' { parts.push(std.bytes.Bytes.new()) } else if b[i] != ' ' && b[i] != '\\' { let k = parts.len() - 1; parts[k].push_byte(b[i]) }
+    }
+    out
+}
+priv fn odd_slashes(b: [u8], i: u64) -> bool { let n: u64 = 0; while n < i && b[i - 1 - n] == '\\' { n += 1 }; n % 2 == 1 }
+priv fn hits(all: Vec<(str, str)>, s: Shape) -> bool {
+    all.any({ x => (x.0 == "*" || x.0.replace("\\*", "*") == s.home) && (x.1 == "*" || x.1.replace("\\*", "*") == s.name) })
+}
+
+fn read_asks(plugin: str, all: Vec<(str, Option<str>)>) -> Asks fails { SqlError } {
+    let a = Asks { plugin: plugin.clone() }
+    let version = "1"
+    if plugin == "test_decoding" { a.xids = true }
+    let proto = ""
+    for (name, v) in all {
+        let s = if v is .Some(w) { w.clone() } else { "" }
+        let wrong = bad("22023", "could not parse value \"$s\" for parameter \"$name\"")
+        match plugin {
+            "pgoutput" => match name {
+                "proto_version" => {
+                    proto = s.clone()
+                    let n = std.num.parse_i64(s) catch { _ => fail bad("22023", "invalid proto_version") }
+                    if n < 1 { fail bad("0A000", "client sent proto_version=$n but server only supports protocol 1 or higher") }
+                    if n > 4 { fail bad("0A000", "client sent proto_version=$n but server only supports protocol 4 or lower") }
+                }
+                "publication_names" => { a.books = [bare_name(w) for w in listed(s)]; if a.books.len() == 0 { fail bad("42602", "invalid publication_names syntax") } }
+                "binary" => { a.binary = said_yes(name, v)? }
+                "messages" => { a.messages = said_yes(name, v)? }
+                // A transaction is sent when it is confirmed, which is what these ask to change.
+                "streaming" => if !(s is "off" | "false" | "on" | "true" | "parallel") { fail bad("22023", "invalid streaming value: \"$s\"") },
+                "two_phase" => if said_yes(name, v)? { fail unsupported("two_phase", 0) },
+                "origin" => if !(s is "any" | "none") { fail bad("22023", "unrecognized origin value: \"$s\"") },
+                _ => fail bad("XX000", "unrecognized pgoutput option: $name"),
+            },
+            "test_decoding" => match name {
+                "include-xids" => { a.xids = said_yes(name, v)? }
+                "include-timestamp" => { a.stamps = said_yes(name, v)? }
+                "skip-empty-xacts" => { a.empties = !said_yes(name, v)? }
+                "only-local" | "force-binary" | "include-rewrites" | "stream-changes" | "include-sequences" => if said_yes(name, v)? { fail unsupported("the option \"$name\" of test_decoding", 0) },
+                _ => fail bad("22023", "option \"$name\" = \"${if v is .Some(w) { w } else { "(null)" }}\" is unknown"),
+            },
+            _ => match name {
+                "include-xids" => { a.xids = said_yes(name, v)? }
+                "include-timestamp" => { a.stamps = said_yes(name, v)? }
+                "include-schemas" => { a.homes = said_yes(name, v)? }
+                "include-types" => { a.types = said_yes(name, v)? }
+                "include-typmod" => { a.sizes = said_yes(name, v)? }
+                "include-type-oids" => { a.oids = said_yes(name, v)? }
+                "include-domain-data-type" => { a.bare_domains = said_yes(name, v)? }
+                "include-default" => { a.defaults = said_yes(name, v)? }
+                "include-pk" => { a.key = said_yes(name, v)? }
+                "include-transaction" => { a.whole = said_yes(name, v)? }
+                "include-empty-transaction" => { a.empties = said_yes(name, v)? }
+                "numeric-data-types-as-string" => { a.quoted = said_yes(name, v)? }
+                "write-in-chunks" => { let _ = said_yes(name, v)? }
+                "pretty-print" | "include-lsn" | "include-origin" | "include-column-positions" | "include-not-null" | "partition-root" | "filter-origins" => if name == "filter-origins" {
+                    if s != "" { fail unsupported("the option \"$name\" of wal2json", 0) }
+                } else if said_yes(name, v)? {
+                    fail unsupported("the option \"$name\" of wal2json", 0)
+                },
+                "include-unchanged-toast" => fail bad("22023", "parameter \"include-unchanged-toast\" was deprecated"),
+                "actions" => if v.is_some() {
+                    a.actions = 0
+                    for w in listed(s) {
+                        a.actions = a.actions | (match w {
+                            "insert" => 1, "update" => 2, "delete" => 4, "truncate" => 8,
+                            _ => fail bad("22023", "could not parse value \"$w\" for parameter \"actions\""),
+                        })
+                    }
+                },
+                "filter-tables" => { a.without = read_tables(name, s)? }
+                "add-tables" => { a.only = read_tables(name, s)? }
+                "filter-msg-prefixes" => { a.hush = listed(s) }
+                "add-msg-prefixes" => { a.hear = listed(s) }
+                "format-version" => {
+                    version = s.clone()
+                    if !(s is "1" | "2") {
+                        fail if whole_number(s) is .Some(n) {
+                            bad("22023", "client sent format_version=$n but we only support format ${if n > 2 { "2 or lower" } else { "1 or higher" }}")
+                        } else {
+                            move wrong
+                        }
+                    }
+                }
+                _ => fail bad("22023", "option \"$name\" = \"${if v is .Some(w) { w } else { "(null)" }}\" is unknown"),
+            },
+        }
+    }
+    if plugin == "pgoutput" && proto == "" { fail bad("22023", "option \"proto_version\" missing") }
+    if plugin == "pgoutput" && a.books.len() == 0 { fail bad("22023", "option \"publication_names\" missing") }
+    if plugin == "wal2json" && version == "1" {
+        fail SqlError { code: "0A000", msg: "microcyte does not support format-version 1 of wal2json", hint: "Ask for 'format-version', '2'." }
+    }
+    a
+}
+
+/// What is said about a transaction, each with its place in the log.
+fn Teller.tell(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage) -> Vec<(i64, Vec<u8>)> needs { Machine } fails { SqlError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    c.zoned(db)
+    t.home = db.zone.get()
+    let least = if d.loose { 0u64 } else { 1u64 }
+    if least == 1 { out.push((d.from_, t.opens(d))) }
+    let i: i64 = 0
+    for x in d.changes {
+        i += 1
+        t.change(mut c, db, n, d, x, std.num.min(d.from_ + i, d.to), mut out)?
+    }
+    if d.loose { return out }
+    if out.len() == least && !(t.asks.empties && t.asks.plugin != "pgoutput") { return [] }
+    out.push((d.to, t.closes(d)))
+    if !t.asks.whole { let bare: Vec<(i64, Vec<u8>)> = []; for k in 1..out.len() - 1 { bare.push((out[k].0, out[k].1.clone())) }; return bare }
+    out
+}
+priv fn bytes_of(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(s); out }
+priv fn Teller.opens(t: Teller, d: Passage) -> Vec<u8> {
+    match t.asks.plugin {
+        "pgoutput" => {
+            let o = std.bytes.Bytes.new()
+            o.push_byte('B')
+            push_i64(mut o, d.to)
+            push_i64(mut o, d.when - EPOCH_US)
+            push_i32(mut o, d.number & 0xffff_ffff)
+            o.view_of().to_vec()
+        }
+        "test_decoding" => bytes_of(if t.asks.xids { "BEGIN ${d.number}" } else { "BEGIN" }),
+        _ => bytes_of("{\"action\":\"B\"${t.about(d)}}"),
+    }
+}
+priv fn Teller.closes(t: Teller, d: Passage) -> Vec<u8> {
+    match t.asks.plugin {
+        "pgoutput" => {
+            let o = std.bytes.Bytes.new()
+            o.push_byte('C')
+            o.push_byte(0)
+            push_i64(mut o, d.to)
+            push_i64(mut o, d.to)
+            push_i64(mut o, d.when - EPOCH_US)
+            o.view_of().to_vec()
+        }
+        "test_decoding" => bytes_of("COMMIT${if t.asks.xids { " ${d.number}" } else { "" }}${if t.asks.stamps { " (at ${t.home.show(d.when, false)})" } else { "" }}"),
+        _ => bytes_of("{\"action\":\"C\"${t.about(d)}}"),
+    }
+}
+/// What wal2json says of the transaction with each change.
+priv fn Teller.about(t: Teller, d: Passage) -> str {
+    "${if t.asks.xids { ",\"xid\":${d.number & 0xffff_ffff}" } else { "" }}${if t.asks.stamps { ",\"timestamp\":\"${t.home.show(d.when, false)}\"" } else { "" }}"
+}
+
+priv fn Teller.change(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage, x: Happening, at: i64, mut out: Vec<(i64, Vec<u8>)>) needs { Machine } fails { SqlError } {
+    if t.asks.plugin == "pgoutput" { t.binary_change(mut c, db, n, d, x, at, mut out)?; return }
+    if t.asks.plugin == "test_decoding" { out.push((at, bytes_of(plain_change(db, n, d, x, c.me)))); return }
+    if x.kind == 'M' {
+        if t.asks.hush.contains(x.word) || (t.asks.hear.len() > 0 && !t.asks.hear.contains(x.word)) { return }
+        out.push((at, bytes_of("{\"action\":\"M\"${t.about(d)},\"transactional\":${!d.loose},\"prefix\":${json_quote(x.word)},\"content\":${json_quote(std.text.from_utf8_lossy(x.now))}}")))
+        return
+    }
+    let bit: u8 = match x.kind { 'I' => 1, 'U' => 2, 'D' => 4, _ => 8 }
+    if t.asks.actions & bit == 0 { return }
+    let which: Vec<u64> = if x.kind == 'T' { x.others.clone() } else { [x.shape] }
+    for k in which {
+        let s = n.shapes[k]
+        if hits(t.asks.without, s) || (t.asks.only.len() > 0 && !hits(t.asks.only, s)) { continue }
+        if x.kind is 'U' | 'D' && s.known.len() == 0 {
+            c.said.push("WARNING:no tuple identifier for ${if x.kind == 'U' { "UPDATE" } else { "DELETE" }} in table \"${s.home}\".\"${s.name}\"")
+            continue
+        }
+        let o = "{\"action\":\"${std.text.from_utf8_lossy([x.kind])}\"${t.about(d)}${if t.asks.homes { ",\"schema\":${json_quote(s.home)}" } else { "" }},\"table\":${json_quote(s.name)}"
+        if x.kind is 'I' | 'U' { o.push(",\"columns\":[${t.fields(db, s, [i for i in 0..s.columns.len() if !s.columns[i].virtual], values_of_row(x.now), true, c.me)}]") }
+        if x.kind is 'U' | 'D' { o.push(",\"identity\":[${t.fields(db, s, by_place(s.known), values_of_row(if x.had { x.was } else { x.now }), false, c.me)}]") }
+        if t.asks.key && x.kind != 'T' {
+            o.push(",\"pk\":[${std.text.join(["{\"name\":${json_quote(s.columns[i].name)}${t.type_word(db, s.columns[i], c.me)}}" for i in by_place(s.key)], ",")}]")
+        }
+        o.push("}")
+        out.push((at, bytes_of(o)))
+    }
+}
+priv fn by_place(all: Vec<u64>) -> Vec<u64> { let out = all.clone(); out.sort(); out }
+priv fn Teller.type_word(t: Teller, db: Db, k: Column, me: u64) -> str {
+    if !t.asks.types { return "" }
+    let size = if t.asks.sizes { k.modifier } else { -1 }
+    let name = if k.ty.domain > 0 && !t.asks.bare_domains {
+        if db.type_object(k.ty.domain, me) is .Some(i) { db.objects[i].name.clone() } else { "???" }
+    } else {
+        db.spelled(format_type(if t.asks.bare_domains { k.ty.base() } else { k.ty }, size), me)
+    }
+    ",\"type\":${json_quote(name)}"
+}
+priv fn Teller.fields(t: Teller, db: Db, s: Shape, which: Vec<u64>, row: Vec<Value>, more: bool, me: u64) -> str {
+    let out: Vec<str> = []
+    for i in which {
+        let k = s.columns[i]
+        let v = if i < row.len() { row[i].clone() } else { Value.Null }
+        let o = "{\"name\":${json_quote(k.name)}${t.type_word(db, k, me)}"
+        if t.asks.oids { o.push(",\"typeoid\":${k.ty.oid()}") }
+        o.push(",\"value\":${t.word(db, v, k.ty, me)}")
+        if more && t.asks.defaults { o.push(",\"default\":${if k.default == "" { "null" } else { json_quote(shown_default(db, k.default, me)) }}") }
+        o.push("}")
+        out.push(move o)
+    }
+    std.text.join(out, ",")
+}
+priv fn Teller.word(t: Teller, db: Db, v: Value, k: Ty, me: u64) -> str {
+    if v.is_null() { return "null" }
+    let s = show_typed(db, v, k.base(), me)
+    if k.domain != 0 { return json_quote(s) }
+    if k.is_number() || k.is(.Oid) { return if t.asks.quoted { json_quote(s) } else if s is "NaN" | "Infinity" | "-Infinity" { "null" } else { move s } }
+    if k.is(.Bool) { return if s == "t" { "true" } else { "false" } }
+    json_quote(if k.is(.Bytea) && s.starts_with("\\x") { s[2..s.len()].clone() } else { move s })
+}
+
+// -- as test_decoding --------------------------------------------------------
+
+priv fn plain_change(db: Db, n: News, d: Passage, x: Happening, me: u64) -> str {
+    if x.kind == 'M' { return "message: transactional: ${if d.loose { "0" } else { "1" }} prefix: ${x.word}, sz: ${x.now.len()} content:${std.text.from_utf8_lossy(x.now)}" }
+    if x.kind == 'T' {
+        return "table ${std.text.join([n.shapes[k].title() for k in x.others], ", ")}: TRUNCATE:${if x.flags & 2 != 0 { " restart_seqs" } else { "" }}${if x.flags & 1 != 0 { " cascade" } else { "" }}${if x.flags == 0 { " (no-flags)" } else { "" }}"
+    }
+    let s = n.shapes[x.shape]
+    let all = [i for i in 0..s.columns.len() if !s.columns[i].virtual]
+    let head = "table ${n.shapes[x.shape].title()}:"
+    match x.kind {
+        'I' => "$head INSERT:${plain_row(db, s, all, x.now, false, me)}",
+        'U' => if x.had {
+            "$head UPDATE: old-key:${plain_row(db, s, by_place(s.known), x.was, true, me)} new-tuple:${plain_row(db, s, all, x.now, false, me)}"
+        } else {
+            "$head UPDATE:${plain_row(db, s, all, x.now, false, me)}"
+        },
+        _ => if x.had { "$head DELETE:${plain_row(db, s, by_place(s.known), x.was, true, me)}" } else { "$head DELETE: (no-tuple-data)" },
+    }
+}
+priv fn plain_row(db: Db, s: Shape, which: Vec<u64>, row: [u8], bare: bool, me: u64) -> str {
+    let vs = values_of_row(row)
+    let out = ""
+    for i in which {
+        let k = s.columns[i]
+        let v = if i < vs.len() { vs[i].clone() } else { Value.Null }
+        if bare && v.is_null() { continue }
+        let w = show_typed(db, v, k.ty.base(), me)
+        let plain = k.ty.domain == 0
+        out.push(" ${quote_name(k.name)}[${db.spelled(format_type(k.ty, -1), me)}]:${if v.is_null() { "null" } else if plain && (k.ty.is_number() || k.ty.is(.Oid)) { w.clone() } else if plain && (k.ty.is(.Bit) || k.ty.is(.Varbit)) { "B'$w'" } else if plain && k.ty.is(.Bool) { if w == "t" { "true" } else { "false" } } else { "'${w.replace("'", "''")}'" }}")
+    }
+    out
+}
+
+// -- as pgoutput -------------------------------------------------------------
+
+/// How the publications show a table, or nothing when none has it.
+priv fn Teller.route(mut t: Teller, mut c: Ctx, db: Db, s: Shape, shape: u64) -> Option<Route> fails { SqlError } {
+    if t.routes.get_cloned(shape) is .Some(r) { return if r.actions == 0 { .None } else { .Some(move r) } }
+    let out = Route { as_: s.clone(), places: [], test_: [], actions: 0, home: true }
+    let tests: Vec<str> = []
+    let open = false
+    let columns: Option<Vec<str>> = .None
+    let listed_by: u64 = 0
+    for name in t.asks.books {
+        let .Some(i) = db.objects.find_index({ o => o.class is .Publication && o.name == name && o.there(c.me) }) else {
+            c.said.push("WARNING:skipped loading publication \"$name\"\nDETAIL:The publication does not exist at this point in the WAL.\nHINT:Create the publication if it does not exist.")
+            continue
+        }
+        let p = db.objects[i]
+        for (at, texts) in published(db, p, c.me) {
+            let oid = db.tables[at].oid
+            if !s.up.contains(oid) || (oid != s.oid && p.numbers[3] != 1) { continue }
+            if oid != s.oid { out.as_ = db.shape(at, c.me); out.home = false }
+            out.actions = out.actions | (p.numbers[2] & 15).to_u8()
+            if texts[0] == "" { open = true } else { tests.push(texts[0].clone()) }
+            let named = [w[2..w.len()].clone() for w in texts if w.starts_with("c:")]
+            named.sort()
+            let same = if columns is .Some(all) { all == named } else { named.len() == 0 }
+            if listed_by > 0 && !same { fail bad("0A000", "cannot use different column lists for table \"${s.home}.${s.name}\" in different publications") }
+            listed_by += 1
+            if named.len() > 0 { columns = .Some(move named) }
+        }
+    }
+    let kept: Vec<Column> = []
+    let (key, known): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..out.as_.columns.len() {
+        let k = out.as_.columns[i].clone()
+        let .Some(place) = s.columns.find_index({ x => x.name == k.name }) else { continue }
+        if k.virtual || (if columns is .Some(all) { !all.contains(k.name) } else { k.made_of != "" }) { continue }
+        if out.as_.key.contains(i) { key.push(kept.len()) }
+        if out.as_.known.contains(i) { known.push(kept.len()) }
+        out.places.push(place)
+        kept.push(move k)
+    }
+    out.as_.columns = move kept
+    out.as_.key = move key
+    out.as_.known = move known
+    if !open {
+        // Rows are looked at as they are in the table itself.
+        for w in tests {
+            let b = binder(c.me)
+            if db.table_of(s.oid, c.me) is .Some(at) { b.scopes.push(table_scope(db.tables[at], s.name)) }
+            b.no_sums = "WHERE"
+            out.test_.push(b.condition(db, parse_expr(w)?, "PUBLICATION WHERE")?)
+        }
+    }
+    t.routes.insert(shape, out.clone())
+    if out.actions == 0 { .None } else { .Some(move out) }
+}
+priv fn Ctx.lets_through(mut c: Ctx, db: Db, r: Route, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+    if r.test_.len() == 0 { return true }
+    for x in r.test_ { if c.truth(db, x, row)? { return true } }
+    false
+}
+priv fn Teller.binary_change(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage, x: Happening, at: i64, mut out: Vec<(i64, Vec<u8>)>) needs { Machine } fails { SqlError } {
+    let o = std.bytes.Bytes.new()
+    if x.kind == 'M' {
+        if !t.asks.messages { return }
+        o.push_byte('M')
+        o.push_byte(if d.loose { 0 } else { 1 })
+        push_i64(mut o, at)
+        push_zero(mut o, x.word)
+        push_i32(mut o, x.now.len().to_i64())
+        o.push_bytes(x.now)
+        out.push((at, o.view_of().to_vec()))
+        return
+    }
+    if x.kind == 'T' {
+        let oids: Vec<i64> = []
+        for k in x.others {
+            let .Some(r) = t.route(mut c, db, n.shapes[k], k)? else { continue }
+            if r.actions & 8 == 0 || (!r.home && x.others.any({ y => n.shapes[y].oid == r.as_.oid }) && oids.contains(r.as_.oid)) { continue }
+            t.introduce(db, r, k, at, c.me, mut out)
+            oids.push(r.as_.oid)
+        }
+        if oids.len() == 0 { return }
+        o.push_byte('T')
+        push_i32(mut o, oids.len().to_i64())
+        o.push_byte(x.flags.to_u8())
+        for y in oids { push_i32(mut o, y) }
+        out.push((at, o.view_of().to_vec()))
+        return
+    }
+    let .Some(r) = t.route(mut c, db, n.shapes[x.shape], x.shape)? else { return }
+    let kind = x.kind
+    let bit: u8 = match kind { 'I' => 1, 'U' => 2, _ => 4 }
+    if r.actions & bit == 0 || (kind == 'D' && !x.had) { return }
+    let now = values_of_row(x.now)
+    let was = if x.had { values_of_row(x.was) } else { now.clone() }
+    if r.test_.len() > 0 {
+        match kind {
+            'I' => if !c.lets_through(db, r, now)? { return },
+            'D' => if !c.lets_through(db, r, was)? { return },
+            _ => {
+                let (before, after) = (c.lets_through(db, r, was)?, c.lets_through(db, r, now)?)
+                if !before && !after { return }
+                if !before { kind = 'I' } else if !after { kind = 'D' }
+            }
+        }
+    }
+    t.introduce(db, r, x.shape, at, c.me, mut out)
+    o.push_byte(kind)
+    push_i32(mut o, r.as_.oid)
+    if kind == 'D' || (kind == 'U' && x.had) {
+        let whole = r.as_.how == "f"
+        o.push_byte(if whole { 'O' } else { 'K' })
+        t.row(mut o, db, r, was, !whole, c.me)
+    }
+    if kind != 'D' { o.push_byte('N'); t.row(mut o, db, r, now, false, c.me) }
+    out.push((at, o.view_of().to_vec()))
+}
+priv fn push_zero(mut o: std.bytes.Bytes, s: str) { o.push_str(s); o.push_byte(0) }
+/// Says what a table is like, and its types, before the first row of it.
+priv fn Teller.introduce(mut t: Teller, db: Db, r: Route, shape: u64, at: i64, me: u64, mut out: Vec<(i64, Vec<u8>)>) {
+    if t.told.contains(shape) { return }
+    t.told.push(shape)
+    for k in r.as_.columns {
+        let oid = k.ty.oid()
+        if oid < FIRST_OID && !k.ty.is(.Citext) && brought_by(k.ty.kind) == "" { continue }
+        let o = std.bytes.Bytes.new()
+        o.push_byte('Y')
+        push_i32(mut o, oid)
+        push_zero(mut o, if k.ty.base().oid() < FIRST_OID { "" } else { db.home_name(k.ty.id, me) })
+        push_zero(mut o, "${if k.ty.array { "_" } else { "" }}${db.bare_name(k.ty, me)}")
+        out.push((at, o.view_of().to_vec()))
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_byte('R')
+    push_i32(mut o, r.as_.oid)
+    push_zero(mut o, if r.as_.home == "pg_catalog" { "" } else { r.as_.home })
+    push_zero(mut o, r.as_.name)
+    o.push_str(r.as_.how)
+    o.push_u16_be(r.as_.columns.len().to_u16())
+    for i in 0..r.as_.columns.len() {
+        let k = r.as_.columns[i]
+        o.push_byte(if r.as_.known.contains(i) { 1 } else { 0 })
+        push_zero(mut o, k.name)
+        push_i32(mut o, k.ty.oid())
+        push_i32(mut o, k.modifier)
+    }
+    out.push((at, o.view_of().to_vec()))
+}
+priv fn Teller.row(t: Teller, mut o: std.bytes.Bytes, db: Db, r: Route, row: Vec<Value>, only_known: bool, me: u64) {
+    o.push_u16_be(r.places.len().to_u16())
+    for i in 0..r.places.len() {
+        let v = if r.places[i] < row.len() { row[r.places[i]].clone() } else { Value.Null }
+        if v.is_null() || (only_known && !r.as_.known.contains(i)) { o.push_byte('n'); continue }
+        let k = r.as_.columns[i].ty.base()
+        if t.asks.binary {
+            let b = std.bytes.Bytes.new()
+            let fine: bool = try { push_binary(mut b, db, v, k, me)?; true } catch { _ => false }
+            if fine { o.push_byte('b'); push_i32(mut o, b.len().to_i64()); o.push_bytes(b.view_of()); continue }
+        }
+        let s = show_typed(db, v, k, me)
+        o.push_byte('t')
+        push_i32(mut o, s.len().to_i64())
+        o.push_str(s)
+    }
+}
+priv fn whole_number(s: str) -> Option<i64> { try { .Some(std.num.parse_i64(s)?) } catch { _ => .None } }
+priv fn bare_name(w: str) -> str {
+    if !(w.len() > 1 && w.starts_with("\"") && w.ends_with("\"")) { return lower(w) }
+    let inner = w[1..w.len() - 1].clone()
+    inner.replace("\"\"", "\"")
+}
+priv fn Shape.title(s: Shape) -> str { "${quote_name(s.home)}.${quote_name(s.name)}" }

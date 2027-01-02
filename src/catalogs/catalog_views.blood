@@ -1,0 +1,106 @@
+namespace microcyte
+// The rows of the views over the catalog, such as `pg_tables` and `pg_settings`. `raw_rows` in system.blood picks the function.
+
+/// The rows of pg_roles, pg_user.
+fn Ctx.pg_roles_lines(c: Ctx, name: str, mut out: Vec<Vec<Value>>) {
+    if c.users is .Some(u) {
+        for r in u.rows(c.login) {
+            let x = r.user
+            if (name == "pg_user" && !x.enters) || u.hides(c.login, c.database, r.number, r.name) { continue }
+            let said: Vec<Value> = [.Text("${s.2}=${s.3}") for s in u.settings if s.0 == "*" && s.1 == r.name]
+            let until: Value = if x.until == "" { .Null } else { parse_value(x.until, ty(.Timestamptz)) catch { _ => .Null } }
+            out.push([n(r.number), t(r.name), b(x.all), b(x.inherits), b(x.makes), b(x.creates), b(x.enters), b(x.copies), n(x.most), t("********"), move until, b(x.free),
+                if said.len() == 0 { NO } else { .Array(move said) }, t(r.name), n(r.number), b(x.all)])
+        }
+    }
+}
+/// The rows of pg_policies.
+fn Ctx.pg_policies_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for p in db.policies(0, c.me) {
+        let i = db.table_of(p.table, c.me) ?? continue
+        out.push([.Text(db.schema_name(db.tables[i].schema)), t(db.tables[i].name), t(p.name), t(if p.permissive { "PERMISSIVE" } else { "RESTRICTIVE" }), .Array([Value.Text(if r == 0 { "public" } else { c.name_of(r) }) for r in c.roles_named(p.roles)]),
+            t(match p.cmd { "r" => "SELECT", "a" => "INSERT", "w" => "UPDATE", "d" => "DELETE", _ => "ALL" }), if p.using == "" { NO } else { .Text(policy_shown(db, p.using, p.table, c.me)) }, if p.check == "" { NO } else { .Text(policy_shown(db, p.check, p.table, c.me)) }])
+    }
+}
+/// The rows of pg_sequences.
+fn Ctx.pg_sequences_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for q in c.sequences {
+        if there(db, q, c.me) {
+            out.push([.Text(db.schema_name(sequence_schema(db, q, c.me))), t(q.name), .Text(c.owner_name(db, q.oid)), t(ty(q.kind).name()), n(q.start), n(q.least), n(q.most),
+                n(q.by), b(q.cycle), n(q.cache), if q.called { n(q.last) } else { NO }])
+        }
+    }
+}
+/// The rows of pg_matviews.
+fn Ctx.pg_matviews_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if x.kind == "m" {
+            out.push([.Text(db.schema_name(x.schema)), t(x.name), .Text(c.owner_name(db, x.oid)), NO, b(x.indexes.len() > 0), b(!x.state.contains("p")),
+                t(view_definition(db, x, false, c.me))])
+        }
+    }
+}
+/// The rows of pg_tables.
+fn Ctx.pg_tables_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if x.kind == "" {
+            out.push([.Text(db.schema_name(x.schema)), t(x.name), .Text(c.owner_name(db, x.oid)), NO, b(x.indexes.len() > 0), b(false),
+                b(x.foreign.len() > 0 || db.fires(x.oid, c.me)), b(x.state.contains("r"))])
+        }
+    }
+}
+/// The rows of pg_stat_user_tables, pg_stat_all_tables.
+fn Ctx.pg_stat_user_tables_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if !(x.kind is "" | "m") || x.is_far() || db.split_of(x.oid, c.me).is_some() { continue }
+        let row: Vec<Value> = [n(x.oid), .Text(db.schema_name(x.schema)), t(x.name)]
+        for k in 3..30 {
+            row.push(if k is 4 | 7 | 18 | 19 | 20 | 21 {
+                Value.Null
+            } else if k == 6 || k == 8 {
+                if x.indexes.len() > 0 { n(0) } else { Value.Null }
+            } else if k == 14 {
+                n(row_count(x, c.me))
+            } else if k >= 26 {
+                .Float(0.0)
+            } else {
+                n(0)
+            })
+        }
+        out.push(move row)
+    }
+}
+/// The rows of pg_timezone_names.
+fn Ctx.pg_timezone_names_lines(c: Ctx, mut out: Vec<Vec<Value>>) {
+    for z in ZONE_NAMES {
+        let (ahead, dst, short) = (zone_named(z.0) ?? Zone {}).clock(c.now)
+        out.push([t(z.0), t(short), .Span(Span { us: ahead * 1_000_000 }), .Bool(dst)])
+    }
+}
+/// The rows of pg_settings.
+fn Ctx.pg_settings_lines(c: Ctx, name: str, mut out: Vec<Vec<Value>>) {
+    for i in 0..c.settings.len() {
+        if !(c.settings[i].0 is "role" | "session_authorization") && !quiet_setting(c.settings[i].0) {
+            out.push(setting_row(c.settings[i].0, c.settings[i].1, ""))
+        }
+    }
+    for name in tuning_names() {
+        let v = ""
+        for (k, w) in c.settings { if k == name { v = w.clone() } }
+        let (raw, unit) = bare_setting(name, v)
+        out.push(setting_row(name, raw, unit))
+    }
+}
+priv fn setting_row(name: str, value: str, unit: str) -> Vec<Value> {
+    // Those that are always the same are written as SHOW has them, and here they are numbers of a unit.
+    let (value, unit): (str, str) = match name {
+        "autovacuum_naptime" => ("60", "s"), "autovacuum_vacuum_cost_delay" => ("2", "ms"), "log_autovacuum_min_duration" => ("600000", "ms"), "max_slot_wal_keep_size" => ("64", "MB"),
+        _ => (value.clone(), unit.clone()),
+    }
+    let (by, kind, least, most, words) = setting_facts(name, value)
+    [t(name), t(value), if unit == "" { NO } else { t(unit) }, t(by), t(kind), if least == "" { NO } else { t(least) }, if most == "" { NO } else { t(most) },
+        if words.len() == 0 { NO } else { .Array([t(w) for w in words]) }]
+}

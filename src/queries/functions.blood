@@ -1,0 +1,762 @@
+namespace microcyte
+// What each function does with its arguments.
+
+/// All that running a statement needs besides the database.
+pub struct Ctx {
+    me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [],
+    /// Whether what runs is stored in a way that its moments are the same in every time zone.
+    lasting: bool = false, settings: Vec<(str, str)> = [], zone_at_first: str = "UTC", pid: i64 = 0,
+    with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, patterns: Vec<Pattern> = [], sequences: Vec<Sequence> = [],
+    /// What the functions that give rows gave for the row at hand.
+    spreads: Vec<Value> = [],
+    /// Random bytes come from this secret and a counter.
+    secret: Vec<u8> = [], drawn: u64 = 0, numbers: u64 = 0, steps: u64 = 0, held: u64 = 0,
+    /// When it began to run, when it has to be over, for the client and for the sake of others, and when to look at the clock again.
+    from: i64 = 0, until: i64 = 0, longest: i64 = 0, look_at: u64 = LOOK,
+    /// How many values it may hold at a time.
+    room: u64 = 4_611_686_018_427_387_904,
+    /// Parameters with their types. When only planning, nothing runs, and `learned` gets the types that were not given.
+    params: Vec<(Ty, Value)> = [], planning: bool = false, learned: Vec<Ty> = [],
+    /// Which statements on which tables are running the rules for them.
+    firing: Vec<(i64, str)> = [],
+    /// Locks by number, and the one that has to be waited for. Settings that the statement made.
+    /// The table that it read last, which it has for sure.
+    reading: i64 = 0,
+    /// `brief`: the transaction ends with the statement.
+    locks: Vec<Lock> = [], claims: Option<Claims> = .None, brief: bool = false, lines_up: Option<Place> = .None, wants: Option<(i64, i64)> = .None, shares: bool = false, assigned: Vec<(str, str, bool)> = [],
+    /// The numbers that this connection took from sequences, the latest last.
+    /// The last part says that it was taken with `nextval`.
+    drawn_from: Vec<(i64, i64, bool)> = [],
+    /// Constraints that are looked at when the transaction ends, and what `SET CONSTRAINTS` said: a constraint, or 0 for all.
+    later: Vec<Later> = [], deferral: Vec<(i64, bool)> = [],
+    /// Constraint triggers that wait for the end of the transaction.
+    waiting: Vec<Waiting> = [],
+    /// Until when each `pg_sleep` of the statement sleeps, and how many of them were met since it started over.
+    /// The same for when it looked at the clock: it goes the same way again. `asked` is when the statement arrived.
+    /// `curious`: a function asked who is connected, and `may_ask` says that the statement can start over for that.
+    curious: bool = false, may_ask: bool = false,
+    /// The rows of `pg_stats`, once they were counted.
+    stats: Option<Vec<Vec<Value>>> = .None,
+    naps: Vec<i64> = [], napped: u64 = 0, looks: Vec<i64> = [], looked: u64 = 0, asked: i64 = 0,
+    /// How many waits for locks took too long and are still to be met again, and whether there is a handler around where it waits now.
+    lapses: u64 = 0, guarded: bool = false,
+    /// What domains ask of values, once it was needed.
+    guards: Vec<Guarding> = [],
+    /// What the client sent with COPY, its rows while they are stored, and which of them is the turn of.
+    copied: Vec<u8> = [], handed: Option<Handed> = .None, handed_at: Option<u64> = .None,
+    /// The cursors of the connection, and how many it has opened. Its prepared statements. The message that is being done.
+    /// Whether the routine at hand may end the transaction. How it did, with the routines that go on after that, the innermost first.
+    /// `first`: nothing was asked yet since then.
+    hearings: Vec<Hearing> = [], signals: Vec<Signal> = [], ears: Vec<str> = [],
+    free: bool = false, turn: Option<Statement> = .None, parked: Vec<Frame> = [], first: bool = false,
+    cursors: Vec<Cursor> = [], opened: u64 = 0, unnamed: u64 = 0, prepared: Option<Map<str, Prepared>> = .None, text: str = "",
+    /// What the rows of tables have to meet to be in their partitions, once it was needed. The table that a row at hand is from.
+    fences: Vec<(u64, Vec<Fence>)> = [], whence: i64 = 0,
+    /// What names mean in the routine that runs: its variables, and what becomes of a name that is a column too. Rows that it can read by name.
+    vars: Vec<Var> = [], conflict: u64 = 0, named: Vec<Named> = [],
+    /// What the expressions of routines mean, by the number of the routine and the place in it, until something else changes what names mean.
+    kept: std.Map<(i64, u64), Kept>,
+    /// What the rows of the next call look like. The routines and types that indexes need, while the table itself is being changed.
+    /// How many routines are inside of each other, and triggers among them. What they said, and their code while they do not run.
+    /// No event triggers run now.
+    eventless: bool = false,
+    /// What those that run can ask about the statement, and the tables whose rows it wrote anew, each with why.
+    told: Told = Told {}, rewrites: Vec<(i64, i64)> = [],
+    /// A typed table changes with its type.
+    bending: bool = false,
+    /// What the statement sees of the rows, and what the parts of a `WITH` leave for its end.
+    still: Option<Still> = .None, joint: Option<Joint> = .None, merged: Option<Merged> = .None,
+    /// What EXPLAIN draws and counts. `tried` are the rows that were looked at.
+    /// Which of the databases are looked at, and whether rows are only counted.
+    first_base: u64 = 0, last_base: u64 = 0xffffffff, bare: bool = false,
+    /// The replication slots, lent to the statement, and messages of no transaction.
+    news: Vec<News> = [], loose: Vec<Signal> = [],
+    sketch: Option<Sketch> = .None, trace: Option<Trace> = .None, tried: u64 = 0, generic: bool = false,
+    shape: Vec<(str, Ty, i64)> = [], around: Vec<Db> = [], inside: u64 = 0, fired: u64 = 0, said: Vec<str> = [], codes: Vec<(i64, Code)> = [], read_only: bool = false,
+    /// Whose rights count, and those of whoever owns something. Who the session is, and who connected.
+    /// The roles are here while the statement runs, with what the transaction did to them, which is `staged` too, and as they were before.
+    /// `claimed` are ranges of numbers of things that have an owner already. `definer`: a function runs as its owner.
+    /// The table that the statement changes, and the columns that it gives values to.
+    given: i64 = 0, given_to: Vec<str> = [],
+    who: Who = Who {}, crew: Vec<Who> = [], login: str = "", entered: str = "", users: Option<Users> = .None, pristine: Option<Users> = .None, staged: str = "",
+    claimed: Vec<(i64, i64)> = [], definer: bool = false, confined: bool = false,
+}
+/// A constraint of a table that has to hold later on. `parent` says that rows which it points at went away.
+@derive(Copy, Eq) pub struct Later { table: i64, constraint: i64, parent: bool = false }
+pub struct Found { rows: Vec<Vec<Value>>, keys: std.Set<Vec<u8>>, has_null: bool }
+pub struct Pattern { text: str, any_case: bool, matcher: regex.Matcher }
+
+/// Where no time passes, as in WebAssembly, a statement is stopped after as many steps, since others wait for this thread.
+const MAX_STEPS: u64 = 20_000_000
+/// How often a statement looks at the clock, in steps.
+const LOOK: u64 = 256
+/// The memory that a value takes, besides that of a long text.
+const VALUE_SIZE: u64 = 88
+/// As much as how many values a row takes, apart from its own.
+const ROW_COST: u64 = 2
+/// The longest text that a function makes.
+const MAX_TEXT: u64 = 50_000_000
+
+/// Takes the time zone out of the settings. Needed wherever these change.
+fn Ctx.zoned(c: Ctx, db: Db) { db.zone.set(zone_in(c.settings)) }
+/// A binder that knows the parameters of the statement.
+fn Ctx.binder(mut c: Ctx) -> Binder {
+    // The numbers of subqueries are different for each part of a statement.
+    c.numbers += 1 << 32
+    Binder { me: c.me, params: c.params.clone(), fixed: c.lasting, planning: c.planning, drawing: c.sketch.is_some(), generic: c.generic, ids: c.numbers, vars: c.vars.clone(), conflict: c.conflict, named: c.named.clone(),
+        who: if c.planning { Who {} } else { c.who.clone() }, crew: c.crew.clone(), secure: c.secure(), runs: true }
+}
+/// Whether policies may leave rows out without saying so.
+fn Ctx.secure(c: Ctx) -> bool { for (name, value) in c.settings { if name == "row_security" { return !(lower(value) is "off" | "false" | "0" | "no") } }; true }
+fn Ctx.step(mut c: Ctx, n: u64) needs { Machine } fails { SqlError } {
+    c.steps += n
+    if c.steps >= c.look_at { c.look()? }
+}
+/// Whether the statement has been running for too long.
+priv fn Ctx.look(mut c: Ctx) needs { Machine } fails { SqlError } {
+    let now = Machine.now()
+    if c.until != 0 && now >= c.until { fail bad("57014", "canceling statement due to statement timeout") }
+    if c.longest != 0 && now >= c.longest {
+        fail SqlError { code: "57014", msg: "canceling statement because it runs for too long",
+            detail: "It keeps all others waiting, and may run for as long as microcyte.max_statement_time says.",
+            hint: "A superuser can change that with ALTER DATABASE ... SET." }
+    }
+    if c.steps > MAX_STEPS && now == c.from {
+        fail SqlError { code: "57014", msg: "canceling statement because it takes too many steps",
+            detail: "microcyte stops a statement after $MAX_STEPS steps where it has no clock." }
+    }
+    c.look_at = c.steps + LOOK
+}
+/// How many rows of one value a function in `FROM` can give before they would take more files than `temp_file_limit` lets them.
+fn Ctx.most_rows(c: Ctx) -> u64 {
+    let most = limit_in(c.settings, "temp_file_limit", -1)
+    if most < 0 { std.u64.MAX } else { ((limit_in(c.settings, "work_mem", 4096) + most) * 1024 / 24).to_u64() }
+}
+fn too_many_files(c: Ctx) -> SqlError { bad("53400", "temporary file size exceeds \"temp_file_limit\" (${limit_in(c.settings, "temp_file_limit", -1)}kB)") }
+fn Ctx.hold(mut c: Ctx, values: u64) fails { SqlError } {
+    c.held += values
+    if c.held > c.room {
+        fail SqlError { code: "53200", msg: "out of memory", detail: "The statement would hold more than microcyte.max_statement_memory says.",
+            hint: "A superuser can change that with ALTER DATABASE ... SET." }
+    }
+}
+/// The same for a row that was made, with its long texts.
+fn Ctx.hold_row(mut c: Ctx, row: Vec<Value>) needs { Machine } fails { SqlError } {
+    let long: u64 = 0
+    for v in row { long += length(v) }
+    if long > 0 { c.step(long)? }
+    c.hold(row.len() + ROW_COST + long)?
+}
+/// How many values would take as much memory as the texts in one.
+priv fn length(v: Value) -> u64 {
+    match v {
+        .Text(s) | .Cased(s) | .Padded(s) => s.len() / VALUE_SIZE,
+        .Bytes(b) => b.len() / VALUE_SIZE,
+        .Array(xs) | .Grid { items: xs, .. } => { let n = xs.len(); for x in xs { n += length(x) }; n }
+        _ => 0,
+    }
+}
+fn Ctx.random(mut c: Ctx) -> [u8; 32] {
+    c.drawn += 1
+    let data = c.secret.clone()
+    data.push_u64_le(c.drawn)
+    std.crypto.sha256(data)
+}
+
+/// What is asked of a JSON without reading all of it.
+fn json_asked(f: Fun, v: Value, key: Value, t: Ty) -> Value fails { SqlError } {
+    let .Text(s) = v else { return .Null }
+    if f is .JsonTypeof { return text(json_kind(s)) }
+    if key.is_null() { return .Null }
+    if f is .JsonHasKey { return .Bool(if key is .Text(k) { json_has(s, k)? } else { false }) }
+    let n = int_of(key)
+    let found: Option<str> = if f is .JsonGet | .JsonGetText {
+        if key is .Text(k) { json_field(s, k, t.is(.Json))? } else { .None }
+    } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") {
+        .Some(s.clone())
+    } else {
+        json_item(s, n)
+    }
+    if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
+}
+fn is_strict(f: Fun) -> bool {
+    match f {
+        .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps),
+        .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .RowCalled | .JsonRecord => false,
+        _ => true,
+    }
+}
+priv fn str_of(v: Value) -> str { if v is .Text(s) | .Cased(s) { s.clone() } else { "" } }
+priv fn bytes_in(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), .Text(s) => { let out: Vec<u8> = []; out.push_bytes(s); out }, _ => [] } }
+priv fn int_of(v: Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+priv fn long(size: u64) fails { SqlError } { if size > MAX_TEXT { fail bad("54000", "requested length too large") } }
+/// The place in bytes of a character.
+fn char_at(s: str, chars: i64) -> u64 {
+    let b: [u8] = s
+    if chars <= 0 { return 0 }
+    if std.text.is_ascii(s) { return std.num.min(chars.to_u64(), b.len()) }
+    let at: u64 = 0
+    let left = chars
+    while left > 0 && at < b.len() { at += 1; while at < b.len() && b[at] & 0xc0 == 0x80 { at += 1 }; left -= 1 }
+    at
+}
+priv fn chars_in(s: str) -> i64 { std.text.char_count(s).to_i64() }
+priv fn trimmed(s: str, set: str, front: bool, back: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while front && from < to { let next = from + char_at(s[from..to], 1); if !set.contains(s[from..next]) { break }; from = next }
+    while back && to > from { let last = to - 1; while last > from && s.byte(last) & 0xc0 == 0x80 { last -= 1 }; if !set.contains(s[last..to]) { break }; to = last }
+    s[from..to].clone()
+}
+fn quote_name(s: str) -> str {
+    let plain = s.len() > 0 && !std.text.is_ascii_digit(s.byte(0))
+    for c in std.bytes.of_str(s) { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') { plain = false } }
+    if plain && !is_reserved(s) { s.clone() } else { "\"${s.replace("\"", "\"\"")}\"" }
+}
+
+fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    if is_strict(f) { for v in vs { if v.is_null() { return .Null } } }
+
+    let s = if vs.len() > 0 { str_of(vs[0]) } else { "" }
+    let n = if vs.len() > 1 { int_of(vs[1]) } else { 0 }
+    let t = if types.len() > 0 { types[0] } else { ty(.Text) }
+    match f {
+        .VectorOf | .VectorJoin | .VectorWeigh | .VectorStrip | .VectorLength | .VectorWords | .VectorMake | .VectorDrop | .VectorKeep | .QueryOf | .QueryPlain | .QueryPhrase | .QueryWeb | .QueryBoth | .QueryEither | .QueryNext | .QueryNot | .QueryHolds | .QuerySize | .QueryTree
+        | .Highlight | .WordsMatch | .WordConfig | .Lexize | .Rank | .RankCovers => c.word_call(db, f, vs, types)?,
+        .Lower => .Text(std.text.lower(s)),
+        .Upper => .Text(std.text.upper(s)),
+        .Length => .Int(chars_in(s)),
+        .ByteLength => .Int(bytes_in(vs[0]).len().to_i64()),
+        .Encode => .Text(encode_bytes(bytes_in(vs[0]), lower(str_of(vs[1])))?),
+        .Decode => .Bytes(decode_text(s, lower(str_of(vs[1])))?),
+        .Sha256 => .Bytes(std.crypto.sha256(bytes_in(vs[0])).to_vec()),
+        .JoinBytes => { let out = bytes_in(vs[0]); let more = bytes_in(vs[1]); long(out.len() + more.len())?; out.push_bytes(more); .Bytes(move out) }
+        .Btrim => .Text(trimmed(s, if vs.len() > 1 { str_of(vs[1]) } else { " " }, true, true)),
+        .Ltrim => .Text(trimmed(s, if vs.len() > 1 { str_of(vs[1]) } else { " " }, true, false)),
+        .Rtrim => .Text(trimmed(s, if vs.len() > 1 { str_of(vs[1]) } else { " " }, false, true)),
+        .Substr => substr_call(vs, s, n)?,
+        .Replace => {
+            let what = str_of(vs[1])
+            let by = str_of(vs[2])
+            if what == "" { return .Text(move s) }
+            long(s.len() + s.len() / what.len() * by.len())?
+            .Text(s.replace(what, by))
+        }
+        .CountNulls | .CountValues => { let i: i64 = 0; for v in vs { if v.is_null() == (f is .CountNulls) { i += 1 } }; .Int(i) }
+        .Concat => { let out = ""; for i in 0..vs.len() { if !vs[i].is_null() { out.push(show_typed(db, vs[i], types[i], c.me)) } }; .Text(move out) }
+        .ConcatWs => {
+            if vs[0].is_null() { return .Null }
+            let parts = [show_typed(db, vs[i], types[i], c.me) for i in 1..vs.len() if !vs[i].is_null()]
+            .Text(std.text.join(parts, s))
+        }
+        .Join => { let r = str_of(vs[1]); long(s.len() + r.len())?; s.push(r); .Text(move s) }
+        .Left => .Text(s[0..char_at(s, if n < 0 { chars_in(s) + n } else { n })].clone()),
+        .Right => .Text(s[char_at(s, if n < 0 { -n } else { chars_in(s) - n })..s.len()].clone()),
+        .Strpos => { let what = str_of(vs[1]); let at = std.bytes.find(s, 0, s.len(), what); .Int(if at == s.len() && what != "" { 0 } else { chars_in(s[0..at]) + 1 }) }
+        .SplitPart => {
+            let parts = if str_of(vs[1]) == "" { [s.clone()].to_vec() } else { s.split(str_of(vs[1])) }
+            let i = int_of(vs[2])
+            if i == 0 { fail bad("22023", "field position must not be zero") }
+            let at = if i < 0 { parts.len().to_i64() + i } else { i - 1 }
+            .Text(if at >= 0 && at < parts.len().to_i64() { parts[at.to_u64()].clone() } else { "" })
+        }
+        .Repeat => {
+            if n <= 0 { return text("") }
+            if n.to_u64() > MAX_TEXT { fail bad("54000", "requested length too large") }
+            long(s.len() * n.to_u64())?
+            .Text(s.repeat(n.to_u64()))
+        }
+        .Reverse => {
+            let out = ""
+            let to = s.len()
+            while to > 0 { let from = to - 1; while from > 0 && s.byte(from) & 0xc0 == 0x80 { from -= 1 }; out.push(s[from..to]); to = from }
+            .Text(move out)
+        }
+        .Lpad | .Rpad => lpad_call(f, vs, s, n)?,
+        .Md5 => { let out: Vec<u8> = []; for b in std.crypto.md5(s) { out.push_hex(b.to_u64(), 2, .Lower) }; .Text(std.text.from_utf8_lossy(out)) }
+        .StartsWith => .Bool(s.starts_with(str_of(vs[1]))),
+        .Initcap => initcap_call(s)?,
+        .Chr => {
+            let code = int_of(vs[0])
+            if code <= 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail bad("54000", "requested character not valid for encoding: $code") }
+            let out = std.bytes.Bytes.new()
+            push_utf8(mut out, code.to_u32())
+            .Text(std.text.from_utf8_lossy(out.view_of()))
+        }
+        .Ascii => { if s == "" { .Int(0) } else { let d = std.text.decode_char(s, 0); let u: u32 = d.c; .Int(u.to_i64()) } }
+        .QuoteIdent => .Text(quote_name(s)),
+        .QuoteLiteral => .Text(as_constant(s)),
+        .Like => .Bool(if vs[0] is .Bytes(b) { like(b, bytes_in(vs[1]))? } else { like(s, str_of(vs[1]))? }),
+        .Ilike => .Bool(like(std.text.lower(s), std.text.lower(str_of(vs[1])))?),
+        .Match | .MatchAnyCase => { let i = c.pattern(str_of(vs[1]), f is .MatchAnyCase)?; .Bool(c.patterns[i].matcher.is_match_bytes_at(s, 0)) }
+        .RegexpReplace => c.replaced(vs)?,
+        .Plus(m) => c.more_call(db, m, vs, types)?,
+        .Labels(l) => label_call(l, vs, types)?,
+        .IsbnValid => .Bool(true),
+        .IsbnSame => vs[0].clone(),
+        .StringToArray | .ArrayToString | .ArrayNdims | .ArrayDims | .ArrayLength | .ArrayLower | .ArrayUpper | .Cardinality | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayContains | .ArrayOverlap | .ArrayRemove | .ArrayReplace | .ArrayPosition | .ArrayPositions
+        | .ArrayFill | .ArrayTrim | .ArrayReverse | .ArrayShuffle | .ArraySample | .ArraySort | .ArrayBucket | .ArrayStack | .Pick | .Slice | .PutCell | .PutSlice | .PutField => c.array_call(db, f, vs, types)?,
+        .SimilarTo => .Text(similar_pattern(s, if vs.len() > 1 { str_of(vs[1]) } else { "\\" })?),
+        .LikeEscape => .Text(like_pattern(s, str_of(vs[1]))?),
+        .RegexpSubstr => {
+            let p = if vs.len() > 2 { similar_pattern(str_of(vs[1]), str_of(vs[2]))? } else { str_of(vs[1]) }
+            let i = c.pattern(p, false)?
+            let found = c.hits(i, s, 0, 1)?
+            // The first part in brackets is what is wanted, when there is one.
+            if found.len() == 0 { .Null } else if found[0].words(s) is .Array(all) { all[0].clone() } else { .Null }
+        }
+        .InputValid => .Bool(c.input_error(db, s, str_of(vs[1]))?.is_none()),
+        .BaseType => base_type_call(mut c, db, vs)?,
+        .QuoteNullable => if vs[0].is_null() { text("NULL") } else { .Text(as_constant(s)) },
+
+        .Neg => match vs[0] { .Int(x) => whole((0i64).checked_sub(x) ?? fail out_of_range(t), t.kind)?, .Num(d) => .Num(d.neg()), .Float(x) => .Float(-x), .Span(x) => .Span(x.neg()?), _ => .Null },
+        .Abs => match vs[0] { .Int(x) => if x < 0 { whole((0i64).checked_sub(x) ?? fail out_of_range(t), t.kind)? } else { .Int(x) }, .Num(d) => .Num(d.abs()), .Float(x) => .Float(std.f64.abs(x)), _ => .Null },
+        .Round => match vs[0] { .Num(d) => .Num(numeric_round(d, 0)?), .Float(x) => .Float(std.f64.round_ties_even(x)), _ => .Null },
+        .RoundTo => if vs[0] is .Num(d) { .Num(numeric_round(d, n)?) } else { .Null },
+        .TruncTo => if vs[0] is .Num(d) {
+            if n >= decimal.Decimal.scale(d).to_i64() {
+                .Num(d)
+            } else if n < 0 {
+                fail unsupported("trunc() to tens or hundreds", 0)
+            } else {
+                .Num(decimal.Decimal.rescale(d, n.to_u8(), .TowardZero) ?? fail too_precise())
+            }
+        } else { .Null },
+        .Format => format_text(db, vs, types, c.me)?,
+        .TimeText => .Text(c.time_text(db, int_of(vs[0]), types[0].is(.Timestamptz), str_of(vs[1]))?),
+        .JsonRemove => .Text(json_without(Json.parse(s)?, vs[1])?.show()),
+        .AsJson => if vs[0].is_null() { .Null } else { .Text(json_text_of(db, vs[0], t, c.me)?) },
+        .RowJson | .TextObject => .Text(json_object_text(db, vs, types, f is .RowJson, c.me)?),
+        .TextArray => { let xs: Vec<str> = []; for i in 0..vs.len() { xs.push(json_text_of(db, vs[i], types[i], c.me)?) }; .Text("[${std.text.join(xs, ", ")}]") }
+        .BitAnd => .Int(int_of(vs[0]) & n), .BitOr => .Int(int_of(vs[0]) | n), .BitXor => .Int(int_of(vs[0]) ^ n), .BitNot => .Int(int_of(vs[0]) ^ -1),
+        .BitLeft | .BitRight => bit_left_call(f, vs, n, t)?,
+        .Ceil => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .Ceiling)?), .Float(x) => .Float(std.f64.ceil(x)), _ => .Null },
+        .Floor => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .Floor)?), .Float(x) => .Float(std.f64.floor(x)), _ => .Null },
+        .Trunc => match vs[0] { .Num(d) => .Num(numeric_to_whole(d, .TowardZero)?), .Float(x) => .Float(std.f64.trunc(x)), _ => .Null },
+        .Sqrt | .Ln | .Exp if vs[0] is .Num(_) => {
+            let .Num(d) = vs[0] else { return .Null }
+            .Num(match f { .Sqrt => numeric_sqrt(d)?, .Ln => numeric_ln(d)?, _ => numeric_exp(d)? })
+        }
+        .Sqrt => if vs[0] is .Float(x) { if x < 0.0 { fail bad("2201F", "cannot take square root of a negative number") }; .Float(std.f64.sqrt(x)) } else { .Null },
+        .Power => match (vs[0], vs[1]) { (.Num(x), .Num(y)) => .Num(numeric_power(x, y)?), (.Float(x), .Float(y)) => finite(power(x, y)?, std.f64.is_finite(x) && std.f64.is_finite(y))?, _ => .Null },
+        .Sign => match vs[0] {
+            .Num(d) => .Num(decimal.Decimal.from_i64(if d.is_zero() { 0 } else if d.is_negative() { -1 } else { 1 })),
+            .Float(x) => .Float(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }), _ => .Null,
+        },
+        .Ln => if vs[0] is .Float(x) {
+            if x == 0.0 { fail bad("2201E", "cannot take logarithm of zero") }
+            if x < 0.0 { fail bad("2201E", "cannot take logarithm of a negative number") }
+            .Float(std.f64.ln(x))
+        } else {
+            .Null
+        },
+        .Exp => if vs[0] is .Float(x) { finite(std.f64.exp(x), std.f64.is_finite(x))? } else { .Null },
+        .Random => { let b = c.random(); let r = std.bytes.Reader.new(b); let bits = (r.u64_le() ?? 0) >> 11; .Float(bits.to_f64() / 9007199254740992.0) }
+        .Greatest | .Least => {
+            let best: Value = .Null
+            for v in vs { if !v.is_null() && (best.is_null() || compare(v, best) == (if f is .Greatest { std.Ordering.Greater } else { .Less })) { best = v.clone() } }
+            best
+        }
+
+        .Now => .Int(c.now),
+        .Clock => .Int(c.clock()),
+        .Today => .Int(floor_div(db.zone.get().local(c.now), DAY_US)),
+        .DateTrunc => date_trunc_call(db, vs, types, s)?,
+        .Extract | .DatePart => extract_call(db, f, vs, types, s, n, t)?,
+        .ToTimestamp => if vs[0] is .Float(x) {
+            if std.f64.is_infinite(x) { return .Int(if x > 0.0 { NEVER } else { ALWAYS }) }
+            if std.f64.is_nan(x) { fail bad("22008", "timestamp cannot be NaN") }
+            if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range: \"${show_float(x)}\"") }
+            .Int(std.f64.round_ties_even(x * 1000000.0).to_i64())
+        } else {
+            .Null
+        },
+        .AtZone => at_zone_call(mut c, db, vs, types, n)?,
+
+        .Digest => .Bytes(digest(bytes_in(vs[0]), str_of(vs[1]))?),
+        .Hmac => .Bytes(hmac(bytes_in(vs[0]), bytes_in(vs[1]), str_of(vs[2]))?),
+        .RandomBytes => {
+            let many = int_of(vs[0])
+            if many < 1 || many > 1024 { fail bad("39000", "Length not in range") }
+            let out: Vec<u8> = []
+            while out.len() < many.to_u64() { for x in c.random() { if out.len() < many.to_u64() { out.push(x) } } }
+            .Bytes(move out)
+        }
+        .TimeUuid => { let drawn = c.random(); .Text(time_uuid(c.now, drawn)) }
+        .Md5Uuid => .Text(named_uuid(s, str_of(vs[1]), 3)),
+        .Sha1Uuid => .Text(named_uuid(s, str_of(vs[1]), 5)),
+        .Unaccent => {
+            if vs.len() > 1 && vs[0] is .Int(d) && d != ACCENT_DICTIONARY { fail unsupported("unaccent with another dictionary than its own", 0) }
+            let x = str_of(vs[vs.len() - 1])
+            .Text(unaccented(x) ?? x)
+        }
+        .Levenshtein => .Int(if vs.len() == 5 { c.levenshtein(s, str_of(vs[1]), int_of(vs[2]), int_of(vs[3]), int_of(vs[4]), -1)? } else { c.levenshtein(s, str_of(vs[1]), 1, 1, 1, -1)? }),
+        .LevenshteinUpTo => .Int(if vs.len() == 6 { c.levenshtein(s, str_of(vs[1]), int_of(vs[2]), int_of(vs[3]), int_of(vs[4]), int_of(vs[5]))? } else { c.levenshtein(s, str_of(vs[1]), 1, 1, 1, int_of(vs[2]))? }),
+        .Soundex => .Text(soundex(s)),
+        .SoundexAlike => {
+            let (x, y) = (soundex(s), soundex(str_of(vs[1])))
+            let same: i64 = 0
+            for i in 0..4u64 { if (if i < x.len() { x.byte(i) } else { 0 }) == (if i < y.len() { y.byte(i) } else { 0 }) { same += 1 } }
+            .Int(same)
+        }
+        .KnownUuid0 => .Text(known_uuid(0)), .KnownUuid1 => .Text(known_uuid(1)), .KnownUuid2 => .Text(known_uuid(2)), .KnownUuid3 => .Text(known_uuid(3)), .KnownUuid4 => .Text(known_uuid(4)),
+        .Similarity => .Float(similarity(s, str_of(vs[1]))),
+        .Dissimilarity => .Float((1.0 - similarity(s, str_of(vs[1]))).to_f32().to_f64()),
+        .Similar => .Bool(similarity(s, str_of(vs[1])) >= 0.3),
+        .WordSimilarity => .Float(word_similarity(s, str_of(vs[1]))),
+        .Trigrams => { let all = trigrams(s)?; .Array([Value.Text(x.clone()) for x in all]) }
+        .RuleDef => if rule_text(c, db, int_of(vs[0]), vs.len() > 1 && !(vs[1] is .Bool(false))) is .Some(x) { .Text(move x) } else { .Null },
+        .StatisticsDef => if statistics_text(db, int_of(vs[0]), true, c.me) is .Some(x) { .Text(move x) } else { .Null },
+        .StatisticsList => if statistics_text(db, int_of(vs[0]), false, c.me) is .Some(x) { .Text(move x) } else { .Null },
+        .ThingVisible => db.thing_visible(int_of(vs[0]), c.me),
+        .Publishable => if db.table_of(int_of(vs[0]), c.me) is .Some(i) { .Bool(db.tables[i].kind == "" && db.tables[i].temp == 0 && !db.tables[i].state.contains("u")) } else { .Bool(false) },
+        .NewUuid => new_uuid_call(mut c)?,
+        .Version => text("PostgreSQL $SERVER_VERSION (microcyte)"),
+        .CurrentDatabase => text(c.database),
+        .CurrentUser => text(c.user),
+        .SessionUser => text(c.login),
+        .RightTable => c.has_right(db, "r", vs)?, .RightAnyColumn => c.has_right(db, "a", vs)?, .RightColumn => c.has_right(db, "c", vs)?,
+        .RightSchema => c.has_right(db, "n", vs)?, .RightDatabase => c.has_right(db, "d", vs)?,
+        .RightFunction => c.has_right(db, "f", vs)?, .RightSequence => c.has_right(db, "S", vs)?, .RightType => c.has_right(db, "T", vs)?,
+        .RightLanguage => c.has_right(db, "l", vs)?, .HasRole => c.has_right(db, "m", vs)?,
+        .RowsSecure => {
+            let oid = if vs[0] is .Int(o) { o } else { relation_oid(db, read_name(s)?, c.me) ?? fail bad("42P01", "relation \"$s\" does not exist") }
+            if db.table_of(oid, c.me) is .Some(i) { .Bool(c.who.policed(db, db.tables[i], c.me)) } else { .Bool(false) }
+        }
+        .CurrentSchema => if db.search.len() == 0 { .Null } else { .Text(db.schema_name(db.search[0])) },
+        .CurrentSchemas => {
+            let out: Vec<Value> = if vs[0] is .Bool(true) { [text("pg_catalog")] } else { [] }
+            for s in db.search { out.push(.Text(db.schema_name(s))) }
+            .Array(move out)
+        }
+        .PgTypeof => .Int(t.oid()),
+
+        .JsonGet | .JsonGetText | .JsonAt | .JsonAtText | .JsonHasKey | .JsonTypeof => json_asked(f, vs[0], if vs.len() > 1 { vs[1].clone() } else { .Null }, t)?,
+        .JsonPath | .JsonPathText => json_path_call(f, vs, s, t)?,
+        .JsonContains => .Bool(Json.parse(s)?.contains(Json.parse(str_of(vs[1]))?)),
+        .JsonHasAny | .JsonHasAll => {
+            let any = f is .JsonHasAny
+            for k in cells(vs[1]) { if !k.is_null() && json_has(s, words_of(k))? == any { return .Bool(any) } }
+            .Bool(!any)
+        }
+        .JsonCut => .Text(json_cut(Json.parse(s)?, cells(vs[1]), 0)?.show()),
+        .JsonRank => json_rank(Json.parse(s)?, true)?,
+        .JsonJoin => .Text(json_join(Json.parse(s)?, Json.parse(str_of(vs[1]))?)?.show()),
+        .JsonBuildObject => json_build_object_call(mut c, db, vs, types)?,
+        .JsonBuildArray => { let xs: Vec<Json> = []; for i in 0..vs.len() { xs.push(json_of(db, vs[i], types[i], c.me)?) }; .Text(Json.List(move xs).show()) }
+        .ToJson => if vs[0].is_null() { .Null } else { .Text(json_of(db, vs[0], t, c.me)?.show()) },
+        .JsonArrayLength => match json_kind(s) {
+            "array" => .Int(json_count(s).to_i64()), "object" => fail bad("22023", "cannot get array length of a non-array"),
+            _ => fail bad("22023", "cannot get array length of a scalar"),
+        },
+        .JsonSet => {
+            let .Array(path) = vs[1] else { return .Null }
+            .Text(json_set(Json.parse(s)?, path, 0, Json.parse(str_of(vs[2]))?, vs.len() < 4 || vs[3] is .Bool(true))?.show())
+        }
+
+        .NoteOf => note_of_call(mut c, db, vs, n)?,
+
+        .Nextval | .Currval | .Setval => nextval_call(mut c, db, f, vs, n)?,
+        .Lastval => {
+            let last: Option<i64> = .None
+            for (_, n, taken) in c.drawn_from { if taken { last = .Some(n) } }
+            .Int(last ?? fail bad("55000", "lastval is not yet defined in this session"))
+        }
+        .SerialSequence => serial_sequence_call(mut c, db, vs, s)?,
+        .TriggerDepth => .Int(c.fired.to_i64()),
+        // What a cast finds, and nothing where that would fail.
+        .ToReg => if s != "" && is_digit(s.byte(0)) { .Null } else { cast(db, .Text(s), ty(.Text), t, -1, true, c.me) catch { _ => .Null } },
+        .RewriteTable | .RewriteReason => c.rewritten(f is .RewriteReason)?,
+        .FunctionDef | .SqlBody | .ArgumentsOf | .IdentityOf | .ResultOf | .FunctionVisible => function_def_call(mut c, db, f, vs)?,
+        .TriggerDef => if db.object(.Trigger, int_of(vs[0]), c.me) is .Some(i) { .Text(db.objects[i].trigger().definition(db, vs.len() > 1 && vs[1] is .Bool(true), c.me)) } else { .Null },
+        .Yes => .Bool(true),
+        .Visible => if visible(db, int_of(vs[0]), c.me) is .Some(yes) { .Bool(yes) } else { .Null },
+        .No => .Bool(false),
+        .Nothing => .Null,
+        .UserName => { let who = int_of(vs[0]); .Text(c.name_of(who)) }
+        .FormatType => {
+            let .Some(found) = db.type_at(int_of(vs[0])) else { return text(if int_of(vs[0]) == 0 { "-" } else { db.type_shown(int_of(vs[0]), c.me) }) }
+            .Text(if vs[1].is_null() { db.spelled(found.name(), c.me) } else { db.spelled(format_type(found, n), c.me) })
+        }
+        .TypeVisible => {
+            let .Some(i) = db.type_object(int_of(vs[0]), c.me) else { return if db.type_at(int_of(vs[0])).is_some() { .Bool(true) } else { .Null } }
+            .Bool(db.type_in(plain(db.objects[i].name), c.me) is .Some(k) && k.oid() == db.objects[i].oid)
+        }
+        .Guard => { let v = vs[0].clone(); c.vet(db, v, t)?; v }
+        .RangeMake => {
+            let how = if vs.len() > 2 { if vs[2].is_null() { fail bad("22004", "range constructor flags argument must not be null") }; str_of(vs[2]) } else { "[)" }
+            if !(how is "[)" | "[]" | "()" | "(]") {
+                fail SqlError { code: "42601", msg: "invalid range bound flags", hint: "Valid values are \"[]\", \"[)\", \"(]\", and \"()\"." }
+            }
+            range_from(vs[0], vs[1], how.starts_with("["), how.ends_with("]"), t)?
+        }
+        .RangePart => {
+            let .Array(r) = vs[0] else { return .Null }
+            match str_of(vs[1]) {
+                "lower" => r[2].clone(), "upper" => r[5].clone(), "isempty" => .Bool(!flag_of(r, 0)), "lower_inc" => .Bool(flag_of(r, 1) && !flag_of(r, 3)),
+                "upper_inc" => .Bool(flag_of(r, 6)), "lower_inf" => .Bool(flag_of(r, 0) && !flag_of(r, 1)), _ => .Bool(flag_of(r, 4)),
+            }
+        }
+        .JsonRecord => { let all = c.json_rows(db, vs, false)?; if all.len() == 1 { all[0].clone() } else { .Null } }
+        .RowOf => .Loose([(if i < types.len() { types[i].base() } else { vs[i].likely() }, vs[i].clone(), "") for i in 0..vs.len()]),
+        // The names come last, and before them the values, or all of them as one.
+        .RowCalled => row_called_call(vs, types, n)?,
+        .Updatable => if vs[0] is .Int(oid) { .Int(if db.table_of(oid, c.me) is .Some(i) { c.changeable(db, i, vs[1] is .Bool(true)) } else { 0 }) } else { .Null },
+        .OtherTemp => if vs[0] is .Int(oid) { .Bool(oid < 0 && oid != db.temp) } else { .Null },
+        .OwnTemp => .Int(if db.tables.any({ x => x.schema == db.temp }) { db.temp } else { 0 }),
+        .RightSetting => c.may_set(vs)?,
+        .TypeFact(what) => match (vs[0], vs[1]) { (.Int(of), .Int(m)) => type_fact(what, of, m), _ => .Null },
+        .RowText => {
+            let words: Vec<str> = []
+            for i in 0..vs.len() { words.push(if vs[i].is_null() { "" } else { field_word(show_typed(db, vs[i], if i < types.len() { types[i] } else { vs[i].likely() }, c.me)) }) }
+            .Text("(${std.text.join(words, ",")})")
+        }
+        .RangePlus | .RangeMinus => {
+            let (.Array(a), .Array(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
+            if f is .RangePlus { range_sum(a, b)? } else { range_rest(a, b)? }
+        }
+        .RangeMeets | .RangeHolds | .RangeTouches | .RangeBefore | .RangeEndsIn | .RangeStartsIn | .RangeTimes => range_meets_call(f, vs)?,
+        .RangeHoldsItem => range_holds_item_call(vs, types)?,
+
+        .OwnEncoding => text("UTF8"),
+        .EncodingNumber => encoding_number_call(vs)?,
+        // How many there were, their sum, and the sum of the squares of what they are off by.
+        .FloatAccum => if vs[0] is .Array(xs) && xs.len() == 3 && xs[0] is .Float(n) && xs[1] is .Float(sum) && xs[2] is .Float(squares) && vs[1] is .Float(x) {
+            let more = n + 1.0
+            let all = sum + x
+            let off = x * more - all
+            .Array([.Float(more), .Float(all), .Float(if n > 0.0 { squares + off * off / (more * n) } else { squares })])
+        } else { fail bad("22023", "float8_accum: expected 3-element float8 array") },
+        .FloatMean => if vs[0] is .Array(xs) && xs.len() == 3 && xs[0] is .Float(n) && xs[1] is .Float(sum) {
+            if n == 0.0 { .Null } else { .Float(sum / n) }
+        } else {
+            fail bad("22023", "float8_avg: expected 3-element float8 array")
+        },
+        .Encoding => text(encoding_name(int_of(vs[0]))),
+        .Expression => .Text(if vs.len() > 2 && vs[2] is .Bool(true) { let e = parse_expr(s) catch { _ => return text(unbracketed(s)) }; flatter(show_expr(e, 0, .Pretty)) } else { move s }),
+        .IndexDef => {
+            let d = index_definition(db, int_of(vs[0]), if vs.len() > 1 { n } else { 0 }, vs.len() > 2 && vs[2] is .Bool(true), c.me)
+            if d == "" { .Null } else { .Text(move d) }
+        }
+        .PartKey => if db.split_text(int_of(vs[0]), c.me) is .Some(s) { .Text(s.clone()) } else { .Null },
+        .PartRoot => { let all = db.wholes(int_of(vs[0]), c.me); if all.len() == 1 && db.split_of(all[0], c.me).is_none() { .Null } else { .Int(all[all.len() - 1]) } }
+        .PartRule => { let s = db.part_rule(int_of(vs[0]), c.me); if s == "" { .Null } else { .Text(move s) } }
+        .ConstraintDef => { let d = constraint_definition(db, int_of(vs[0]), vs.len() > 1 && vs[1] is .Bool(true), c.me); if d == "" { .Null } else { .Text(move d) } }
+        .ViewDef => {
+            let .Some(i) = db.table_of(int_of(vs[0]), c.me) else { return .Null }
+            if db.tables[i].view == "" { .Null } else { .Text(view_definition(db, db.tables[i], vs.len() > 1 && !(vs[1] is .Bool(false)), c.me)) }
+        }
+        .TableSize | .DatabaseSize => .Int(db.size.to_i64()),
+        .SizePretty => {
+            let size = int_of(vs[0])
+            let unit: u64 = 0
+            let names = ["bytes", "kB", "MB", "GB", "TB", "PB"]
+            while (size >= 10240 || size <= -10240) && unit < 5 { size = if unit == 0 { size / 1024 } else { (size + 512) / 1024 }; unit += 1 }
+            .Text("$size ${names[unit]}")
+        }
+        .Backend => .Int(c.pid),
+        .Notify => { c.notify(s, str_of(vs[1]))?; .Text("") }
+        .SignalRoom => .Float(0.0),
+        .AclDefault => { let what = if vs[0] is .Text(w) { w.clone() } else { "" }; .Array([.Text(x.clone()) for x in c.acl_texts(usual_acl(what, int_of(vs[1]))?)]) }
+        .Lock | .TryLock | .LockXact | .TryLockXact | .Unlock | .UnlockAll | .LockShared | .TryLockShared | .LockXactShared | .TryLockXactShared | .UnlockShared => c.lock(f, vs)?,
+        .SetSetting => set_setting_call(mut c, db, vs, s)?,
+        .Setting => {
+            if setting_default(s) is .Some(first) { for (k, v) in c.settings { if lower(k) == lower(s) && v != "" { return text(v) } }; return text(first) }
+            for i in 0..c.settings.len() { if lower(c.settings[i].0) == lower(s) { return text(c.settings[i].1) } }
+            if vs.len() > 1 && vs[1] is .Bool(true) { return .Null }
+            fail bad("42704", "unrecognized configuration parameter \"$s\"")
+        }
+    }
+}
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c >= 128 }
+fn after(s: str, at: u64) -> u64 { let i = at + 1; while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }; i }
+priv fn numeric_to_whole(d: decimal.Decimal, how: decimal.Rounding) -> decimal.Decimal fails { SqlError } { decimal.Decimal.rescale(d, 0, how) ?? fail too_precise() }
+/// Why a text is not one of a type, if it is not.
+fn Ctx.input_error(mut c: Ctx, db: Db, s: str, of: str) -> Option<SqlError> needs { Machine } fails { SqlError } {
+    let p = Parser { sql: of.clone(), words: lex(of)? }
+    let (t, modifier, n) = p.type_name()?
+    if p.words[p.i].token != .End { fail p.wrong() }
+    let t = db.meant(t, n, 0, c.me)?
+    let tried: Result<(), SqlError> = try {
+        let v = read_typed(db, s, t, c.me)?
+        let size = if t.domain != 0 && db.type_object(t.code(), c.me) is .Some(i) { db.objects[i].numbers[3] } else { modifier }
+        let v = if size >= 0 { fit(v, t.base(), size, false)? } else { move v }
+        c.vet(db, v, t)?
+    }
+    if tried is .Err(e) { if e.code.starts_with("0A") { fail e.clone() }; return .Some(e.clone()) }
+    .None
+}
+/// The pattern of `SIMILAR TO` as a regular expression.
+priv fn similar_pattern(p: str, by: str) -> str fails { SqlError } {
+    let end = if by == "" { 0u64 } else { after(by, 0) }
+    if end < by.len() { fail SqlError { code: "22019", msg: "invalid escape string", hint: "Escape string must be empty or one character." } }
+    let out = "^(?:"
+    let (i, escaped, quotes): (u64, bool, u64) = (0, false, 0)
+    // Inside brackets, and where a `]` would be one of the characters.
+    let (inside, first) = (false, 0u64)
+    while i < p.len() {
+        let next = after(p, i)
+        let ch = p[i..next]
+        if escaped {
+            if ch == "\"" && !inside {
+                if quotes == 0 {
+                    out.push("){1,1}?(")
+                } else if quotes == 1 {
+                    out.push("){1,1}(?:")
+                } else {
+                    fail bad("2200C", "SQL regular expression may not contain more than two escape-double-quote separators")
+                }
+                quotes += 1
+            } else { out.push("\\"); out.push(ch) }
+            escaped = false
+        } else if by != "" && ch == by { escaped = true } else if inside {
+            if ch == "\\" { out.push("\\") }
+            out.push(ch)
+            if ch == "]" && i != first { inside = false }
+        } else if ch == "[" {
+            out.push("[")
+            inside = true
+            first = next
+            if p[next..p.len()].starts_with("^") { out.push("^"); next += 1; first = next }
+        } else if ch == "%" { out.push(".*") } else if ch == "_" { out.push(".") } else if ch == "(" { out.push("(?:") } else {
+            if ch is "\\" | "." | "^" | "$$" { out.push("\\") }
+            out.push(ch)
+        }
+        i = next
+    }
+    out.push(")$$")
+    out
+}
+/// The pattern of `LIKE` with another character before those that are meant as they are.
+priv fn like_pattern(p: str, by: str) -> str fails { SqlError } {
+    if by == "" { return p.replace("\\", "\\\\") }
+    if after(by, 0) < by.len() { fail SqlError { code: "22019", msg: "invalid escape string", hint: "Escape string must be empty or one character." } }
+    if by == "\\" { return p.clone() }
+    let out = ""
+    let (i, escaped): (u64, bool) = (0, false)
+    while i < p.len() {
+        let next = after(p, i)
+        let ch = p[i..next]
+        if ch == by && !escaped { out.push("\\"); escaped = true } else {
+            if ch == "\\" && !escaped { out.push("\\") }
+            if ch == "\\" { out.push("\\") } else { out.push(ch) }
+            escaped = false
+        }
+        i = next
+    }
+    out
+}
+fn Ctx.pattern(mut c: Ctx, p: str, any_case: bool) -> u64 fails { SqlError } {
+    if c.patterns.find_index({ q => q.any_case == any_case && q.text == p }) is .Some(i) { return i }
+    let own = own_regexp(p)?
+    let m = try { regex.Matcher.compile("(?${if any_case { "i" } else { "" }}s)$own", regex.CompileOptions {})? } catch { e => fail bad("2201B", "invalid regular expression: ${regexp_wrong(e.why)}") }
+    if c.patterns.len() >= 32 { c.patterns.clear() }
+    c.patterns.push(Pattern { text: p.clone(), any_case, matcher: move m })
+    c.patterns.len() - 1
+}
+
+priv fn json_join(a: Json, b: Json) -> Json fails { SqlError } {
+    match (a, b) {
+        (.Object(xs), .Object(ys)) => { let all = xs.clone(); for y in ys { all.push(y.clone()) }; .Object(ordered(move all)) }
+        (.List(xs), .List(ys)) => { let all = xs.clone(); for y in ys { all.push(y.clone()) }; .List(move all) }
+        (.List(xs), y) => { let all = xs.clone(); all.push(y.clone()); .List(move all) }
+        (x, .List(ys)) => { let all: Vec<Json> = [x.clone()]; for y in ys { all.push(y.clone()) }; .List(move all) }
+        (.Object(_), _) | (_, .Object(_)) => fail bad("22023", "invalid concatenation of jsonb objects"),
+        (x, y) => .List([x.clone(), y.clone()]),
+    }
+}
+priv fn json_set(j: Json, path: Vec<Value>, at: u64, new: Json, create: bool) -> Json fails { SqlError } {
+    if at == path.len() { return new.clone() }
+    let key = str_of(path[at])
+    match j {
+        .Object(fs) => {
+            let all = fs.clone()
+            if all.find_index({ f => f.key == key }) is .Some(i) {
+                all[i].value = json_set(all[i].value.clone(), path, at + 1, new, create)?
+            } else if create && at + 1 == path.len() {
+                all.push(Field { key: move key, value: new.clone() })
+            }
+            .Object(ordered(move all))
+        }
+        .List(xs) => {
+            let all = xs.clone()
+            let i = try { std.num.parse_i64(key)? } catch { _ => fail bad("22P02", "path element at position ${at + 1} is not an integer: \"$key\"") }
+            let k = if i < 0 { i + all.len().to_i64() } else { i }
+            if k >= 0 && k < all.len().to_i64() {
+                all[k.to_u64()] = json_set(all[k.to_u64()].clone(), path, at + 1, new, create)?
+            } else if create && at + 1 == path.len() {
+                all.push(new.clone())
+                if k < 0 { for i in 1..all.len() { all.swap(all.len() - i, all.len() - i - 1) } }
+            }
+            .List(move all)
+        }
+        _ => j.clone(),
+    }
+}
+
+/// A part of a time that a type does not have, or that there is not.
+fn no_unit(unit: str, t: Ty) -> SqlError {
+    let known = unit is "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year" | "decade" | "century" | "millennium" | "julian" | "isoyear" | "dow" | "isodow" | "doy" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute"
+    if known { bad("0A000", "unit \"$unit\" not supported for type ${t.name()}") } else { bad("22023", "unit \"$unit\" not recognized for type ${t.name()}") }
+}
+priv fn truncate_time(unit: str, us: i64, t: Ty) -> i64 fails { SqlError } {
+    let step: i64 = match unit { "microseconds" => 1, "milliseconds" => 1000, "second" => 1_000_000, "minute" => 60_000_000, "hour" => 3_600_000_000, "day" => DAY_US, _ => 0 }
+    if is_endless(us) && (step > 0 || unit is "week" | "month" | "quarter" | "year" | "decade" | "century" | "millennium") { return us }
+    if step > 0 { return us - floor_mod(us, step) }
+    let days = floor_div(us, DAY_US)
+    let (y, m, _) = civil_of(days)
+    let start = match unit {
+        "week" => days - floor_mod(days + 3, 7),
+        "month" => days_of(y, m, 1),
+        "quarter" => days_of(y, (m - 1) / 3 * 3 + 1, 1),
+        "year" => days_of(y, 1, 1),
+        "decade" => days_of(floor_div(y, 10) * 10, 1, 1),
+        "century" => days_of(floor_div(y - 1, 100) * 100 + 1, 1, 1),
+        "millennium" => days_of(floor_div(y - 1, 1000) * 1000 + 1, 1, 1),
+        _ => fail no_unit(unit, t),
+    }
+    start * DAY_US
+}
+/// A part of a moment before or after all others: those that only grow have no end either, and the others are unknown.
+priv fn endless_part(unit: str, after: bool, t: Ty, real: bool) -> Value fails { SqlError } {
+    let _ = extract(unit, 0, t, 0)?
+    if !(unit is "year" | "decade" | "century" | "millennium" | "epoch" | "julian" | "isoyear") { return .Null }
+    if !real { fail unsupported("infinity as a numeric", 0) }
+    .Float(if after { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY })
+}
+/// What both moments and times of day have. `us` is what the clocks show, which are `ahead` seconds ahead.
+priv fn time_part(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError } {
+    let rest = floor_mod(us, DAY_US)
+    let zoned = t.kind is .Timetz | .Timestamptz
+    let (n, scale): (i64, u8) = match unit {
+        "hour" => (us / 3_600_000_000, 0), "minute" => (rest / 60_000_000 % 60, 0), "second" => (rest % 60_000_000, 6), "milliseconds" => (rest % 60_000_000, 3), "microseconds" => (rest % 60_000_000, 0),
+        "epoch" => (us - ahead * 1_000_000, 6),
+        "timezone" if zoned => (ahead, 0), "timezone_hour" if zoned => (ahead / 3600, 0), "timezone_minute" if zoned => (ahead / 60 % 60, 0),
+        _ => fail no_unit(unit, t),
+    }
+    .Num(decimal.Decimal.from_i64_scale(n, scale) ?? fail too_precise())
+}
+priv fn extract(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError } {
+    if !t.is(.Date) && unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute" {
+        return time_part(unit, if unit == "hour" { floor_mod(us, DAY_US) } else { us }, t, ahead)?
+    }
+    let days = floor_div(us, DAY_US)
+    let (y, m, d) = civil_of(days)
+    let rest = floor_mod(us, DAY_US)
+    let n: i64 = match unit {
+        "year" => if y > 0 { y } else { y - 1 }, "month" => m, "day" => d,
+        "dow" => floor_mod(days + 4, 7), "isodow" => floor_mod(days + 3, 7) + 1, "doy" => days - days_of(y, 1, 1) + 1, "quarter" => (m - 1) / 3 + 1,
+        "week" => { let thursday = days - floor_mod(days + 3, 7) + 3; let (ty_, _, _) = civil_of(thursday); (thursday - days_of(ty_, 1, 1)) / 7 + 1 }
+        // There is no year 0, and no century 0.
+        "decade" => floor_div(y, 10), "century" => if y > 0 { (y + 99) / 100 } else { -((100 - y) / 100) }, "millennium" => if y > 0 { (y + 999) / 1000 } else { -((1000 - y) / 1000) },
+        "isoyear" => { let (year, _) = iso_week(days); if year > 0 { year } else { year - 1 } }
+        "epoch" => days * 86_400,
+        "julian" => {
+            if t.is(.Date) { return .Num(decimal.Decimal.from_i64(days + JULIAN)) }
+            if rest == 0 { fail too_precise() }
+            return .Num(numeric_add(decimal.Decimal.from_i64(days + JULIAN), numeric_divide(decimal.Decimal.from_i64(rest), decimal.Decimal.from_i64(DAY_US))?)?)
+        }
+        _ => fail no_unit(unit, t),
+    }
+    .Num(decimal.Decimal.from_i64(n))
+}

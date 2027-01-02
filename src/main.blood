@@ -1,4 +1,5 @@
 namespace microcyte
+// The command line: reads the arguments and starts the server.
 
 const VERSION: str = "0.0.4"
 const USAGE: str = """
@@ -94,13 +95,19 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
         if !has_database(dir, "postgres") { create_database(dir, "postgres", .None)? }
         if ports is .Some((first, last)) {
             let (p, without) = Ports.load(dir, first, last, all_databases(dir)?)?
-            if without > 0 { std.sys.Stdio.eprintln("microcyte: $without databases have no port of their own, because $first-$last is full. They are reached by name on port $port.") }
+            if without > 0 {
+                std.sys.Stdio.eprintln("microcyte: $without databases have no port of their own, because $first-$last is full. They are reached by name on port $port.")
+            }
             Machine.put_ports(move p)
         }
         // Makes the file of users shorter when it is time, before the threads read it.
         let _ = Users.load(dir)?
     }
-    if threads == 1 { thread(hub, signs, 0, threads, dir, port, sync, nap, files) } else { std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files) }) }
+    if threads == 1 {
+        thread(hub, signs, 0, threads, dir, port, sync, nap, files)
+    } else {
+        std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files) })
+    }
 }
 /// All that one thread does. It ends only with the program.
 priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64, threads: u64, dir: str, port: u64, sync: std.os.SyncMode, nap: i64, files: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
@@ -111,8 +118,12 @@ priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64,
             s.on_thread(n, threads, nap)
             // The first one has the port that all databases share.
             if n == 0 { s.listen()? }
-            for (name, taken) in s.open_doors()? { std.sys.Stdio.eprintln("microcyte: another program has port $taken, which belongs to database \"$name\". Whoever connects there does not reach microcyte until that program ends. Port $port has the database by its name.") }
-            if n == 0 { std.sys.Stdio.eprintln("microcyte listens on 127.0.0.1:$port, databases are in $dir${if s.shared.users.open() { ". There are no users: everyone on this computer gets in" } else { "" }}") }
+            for (name, taken) in s.open_doors()? {
+                std.sys.Stdio.eprintln("microcyte: another program has port $taken, which belongs to database \"$name\". Whoever connects there does not reach microcyte until that program ends. Port $port has the database by its name.")
+            }
+            if n == 0 {
+                std.sys.Stdio.eprintln("microcyte listens on 127.0.0.1:$port, databases are in $dir${if s.shared.users.open() { ". There are no users: everyone on this computer gets in" } else { "" }}")
+            }
             s.run(hub)?
         } catch {
             SqlError { msg, .. } => { why = msg.clone() }

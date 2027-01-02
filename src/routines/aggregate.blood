@@ -1,0 +1,254 @@
+namespace microcyte
+// Aggregates that a database defines itself. They are kept as functions, in a language of their own, whose settings say
+// what they are made of: `step` and `last` are functions, as `#number` or as the name of one that Postgres has inside,
+// `state` is the code of a type, and `first` is what the state starts as.
+
+const AGGREGATE: i64 = 12
+pub struct SumSpec { name: Name, pos: u64, replace: bool, args: Vec<ArgSpec> = [], state: Option<ArgSpec> = .None, step: Option<Name> = .None, last: Option<Name> = .None,
+    first: Option<str> = .None, parallel: i64 = 0, strange: Vec<str> = [] }
+/// How an aggregate goes over its rows. `step` and `last` read the state as their first column.
+pub struct OwnSum { state: Ty, first: Value, begun: bool, step: Node, strict: bool, last: Option<Node> }
+
+/// Functions that Postgres steps with, which are operators here: what they take, and which.
+priv const STEPS: [(str, str, str); 37] = [
+    ("int4pl", "ii", "+"), ("int8pl", "II", "+"), ("int84pl", "Ii", "+"), ("float8pl", "ff", "+"), ("numeric_add", "nn", "+"), ("interval_pl", "SS", "+"),
+    ("int4mi", "ii", "-"), ("int8mi", "II", "-"), ("float8mi", "ff", "-"), ("numeric_sub", "nn", "-"),
+    ("int4mul", "ii", "*"), ("int8mul", "II", "*"), ("float8mul", "ff", "*"), ("numeric_mul", "nn", "*"), ("int4larger", "ii", "greatest"),
+    ("int8larger", "II", "greatest"), ("float8larger", "ff", "greatest"), ("numeric_larger", "nn", "greatest"),
+    ("text_larger", "tt", "greatest"), ("date_larger", "dd", "greatest"), ("timestamp_larger", "pp", "greatest"), ("timestamptz_larger", "zz", "greatest"),
+    ("int4smaller", "ii", "least"), ("int8smaller", "II", "least"), ("float8smaller", "ff", "least"),
+    ("numeric_smaller", "nn", "least"), ("text_smaller", "tt", "least"), ("date_smaller", "dd", "least"), ("timestamp_smaller", "pp", "least"),
+    ("timestamptz_smaller", "zz", "least"), ("booland_statefunc", "bb", "and"), ("boolor_statefunc", "bb", "or"),
+    ("textcat", "tt", "||"), ("jsonb_concat", "jj", "||"), ("byteacat", "yy", "||"), ("int8inc", "I", "inc"), ("int8inc_any", "Ia", "inc"),
+]
+
+// -- parsing -----------------------------------------------------------------
+
+/// `CREATE AGGREGATE name (int) (sfunc = f, stype = int)`, or as it was once, with `basetype` for what it takes.
+fn Parser.create_sum(mut p: Parser, replace: bool) -> Statement fails { SqlError } {
+    let pos = p.pos().at
+    let s = SumSpec { name: p.table_name()?, pos, replace }
+    let old = p.sees("(") && p.sees_at(2, "=")
+    if !old { s.args = p.args()? }
+    let based = false
+    p.need("(")?
+    while true {
+        let key = lower(p.label()?)
+        let given = p.take("=")
+        match key {
+            "sfunc" | "sfunc1" => s.step = .Some(p.table_name()?),
+            "finalfunc" => s.last = .Some(p.table_name()?),
+            "stype" | "stype1" => s.state = .Some(p.arg_type()?),
+            "initcond" | "initcond1" => s.first = .Some(p.loose()?),
+            "parallel" => {
+                let how = lower(p.loose()?)
+                s.parallel = match how { "safe" => 2, "restricted" => 1, "unsafe" => 0, _ => fail bad("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE") }
+            }
+            "basetype" if old => {
+                based = true
+                if p.words[p.i].token is .Text("ANY" | "any") | .Word("any") | .Name("ANY" | "any") { p.i += 1 } else { s.args = [p.arg_type()?] }
+            }
+            // The type of a state that is gone back in, how large one is, and how to work on several at once: they change no answer.
+            "mstype" => { let _ = p.arg_type()? }
+            "sspace" | "msspace" | "minitcond" | "finalfunc_modify" | "mfinalfunc_modify" => { let _ = p.loose()? }
+            "combinefunc" | "serialfunc" | "deserialfunc" | "msfunc" | "minvfunc" | "mfinalfunc" => { let _ = p.table_name()? }
+            "sortop" => {
+                let inside = p.take("operator")
+                if inside { p.need("(")?; if p.sees_at(1, ".") { p.i += 2 } }
+                if !(p.words[p.i].token is .Op(_)) { fail p.wrong() }
+                p.i += 1
+                if inside { p.need(")")? }
+            }
+            "finalfunc_extra" | "mfinalfunc_extra" | "hypothetical" => fail unsupported("an aggregate with ${upper(key)}", pos),
+            _ => { s.strange.push(move key); if given { let _ = p.loose()? } }
+        }
+        if !p.take(",") { break }
+    }
+    p.need(")")?
+    if old && !based { fail bad("42P13", "aggregate input type must be specified") }
+    .CreateSum(move s)
+}
+
+// -- defining ----------------------------------------------------------------
+
+fn Routine.sums(r: Routine) -> bool { r.language == AGGREGATE }
+fn Routine.setting(r: Routine, name: str) -> Option<str> { for (k, v) in r.settings { if k == name { return .Some(v.clone()) } }; .None }
+priv fn no_step(n: Name, types: Vec<Ty>) -> SqlError { bad("42883", "function ${n.shown()}(${type_names(types)}) does not exist") }
+fn step_known(name: str) -> bool { for i in 0..STEPS.len() { if STEPS[i].0 == name { return true } }; compares(name).is_some() || has_function(name) }
+/// What a function like `int4eq` or `numeric_lt` compares, and with which operator.
+priv fn compares(name: str) -> Option<(Kind, str)> {
+    if name.len() < 6 { return .None }
+    let op = match name[name.len() - 2..name.len()].clone() { "eq" => "=", "ne" => "<>", "lt" => "<", "le" => "<=", "gt" => ">", "ge" => ">=", _ => return .None }
+    let kind: Kind = match name[0..name.len() - 2].clone() {
+        "int2" => .Int2, "int4" => .Int4, "int8" => .Int8, "float4" => .Float4, "float8" => .Float8, "numeric_" => .Numeric, "text" | "text_" => .Text, "bool" => .Bool, "date_" => .Date, "oid" => .Oid, "name" => .Name,
+        "timestamp_" => .Timestamp, "timestamptz_" => .Timestamptz, "uuid_" => .Uuid, "jsonb_" => .Jsonb, "interval_" => .Interval, "bytea" => .Bytea, "bpchar" => .Bpchar, "time_" => .Time, _ => return .None,
+    }
+    .Some((kind, op))
+}
+
+/// Which function a name means for these types: how it is kept, what it gives, and whether it is left out for a null.
+fn Ctx.step_of(c: Ctx, db: Db, n: Name, types: Vec<Ty>) -> (str, Ty, bool) fails { SqlError } {
+    if n.schema != "" && n.schema != "pg_catalog" { let _ = db.need_schema(n.schema, c.me)? }
+    if db.call_of(n, types, [], 0, c.me)? is .Some(m) {
+        if m.r.procedure || m.r.sums() || m.r.trigger() || m.r.many { fail no_step(n, types) }
+        for i in 0..types.len() {
+            if i < m.types.len() && types[i].base() != m.types[i].base() && !(types[i].is_text() && m.types[i].is_text()) {
+                fail bad("42804", "function ${m.r.signature()} requires run-time type coercion")
+            }
+        }
+        if !c.who.may(db, "f", m.r.oid, A_EXECUTE, c.me) { fail no_right("function ${m.r.name}") }
+        if db.writes(m.r, c.me) { fail unsupported("an aggregate whose function writes", 0) }
+        return ("#${m.r.oid}", m.gives, m.r.strict)
+    }
+    if n.schema != "" && n.schema != "pg_catalog" || !step_known(n.name) { fail no_step(n, types) }
+    if types.any({ t => is_any(t) }) {
+        // Those for arrays want types that need not be the same.
+        if !(n.name is "array_append" | "array_cat" | "array_prepend") || types.any({ t => t.id is 2283 | 2277 }) { fail no_step(n, types) }
+        return (n.name.clone(), types[0], false)
+    }
+    let b = binder(c.me)
+    b.scopes.push(Scope {})
+    let (x, strict) = b.step(db, n.name, [bound(.Col(i), types[i]) for i in 0..types.len()]) catch { e => fail if e.code == "42883" { no_step(n, types) } else { move e } }
+    (n.name.clone(), x.ty, strict)
+}
+fn Ctx.create_sum(mut c: Ctx, mut db: Db, s: SumSpec) -> Answer fails { SqlError } {
+    let out = done("CREATE AGGREGATE")
+    for k in s.strange { out.notices.push("WARNING:aggregate attribute \"$k\" not recognized") }
+    let schema = db.home(s.name, c.me)?
+    let stated = s.state.clone() ?? fail bad("42P13", "aggregate stype must be specified")
+    let step = s.step.clone() ?? fail bad("42P13", "aggregate sfunc must be specified")
+    let r = Routine { schema, name: s.name.name.clone(), language: AGGREGATE, gives: ty(.Void), volatile: 0, parallel: s.parallel }
+    for a in s.args {
+        if a.mode is "o" | "b" { fail bad("42P13", "aggregates cannot have output arguments") }
+        if a.default != "" { fail bad("42P13", "aggregates cannot have default arguments") }
+        r.args.push(Arg { name: a.name.clone(), mode: a.mode.clone(), ty: db.arg_meant(a, c.me)?, default: "" })
+    }
+    let state = db.arg_meant(stated, c.me)?
+    let given: Vec<Ty> = [state]
+    for a in r.args { given.push(a.ty) }
+    if is_any(state) && !r.args.any({ a => is_any(a.ty) }) {
+        fail SqlError { code: "42P13", msg: "cannot determine transition data type",
+            detail: "A result of type ${state.name()} requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange." }
+    }
+    if state.is(.Void) || (state.id is 2281) { fail bad("42P13", "aggregate transition data type cannot be ${state.name()}") }
+    let (how, gives, strict) = c.step_of(db, step, given)?
+    if gives.base() != state.base() { fail bad("42804", "return type of transition function ${step.shown()} is not ${state.name()}") }
+    if strict && s.first.is_none() && (given.len() < 2 || !(given[1].base() == state.base() || (given[1].is_text() && state.is_text()))) {
+        fail bad("42P13", "must not omit initial value when transition function is strict and transition type is not compatible with input type")
+    }
+    r.settings = [("step", move how), ("state", "${state.code()}"), ("array", if state.array { "1" } else { "0" })]
+    if s.first is .Some(f) { if !is_any(state) { let _ = parse_value(f, state)? }; r.settings.push(("first", f.clone())) }
+    r.gives = state
+    if s.last is .Some(n) { let (how, gives, _) = c.step_of(db, n, [state])?; r.gives = gives; r.settings.push(("last", move how)) }
+    let types = [a.ty for a in r.takes()]
+    for o in db.routines(c.me) {
+        if o.schema != schema || o.name != r.name || [a.ty for a in o.takes()] != types { continue }
+        if !s.replace { fail bad("42723", "function \"${r.name}\" already exists with same argument types") }
+        if !o.sums() { fail SqlError { code: "42809", msg: "cannot change routine kind", detail: "\"${r.name}\" is a ${if o.procedure { "procedure" } else { "function" }}." } }
+        if o.gives != r.gives { fail SqlError { code: "42P13", msg: "cannot change return type of existing function", hint: "Use DROP AGGREGATE ${o.signature()} first." } }
+        r.oid = o.oid
+    }
+    if r.oid == 0 { r.oid = db.new_oid() }
+    db.put_object(r.object(), c.me)
+    out
+}
+/// The names of all there are, so that a query with one is known to be about groups.
+fn Db.own_sums(db: Db, me: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !db.sums { return out }
+    for o in db.objects {
+        if o.class is .Function && o.numbers[1] == AGGREGATE && o.there(me) {
+            if db.search.contains(o.schema) { out.push(o.name.clone()) }
+            out.push("${db.schema_name(o.schema)}.${o.name}")
+        }
+    }
+    out
+}
+fn Db.is_own_sum(db: Db, name: str, me: u64) -> bool { db.sums && db.routines_named(called_name(name), me).any({ r => r.sums() }) }
+/// What an aggregate steps or ends with.
+fn Routine.needs(r: Routine, oid: i64) -> bool { r.sums() && r.settings.any({ s => s.0 is "step" | "last" && s.1 == "#$oid" }) }
+/// The name of one of its functions.
+fn Routine.part(r: Routine, db: Db, which: str, me: u64) -> str {
+    let how = r.setting(which) ?? return "-"
+    if !how.starts_with("#") { return how }
+    let o = db.routine(std.num.parse_i64(how[1..how.len()]) ?? 0, me) ?? return "-"
+    if db.search.contains(o.schema) { quote_name(o.name) } else { "${quote_name(db.schema_name(o.schema))}.${quote_name(o.name)}" }
+}
+
+// -- what a call means -------------------------------------------------------
+
+/// Calls a function of an aggregate, and says whether it is left out for a null.
+fn Binder.step(mut b: Binder, db: Db, how: str, all: Vec<Bound>) -> (Bound, bool) fails { SqlError } {
+    let types = [a.ty for a in all]
+    let wrong = no_step(plain(how), types)
+    if how.starts_with("#") {
+        let r = db.routine(std.num.parse_i64(how[1..how.len()]) ?? 0, b.me) ?? fail bad("42883", "a function of the aggregate does not exist")
+        let .Some((m, _)) = suits_call(r, types, [], []) else { fail move wrong }
+        let nodes = b.call_nodes(db, m, all)?
+        return (bound(.User { oid: r.oid, args: move nodes, types: m.given(), ty: m.gives, strict: r.strict, writes: false, many: false, shape: [] }, m.gives.base()), r.strict)
+    }
+    for i in 0..STEPS.len() {
+        let (name, takes, op) = STEPS[i]
+        if name != how { continue }
+        let want = fits(takes, types, 0) ?? fail move wrong
+        if op == "inc" { return (b.operator(db, "+", all[0].clone(), bound(.Const(.Int(1)), ty(.Int8)), Pos {})?, true) }
+        let (x, y) = (all[0].node.clone(), all[1].node.clone())
+        if op == "and" { return (bound(.And(move x, move y), ty(.Bool)), true) }
+        if op == "or" { return (bound(.Or(move x, move y), ty(.Bool)), true) }
+        if op is "greatest" | "least" { return (bound(.Call { f: if op == "greatest" { .Greatest } else { .Least }, args: [move x, move y], types: want.clone() }, want[0]), true) }
+        return (b.operator(db, op, all[0].clone(), all[1].clone(), Pos {})?, true)
+    }
+    if compares(how) is .Some((kind, op)) {
+        let t = ty(kind)
+        if all.len() != 2 || types.any({ x => !(x.base() == t || (x.is_text() && t.is_text())) }) { fail move wrong }
+        return (b.built_operator(db, op, all[0].clone(), all[1].clone(), Pos {})?, true)
+    }
+    let .Some((f, takes, gives)) = find_function(how, types) else { fail move wrong }
+    let nodes: Vec<Node> = []
+    for i in 0..all.len() { nodes.push(b.turn(db, all[i].clone(), takes[i])?) }
+    (bound(.Call { f, args: move nodes, types: move takes }, gives), is_strict(f))
+}
+/// An aggregate of the database, with what it is given, or `.None` when none is meant.
+fn Binder.own_sum(mut b: Binder, db: Db, name: str, all: Vec<Bound>, star: bool, pos: Pos) -> Option<(Vec<Node>, OwnSum, Ty)> fails { SqlError } {
+    let n = called_name(name)
+    let .Some(m) = db.call_of(n, [a.ty for a in all], [], pos.at, b.me)? else { return .None }
+    if !m.r.sums() { return .None }
+    if all.len() == 0 && !star { fail bad_at("42809", "${n.shown()}(*) must be used to call a parameterless aggregate function", pos.at) }
+    if !b.who.may(db, "f", m.r.oid, A_EXECUTE, b.me) { fail no_right("aggregate ${m.r.name}") }
+    let nodes = b.call_nodes(db, m, all)?
+    let code = std.num.parse_i64(m.r.setting("state") ?? "") ?? 0
+    let state = stands_for(db.type_coded(code, m.r.setting("array") == .Some("1")) ?? fail bad("42704", "the type of the state of ${n.shown()} does not exist"), m.any)
+    let given: Vec<Bound> = [bound(.Col(0), state)]
+    let types = m.given()
+    for i in 0..nodes.len() { given.push(bound(.Col(i + 1), types[i])) }
+    let (step, strict) = b.step(db, m.r.setting("step") ?? "", given)?
+    let first: Value = if m.r.setting("first") is .Some(f) { parse_value(f, state)? } else { .Null }
+    let last: Option<Node> = .None
+    if m.r.setting("last") is .Some(how) {
+        let (x, strict) = b.step(db, how, [bound(.Col(0), state)])?
+        last = .Some(if strict { .Case { arms: [(Node.IsNull { x: .Col(0), negated: false }, Node.Const(.Null))], other: move x.node } } else { move x.node })
+    }
+    .Some((move nodes, OwnSum { state, first, begun: m.r.setting("first").is_some(), step: b.turn(db, move step, state)?, strict, last: move last }, m.gives.base()))
+}
+
+// -- running -----------------------------------------------------------------
+
+/// Goes over the values of a group. Each item starts with what the aggregate is given, and `width` says how much that is.
+fn Ctx.fold(mut c: Ctx, db: Db, s: OwnSum, items: Vec<Vec<Value>>, width: u64) -> Value needs { Machine } fails { SqlError } {
+    let state = s.first.clone()
+    let begun = s.begun
+    for x in items {
+        c.step(1)?
+        if s.strict {
+            if x.view_of()[0..width].any({ v => v.is_null() }) { continue }
+            if !begun { state = x[0].clone(); begun = true; continue }
+            // A strict one never comes back from a null.
+            if state.is_null() { continue }
+        }
+        begun = true
+        let row: Vec<Value> = [move state]
+        for i in 0..width { row.push(x[i].clone()) }
+        state = c.eval(db, s.step, row)?
+    }
+    if s.last is .Some(n) { c.eval(db, n, [move state])? } else { state }
+}

@@ -1,0 +1,441 @@
+namespace microcyte
+// Tables that inherit and tables in parts: `ALTER TABLE`, such as attaching a part.
+
+priv fn renamed_key(texts: Vec<str>, was: str, to: str) -> Vec<str> {
+    [if s == "c:$was" { "c:$to" } else if s.starts_with("x:") { let text = s[2..s.len()].clone(); "x:${renamed(text, was, to)}" } else { s.clone() } for s in texts]
+}
+priv fn inherited(from: Vec<Table>, n: str) -> bool { from.any({ p => p.column(n).is_some() }) }
+
+/// Changes a table, and those that come from it.
+fn Ctx.alter_table(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let .AlterTable { name, changes, if_exists, pos, word } = s else { return done("") }
+    let joins = changes.any({ x => x is .Attach { .. } | .Detach { .. } | .Inherit { .. } })
+    if !joins && !db.family { return c.alter_one(mut db, s)? }
+    let .Some(found) = db.table(name, c.me) else { return c.alter_one(mut db, s)? }
+    let oid = db.tables[found].oid
+    if joins {
+        // One after the other: what a table is like has to be known before it goes together with another.
+        let out = done("ALTER ${upper(word)}")
+        for x in changes {
+            if x is .Attach { .. } && changes.len() > 1 || x is .Detach { .. } && changes.len() > 1 { fail bad("42601", "syntax error at or near \",\"") }
+            let more: Answer = match x {
+                .Attach { part, spec } => { c.attach(mut db, oid, part, spec)?; done("") }
+                .Detach { part, how } => { c.detach(mut db, oid, part, how)?; done("") }
+                .Inherit { parent, on } => { c.join_parent(mut db, oid, parent, on)?; done("") }
+                _ => c.alter_table(mut db, .AlterTable { name: name.clone(), changes: [x.clone()], if_exists, pos, word: word.clone() })?,
+            }
+            for n in more.notices { out.notices.push(n.clone()) }
+        }
+        return out
+    }
+    let before = db.tables[found].clone()
+    let kids = db.kin_of(oid, c.me)
+    let split = db.split_of(oid, c.me)
+    for x in changes { may_change(db, before, x, name.only, kids.len() > 0, split, c.me)? }
+    if name.only { for x in changes { if x is .AddKey(k) && k.primary {
+        for o in kids { if db.table_of(o.on, c.me) is .Some(i) { for n in k.columns { if db.tables[i].column(n) is .Some(j) { can_be_key(db.tables[i], j, c.me)? } } } }
+    } } }
+    let out: Answer = if name.only && split.is_some() && changes.any({ x => x is .AddKey(_) }) {
+        // Each partition gets its own, and `ALTER INDEX ... ATTACH PARTITION` puts them together.
+        let own: Vec<Change> = []
+        for x in changes { if x is .AddKey(k) { let next = k.clone(); if kids.len() > 0 { next.state.push("o") }; own.push(.AddKey(move next)) } else { own.push(x.clone()) } }
+        c.alter_one(mut db, .AlterTable { name: name.clone(), changes: move own, if_exists, pos, word: word.clone() })?
+    } else { c.alter_one(mut db, s)? }
+    c.fences = []
+    let now = db.table_of(oid, c.me) ?? return out
+    for x in db.tables[now].indexes { if !before.indexes.any({ y => y.oid == x.oid }) { need_key(db, db.tables[now], x, c.me)? } }
+    if split is .Some(o) {
+        let next = o.clone()
+        for x in changes { if x is .RenameColumn { name: was, to } { next.texts = renamed_key(next.texts, was, to) } }
+        if next.texts != o.texts { db.put_object(move next, c.me) }
+    }
+    if name.only { return out }
+    let went: Vec<i64> = []
+    for o in kids { c.follow(mut db, oid, o.on, changes, mut out, mut went)? }
+    let news: Vec<Check> = []
+    if db.table_of(oid, c.me) is .Some(i) { news = [k.clone() for k in db.tables[i].checks if !before.checks.any({ x => x.oid == k.oid })] }
+    if news.len() > 0 { for o in kids { c.give_checks(mut db, oid, o.on, news, mut out)? } }
+    c.pass_down(mut db, before, oid)?
+    out
+}
+/// Whether a NOT NULL constraint of a table also comes from one of these.
+fn Table.rule_from(t: Table, from: Vec<Table>, name: str) -> bool {
+    t.columns.any({ k => k.not_null && k.rule == name && from.any({ p => p.columns.any({ y => y.name == k.name && y.not_null && !y.mode.contains("i") }) }) })
+}
+/// Fails if a table below this one also gets a column from elsewhere, which would not change with it.
+priv fn all_below(db: Db, t: Table, column: str, word: str, me: u64) fails { SqlError } {
+    let all = db.below_table(t.oid, me)
+    for child in all {
+        if child == t.oid { continue }
+        for o in db.parents_of(child, me) {
+            if o.numbers[0] == t.oid || all.contains(o.numbers[0]) { continue }
+            let .Some(i) = db.table_of(o.numbers[0], me) else { continue }
+            if db.tables[i].column(column).is_none() { continue }
+            let of = if word == "alter" && db.table_of(child, me) is .Some(j) { " of relation \"${db.tables[j].name}\"" } else { "" }
+            fail bad("42P16", "cannot $word inherited column \"$column\"$of")
+        }
+    }
+}
+/// Whether a change may be made to a table that comes from another, or that others come from.
+priv fn may_change(db: Db, t: Table, x: Change, only: bool, kids: bool, split: Option<Object>, me: u64) fails { SqlError } {
+    let parents = db.parents_of(t.oid, me)
+    let from = [db.tables[i].clone() for i in [db.table_of(o.numbers[0], me) ?? 0 for o in parents]]
+
+    let part = db.part_of(t.oid, me).is_some()
+    if x is .AddColumn { .. } && part { fail bad("42809", "cannot add column to a partition") }
+    match x {
+        .AddIdentity { .. } => {
+            if part { fail bad("42P16", "cannot add identity to a column of a partition") }
+            if only && kids && split.is_some() {
+                fail only_this("cannot add identity to a column of only the partitioned table")
+            }
+        }
+        .SetIdentity { .. } => {
+            if part { fail bad("42P16", "cannot change identity column of a partition") }
+            if only && kids && split.is_some() {
+                fail only_this("cannot change identity column of only the partitioned table")
+            }
+        }
+        .DropIdentity { .. } => {
+            if part { fail bad("42P16", "cannot drop identity from a column of a partition") }
+            if only && kids && split.is_some() {
+                fail only_this("cannot drop identity from a column of only the partitioned table")
+            }
+        }
+        .DropExpression { name, .. } => {
+            if from.any({ p => if p.column(name) is .Some(k) { p.columns[k].made_of != "" } else { false } }) {
+                fail bad("42P16", "cannot drop generation expression from inherited column")
+            }
+            if only && kids { fail bad("42P16", "ALTER TABLE / DROP EXPRESSION must be applied to child tables too") }
+        }
+        .DropColumn { name, .. } => if inherited(from, name) { fail bad("42P16", "cannot drop inherited column \"$name\"") },
+        .SetType { name, .. } => { if inherited(from, name) { fail bad("42P16", "cannot alter inherited column \"$name\"") }; if !only { all_below(db, t, name, "alter", me)? } }
+        .RenameColumn { name, .. } => {
+            if inherited(from, name) { fail bad("42P16", "cannot rename inherited column \"$name\"") }
+            if !only { all_below(db, t, name, "rename", me)? }
+        }
+        .SetNotNull { name, on } => if !on && from.any({ p => if p.column(name) is .Some(k) { p.columns[k].not_null && !p.columns[k].mode.contains("i") } else { false } }) {
+            if part { fail bad("42P16", "column \"$name\" is marked NOT NULL in parent table") }
+            if t.column(name) is .Some(k) && t.columns[k].not_null {
+                fail bad("42P16",
+                    "cannot drop inherited constraint \"${if t.columns[k].rule == "" { "${t.name}_${name}_not_null" } else { t.columns[k].rule.clone() }}\" of relation \"${t.name}\"")
+            }
+        },
+        .RenameConstraint { name, .. } => if t.rule_from(from, name) || from.any({ p => p.checks.any({ k => k.name == name && !k.state.contains("i") }) && t.checks.any({ k => k.name == name }) }) {
+            fail bad("42P16", "cannot rename inherited constraint \"$name\"")
+        },
+        .AlterConstraint { name, state } => if state is "i" | "I" && t.rule_from(from, name) { fail bad("55000", "cannot alter inherited constraint \"$name\" on relation \"${t.name}\"") },
+        .DropConstraint { name, .. } => {
+            let hit = t.rule_from(from, name) || from.any({ p => p.checks.any({ k => k.name == name && !k.state.contains("i") }) }) || t.indexes.any({ i => i.constraint && i.name == name && db.twin_of(i.oid, me).is_some() })
+            if !hit && db.part_of(t.oid, me).is_some() {
+                for f in t.foreign {
+                    if f.name == name && from.any({ p => p.foreign.any({ g => g.target == f.target && places_in(p, t, g.columns) == f.columns }) }) { hit = true }
+                }
+            }
+            if hit { fail bad("42P16", "cannot drop inherited constraint \"$name\" of relation \"${t.name}\"") }
+        }
+        _ => {}
+    }
+    if split is .Some(o) {
+        let (word, column) = match x { .DropColumn { name, .. } => ("drop", name.clone()), .SetType { name, .. } => ("alter", name.clone()), _ => ("", "") }
+        if word != "" {
+            if o.texts.contains("c:$column") { fail bad("42P16", "cannot $word column \"$column\" because it is part of the partition key of relation \"${t.name}\"") }
+            for i in 1..o.texts.len() {
+                if o.texts[i].starts_with("x:") && lex(o.texts[i][2..o.texts[i].len()])?.any({ w => w.token is .Word(n) | .Name(n) && n == column }) {
+                    fail bad("42P16", "cannot $word column \"$column\" because it is part of the partition key of relation \"${t.name}\"")
+                }
+            }
+        }
+        if x is .AddCheck(k) && k.state.contains("i") { fail bad("42P16", "cannot add NO INHERIT constraint to partitioned table \"${t.name}\"") }
+        if x is .Turn(.Options(_)) {
+            fail SqlError { code: "42809", msg: "cannot specify storage parameters for a partitioned table", hint: "Specify storage parameters for its leaf partitions instead." }
+        }
+        if x is .Turn(.Logged(on)) {
+            fail SqlError { code: "42809", msg: "ALTER action SET ${if on { "" } else { "UN" }}LOGGED cannot be performed on relation \"${t.name}\"",
+                detail: "This operation is not supported for partitioned tables." }
+        }
+    }
+    if !only || !kids { return }
+    match x {
+        .AddColumn { .. } => fail bad("42P16", "column must be added to child tables too"),
+        .DropColumn { .. } => if split.is_some() { fail only_this("cannot drop column from only the partitioned table when partitions exist") },
+        .RenameColumn { name, .. } => fail bad("42P16", "inherited column \"$name\" must be renamed in child tables too"),
+        .SetType { name, .. } => fail bad("42P16", "type of inherited column \"$name\" must be changed in child tables too"),
+        .AddCheck(k) => if !k.state.contains("i") { fail bad("42P16", "constraint must be added to child tables too") },
+        .SetNotNull { on, name } => if on {
+            if t.column(name) is .Some(k) && t.columns[k].not_null && t.columns[k].mode.contains("v") {
+                fail only_this("constraint must be validated on child tables too")
+            }
+            fail only_this("constraint must be added to child tables too")
+        },
+        .DropConstraint { .. } => if split.is_some() { fail only_this("cannot remove constraint from only the partitioned table when partitions exist") },
+        .AddForeign(f) => if split.is_some() { fail bad("42809", "cannot use ONLY for foreign key on partitioned table \"${t.name}\" referencing relation \"${f.table.name}\"") },
+        _ => {}
+    }
+}
+/// Whether a table has a column for itself too, besides getting it from one table.
+fn Db.keeps_column(db: Db, child: i64, column: str, but: i64, me: u64) -> bool {
+    for o in db.parents_of(child, me) {
+        if o.numbers[1] == HEIR && o.texts.contains(column) { return true }
+        if o.numbers[0] != but && db.table_of(o.numbers[0], me) is .Some(i) && db.tables[i].column(column).is_some() { return true }
+    }
+    false
+}
+/// Repeats in a table what was done to the columns of one that it comes from, and so on below.
+priv fn Ctx.follow(mut c: Ctx, mut db: Db, parent: i64, child: i64, changes: Vec<Change>, mut out: Answer, mut went: Vec<i64>) needs { Machine } fails { SqlError } {
+    let again = went.contains(child)
+    went.push(child)
+    let p = db.tables[db.table_of(parent, c.me) ?? return].clone()
+    let at = db.table_of(child, c.me) ?? return
+    let t = db.tables[at].clone()
+    let same: Vec<Change> = []
+    let marks: Vec<(str, str)> = []
+    for x in changes {
+        match x {
+            .AddColumn { spec, .. } => {
+                let k = p.column(spec.name) ?? continue
+                if t.column(spec.name) is .Some(i) {
+                    if t.columns[i].ty != p.columns[k].ty || t.columns[i].modifier != p.columns[k].modifier {
+                        fail SqlError { code: "42804", msg: "child table \"${t.name}\" has different type for column \"${spec.name}\"" }
+                    }
+                    out.notices.push("merging definition of column \"${spec.name}\" for child \"${t.name}\"")
+                    continue
+                }
+                let next = ColumnSpec { name: spec.name.clone(), ty: spec.ty, named: spec.named.clone(), modifier: spec.modifier,
+                    not_null: p.columns[k].not_null && !p.columns[k].mode.contains("i"),
+                    rule: if t.has_constraint(p.columns[k].rule) { "" } else { p.columns[k].rule.clone() }, made_of: spec.made_of.clone(),
+                    made_text: spec.made_text.clone(), virtual: spec.virtual, looks: spec.looks.clone() }
+                let default = p.columns[k].default.clone()
+                if p.columns[k].identity != "" {
+                    for q in c.sequences { if q.table == parent && q.column == spec.name { default = "nextval('${q.oid}'::regclass)" } }
+                    if db.part_of(child, c.me).is_some() { marks.push((spec.name.clone(), p.columns[k].identity.clone())) }
+                }
+                if default != "" { next.default = .Some(parse_expr(default)?); next.default_text = move default }
+                same.push(.AddColumn { spec: move next, if_missing: false })
+            }
+            .DropColumn { name, cascade, .. } => {
+                if t.column(name).is_none() || db.keeps_column(child, name, parent, c.me) { continue }
+                same.push(.DropColumn { name: name.clone(), if_exists: true, cascade })
+            }
+            .RenameColumn { .. } | .SetDefault { .. } | .SetType { .. } | .SetExpression { .. } | .DropExpression { .. } => if !again { same.push(x.clone()) },
+            .Look { said, .. } => if said[0].starts_with("statistics") || said[0].starts_with("storage") { same.push(x.clone()) },
+            .RenameConstraint { name, .. } => if t.checks.any({ k => k.name == name }) || t.columns.any({ k => k.rule == name && k.not_null }) { same.push(x.clone()) },
+            .ValidateConstraint(name) => if t.has_constraint(name) { same.push(x.clone()) },
+            .AlterConstraint { name, .. } => if t.foreign.any({ f => f.name == name }) { same.push(x.clone()) },
+            .AddIdentity { name, always, .. } => if db.part_of(child, c.me).is_some() { marks.push((name.clone(), if always { "a" } else { "d" })) },
+            .SetIdentity { name, how, .. } => if how != "" && db.part_of(child, c.me).is_some() { marks.push((name.clone(), how.clone())) },
+            .DropIdentity { name, .. } => if db.part_of(child, c.me).is_some() { marks.push((name.clone(), "")) },
+            _ => {}
+        }
+    }
+    if same.len() > 0 {
+        let more = c.alter_one(mut db, .AlterTable { name: Name { schema: db.schema_name(t.schema), name: t.name.clone() }, changes: same.clone(), if_exists: false, pos: 0, word: "table" })?
+        for n in more.notices { if n.contains("drop cascades") { out.notices.push(n.clone()) } }
+    }
+    if marks.len() > 0 {
+        let at = db.table_of(child, c.me) ?? return
+        let next = db.tables[at].version(c.me)
+        for (n, how) in marks { if next.column(n) is .Some(k) { next.columns[k].identity = how.clone(); next.columns[k].default = "" } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    for x in changes { if x is .RenameColumn { name, to } {
+        for o in db.parents_of(child, c.me) {
+            if o.numbers[1] == HEIR && o.texts.contains(name) {
+                let next = o.clone()
+                next.texts = [if n == name { to.clone() } else { n.clone() } for n in o.texts]
+                db.put_object(move next, c.me)
+            }
+        }
+        if db.split_of(child, c.me) is .Some(o) { let next = o.clone(); next.texts = renamed_key(o.texts, name, to); db.put_object(move next, c.me) }
+    } }
+    // Below it, only what happened to it.
+    let rest: Vec<Change> = []
+    for x in changes { if x is .DropColumn { name, .. } && !same.any({ y => y is .DropColumn { name: n, .. } && n == name }) { continue }; rest.push(x.clone()) }
+    for o in db.kin_of(child, c.me) { c.follow(mut db, child, o.on, rest, mut out, mut went)? }
+}
+/// Whether a table that is there can come from another: it has to have all that this one has.
+priv fn can_join(db: Db, p: Table, t: Table, part: bool, me: u64) fails { SqlError } {
+    if p.oid == t.oid || db.below_table(t.oid, me).contains(p.oid) {
+        fail SqlError { code: "42P07", msg: "circular inheritance not allowed", detail: "\"${p.name}\" is already a child of \"${t.name}\"." }
+    }
+    if p.temp != 0 && t.temp == 0 {
+        fail bad("42809", if part { "cannot attach a permanent relation as partition of temporary relation \"${p.name}\"" } else { "cannot inherit from temporary relation \"${p.name}\"" })
+    }
+    if part && p.temp == 0 && t.temp != 0 { fail bad("42809", "cannot attach a temporary relation as partition of permanent relation \"${p.name}\"") }
+    if part {
+        for k in t.columns {
+            if p.column(k.name).is_none() {
+                fail SqlError { code: "42804", msg: "table \"${t.name}\" contains column \"${k.name}\" not found in parent \"${p.name}\"",
+                    detail: "The new partition may contain only the columns present in parent." }
+            }
+        }
+    }
+    for k in p.columns {
+        let i = t.column(k.name) ?? fail bad("42804", "child table is missing column \"${k.name}\"")
+        if t.columns[i].ty != k.ty || t.columns[i].modifier != k.modifier { fail bad("42804", "child table \"${t.name}\" has different type for column \"${k.name}\"") }
+        if db.collation_of(t.columns[i], me) != db.collation_of(k, me) { fail bad("42P21", "child table \"${t.name}\" has different collation for column \"${k.name}\"") }
+        if k.not_null && !k.mode.contains("i") && !t.columns[i].not_null { fail bad("42804", "column \"${k.name}\" in child table \"${t.name}\" must be marked NOT NULL") }
+        if k.not_null && !k.mode.contains("i") {
+            let rule = if t.columns[i].rule == "" { "${t.name}_${k.name}_not_null" } else { t.columns[i].rule.clone() }
+            if t.columns[i].mode.contains("i") { fail bad("42P16", "constraint \"$rule\" conflicts with non-inherited constraint on child table \"${t.name}\"") }
+            if t.columns[i].mode.contains("v") && !k.mode.contains("v") {
+                fail bad("42P16", "constraint \"$rule\" conflicts with NOT VALID constraint on child table \"${t.name}\"")
+            }
+        }
+        if k.made_of != "" && t.columns[i].made_of != "" { own_made(k, k.name, t.columns[i].virtual)? }
+        if k.made_of != "" && t.columns[i].made_of == "" { fail bad("42804", "column \"${k.name}\" in child table must be a generated column") }
+        if k.made_of == "" && t.columns[i].made_of != "" { fail bad("42804", "column \"${k.name}\" in child table must not be a generated column") }
+        if part && t.columns[i].identity != "" {
+            fail SqlError { code: "42P16", msg: "table \"${t.name}\" being attached contains an identity column \"${k.name}\"",
+                detail: "The new partition may not contain an identity column." }
+        }
+    }
+    for k in p.checks {
+        if k.state.contains("i") { continue }
+        let i = t.checks.find_index({ x => x.name == k.name }) ?? fail bad("42804", "child table is missing constraint \"${k.name}\"")
+        if t.checks[i].text != k.text { fail bad("42804", "child table \"${t.name}\" has different definition for check constraint \"${k.name}\"") }
+        let clash = check_clash(t.checks[i], !k.state.contains("v"), !k.state.contains("e"))
+        if clash != "" { fail bad("42P17", "constraint \"${k.name}\" conflicts with $clash constraint on child table \"${t.name}\"") }
+    }
+}
+/// A trigger for each row that sees all rows of a statement would see those of other tables too.
+priv fn no_between(db: Db, t: Table, part: bool, me: u64) fails { SqlError } {
+    for g in db.triggers(t.oid, me) {
+        if !g.each || (g.old == "" && g.new == "") { continue }
+        fail if part {
+            SqlError { code: "55000", msg: "trigger \"${g.name}\" prevents table \"${t.name}\" from becoming a partition",
+                detail: "ROW triggers with transition tables are not supported on partitions." }
+        } else {
+            SqlError { code: "55000", msg: "trigger \"${g.name}\" prevents table \"${t.name}\" from becoming an inheritance child",
+                detail: "ROW triggers with transition tables are not supported in inheritance hierarchies." }
+        }
+    }
+}
+priv fn Ctx.attach(mut c: Ctx, mut db: Db, whole: i64, part: Name, spec: BoundSpec) needs { Machine } fails { SqlError } {
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    if db.split_of(whole, c.me).is_none() {
+        fail SqlError { code: "42809", msg: "ALTER action ATTACH PARTITION cannot be performed on relation \"${w.name}\"",
+            detail: "This operation is not supported for ${w.word()}s." }
+    }
+    let at = db.need_target(part, 0, c.me)?
+    let t = db.tables[at].clone()
+    if !c.who.owns(db, t.oid, c.me) { fail not_owner(t.titled()) }
+    if t.kind != "" {
+        fail SqlError { code: "42809", msg: "ALTER action ATTACH PARTITION cannot be performed on relation \"${t.name}\"", detail: "This operation is not supported for ${t.word()}s." }
+    }
+    if db.part_of(t.oid, c.me).is_some() { fail bad("42809", "\"${t.name}\" is already a partition") }
+    if db.parents_of(t.oid, c.me).len() > 0 { fail bad("42809", "cannot attach inheritance child as partition") }
+    if db.split_of(t.oid, c.me).is_none() && db.kin_of(t.oid, c.me).len() > 0 { fail bad("42809", "cannot attach inheritance parent as partition") }
+    can_join(db, w, t, true, c.me)?
+    no_between(db, t, true, c.me)?
+    c.make_part(mut db, at, whole, spec)?
+    if w.columns.any({ k => k.identity != "" }) {
+        let next = db.tables[at].version(c.me)
+        for k in w.columns { if k.identity != "" && next.column(k.name) is .Some(i) { next.columns[i].identity = k.identity.clone() } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    c.level(mut db, whole, t.oid)?
+}
+priv fn Ctx.detach(mut c: Ctx, mut db: Db, whole: i64, part: Name, how: str) needs { Machine } fails { SqlError } {
+    let w = db.tables[db.table_of(whole, c.me) ?? return].clone()
+    if db.split_of(whole, c.me).is_none() {
+        fail SqlError { code: "42809", msg: "ALTER action DETACH PARTITION cannot be performed on relation \"${w.name}\"",
+            detail: "This operation is not supported for ${w.word()}s." }
+    }
+    if how == "CONCURRENTLY" && db.kin_of(whole, c.me).any({ o => limit_of(o, []) is .Default }) {
+        fail bad("55000", "cannot detach partitions concurrently when a default partition exists")
+    }
+    let t = db.tables[db.need_target(part, 0, c.me)?].clone()
+    let o = db.part_of(t.oid, c.me) ?? Object { class: .Kin, oid: 0, numbers: [0, 0, 0] }
+    if o.numbers[0] != whole { fail bad("42P01", "relation \"${t.name}\" is not a partition of relation \"${w.name}\"") }
+    if how == "FINALIZE" { fail SqlError { code: "55000", msg: "cannot complete detaching partition \"${t.name}\"", detail: "There's no pending concurrent detach." } }
+    db.drop_object(.Kin, o.oid, c.me)
+    for k in db.objects.clone() { if k.class is .Kin && k.numbers[1] == TWIN && k.on == t.oid && k.there(c.me) { db.drop_object(.Kin, k.oid, c.me) } }
+    c.fences = []
+    if t.columns.any({ k => k.identity != "" }) {
+        let at = db.table_of(t.oid, c.me) ?? return
+        let next = db.tables[at].version(c.me)
+        for i in 0..next.columns.len() { next.columns[i].identity = "" }
+        db.replace_table(at, move next, false, c.me)
+    }
+    // Rows that something points at may not leave like this.
+    for x in db.tables {
+        if x.there(c.me) { for f in x.foreign { if f.target == whole && !f.state.contains("e") { c.prove(db, Later { table: x.oid, constraint: f.oid, parent: true })? } } }
+    }
+}
+priv fn Ctx.join_parent(mut c: Ctx, mut db: Db, child: i64, parent: Name, on: bool) fails { SqlError } {
+    let t = db.tables[db.table_of(child, c.me) ?? return].clone()
+    let p = db.tables[db.need_target(parent, 0, c.me)?].clone()
+    let all = db.parents_of(child, c.me)
+    if db.part_of(child, c.me).is_some() { fail bad("42809", "cannot change inheritance of a partition") }
+    if db.split_of(child, c.me).is_some() { fail bad("42809", "cannot change inheritance of partitioned table") }
+    if !on {
+        let o = all.find_index({ o => o.numbers[0] == p.oid }) ?? fail bad("42P01", "relation \"${p.name}\" is not a parent of relation \"${t.name}\"")
+        db.drop_object(.Kin, all[o].oid, c.me)
+        return
+    }
+    if !c.who.owns(db, p.oid, c.me) { fail not_owner(p.titled()) }
+    if p.kind != "" {
+        fail SqlError { code: "42809", msg: "ALTER action INHERIT cannot be performed on relation \"${p.name}\"", detail: "This operation is not supported for ${p.word()}s." }
+    }
+    if db.split_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from partitioned table \"${p.name}\"") }
+    if db.part_of(p.oid, c.me).is_some() { fail bad("42809", "cannot inherit from a partition") }
+    if all.any({ o => o.numbers[0] == p.oid }) { fail bad("42P07", "relation \"${p.name}\" would be inherited from more than once") }
+    can_join(db, p, t, false, c.me)?
+    no_between(db, t, false, c.me)?
+    // What it had before stays its own, also when this parent goes away again.
+    let own = [k.name.clone() for k in t.checks if !k.state.contains("l") && p.checks.any({ x => x.name == k.name && !x.state.contains("i") }) && !db.gets_check(child, k.name, 0, c.me)]
+    if own.len() > 0 && db.table_of(child, c.me) is .Some(at) {
+        let next = db.tables[at].version(c.me)
+        for i in 0..next.checks.len() { if own.contains(next.checks[i].name) { next.checks[i].state.push("l") } }
+        db.replace_table(at, move next, false, c.me)
+    }
+    db.add_kin(child, p.oid, HEIR, all.len().to_i64() + 1, [k.name.clone() for k in p.columns], t.temp != 0, c.me)
+}
+/// `ALTER INDEX i ATTACH PARTITION x`
+fn Ctx.attach_index(mut c: Ctx, mut db: Db, name: Name, part: Name) fails { SqlError } {
+    let (i, k) = db.index(name, c.me) ?? fail bad("42P01", "relation \"${name.shown()}\" does not exist")
+    let (j, l) = db.index(part, c.me) ?? fail bad("42P01", "relation \"${part.shown()}\" does not exist")
+    let (w, t) = (db.tables[i].clone(), db.tables[j].clone())
+    let (x, y) = (w.indexes[k].clone(), t.indexes[l].clone())
+    if db.split_of(w.oid, c.me).is_none() { fail bad("42809", "\"${x.name}\" is not a partitioned index") }
+    let there = db.twin_of(y.oid, c.me)
+    if there == .Some(x.oid) { return }
+    let wrong = "cannot attach index \"${y.name}\" as a partition of index \"${x.name}\""
+    if there.is_some() { fail SqlError { code: "55000", msg: wrong, detail: "Index \"${y.name}\" is already attached to another index." } }
+    if !db.kin_of(w.oid, c.me).any({ o => o.on == t.oid }) {
+        fail SqlError { code: "55000", msg: wrong, detail: "Index \"${y.name}\" is not an index on any partition of table \"${w.name}\"." }
+    }
+    if !same_index(w, x, t, y) { fail SqlError { code: "42P17", msg: wrong, detail: "The index definitions do not match." } }
+    let had = db.twins(x.oid, c.me)
+    if t.indexes.any({ z => had.contains(z.oid) }) {
+        fail SqlError { code: "55000", msg: wrong,
+            detail: "Another index \"${t.indexes[t.indexes.find_index({ z => had.contains(z.oid) }) ?? 0].name}\" is already attached for partition \"${t.name}\"." }
+    }
+    db.add_kin(t.oid, x.oid, TWIN, y.oid, [], t.temp != 0, c.me)
+    // With one in each partition, it is whole.
+    let have = db.twins(x.oid, c.me)
+    for o in db.kin_of(w.oid, c.me) { if db.table_of(o.on, c.me) is .Some(m) && !db.tables[m].indexes.any({ z => have.contains(z.oid) }) { return } }
+    let next = db.tables[i].version(c.me)
+    next.indexes[k].state = next.indexes[k].state.replace("o", "")
+    db.replace_table(i, move next, false, c.me)
+}
+/// The place in a partition of the index that comes from one of a table above it.
+fn Db.twin_place(db: Db, index: i64, at: u64, me: u64) -> Option<u64> {
+    for i in 0..db.tables[at].indexes.len() {
+        let x = db.tables[at].indexes[i].oid
+        while x != index { x = db.twin_of(x, me) ?? break }
+        if x == index { return .Some(i) }
+    }
+    .None
+}
+/// Tables with all that come from them.
+fn Db.with_kin(db: Db, oids: Vec<i64>, me: u64) -> Vec<i64> {
+    let out = oids.clone()
+    if db.family { for o in oids { for x in db.below_table(o, me) { if !out.contains(x) { out.push(x) } } } }
+    out
+}
+fn index_name(db: Db, oid: i64, me: u64) -> str { for t in db.tables { if t.there(me) { for x in t.indexes { if x.oid == oid { return quote_name(x.name) } } } }; "" }
+priv fn first_in(mut list: Vec<str>, move s: str) { let rest = std.mem.take(mut list); list.push(move s); for x in rest { list.push(x.clone()) } }
+/// The error for a change that has to reach the tables below too.
+priv fn only_this(msg: str) -> SqlError { SqlError { code: "42P16", msg: msg.clone(), hint: "Do not specify the ONLY keyword." } }

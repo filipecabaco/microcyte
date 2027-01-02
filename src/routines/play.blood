@@ -1,0 +1,716 @@
+namespace microcyte
+// Runs routines. What only reads runs where it is called, in the middle of a query. A step that changes something stops
+// the routine, and whoever called it runs that step, if it may change the database, and lets the routine go on.
+
+/// Something that a name in a routine means. `fields` are those of a row, which a `record` gets from what is put into it.
+pub struct Var {
+    name: str, block: str = "", ty: Ty, modifier: i64 = -1, value: Value = .Null, fields: Vec<(str, Ty, i64)> = [], record: bool = false, shaped: bool = false,
+    constant: bool = false, not_null: bool = false,
+    /// Another name for this one.
+    of: str = "",
+}
+/// A handler, and what there was when its block began.
+priv struct Attempt { at: u64, vars: u64, loops: u64, caught: u64, assigned: u64, waiting: u64, settings: Vec<(str, str)>, mark: Mark, claims: u64, who: Who, login: str,
+    staged: u64, opened: u64, signals: u64, hearings: u64 }
+priv enum Walk {
+    Bare, Count { at: i64, to: i64, by: i64, var_: u64 }, Rows { into: Vec<Goal>, columns: Vec<OutColumn>, left: Vec<Vec<Value>> }, Each { into: Goal, ty: Ty, left: Vec<Value> },
+    /// A cursor by its name, the place of its variable, whether that had no name before, and the row.
+    Through { name: str, var_: u64, fresh: bool, row: str },
+}
+/// A routine that runs.
+pub struct Frame {
+    r: Routine, code: Code, gives: Ty, shape: Vec<(str, Ty, i64)> = [], at: u64 = 0, tries: Vec<Attempt> = [], loops: Vec<Walk> = [], caught: Vec<SqlError> = [], count: i64 = 0,
+    out: Vec<Value> = [], over: bool = false,
+    /// What a step asked for that it cannot do itself, and what came of it. The step then runs again.
+    wants: Option<Statement> = .None, got: Vec<Answer> = [], taken: u64 = 0,
+    /// A step that had to wait for a statement starts again. It asks in the same order then, so that `got` is for the questions
+    /// with the numbers in `got_at`, and `asked` counts them.
+    got_at: Vec<u64> = [], asked: u64 = 0,
+    /// The text that is looked at, where it begins in the body, and whether it is a statement.
+    doing: str = "", from_: u64 = 0, whole: bool = false,
+    /// How many variables there are before the first block. An error that is thrown on, and one that is about the whole.
+    fixed: u64 = 0, rethrown: bool = false, fell: bool = false,
+    outside: Scene,
+    /// Which arguments of a CALL get something back. The cursors of its loops, while it waits for the next transaction.
+    outs: Vec<u64> = [], held: Vec<Cursor> = [],
+}
+/// What belongs to one routine, and is put aside while another one runs.
+priv struct Scene {
+    lasting: bool = false, vars: Vec<Var> = [], named: Vec<Named> = [], params: Vec<(Ty, Value)> = [], outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64,
+    Found>, with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, conflict: u64 = 0, settings: Option<Vec<(str, str)>> = .None,
+    /// Whose rights count in it, when these are those of its owner.
+    who: Option<Who> = .None, definer: bool = false,
+    still: Option<Still> = .None, joint: Option<Joint> = .None,
+    sketch: Option<Sketch> = .None, trace: Option<Trace> = .None,
+}
+/// The code of an error that is none: a step has something for others to do.
+const PAUSE: str = "PAUSE"
+/// The code of another one: the transaction ends, and the routines go on after that.
+const TURN: str = "TURN"
+fn no_turn() -> SqlError { bad("2D000", "invalid transaction termination") }
+/// How far routines can call each other.
+const MAX_CALLS: i64 = 60
+/// What `max_stack_depth` is for that, and the most that it can be.
+const STACK_KB: i64 = 2048
+/// Parameters from here on are the variables of a routine.
+const SLOTS: u64 = 1 << 40
+/// An expression of a routine as it was understood with these variables, for this role and search path. Without a node it cannot be kept.
+/// `from` and `till`: the numbers of its subqueries, whose answers are only good for one time.
+pub struct Kept { text: str, node: Option<Node>, ty: Ty, to: Ty, modifier: i64, used: Vec<(u64, Ty)>, who: i64, limited: bool, search: Vec<i64>, from: u64 = 0, till: u64 = 0 }
+/// What an expression is made of, turned into `to` unless that is unknown, when that is as it was before.
+fn Ctx.settled(mut c: Ctx, db: Db, f: Frame, x: Phrase, e: Expr, to: Ty, modifier: i64) -> Option<(Node, Ty)> {
+    let key = (f.r.oid, x.at)
+    if c.kept.get_view(key) is .Some(k) && k.text == x.text && k.to == to && k.modifier == modifier && k.who == c.who.number && k.limited == c.who.limited && k.search == db.search && k.used.all({ u => u.0 < c.vars.len() && c.vars[u.0].ty == u.1 }) {
+        for id in k.from..k.till { let _ = c.found.remove(id + 1) }
+        return if k.node is .Some(n) { .Some((n.clone(), k.ty)) } else { .None }
+    }
+    let b = c.binder()
+    b.scopes.push(Scope {})
+    b.slots = true
+    let from = b.ids
+    let made: Result<(Node, Ty), SqlError> = try {
+        let v = b.expr(db, e)?
+        let t = v.whole()
+        if b.unfit || node_writes(v.node) || (b.ids != from && node_holds(v.node, true)) || b.scopes[0].sets.len() > 0 || (v.ty.is(.Record) && (v.ty.id == 0 || !to.is(.Unknown))) {
+            fail bad("XX000", "")
+        }
+        if to.is(.Unknown) { (move v.node, if t.is(.Unknown) { ty(.Text) } else { t }) } else {
+            if !db.stores(v.ty, to, c.me) { fail bad("XX000", "") }
+            (convert(db, move v, to, modifier, false, c.me)?, t)
+        }
+    }
+    let k = Kept { text: x.text.clone(), node: .None, ty: to, to, modifier, used: b.used.clone(), who: c.who.number, limited: c.who.limited, search: db.search.clone(), from, till: b.ids }
+    if made is .Ok((n, t)) { k.node = .Some(n.clone()); k.ty = t }
+    c.kept.insert(key, move k)
+    if made is .Ok((n, t)) { .Some((n.clone(), t)) } else { .None }
+}
+
+fn has_name(vars: Vec<Var>, name: str) -> Option<u64> {
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        if vars[i].name != name { continue }
+        if vars[i].of != "" { let of = vars[i].of.clone(); return if of == name { .None } else { has_name(vars, of) } }
+        return .Some(i)
+    }
+    .None
+}
+/// What `x`, `x.field`, `block.x` or `block.x.field` means: a variable, and a field of it.
+fn find_var(vars: Vec<Var>, parts: Vec<str>) -> Option<(u64, Option<str>)> {
+    if vars.len() == 0 { return .None }
+    if has_name(vars, parts[0]) is .Some(i) && (parts.len() == 1 || (parts.len() == 2 && (vars[i].record || vars[i].ty.is(.Record)))) {
+        return .Some((i, if parts.len() == 2 { .Some(parts[1].clone()) } else { .None }))
+    }
+    if parts.len() is 2 | 3 {
+        let i = vars.len()
+        while i > 0 { i -= 1; if vars[i].block == parts[0] && vars[i].name == parts[1] { return .Some((i, if parts.len() == 3 { .Some(parts[2].clone()) } else { .None })) } }
+    }
+    .None
+}
+/// A variable as it stands in an expression.
+fn Var.bound(v: Var, field: Option<str>, pos: Pos) -> Bound fails { SqlError } {
+    if (v.record || v.ty.is(.Record)) && !v.shaped {
+        fail SqlError { code: "55000", msg: "record \"${v.name}\" is not assigned yet", detail: "The tuple structure of a not-yet-assigned record is indeterminate." }
+    }
+    if field is .Some(name) {
+        let .Some(k) = v.fields.find_index({ f => f.0 == name }) else { fail bad_at("42703", "record \"${v.name}\" has no field \"$name\"", pos.at) }
+        let t = v.fields[k].1
+        return Bound { node: .Const(if v.value is .Array(vs) && k < vs.len() { vs[k].clone() } else { .Null }), ty: t.base(), modifier: v.fields[k].2, domain: t.domain }
+    }
+    if v.ty.is(.Record) && v.ty.id == 0 {
+        if v.value.is_null() && v.fields.len() == 0 { return bound(.Const(.Null), ty(.Record)) }
+        let out = bound(.List([]), ty(.Record))
+        let nodes: Vec<Node> = []
+        for k in 0..v.fields.len() {
+            let x = Bound { node: .Const(if v.value is .Array(vs) { vs[k].clone() } else { .Null }), ty: v.fields[k].1.base(), modifier: v.fields[k].2 }
+            nodes.push(x.node.clone())
+            out.row.push(x.ty)
+            out.names.push(v.fields[k].0.clone())
+            out.items.push(move x)
+        }
+        out.node = .List(move nodes)
+        return out
+    }
+    Bound { node: .Const(v.value.clone()), ty: v.ty.base(), modifier: v.modifier, domain: v.ty.domain }
+}
+
+// -- calls -------------------------------------------------------------------
+
+/// Everything ready for a routine to run with these arguments.
+fn Ctx.open(mut c: Ctx, db: Db, r: Routine, move args: Vec<Value>, types: Vec<Ty>, gives: Ty) -> Frame fails { SqlError } {
+    if c.inside > 1 {
+        let most = limit_in(c.settings, "max_stack_depth", STACK_KB)
+        if c.inside.to_i64() >= std.num.max(MAX_CALLS * most / STACK_KB, 2) {
+            fail SqlError { code: "54001", msg: "stack depth limit exceeded", hint: "Increase the configuration parameter \"max_stack_depth\" (currently ${most}kB), after ensuring the platform's stack depth limit is adequate." }
+        }
+    }
+    let code: Code = if r.oid != 0 && c.codes.find_index({ x => x.0 == r.oid }) is .Some(i) { (c.codes.remove(i) ?? (0, Code {})).1 } else { code_of(db, r, c.me)? }
+    // Only PL/pgSQL has a variable that says whether something was found.
+    let vars: Vec<Var> = [Var { name: if code.sql { "\u{1}" } else { "found" }, ty: ty(.Bool), value: .Bool(false) }]
+    let params: Vec<(Ty, Value)> = []
+    let takes: u64 = 0
+    for a in r.args {
+        let given = a.mode is "i" | "b" | "v"
+        let t = if given { let t = types[takes]; if t.is(.Record) || is_any(a.ty) { t } else { a.ty } } else if is_any(a.ty) { gives } else { a.ty }
+        let value: Value = if given { std.mem.replace(mut args[takes], .Null) } else { .Null }
+        // Nobody asks for `$1` where no number is written.
+        if given { takes += 1; params.push((t, if code.numbered { value.clone() } else { .Null })) }
+        let v = Var { name: if a.name == "" { "$$$takes" } else { a.name.clone() }, block: r.name.clone(), ty: t, value: move value }
+        if t.is(.Record) { v.fields = db.fields(t.id, c.me); v.shaped = true; v.record = t.id == 0 }
+        // A row of no type tells what is in it.
+        if v.record && v.value is .Loose(parts) {
+            let row: Vec<Value> = []
+            for k in 0..parts.len() { v.fields.push((loose_name(parts, k), parts[k].0, -1)); row.push(parts[k].1.clone()) }
+            v.value = .Array(move row)
+        }
+        vars.push(move v)
+    }
+    let fixed = vars.len()
+    let scene = Scene { lasting: r.atomic > 0, vars: move vars, params: move params, found: std.Map.new(), with_plans: std.Map.new(), with_rows: std.Map.new(), conflict: if code.sql { 1 } else { code.conflict } }
+    if r.settings.len() > 0 {
+        let settings = c.settings.clone()
+        for (name, value) in r.settings {
+            if settings.find_index({ s => lower(s.0) == name }) is .Some(i) { settings[i].1 = value.clone() } else { settings.push((name.clone(), value.clone())) }
+        }
+        scene.settings = .Some(move settings)
+    }
+    if r.definer { scene.who = .Some(c.someone(db.owner_of(r.oid, c.me))); scene.definer = true }
+    let asked = std.mem.take(mut c.shape)
+    let shape = if gives.is(.Record) { r.columns(db, c.me) } else { Vec.new<(str, Ty, i64)>() }
+    if shape.len() == 0 { shape = move asked }
+    Frame { r: r.clone(), code: move code, gives, shape: move shape, fixed, outside: move scene }
+}
+/// Puts what belongs to the caller aside, or back again.
+fn Ctx.swap(mut c: Ctx, db: Db, mut f: Frame) {
+    let s = std.mem.replace(mut f.outside, Scene { found: std.Map.new(), with_plans: std.Map.new(), with_rows: std.Map.new() })
+    let (vars, named, params) = (std.mem.take(mut s.vars), std.mem.take(mut s.named), std.mem.take(mut s.params))
+    let settings: Option<Vec<(str, str)>> = if s.settings.is_some() { .Some(std.mem.take(mut c.settings)) } else { .None }
+    if s.settings is .Some(x) { c.settings = x.clone(); c.zoned(db) }
+    let (who, definer) = (if s.who.is_some() { Option.Some(c.who.clone()) } else { Option<Who>.None }, c.definer)
+    if s.who is .Some(w) { c.user = w.name.clone(); c.who = w.clone(); c.definer = s.definer }
+    f.outside = Scene {
+        lasting: std.mem.replace(mut c.lasting, s.lasting), vars: std.mem.replace(mut c.vars, move vars), named: std.mem.replace(mut c.named, move named),
+        params: std.mem.replace(mut c.params, move params), outer: std.mem.take(mut c.outer), base: c.base, conflict: c.conflict,
+        found: std.mem.replace(mut c.found, std.Map.new()), with_plans: std.mem.replace(mut c.with_plans, std.Map.new()),
+        with_rows: std.mem.replace(mut c.with_rows, std.Map.new()), settings: move settings, who: move who, definer,
+    }
+    c.base = s.base
+    c.conflict = s.conflict
+    let whole = move s
+    f.outside.sketch = std.mem.replace(mut c.sketch, move whole.sketch)
+    f.outside.trace = std.mem.replace(mut c.trace, move whole.trace)
+    // One that is not volatile sees what the statement sees.
+    if f.r.volatile >= 2 || f.r.procedure || f.r.trigger() {
+        f.outside.still = std.mem.replace(mut c.still, move whole.still)
+        f.outside.joint = std.mem.replace(mut c.joint, move whole.joint)
+    }
+    c.outer = move whole.outer
+    c.found = move whole.found
+    c.with_plans = move whole.with_plans
+    c.with_rows = move whole.with_rows
+}
+priv fn Ctx.close(mut c: Ctx, db: Db, move f: Frame) {
+    c.inside -= 1
+    let frame = move f
+    c.swap(db, mut frame)
+    if frame.r.oid != 0 { c.codes.push((frame.r.oid, std.mem.take(mut frame.code))) }
+}
+fn code_of(db: Db, r: Routine, me: u64) -> Code fails { SqlError } {
+    if r.language == 1 {
+        let code = compile(r.body, r)?
+        code.numbered = false
+        for i in 1..r.body.len() { if r.body.byte(i - 1) == '$' && is_digit(r.body.byte(i)) { code.numbered = true; break } }
+        return code
+    }
+    let code = Code { sql: true }
+    let all = parse(r.body)?
+    for i in 0..all.len() {
+        code.lines.push((i + 1, "SQL function"))
+        let last = i + 1 == all.len()
+        if last {
+            code.steps.push(.Last { st: all[i].clone(), n: i + 1 })
+        } else {
+            code.steps.push(.Run { st: all[i].clone(), text: "", at: 0, into: [], strict: false, quiet: true })
+        }
+    }
+    if all.len() == 0 && !r.gives.is(.Void) {
+        fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${r.gives.name()}",
+            detail: "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING." }
+    }
+    let _ = (db.next_oid, me)
+    code
+}
+/// The search path that a routine asks for, when it is another one than there is.
+fn Ctx.other_path(c: Ctx, db: Db, r: Routine) -> Option<Vec<i64>> {
+    for (name, value) in r.settings { if name == "search_path" { let p = db.path_of(value, c.user, c.me); return if p == db.search { .None } else { .Some(move p) } } }
+    .None
+}
+/// Runs a routine that changes nothing.
+fn Ctx.call_reading(mut c: Ctx, db: Db, oid: i64, move args: Vec<Value>, types: Vec<Ty>, gives: Ty) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let r = db.routine(oid, c.me) ?? fail bad("42883", "function with OID $oid does not exist")
+    // One that looks at fewer schemas finds what it finds in more of them too, since every name in it is a full one.
+    if c.other_path(db, r) is .Some(p) { if p.any({ s => !db.search.contains(s) }) { fail unsupported("calling ${r.signature()} here, since it has its own search_path,", 0) } }
+    let f = c.open(db, r, move args, types, gives)?
+    c.swap(db, mut f)
+    c.inside += 1
+    let ran: Result<(), SqlError> = try c.go_reading(db, mut f)
+    let out = std.mem.take(mut f.out)
+    c.close(db, move f)
+    ran?
+    out
+}
+priv fn Ctx.go_reading(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails { SqlError } {
+    while true {
+        let ran: Result<(), SqlError> = try c.play(db, mut f)
+        let .Err(e) = ran else { return }
+        if e.code == PAUSE && f.wants is .Some(.Turn { .. }) { let _ = c.rescue(db, mut f, no_turn())?; continue }
+        if e.code == PAUSE && f.wants is .Some(st) && (writes(st) || st is .Set { .. }) && f.r.volatile < 2 && !f.r.procedure {
+            fail c.told(mut f, bad("0A000", "${command(st)} is not allowed in a non-volatile function"))
+        }
+        // A setting is not part of the database, apart from where names are looked for.
+        if e.code == PAUSE && f.wants is .Some(.Set { name, value, local }) && lower(name) != "search_path" {
+            let did: Result<(), SqlError> = try c.set_within(db, name, value, local)
+            if did is .Err(x) { let _ = c.rescue(db, mut f, x)?; continue }
+            f.wants = .None
+            f.got.push(done("SET"))
+            continue
+        }
+        if e.code == PAUSE { fail unsupported("a change by ${f.r.signature()}, which is called where nothing can change,", 0) }
+        let _ = c.rescue(db, mut f, e)?
+    }
+}
+/// Runs a routine that may change the database.
+fn Ctx.call_writing(mut c: Ctx, mut db: Db, oid: i64, args: Vec<Value>, types: Vec<Ty>, gives: Ty) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let r = db.routine(oid, c.me) ?? fail bad("42883", "function with OID $oid does not exist")
+    let f = c.open(db, r, args.clone(), types, gives)?
+    c.perform(mut db, move f)?
+}
+fn Ctx.perform(mut c: Ctx, mut db: Db, move frame: Frame) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let from = db.next_oid
+    let f = move frame
+    let path = c.other_path(db, f.r)
+    let before = db.search.clone()
+    if path is .Some(p) { db.search = p.clone() }
+    let free = c.free
+    if !(f.r.procedure || f.r.oid == 0) || f.r.settings.len() > 0 || f.r.definer { c.free = false }
+    c.swap(db, mut f)
+    c.inside += 1
+    for k in std.mem.take(mut f.held) { c.opened += 1; let next = k.clone(); next.number = c.opened; c.cursors.push(move next) }
+    let ran: Result<(), SqlError> = try c.go_writing(mut db, mut f)
+    c.free = free
+    if ran is .Err(e) && e.code == TURN {
+        // The rows of its loops are there already, and stay.
+        for w in f.loops { if w is .Through { name, .. } && c.cursors.find_index({ k => k.name == name }) is .Some(i) { f.held.push(c.cursors[i].clone()) } }
+        c.inside -= 1
+        c.swap(db, mut f)
+        db.search = move before
+        c.parked.push(move f)
+        fail e.clone()
+    }
+    if db.next_oid != from { c.claimed.push((from, db.next_oid)) }
+    let out = std.mem.take(mut f.out)
+    c.close(db, move f)
+    db.search = move before
+    ran?
+    out
+}
+priv fn Ctx.go_writing(mut c: Ctx, mut db: Db, mut f: Frame) needs { Machine } fails { SqlError } {
+    while true {
+        let ran: Result<(), SqlError> = try c.play(db, mut f)
+        let .Err(e) = ran else { return }
+        let problem: Option<SqlError> = if e.code != PAUSE { .Some(e.clone()) } else {
+            let st = f.wants.take() ?? fail bad("XX000", "a routine stopped for nothing")
+            if st is .Turn { keeps, .. } {
+                if c.free && f.tries.len() == 0 { f.got.push(done("")); c.turn = .Some(st.clone()); fail c.told(mut f, bad(TURN, "")) }
+                .Some(if c.free { bad("2D000", "cannot ${if keeps { "commit" } else { "roll back" }} while a subtransaction is active") } else { no_turn() })
+            } else {
+                if st is .Savepoint(_) | .Release(_) | .RollbackTo(_) { f.whole = false }
+                let free = c.free
+                if !(st is .CallRoutine(_)) || f.tries.len() > 0 { c.free = false }
+                let done_: Result<Answer, SqlError> = try c.nested(mut db, f.r, st)
+                c.free = free
+                match done_ { .Ok(a) => { f.got.push(a.clone()); .None }, .Err(x) => { if x.code == TURN { fail c.told(mut f, x) }; .Some(x.clone()) } }
+            }
+        }
+        if problem is .Some(x) { let mark = c.rescue(db, mut f, x)?; if mark.me != 0 { db.undo(mark) } }
+    }
+}
+/// What `SET` does in a routine.
+priv fn Ctx.set_within(mut c: Ctx, db: Db, name: str, value: str, local: bool) fails { SqlError } {
+    let value = if lower(name) != "timezone" { loaded(value) } else if value == "" { c.zone_at_first.clone() } else { zone_setting(value)? }
+    if lower(name) is "role" | "session_authorization" { c.assume(lower(name), value)? }
+    may_limit(name, value, !c.confined && !c.who.limited)?
+    c.assigned.push((name.clone(), value.clone(), local))
+    if c.settings.find_index({ x => lower(x.0) == lower(name) }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((lower(name), value.clone())) }
+    c.zoned(db)
+}
+/// Runs a statement of a routine.
+priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer needs { Machine } fails { SqlError } {
+    match st {
+        .Reset("role" | "session_authorization") => return c.nested(mut db, r, .Set { name: if st is .Reset(w) { w.clone() } else { "" }, value: "", local: false })?,
+        .Set { name, value, local } => {
+            if r.volatile < 2 && !r.procedure { fail bad("0A000", "SET is not allowed in a non-volatile function") }
+            c.set_within(db, name, value, local)?
+            if lower(name) == "search_path" { db.search = db.path_of(value, c.user, c.me) }
+            return done(if value == LOADED { "LOAD" } else { "SET" })
+        }
+        .Nothing(tag) => return done(tag),
+        .Prepare { name, types, st: inner, text } => { c.prepare_within(mut db, name, types, inner, text)?; return done("PREPARE") }
+        .Forget(name) => { c.forget_within(name)?; return done(if name.is_none() { "DEALLOCATE ALL" } else { "DEALLOCATE" }) }
+        .Execute { name, args, into, .. } => {
+            let (inner, params) = c.unfold_within(mut db, name, args, into)?
+            return c.nested(mut db, r, .Dynamic { st: move inner, params: move params })?
+        }
+        .SetTransaction(m) => {
+            if !c.first { fail bad("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+            if m.level != "" && c.settings.find_index({ x => x.0 == "transaction_isolation" }) is .Some(i) { c.settings[i].1 = m.level.clone() }
+            if m.read_only is .Some(on) { c.read_only = on }
+            return done("SET")
+        }
+        .Dynamic { st: inner, params } => {
+            let mine = std.mem.replace(mut c.params, params.clone())
+            let vars = std.mem.take(mut c.vars)
+            let got: Result<Answer, SqlError> = try c.nested(mut db, r, inner)
+            c.vars = move vars
+            c.params = move mine
+            return got?
+        }
+        .Begin { .. } | .Commit | .Rollback | .EndChained(_) => fail if r.language == 0 {
+            bad("0A000",
+                "${if st is .Commit | .EndChained(true) { "COMMIT" } else if st is .Rollback | .EndChained(false) { "ROLLBACK" } else { "BEGIN" }} is not allowed in an SQL function")
+        } else {
+            no_turn()
+        },
+        .Savepoint(_) | .Release(_) | .RollbackTo(_) => fail bad("0A000", "unsupported transaction command in PL/pgSQL"),
+        _ => {}
+    }
+    c.first = false
+    if !(st is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) { c.kept = std.Map.new() }
+    if writes(st) {
+        if c.read_only { fail bad("25006", "cannot execute ${command(st)} in a read-only transaction") }
+        if r.volatile < 2 && !r.procedure { fail bad("0A000", "${command(st)} is not allowed in a non-volatile function") }
+        if c.me == 0 { fail unsupported("a change by ${r.signature()} in this place", 0) }
+    }
+    let a = c.run(mut db, st)?
+    for n in a.notices { c.said.push(n.clone()) }
+    a
+}
+/// An error ends a routine, unless there is a handler. Then what was done since is undone up to the mark.
+priv fn Ctx.rescue(mut c: Ctx, db: Db, mut f: Frame, e: SqlError) -> Mark fails { SqlError } {
+    let told = c.told(mut f, e)
+    c.kept = std.Map.new()
+    f.got = []
+    f.got_at = []
+    f.taken = 0
+    f.wants = .None
+    // Nobody can catch that a statement has to wait, or takes too long. But that it waited for too long can be caught.
+    if e.code == WAIT && f.tries.len() > 0 { c.guarded = true }
+    if e.code == WAIT || e.code == "57014" || f.tries.len() == 0 { fail move told }
+    let t = f.tries.pop() ?? fail move told
+    c.vars.truncate(t.vars)
+    c.assigned.truncate(t.assigned)
+    c.waiting.truncate(t.waiting)
+    c.claims = without_claims(std.mem.take(mut c.claims), c.pid, t.claims)
+    c.settings = t.settings.clone()
+    c.zoned(db)
+    c.unstage(t.staged)
+    c.cursors.retain({ k => k.number <= t.opened })
+    c.signals.truncate(t.signals)
+    c.hearings.truncate(t.hearings)
+    c.who = t.who.clone()
+    c.user = c.who.name.clone()
+    c.login = t.login.clone()
+    f.caught.truncate(t.caught)
+    f.loops.truncate(t.loops)
+    c.found = std.Map.new()
+    c.vars.push(Var { name: "sqlstate", ty: ty(.Text), value: .Text(told.code.clone()) })
+    c.vars.push(Var { name: "sqlerrm", ty: ty(.Text), value: .Text(told.msg.clone()) })
+    f.caught.push(move told)
+    f.at = t.at
+    t.mark.clone()
+}
+/// The error with where it happened.
+fn Ctx.told(c: Ctx, mut f: Frame, e: SqlError) -> SqlError {
+    let out = e.clone()
+    let _ = c.me
+    // One that is thrown on says already where it was.
+    if e.code == WAIT || f.rethrown { f.rethrown = false; return out }
+    let (line, what): (u64, str) = if f.at < f.code.lines.len() { f.code.lines[f.at].clone() } else { (0, "") }
+    let context = ""
+    if f.code.sql { context = "SQL function \"${f.r.name}\" statement $line" } else {
+        if e.pos != 0 && f.doing != "" && e.query == "" {
+            out.query = f.doing.clone()
+            out.inner = if e.pos > f.from_ { e.pos - f.from_ } else { 1 }
+        } else if f.whole && f.doing != "" {
+            context = "SQL statement \"${f.doing}\"\n"
+        }
+        let sig = if f.r.oid == 0 { "function inline_code_block" } else { "function ${f.r.signature()}" }
+        context.push("PL/pgSQL $sig${if line == 0 { "" } else { " line $line at $what" }}")
+        if what == "" && line == 0 { context.push(if f.fell { "" } else { " during statement block local variable initialization" }) }
+    }
+    out.pos = 0
+    out.context = if out.context == "" { move context } else { "${out.context}\n$context" }
+    out
+}
+
+// -- what changes something ---------------------------------------------------
+
+fn node_writes(n: Node) -> bool { node_holds(n, false) }
+fn query_writes(q: Query) -> bool { query_holds(q, false) }
+fn feed_writes(f: Feed) -> bool { feed_holds(f, false) }
+/// Whether anything in an expression changes the database, or with `reads` looks into a table or what `WITH` has.
+fn node_holds(n: Node, reads: bool) -> bool {
+    match n {
+        .User { args, writes: w, .. } => (!reads && w) || args.any({ x => node_holds(x, reads) }),
+        .Const(_) | .Param { .. } | .Outer { .. } | .Window(_) | .Given(_) | .Col(_) => false,
+        .And(a, b) | .Or(a, b) => node_holds(a, reads) || node_holds(b, reads),
+        .Not(x) => node_holds(x, reads),
+        .Compare { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
+        .Math { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
+        .IsDistinct { l, r, .. } => node_holds(l, reads) || node_holds(r, reads),
+        .Cast { x, .. } => node_holds(x, reads),
+        .Case { arms, other } => arms.any({ a => node_holds(a.0, reads) || node_holds(a.1, reads) }) || node_holds(other, reads),
+        .Coalesce(xs) | .List(xs) => xs.any({ x => node_holds(x, reads) }),
+        .In { x, list, .. } => node_holds(x, reads) || list.any({ y => node_holds(y, reads) }),
+        .Sub { x, query, .. } => query_holds(query, reads) || (if x is .Some(y) { node_holds(y, reads) } else { false }),
+        .Quantified { x, array, .. } => node_holds(x, reads) || node_holds(array, reads),
+        .Each { x, array, test_, .. } => node_holds(x, reads) || node_holds(array, reads) || node_holds(test_, reads),
+        .IsNull { x, .. } => node_holds(x, reads),
+        .IsBool { x, .. } => node_holds(x, reads),
+        .Item { x, i } => node_holds(x, reads) || node_holds(i, reads),
+        .Call { args, .. } => args.any({ x => node_holds(x, reads) }),
+    }
+}
+fn query_holds(q: Query, reads: bool) -> bool {
+    if reads && q.with_.len() > 0 { return true }
+    if q.with_.any({ w => query_holds(w.1, reads) }) { return true }
+    match q.body {
+        .Core(p) => (if p.from_ is .Some(f) { feed_holds(f, reads) } else { false }) || p.where_.any({ x => node_holds(x, reads) }) || p.targets.any({ x => node_holds(x, reads) }) || p.sets.any({ s => s.args.any({ x => node_holds(x, reads) }) })
+            || (if p.group is .Some(g) { g.keys.any({ x => node_holds(x, reads) }) || g.sums.any({ s => s.args.any({ x => node_holds(x, reads) }) }) } else { false }) || (if p.having is .Some(h) { node_holds(h, reads) } else { false }),
+        .Values(rows) => rows.any({ r => r.any({ x => node_holds(x, reads) }) }),
+        .Nested(inner) => query_holds(inner, reads),
+        .Set { l, r, .. } => query_holds(l, reads) || query_holds(r, reads),
+        .Loop { first, step, .. } => query_holds(first, reads) || query_holds(step, reads),
+    }
+}
+fn feed_holds(f: Feed, reads: bool) -> bool {
+    match f {
+        .Query { query, .. } => query_holds(query, reads), .Table { .. } | .Family { .. } | .System { .. } | .With { .. } => reads, .Beside { feed } => feed_holds(feed, reads), .Call { args, .. } => args.any({ x => node_holds(x, reads) }),
+        .Join { l, r, on, .. } => feed_holds(l, reads) || feed_holds(r, reads) || on.any({ x => node_holds(x, reads) }),
+    }
+}
+/// The value of an expression that may change the database.
+fn Ctx.compute(mut c: Ctx, mut db: Db, n: Node, row: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
+    if !node_writes(n) { return c.eval(db, n, row)? }
+    let still: Node = match n {
+        .User { oid, args, types, ty: gives, strict, many, .. } => {
+            let vs: Vec<Value> = []
+            for a in args { let base = c.base; vs.push(c.compute(mut db, a, row)?); c.base = base }
+            if strict && vs.any({ v => v.is_null() }) { return .Null }
+            if many { fail bad("0A000", "set-valued function called in context that cannot accept a set") }
+            let out = c.call_writing(mut db, oid, vs, types, gives)?
+            return if out.len() > 0 { out[0].clone() } else if gives.is(.Void) { .Text("") } else { .Null }
+        }
+        .And(a, b) => {
+            let x = c.compute(mut db, a, row)?
+            if x is .Bool(false) { return x }
+            let y = c.compute(mut db, b, row)?
+            return if y is .Bool(false) { y } else if x.is_null() { x } else { y }
+        }
+        .Or(a, b) => {
+            let x = c.compute(mut db, a, row)?
+            if x is .Bool(true) { return x }
+            let y = c.compute(mut db, b, row)?
+            return if y is .Bool(true) { y } else if x.is_null() { x } else { y }
+        }
+        .Case { arms, other } => {
+            for i in 0..arms.len() { if c.compute(mut db, arms[i].0, row)? is .Bool(true) { return c.compute(mut db, arms[i].1, row)? } }
+            return c.compute(mut db, other, row)?
+        }
+        .Coalesce(xs) => { for x in xs { let v = c.compute(mut db, x, row)?; if !v.is_null() { return v } }; return .Null }
+        .Not(x) => .Not(.Const(c.compute(mut db, x, row)?)),
+        .Compare { op, l, r } => .Compare { op, l: .Const(c.compute(mut db, l, row)?), r: .Const(c.compute(mut db, r, row)?) },
+        .Math { op, kind, l, r } => .Math { op, kind, l: .Const(c.compute(mut db, l, row)?), r: .Const(c.compute(mut db, r, row)?) },
+        .IsDistinct { l, r, negated } => .IsDistinct { l: .Const(c.compute(mut db, l, row)?), r: .Const(c.compute(mut db, r, row)?), negated },
+        .Cast { x, from_, to, modifier, explicit } => .Cast { x: .Const(c.compute(mut db, x, row)?), from_, to, modifier, explicit },
+        .IsNull { x, negated } => .IsNull { x: .Const(c.compute(mut db, x, row)?), negated },
+        .IsBool { x, want, negated } => .IsBool { x: .Const(c.compute(mut db, x, row)?), want, negated },
+        .Item { x, i } => .Item { x: .Const(c.compute(mut db, x, row)?), i: .Const(c.compute(mut db, i, row)?) },
+        .List(xs) => { let out: Vec<Node> = []; for x in xs { out.push(.Const(c.compute(mut db, x, row)?)) }; .List(move out) }
+        .Call { f, args, types } => { let out: Vec<Node> = []; for x in args { out.push(.Const(c.compute(mut db, x, row)?)) }; .Call { f, args: move out, types: types.clone() } }
+        _ => n.clone(),
+    }
+    c.eval(db, still, row)?
+}
+/// Runs a query with functions that change something. They can stand in what it answers, and in `FROM`.
+fn Ctx.query_writing(mut c: Ctx, mut db: Db, query: Query) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    if !query_writes(query) { return c.query(db, query)? }
+    let q = query.clone()
+    let withs = std.mem.take(mut q.with_)
+    for (id, w) in withs { let back = c.tread("w$id", true); let rows = c.query_writing(mut db, w)?; c.tread_back(back); c.with_rows.insert(id, move rows) }
+    let body = std.mem.replace(mut q.body, .Values([]))
+    match move body {
+        .Loop { .. } => fail unsupported("a recursive query with functions that change something", 0),
+        .Nested(inner) => { let width = inner.columns.len(); q.body = .Nested(c.kept_rows(c.query_writing(mut db, inner)?, inner.columns)); let _ = width }
+        .Set { op, all, l, r } => {
+            let x = c.query_writing(mut db, l)?
+            let y = c.query_writing(mut db, r)?
+            q.body = .Set { op, all, l: c.kept_rows(move x, l.columns), r: c.kept_rows(move y, r.columns) }
+        }
+        .Values(rows) => {
+            let out: Vec<Vec<Node>> = []
+            for r in rows { let row: Vec<Node> = []; for x in r { row.push(.Const(c.compute(mut db, x, [])?)) }; out.push(move row) }
+            q.body = .Values(move out)
+        }
+        .Core(core) => {
+            let p = move core
+            if p.from_.take() is .Some(f) { p.from_ = .Some(c.feed_writing(mut db, f, [n.clone() for n in p.where_ if !node_writes(n)])?) }
+            if p.targets.any({ x => node_writes(x) }) || p.sets.any({ s => s.args.any({ x => node_writes(x) }) }) {
+                let targets = std.mem.take(mut p.targets)
+                let sets = std.mem.take(mut p.sets)
+                // First the rows with all that they have, and then what is answered for each.
+                let enough: Option<u64> = if q.order.len() == 0 && !p.distinct { c.count(db, q.limit, "LIMIT")? } else { .None }
+                let early: Option<u64> = if enough is .Some(n) { .Some(n.saturating_add(c.count(db, q.offset, "OFFSET")? ?? 0)) } else { .None }
+                let rows = c.core_rows(db, p)?
+                let out: Vec<Vec<Value>> = []
+                for r in rows {
+                    if early is .Some(n) && out.len() >= n { break }
+                    c.step(1)?
+                    c.spread_writing(mut db, sets, targets, r, mut out)?
+                }
+                let width = targets.len()
+                p.targets = [.Col(i) for i in 0..width]
+                p.where_ = []
+                p.group = .None
+                p.having = .None
+                p.windows = []
+                let id = c.fresh_rows(move out)
+                p.from_ = .Some(.With { id, base: 0, width })
+            }
+            q.body = .Core(move p)
+        }
+    }
+    c.query(db, q)?
+}
+/// The rows that one becomes, like `spread_row`, with functions that change something.
+priv fn Ctx.spread_writing(mut c: Ctx, mut db: Db, sets: Vec<SetTarget>, targets: Vec<Node>, r: Vec<Value>, mut out: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
+    let around = std.mem.take(mut c.spreads)
+    defer { c.spreads = around.clone() }
+    let most: u64 = 0
+    for s in sets { most = std.num.max(most, s.level + 1) }
+    let rounds: Vec<Vec<Value>> = [Vec.filled<Value>(sets.len(), .Null)]
+    for level in 0..most {
+        let next: Vec<Vec<Value>> = []
+        for g in rounds {
+            let some: Vec<Vec<Vec<Value>>> = []
+            for s in sets {
+                if s.level != level { some.push([]); continue }
+                c.spreads = g.clone()
+                c.base = 0
+                if s.args.len() == 1 && s.args[0] is .User { oid, args, types, ty: gives, strict, writes: true, .. } {
+                    let vs: Vec<Value> = []
+                    for a in args { c.base = 0; vs.push(c.compute(mut db, a, r)?) }
+                    some.push(if strict && vs.any({ v => v.is_null() }) { [] } else { [[v.clone()] for v in c.call_writing(mut db, oid, vs, types, gives)?] })
+                } else { some.push(c.set_rows(db, s.f, s.args, r)?) }
+            }
+            in_step(sets, level, g, some, mut next)
+        }
+        rounds = move next
+    }
+    for g in rounds {
+        c.spreads = g.clone()
+        let row: Vec<Value> = []
+        for t in targets { c.base = 0; row.push(c.compute(mut db, t, r)?) }
+        out.push(move row)
+    }
+}
+/// Rows that are there already, under a number of their own.
+fn Ctx.fresh_rows(mut c: Ctx, move rows: Vec<Vec<Value>>) -> u64 {
+    c.numbers += 1 << 32
+    let id = c.numbers + (1 << 31)
+    c.with_rows.insert(id, move rows)
+    id
+}
+/// A query that gives such rows.
+priv fn Ctx.kept_rows(mut c: Ctx, move rows: Vec<Vec<Value>>, columns: Vec<OutColumn>) -> Query {
+    let width = columns.len()
+    let id = c.fresh_rows(move rows)
+    let core = CorePlan { from_: .Some(.With { id, base: 0, width }), where_: [], group: .None, having: .None, targets: [.Col(i) for i in 0..width], visible: width, distinct: false, distinct_on: 0 }
+    Query { columns: columns.clone(), body: .Core(move core) }
+}
+/// `tests`: what the rows have to pass later. Those of the left side of a join that do not are left out before anything is called for them.
+priv fn Ctx.feed_writing(mut c: Ctx, mut db: Db, f: Feed, tests: Vec<Node>) -> Feed needs { Machine } fails { SqlError } {
+    if !feed_writes(f) { return f.clone() }
+    match f {
+        .Query { query, base, width } => { let rows = c.query_writing(mut db, query)?; let id = c.fresh_rows(move rows); .With { id, base, width } }
+        .Beside { feed } => c.feed_writing(mut db, feed, [])?,
+        .Join { kind, l, r, on, base, width } if r is .Beside { .. } && feed_writes(r) => c.beside_writing(mut db, kind, l, r, on, base, width, tests)?,
+        .Join { kind, l, r, on, base, width } => {
+            let left = c.feed_writing(mut db, l, if kind is .Inner | .Left { tests.clone() } else { [] })?
+            let right = c.feed_writing(mut db, r, [])?
+            .Join { kind, l: move left, r: move right, on: on.clone(), base, width }
+        }
+        .Call { args, numbered, base, width, .. } => {
+            let own = if numbered { width - 1 } else { width }
+            let rows: Vec<Vec<Value>> = []
+            c.base = 0
+            if args[0] is .User { oid, args: given, types, ty: gives, strict, writes: true, shape, .. } {
+                let vs: Vec<Value> = []
+                for a in given { vs.push(c.compute(mut db, a, [])?) }
+                c.shape = shape.clone()
+                if !(strict && vs.any({ v => v.is_null() })) { rows = spread(c.call_writing(mut db, oid, vs, types, gives)?, gives, own) }
+            } else { rows = [[c.compute(mut db, args[0], [])?]] }
+            if numbered { for i in 0..rows.len() { rows[i].push(.Int(i.to_i64() + 1)) } }
+            let id = c.fresh_rows(move rows)
+            .With { id, base, width }
+        }
+        o => o.clone(),
+    }
+}
+/// A join whose right side is made anew for each row of the left one, and changes something then.
+priv fn Ctx.beside_writing(mut c: Ctx, mut db: Db, kind: JoinKind, l: Feed, r: Feed, on: Vec<Node>, base: u64, width: u64, tests: Vec<Node>) -> Feed needs { Machine } fails { SqlError } {
+    let first = c.feed_writing(mut db, l, tests)?
+    let filters = [Filter { reach: reach(n), done: false } for n in tests]
+    let left = c.feed(db, first, tests, mut filters)?
+    let (lb, _) = l.span()
+    let (_, rw) = r.span()
+    let no_filters: Vec<Filter> = []
+    let out: Vec<Vec<Value>> = []
+    for x in left {
+        let here: Vec<Value> = Vec.filled<Value>(lb, .Null)
+        for v in x { here.push(v.clone()) }
+        c.outer.push(move here)
+        let made = c.feed_writing(mut db, r, [])?
+        let found = c.feed(db, made, [], mut no_filters)?
+        c.outer.truncate(c.outer.len() - 1)
+        if made is .With { id, .. } { let _ = c.with_rows.remove(id) }
+        c.base = base
+        c.step(found.len() + 1)?
+        let hit = false
+        for y in found {
+            let row = x.clone()
+            for v in y { row.push(v.clone()) }
+            let good = true
+            for n in on { if !c.truth(db, n, row)? { good = false; break } }
+            if !good { continue }
+            hit = true
+            c.hold_row(row)?
+            out.push(move row)
+        }
+        if !hit && kind is .Left { c.hold(width + ROW_COST)?; let row = x.clone(); for _ in 0..rw { row.push(.Null) }; out.push(move row) }
+    }
+    let id = c.fresh_rows(move out)
+    .With { id, base, width }
+}
+/// What a function gave as rows of columns.
+fn spread(vs: Vec<Value>, gives: Ty, width: u64) -> Vec<Vec<Value>> {
+    if !gives.is(.Record) { return [[v.clone()] for v in vs] }
+    [if v is .Array(xs) { xs.clone() } else { Vec.filled<Value>(width, .Null) } for v in vs]
+}
+/// Gives a trigger's routine what it runs for. These names come before its own.
+fn Frame.watching(mut f: Frame, move more: Vec<Var>, move named: Vec<Named>, move rows: Vec<(u64, Vec<Vec<Value>>)>) {
+    for v in more { f.outside.vars.push(v.clone()) }
+    f.fixed = f.outside.vars.len()
+    f.outside.named = move named
+    for (id, all) in move rows { f.outside.with_rows.insert(id, move all) }
+}

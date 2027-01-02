@@ -1,0 +1,394 @@
+namespace microcyte
+// One value, and how it is read from and written as text.
+
+/// `Int` holds every integer and oid, a date as days since 1970, and a timestamp as microseconds
+/// since 1970. `Text` holds text, a uuid, and JSON. The type is known from the column or expression.
+/// A time of day is microseconds. `Cased` is a `citext`: it is kept as written and compared without case.
+pub enum Value { Null, Bool(bool), Int(i64), Float(f64), Num(decimal.Decimal), Text(str), Array(Vec<Value>), Bytes(Vec<u8>), Cased(str), Span(Span),
+    /// An array with more than one dimension, or that does not begin at 1: where each side begins and how long it is, and the items row by row.
+    Grid { sides: Vec<(i64, i64)>, items: Vec<Value> },
+    /// `character(n)`, with the spaces at its end that no comparison sees.
+    Padded(str),
+    /// A row of values that has no type of its own, so each says what it is, and what it is called where somebody named it.
+    Loose(Vec<(Ty, Value, str)>) }
+/// Without the spaces at the end.
+fn unpadded(s: str) -> str { let end = s.len(); while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }; s[0..end].clone() }
+
+fn Value.is_null(v: Value) -> bool { v is .Null }
+/// A type that shows a value as it is, where nobody said of what type it is.
+fn Value.likely(v: Value) -> Ty {
+    match v {
+        .Bool(_) => ty(.Bool), .Int(_) => ty(.Int8), .Float(_) => ty(.Float8), .Num(_) => ty(.Numeric), .Bytes(_) => ty(.Bytea), .Span(_) => ty(.Interval),
+        .Array(xs) | .Grid { items: xs, .. } => { for x in xs { if !x.is_null() { return x.likely().list() } }; array_of(.Text) }
+        _ => ty(.Text),
+    }
+}
+fn text(s: str) -> Value { .Text(s.clone()) }
+
+const DAY_US: i64 = 86_400_000_000
+
+priv fn malformed(t: Ty, s: str) -> SqlError { bad(if t.is_time() { "22007" } else { "22P02" }, "invalid input syntax for type ${t.name()}: \"$s\"") }
+fn out_of_range(t: Ty) -> SqlError { bad("22003", "${t.name()} out of range") }
+
+/// Reads what a user wrote as a value of the type.
+fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
+    if t.is_vector() { let out: Vec<Value> = []; for w in s.split(" ") { if w != "" { out.push(parse_value(w, t.item())?) } }; return .Array(move out) }
+    if t.array { return parse_array(s, t)? }
+    match t.kind {
+        .Name => .Text(cut_name(s)),
+        .Unknown | .Text | .Varchar | .Char => text(s),
+        .Bool => {
+            let w = lower(s.trim())
+            match w {
+                "t" | "true" | "y" | "yes" | "on" | "1" | "tr" | "tru" | "ye" => .Bool(true),
+                "f" | "false" | "n" | "no" | "off" | "0" | "fa" | "fal" | "fals" | "of" => .Bool(false),
+                _ => fail malformed(t, s),
+            }
+        }
+        .Int2 | .Int4 | .Int8 | .Oid => {
+            let w = s.trim()
+            let digits: view str = if w.starts_with("+") { w[1..w.len()] } else { w }
+            let n = try { std.num.parse_i64(digits)? } catch {
+                std.Malformed { .. } => fail malformed(t, s),
+                std.Overflow => fail bad("22003", "value \"$s\" is out of range for type ${t.name()}"),
+            }
+            if !int_fits(n, t.kind) { fail bad("22003", "value \"$s\" is out of range for type ${t.name()}") }
+            .Int(n)
+        }
+        .Float8 => {
+            let w = lower(s.trim())
+            match w {
+                "nan" => .Float(0.0 / 0.0),
+                "infinity" | "inf" | "+infinity" => .Float(1.0 / 0.0),
+                "-infinity" | "-inf" => .Float(-1.0 / 0.0),
+                _ => .Float(try { std.num.parse_f64(w)? } catch { _ => fail malformed(t, s) }),
+            }
+        }
+        .Numeric => .Num(parse_numeric(s)?),
+        .Xid => {
+            let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail bad("22003", "value \"$s\" is out of range for type xid") }
+            if n < -2147483648 || n > 4294967295 { fail bad("22003", "value \"$s\" is out of range for type xid") }
+            .Int(n & 0xffff_ffff)
+        }
+        .Xid8 => {
+            let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail unsupported("an xid8 above 9223372036854775807", 0) }
+            if n < 0 { fail unsupported("an xid8 above 9223372036854775807", 0) }
+            .Int(n)
+        }
+        .Lsn => .Int(read_lsn(s) ?? fail malformed(t, s)),
+        .Snapshot => .Text(read_snapshot(s) ?? fail malformed(t, s)),
+        .Date | .Timestamp | .Timestamptz => read_when(s, t, 0, Zone {})?,
+        .Bytea => .Bytes(parse_bytes(s)?),
+        .Time => .Int(parse_time(s)?),
+        .Interval => .Span(parse_span(s) catch { e => fail if e.code == "22008" { bad("22015", "interval field value out of range: \"$s\"") } else { move e } }),
+        .Citext => .Cased(s.clone()),
+        .Isbn | .Isbn13 => read_isbn(s)?,
+        .Ltree => .Bytes(read_tree(s)?), .Lquery => .Text(read_lquery(s)?), .Ltxtquery => .Text(read_ltxtquery(s)?),
+        .Refcursor => .Text(s.clone()),
+        .Uuid => parse_uuid(s)?,
+        .Json => { let _ = Json.parse(s)?; text(s) }
+        .Jsonb => .Text(Json.parse(s)?.show()),
+        .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => fail malformed(t, s),
+        .Float4 => .Float(parse_real(s)?),
+        .Bpchar => .Padded(s.clone()),
+        .Bit | .Varbit => .Text(parse_bits(s, t)?),
+        .Timetz => read_timetz(s, 0, Zone {})?,
+        .Money => .Int(parse_money(s)?),
+        .Inet | .Cidr => parse_address(s, t)?,
+        .Macaddr => parse_mac(s)?,
+        .Point => parse_point(s)?,
+        .Enum | .Record | .Range | .Opaque | .Named => fail unsupported("a value of type ${t.name()} here", 0),
+        .Void => fail unsupported("a value of type void", 0),
+    }
+}
+fn int_fits(n: i64, k: Kind) -> bool {
+    match k {
+        .Int2 => n >= -32768 && n <= 32767,
+        .Int4 => n >= -2147483648 && n <= 2147483647,
+        .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => n >= 0 && n <= 4294967295,
+        _ => true,
+    }
+}
+fn parse_numeric(s: str) -> decimal.Decimal fails { SqlError } {
+    try { decimal.Decimal.parse_exact(s.trim())? } catch {
+        std.Malformed { .. } => fail malformed(ty(.Numeric), s),
+        _ => fail too_precise(),
+    }
+}
+/// Postgres would go on. Rounding here without a word would be worse than stopping.
+fn too_precise() -> SqlError { bad("22003", "numeric value needs more than the 28 digits that microcyte keeps") }
+
+priv fn parse_uuid(s: str) -> Value fails { SqlError } {
+    let out = ""
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        let low = if c >= 'A' && c <= 'F' { c + 32 } else { c }
+        if is_digit(low) || (low >= 'a' && low <= 'f') {
+            if out.len() is 8 | 13 | 18 | 23 { out.push("-") }
+            if out.len() >= 36 { fail malformed(ty(.Uuid), s) }
+            out.push_byte(low)
+        } else if !(c == '-' || (c == '{' && i == 0) || (c == '}' && i + 1 == b.len())) { fail malformed(ty(.Uuid), s) }
+    }
+    if out.len() != 36 { fail malformed(ty(.Uuid), s) }
+    .Text(move out)
+}
+
+priv fn parse_array(s: str, t: Ty) -> Value fails { SqlError } {
+    let (sides, words) = split_array(s)?
+    let out: Vec<Value> = []
+    for w in words { out.push(if w is .Some(x) { parse_value(x, t.item())? } else { Value.Null }) }
+    grid(move sides, move out)
+}
+
+/// The value as Postgres sends it as text.
+fn show_value(v: Value, t: Ty) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "t" } else { "f" },
+        .Int(n) => match t.kind {
+            .Date => show_date(n),
+            .Timestamp => show_when(n, " ", ""),
+            .Timestamptz => show_when(n, " ", "+00"),
+            .Time => show_time(n),
+            .Money => show_money(n),
+            .Isbn | .Isbn13 => show_isbn(n, t),
+            .Lsn => show_lsn(n),
+            .Regtype => if type_of_oid(n) is .Some(found) { found.name() } else if n == 0 { "-" } else { "$n" },
+            _ => "$n",
+        },
+        .Float(f) => if t.kind is .Float4 { show_real(f) } else { show_float(f) },
+        .Num(d) => d.to_str(),
+        .Text(s) | .Cased(s) | .Padded(s) => s.clone(),
+        .Bytes(b) => match t.kind { .Inet | .Cidr => show_address(b, t), .Macaddr => show_mac(b), .Ltree => show_tree(b), _ => show_bytes(b) },
+        .Grid { sides, items } => grid_text(sides, [if x.is_null() { "NULL" } else { array_word(show_value(x, t.item())) } for x in items], "{", "}", true),
+        .Array(vs) if t.is_vector() => std.text.join([show_value(x, t.item()) for x in vs], " "),
+        .Array(vs) if t.is(.Timetz) => show_timetz(vs),
+        .Array(vs) if t.is(.Point) => "(${show_value(vs[0], ty(.Float8))},${show_value(vs[1], ty(.Float8))})",
+        .Span(s) => show_span(s),
+        .Loose(parts) => "(${std.text.join([if x.1.is_null() { "" } else { field_word(show_value(x.1, x.0)) } for x in parts], ",")})",
+        .Array(vs) => {
+            let out = "{"
+            for i in 0..vs.len() {
+                if i > 0 { out.push(",") }
+                if vs[i].is_null() { out.push("NULL") } else { out.push(array_word(show_value(vs[i], t.item()))) }
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+fn array_word(s: str) -> str {
+    let plain = s.len() > 0 && lower(s) != "null"
+    for c in std.bytes.of_str(s) { if c is ',' | '{' | '}' | '"' | '\\' | ' ' | '\t' | '\n' { plain = false } }
+    if plain { return s.clone() }
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// The shortest digits that read back as the same number, laid out as Postgres does.
+fn show_float(f: f64) -> str { lay_out(f, "$f", 15) }
+fn show_real(f: f64) -> str { lay_out(f, "${f.to_f32()}", 6) }
+/// `most` is how many digits can stand before the point.
+priv fn lay_out(f: f64, shown: str, most: i64) -> str {
+    if std.f64.is_nan(f) { return "NaN" }
+    if std.f64.is_infinite(f) { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
+    if f == 0.0 { return if std.f64.to_bits(f) == 0 { "0" } else { "-0" } }
+    // Digits and the place of the point, from whatever layout `Show` chose.
+    let b: [u8] = shown
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 'e' || c == 'E' {
+            let from = if b[i + 1] == '+' { i + 2 } else { i + 1 }
+            exponent = std.num.parse_i64(shown[from..shown.len()]) ?? 0
+            break
+        }
+        if c == '.' { seen_point = true } else if c != '-' {
+            if digits.len() > 0 || c != '0' { digits.push_byte(c); if !seen_point { point += 1 } } else if seen_point { point -= 1 }
+        }
+    }
+    point += exponent
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    digits = digits[0..end].clone()
+    let sign = if f < 0.0 { "-" } else { "" }
+    let n = digits.len().to_i64()
+    if point > most || point < -3 {
+        let e = point - 1
+        let size = std.num.max(e, -e)
+        let rest = if n > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "$sign${digits[0..1]}${rest}e${if e < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$digits" }
+    if n <= point { return "$sign$digits${"0".repeat((point - n).to_u64())}" }
+    "$sign${digits[0..point.to_u64()]}.${digits[point.to_u64()..digits.len()]}"
+}
+
+// -- dates -------------------------------------------------------------------
+
+fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// Days since 1970, after Howard Hinnant's `days_from_civil`.
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+fn civil_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+fn pad(n: i64, width: u64) -> str { let s = "$n"; if s.len() >= width { s } else { "${"0".repeat(width - s.len())}$s" } }
+fn show_date(days: i64) -> str {
+    if is_endless(days) { return if days > 0 { "infinity" } else { "-infinity" } }
+    let (y, m, d) = civil_of(days)
+    "${pad(if y > 0 { y } else { 1 - y }, 4)}-${pad(m, 2)}-${pad(d, 2)}${if y > 0 { "" } else { " BC" }}"
+}
+/// Reads `2026-01-02`, with ` 03:04:05.6` or `T03:04`, and `Z` or `+01:30`, which is how programs write it. Answers
+/// microseconds, and those of the offset if there is one. Everything else is for `read_moment`.
+fn parse_moment(w: str) -> Option<(i64, Option<i64>)> {
+    let b: [u8] = w
+    let n = b.len()
+    if n < 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let day = days_of(two_digits(b, 0)? * 100 + two_digits(b, 2)?, two_digits(b, 5)?, two_digits(b, 8)?)
+    let (y, m, d) = civil_of(day)
+    if y < 1 || m != two_digits(b, 5)? || d != two_digits(b, 8)? { return .None }
+    let us = day * DAY_US
+    if n == 10 { return .Some((us, .None)) }
+    if n < 16 || !(b[10] is ' ' | 'T') || b[13] != ':' { return .None }
+    let (hour, minute, second) = (two_digits(b, 11)?, two_digits(b, 14)?, 0i64)
+    let at: u64 = 16
+    if at < n && b[at] == ':' {
+        second = two_digits(b, 17)?
+        at = 19
+        if at < n && b[at] == '.' {
+            at += 1
+            let scale: i64 = 100_000
+            while at < n && is_digit(b[at]) { if scale == 0 { return .None }; us += (b[at] - '0').to_i64() * scale; scale = scale / 10; at += 1 }
+        }
+    }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    us += ((hour * 60 + minute) * 60 + second) * 1_000_000
+    if at == n { return .Some((us, .None)) }
+    if b[at] == 'Z' && at + 1 == n { return .Some((us, .Some(0))) }
+    if !(b[at] is '+' | '-') || !(n - at is 3 | 6) { return .None }
+    let ahead = two_digits(b, at + 1)? * 60
+    if n - at == 6 { if b[at + 3] != ':' { return .None }; ahead += two_digits(b, at + 4)? }
+    if ahead > 900 { return .None }
+    .Some((us, .Some(ahead * 60_000_000 * (if b[at] == '-' { -1 } else { 1 }))))
+}
+priv fn two_digits(b: [u8], at: u64) -> Option<i64> {
+    if at + 1 >= b.len() || !is_digit(b[at]) || !is_digit(b[at + 1]) { return .None }
+    .Some((b[at] - '0').to_i64() * 10 + (b[at + 1] - '0').to_i64())
+}
+
+// -- comparing ---------------------------------------------------------------
+
+/// The order of two values of one type, neither of them null. Text goes by its bytes, as in the `C` locale.
+fn compare(a: Value, b: Value) -> std.Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => std.bytes.cmp(x, y),
+        (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x, y),
+        (.Padded(x), .Padded(y)) => std.bytes.cmp(unpadded(x), unpadded(y)),
+        (.Cased(x), .Cased(y)) => std.bytes.cmp(std.text.lower(x), std.text.lower(y)),
+        (.Span(x), .Span(y)) => { let (a, r) = x.days_and_rest(); let (b, q) = y.days_and_rest(); if a == b { r.cmp(q) } else { a.cmp(b) } }
+        (.Bool(x), .Bool(y)) => (if x { 1u8 } else { 0u8 }).cmp(if y { 1u8 } else { 0u8 }),
+        (.Num(x), .Num(y)) => decimal.Decimal.cmp(x, y),
+        // Postgres puts NaN after everything else, and equal to itself.
+        (.Float(x), .Float(y)) => {
+            if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                return (if std.f64.is_nan(x) { 1u8 } else { 0u8 }).cmp(if std.f64.is_nan(y) { 1u8 } else { 0u8 })
+            }
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.Array(x), .Array(y)) => {
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let c: std.Ordering = match (x[i], y[i]) { (.Null, .Null) => std.Ordering.Equal, (.Null, _) => .Greater, (_, .Null) => .Less, (p, q) => compare(p, q) }
+                if c != .Equal { return c }
+            }
+            x.len().cmp(y.len())
+        }
+        (.Grid { .. }, _) | (_, .Grid { .. }) => grid_order(a, b),
+        (.Loose(x), .Loose(y)) => {
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let o = if x[i].1.is_null() || y[i].1.is_null() {
+                    (if x[i].1.is_null() { 1u8 } else { 0u8 }).cmp(if y[i].1.is_null() { 1u8 } else { 0u8 })
+                } else {
+                    compare(x[i].1, y[i].1)
+                }
+                if o != .Equal { return o }
+            }
+            x.len().cmp(y.len())
+        }
+        _ => .Equal,
+    }
+}
+
+/// Bytes that are equal exactly when two values of one type are. Used to find rows and groups. For all but arrays they also
+/// come in the order of the values, and none is the beginning of another.
+/// How a null is in the key of an index: behind all values, as in an ascending order.
+const NULL_KEY: u8 = 255
+/// The key of a value in an index.
+fn push_index_key(mut out: Vec<u8>, v: Value) { if v.is_null() { out.push(NULL_KEY) } else { push_key(mut out, v) } }
+fn push_key(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Null => out.push(0),
+        .Bool(b) => out.push(if b { 2 } else { 1 }),
+        // In such a way that smaller numbers come first.
+        .Int(n) => { out.push(3); out.push_u64_be(n.to_u64() ^ 0x8000000000000000) }
+        .Float(f) => {
+            out.push(4)
+            let bits = if f == 0.0 { 0 } else { std.f64.to_bits(f) }
+            out.push_u64_be(if std.f64.is_nan(f) { std.u64.MAX } else if bits >> 63 != 0 { ~bits } else { bits | 0x8000000000000000 })
+        }
+        // `1.50` and `1.5` are the same number.
+        .Num(d) => {
+            // The sign, how many digits stand before the point, and the digits that count. All of it is turned around below zero.
+            let digits: Vec<u8> = []
+            let (whole, seen, less) = (0i64, false, false)
+            for ch in std.bytes.of_str(d.to_str()) {
+                if ch == '-' { less = true; continue }
+                if ch == '.' { seen = true; continue }
+                if digits.len() == 0 && ch == '0' { if seen { whole -= 1 }; continue }
+                if !seen { whole += 1 }
+                digits.push(ch)
+            }
+            while digits.len() > 0 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+            out.push(5)
+            if digits.len() == 0 { out.push(1); return }
+            out.push(if less { 0 } else { 2 })
+            let size = (whole + 0x40000000).to_u32()
+            out.push_u32_be(if less { ~size } else { size })
+            for ch in digits { out.push(if less { ~ch } else { ch }) }
+            out.push(if less { 255 } else { 0 })
+        }
+        // A text has no zero in it, so that one ends it, and shorter ones come first.
+        .Text(s) => { out.push(6); out.push_bytes(s); out.push(0) }
+        .Padded(s) => { out.push(6); out.push_bytes(unpadded(s)); out.push(0) }
+        .Array(vs) => { out.push(7); out.push_u32_le(vs.len().to_u32()); for x in vs { push_key(mut out, x) } }
+        .Grid { sides, items } => {
+            out.push(12)
+            out.push_u32_le(sides.len().to_u32())
+            for s in sides { out.push_u64_le(s.0.to_u64()); out.push_u64_le(s.1.to_u64()) }
+            for x in items { push_key(mut out, x) }
+        }
+        .Bytes(b) => { out.push(8); for x in b { out.push(x); if x == 0 { out.push(255) } }; out.push(0); out.push(0) }
+        .Cased(s) => { out.push(9); out.push_bytes(std.text.lower(s)); out.push(0) }
+        .Loose(parts) => { out.push(13); out.push_u32_le(parts.len().to_u32()); for x in parts { push_key(mut out, x.1) } }
+        .Span(s) => { let (a, r) = s.days_and_rest(); out.push(10); out.push_u64_be(a.to_u64() ^ 0x8000000000000000); out.push_u64_be(r.to_u64()) }
+    }
+}
+fn key_of(vs: [Value]) -> Vec<u8> { let out: Vec<u8> = []; for v in vs { push_key(mut out, v) }; out }

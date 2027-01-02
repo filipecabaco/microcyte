@@ -1,0 +1,191 @@
+namespace microcyte
+// Aggregates of statistics and bits, and roots, logarithms and powers of `numeric`.
+
+@derive(Copy, Eq) pub enum Stat { VarPop, VarSamp, DevPop, DevSamp, CovarPop, CovarSamp, Corr, Count, AvgX, AvgY, Sxx, Syy, Sxy, Slope, Intercept, Fit }
+
+fn stat_named(name: str) -> Option<Stat> {
+    .Some(match name {
+        "var_pop" => Stat.VarPop, "var_samp" | "variance" => .VarSamp, "stddev_pop" => .DevPop, "stddev_samp" | "stddev" => .DevSamp,
+        "covar_pop" => .CovarPop, "covar_samp" => .CovarSamp, "corr" => .Corr, "regr_count" => .Count, "regr_avgx" => .AvgX, "regr_avgy" => .AvgY, "regr_sxx" => .Sxx, "regr_syy" => .Syy, "regr_sxy" => .Sxy,
+        "regr_slope" => .Slope, "regr_intercept" => .Intercept, "regr_r2" => .Fit, _ => return .None,
+    })
+}
+fn Stat.of_two(s: Stat) -> bool { !(s is .VarPop | .VarSamp | .DevPop | .DevSamp) }
+fn Stat.name(s: Stat) -> str {
+    match s { .VarPop => "var_pop", .VarSamp => "var_samp", .DevPop => "stddev_pop", .DevSamp => "stddev_samp", .CovarPop => "covar_pop", .CovarSamp => "covar_samp", .Corr => "corr", .Count => "regr_count", .AvgX => "regr_avgx", .AvgY => "regr_avgy",
+        .Sxx => "regr_sxx", .Syy => "regr_syy", .Sxy => "regr_sxy", .Slope => "regr_slope", .Intercept => "regr_intercept", .Fit => "regr_r2" }
+}
+
+/// Takes in a value, or a pair of them. The sums of squares are of the distance to the mean, after Youngs and Cramer.
+/// `sums` has the sum of x and its squares, of y and its squares, and of both.
+fn Tally.add_stat(mut t: Tally, s: Stat, args: Vec<Value>) fails { SqlError } {
+    if s.of_two() && args[1].is_null() { t.count -= 1; return }
+    if args[0] is .Num(d) {
+        // Exactly: the sum, and that of the squares.
+        t.exact = numeric_add(t.exact, d)?
+        let square = decimal.Decimal.checked_mul(d, d) ?? fail too_precise()
+        t.best = .Num(if t.best is .Num(had) { numeric_add(had, square)? } else { square })
+        return
+    }
+    let (x, y): (f64, f64) = if s.of_two() { (float_of(args[1]), float_of(args[0])) } else { (float_of(args[0]), 0.0) }
+    if t.sums.len() == 0 { t.sums = [0.0, 0.0, 0.0, 0.0, 0.0] }
+    let n = t.count.to_f64()
+    t.sums[0] += x
+    t.sums[2] += y
+    if t.count > 1 {
+        let (dx, dy) = (x * n - t.sums[0], y * n - t.sums[2])
+        let scale = 1.0 / (n * (n - 1.0))
+        t.sums[1] += dx * dx * scale
+        t.sums[3] += dy * dy * scale
+        t.sums[4] += dx * dy * scale
+    } else if !std.f64.is_finite(x) || !std.f64.is_finite(y) { t.sums[1] = std.f64.NAN; t.sums[3] = std.f64.NAN; t.sums[4] = std.f64.NAN }
+}
+fn Tally.stat(t: Tally, s: Stat, ty_: Ty) -> Value fails { SqlError } {
+    if s is .Count { return .Int(t.count) }
+    if t.count == 0 || (t.count == 1 && s is .VarSamp | .DevSamp | .CovarSamp) { return .Null }
+    if ty_.is(.Numeric) {
+        let n = decimal.Decimal.from_i64(t.count)
+        let .Num(squares) = t.best else { return .Null }
+        let top = numeric_add(decimal.Decimal.checked_mul(n, squares) ?? fail too_precise(), (decimal.Decimal.checked_mul(t.exact, t.exact) ?? fail too_precise()).neg())?
+        if top.is_zero() || top.is_negative() { return .Num(decimal.Decimal.ZERO) }
+        let under = decimal.Decimal.checked_mul(n, if s is .VarPop | .DevPop { n } else { decimal.Decimal.from_i64(t.count - 1) }) ?? fail too_precise()
+        let var = numeric_divide(top, under)?
+        return .Num(if s is .DevPop | .DevSamp { root(var, var.scale().to_i64())? } else { var })
+    }
+    let n = t.count.to_f64()
+    let (sx, xx, sy, yy, xy) = (t.sums[0], t.sums[1], t.sums[2], t.sums[3], t.sums[4])
+    .Float(match s {
+        .VarPop => xx / n, .VarSamp => xx / (n - 1.0), .DevPop => std.f64.sqrt(xx / n), .DevSamp => std.f64.sqrt(xx / (n - 1.0)),
+        .CovarPop => xy / n, .CovarSamp => xy / (n - 1.0), .AvgX => sx / n, .AvgY => sy / n, .Sxx => xx, .Syy => yy, .Sxy => xy,
+        .Corr => { if xx == 0.0 || yy == 0.0 { return .Null }; std.num.clamp<f64>(xy / std.f64.sqrt(xx * yy), -1.0, 1.0) }
+        .Slope => { if xx == 0.0 { return .Null }; xy / xx }
+        .Intercept => { if xx == 0.0 { return .Null }; (sy - sx * xy / xx) / n }
+        _ => { if xx == 0.0 { return .Null }; if yy == 0.0 { 1.0 } else { xy * xy / (xx * yy) } }
+    })
+}
+/// `&`, `|` and `#` of integers or of strings of bits.
+fn bits_of_both(f: Sum, a: Value, b: Value) -> Value fails { SqlError } {
+    if a is .Int(x) && b is .Int(y) { return .Int(match f { .BitAnd => x & y, .BitOr => x | y, _ => x ^ y }) }
+    let .Text(x) = a else { return .Null }
+    let .Text(y) = b else { return .Null }
+    if x.len() != y.len() { fail bad("22026", "cannot ${match f { .BitAnd => "AND", .BitOr => "OR", _ => "XOR" }} bit strings of different sizes") }
+    let out: Vec<u8> = []
+    for i in 0..x.len() { let (p, q) = (x.byte(i) == '1', y.byte(i) == '1'); out.push(if (match f { .BitAnd => p && q, .BitOr => p || q, _ => p != q }) { '1' } else { '0' }) }
+    .Text(std.text.from_utf8_lossy(out))
+}
+
+// -- numeric -----------------------------------------------------------------
+
+priv const LN2: str = "0.6931471805599453094172321215"
+priv const LN10: str = "2.302585092994045684017991455"
+priv fn times(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { SqlError } { decimal.Decimal.mul_with(a, b, .HalfEven) ?? fail too_precise() }
+priv fn over_by(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    try { decimal.Decimal.div_with(a, b, .HalfEven)? } catch { _ => fail too_precise() }
+}
+priv fn plus(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { SqlError } { decimal.Decimal.add_with(a, b, .HalfEven) ?? fail too_precise() }
+priv fn to_scale(d: decimal.Decimal, scale: i64) -> decimal.Decimal fails { SqlError } {
+    if scale > 28 { fail too_precise() }
+    decimal.Decimal.rescale(d, std.num.max(scale, 0).to_u8(), .HalfAwayFromZero) ?? fail too_precise()
+}
+/// Where the first digit of a number stands: 0 for 1 to 9, 1 for 10 to 99, -1 for 0.1 to 0.9.
+priv fn place_of(d: decimal.Decimal) -> i64 {
+    if d.is_zero() { return 0 }
+    let s = d.abs().to_str()
+    let point = std.bytes.find_byte(s, 0, s.len(), '.')
+    if !s.starts_with("0") { return point.to_i64() - 1 }
+    let at = point + 1
+    while at < s.len() && s.byte(at) == '0' { at += 1 }
+    point.to_i64() - at.to_i64()
+}
+/// The square root, by Newton.
+priv fn root(d: decimal.Decimal, scale: i64) -> decimal.Decimal fails { SqlError } {
+    if d.is_zero() { return to_scale(d, scale)? }
+    let x = decimal.Decimal.from_f64(std.f64.sqrt(d.to_f64())) ?? fail too_precise()
+    if x.is_zero() { fail too_precise() }
+    let half = decimal.Decimal.from_i64_scale(5, 1) ?? fail too_precise()
+    for _ in 0..3 { x = times(plus(x, over_by(d, x)?)?, half)? }
+    to_scale(x, scale)?
+}
+fn numeric_sqrt(d: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    if d.is_negative() && !d.is_zero() { fail bad("2201F", "cannot take square root of a negative number") }
+    // The digits come in groups of four.
+    root(d, std.num.max(17 - (floor_div(place_of(d), 4) + 1) * 2, d.scale().to_i64()))?
+}
+priv fn log_bad(d: decimal.Decimal) fails { SqlError } {
+    if d.is_zero() { fail bad("2201E", "cannot take logarithm of zero") }
+    if d.is_negative() { fail bad("2201E", "cannot take logarithm of a negative number") }
+}
+/// The natural logarithm, with all the digits there are.
+priv fn log_of(d: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    let one = decimal.Decimal.ONE
+    let two = decimal.Decimal.from_i64(2)
+    let x = d
+    let halvings: i64 = 0
+    while x.gt(parse_numeric("1.4")?) { x = over_by(x, two)?; halvings += 1 }
+    while x.lt(parse_numeric("0.7")?) { x = times(x, two)?; halvings -= 1 }
+    let z = over_by(plus(x, one.neg())?, plus(x, one)?)?
+    let square = times(z, z)?
+    let (sum, term) = (z, z)
+    for k in 1i64..40 {
+        term = times(term, square)?
+        let part = over_by(term, decimal.Decimal.from_i64(2 * k + 1))?
+        if part.is_zero() { break }
+        sum = plus(sum, part)?
+    }
+    plus(times(sum, two)?, times(parse_numeric(LN2)?, decimal.Decimal.from_i64(halvings))?)?
+}
+/// How many digits Postgres shows after the point of a logarithm.
+priv fn log_scale(x: decimal.Decimal, out: decimal.Decimal) -> i64 fails { SqlError } {
+    let far = plus(x, decimal.Decimal.ONE.neg())?
+    let near = x.ge(parse_numeric("0.9")?) && x.le(parse_numeric("1.1")?) && !far.is_zero()
+    std.num.max(16 - (if near { place_of(far) } else { std.num.max(place_of(out), 0) }), x.scale().to_i64())
+}
+fn numeric_ln(d: decimal.Decimal) -> decimal.Decimal fails { SqlError } { log_bad(d)?; let out = log_of(d)?; to_scale(out, log_scale(d, out)?)? }
+fn numeric_log10(d: decimal.Decimal) -> decimal.Decimal fails { SqlError } { log_bad(d)?; let ln = log_of(d)?; to_scale(over_by(ln, parse_numeric(LN10)?)?, log_scale(d, ln)?)? }
+fn numeric_log(base: decimal.Decimal, d: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    log_bad(base)?
+    log_bad(d)?
+    let under = log_of(base)?
+    if under.is_zero() { fail bad("22012", "division by zero") }
+    let out = over_by(log_of(d)?, under)?
+    to_scale(out, std.num.max(16 - std.num.max(place_of(out), 0), std.num.max(base.scale(), d.scale()).to_i64()))?
+}
+/// e to the power of a number, with all the digits there are.
+priv fn exp_of(y: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    let ln2 = parse_numeric(LN2)?
+    let k = decimal.Decimal.to_i64_trunc(over_by(y, ln2)?) ?? fail too_precise()
+    if k > 93 || k < -93 { fail too_precise() }
+    let rest = plus(y, times(ln2, decimal.Decimal.from_i64(k))?.neg())?
+    let (sum, term) = (decimal.Decimal.ONE, decimal.Decimal.ONE)
+    for n in 1i64..40 { term = over_by(times(term, rest)?, decimal.Decimal.from_i64(n))?; if term.is_zero() { break }; sum = plus(sum, term)? }
+    let two = decimal.Decimal.from_i64(2)
+    let many = decimal.Decimal.ONE
+    for _ in 0..(if k < 0 { -k } else { k }) { many = times(many, two)? }
+    if k < 0 { over_by(sum, many)? } else { times(sum, many)? }
+}
+/// Postgres shows 17 digits, or more when a number given has more after the point.
+priv fn power_scale(out: decimal.Decimal, least: i64) -> i64 {
+    let p = place_of(out)
+    // Below 1 the place is that of the power of ten next to it.
+    if p < 0 && out.abs().to_str().replace("0", "").replace(".", "") == "1" { p = p - 1 }
+    std.num.max(std.num.max(16 - (if p < 0 { p + 1 } else { p }), least), 0)
+}
+fn numeric_exp(y: decimal.Decimal) -> decimal.Decimal fails { SqlError } { let out = exp_of(y)?; to_scale(out, power_scale(out, y.scale().to_i64()))? }
+fn numeric_power(x: decimal.Decimal, y: decimal.Decimal) -> decimal.Decimal fails { SqlError } {
+    let least = std.num.max(x.scale(), y.scale()).to_i64()
+    if x.is_zero() {
+        if y.is_negative() && !y.is_zero() { fail bad("2201F", "zero raised to a negative power is undefined") }
+        return to_scale(if y.is_zero() { decimal.Decimal.ONE } else { x }, 16)?
+    }
+    let out = if y.is_integer() {
+        let n = decimal.Decimal.to_i64_trunc(y) ?? fail too_precise()
+        let left = if n < 0 { -n } else { n }
+        let (all, base) = (decimal.Decimal.ONE, x)
+        while left > 0 { if left % 2 == 1 { all = times(all, base)? }; left = left / 2; if left > 0 { base = times(base, base)? } }
+        if n < 0 { if all.is_zero() { fail too_precise() }; over_by(decimal.Decimal.ONE, all)? } else { all }
+    } else {
+        if x.is_negative() { fail bad("2201F", "a negative number raised to a non-integer power yields a complex result") }
+        exp_of(times(log_of(x)?, y)?)?
+    }
+    to_scale(out, power_scale(out, least))?
+}

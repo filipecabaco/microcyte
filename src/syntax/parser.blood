@@ -1,0 +1,130 @@
+namespace microcyte
+// Reads statements. What Postgres knows and we do not is told apart from what is no SQL.
+
+const MAX_DEPTH: u64 = 100
+/// How high the tree of an expression can be. `1 + 1 + 1` is one higher with each `+`.
+pub const MAX_HEIGHT: u64 = 400
+
+struct Parser { sql: str, words: Vec<Placed>, i: u64 = 0, depth: u64 = 0, excluding: bool = false, bare: bool = false,
+    /// The height of the highest expression since this was last set to 0.
+    height: u64 = 0, locking: bool = false, nowait: bool = false, waits: bool = false,
+    /// The table that `SELECT INTO` makes.
+    into: Option<(Name, Life)> = .None, takes_into: bool = false,
+    /// What is said when a query here changes data in its `WITH`, if not that it should be at the top.
+    no_changes: str = "",
+    /// Where names of types stand that are not of every database.
+    places: Vec<(u64, u64, Name)> = [],
+    /// Collations that only this database can have, with their places.
+    strange: Vec<(str, u64)> = [] }
+
+/// Every statement of a query, split at `;`.
+fn parse(sql: str) -> Vec<Statement> fails { SqlError } {
+    let (out, strange) = parse_all(sql)?
+    for (_, name, at) in strange { fail bad_at("42704", "collation \"$name\" for encoding \"UTF8\" does not exist", at) }
+    out
+}
+/// As `parse`, and says which collations have to be there: the number of the statement, a name and its place.
+fn parse_all(sql: str) -> (Vec<Statement>, Vec<(u64, str, u64)>) fails { SqlError } {
+    let p = Parser { sql: sql.clone(), words: lex(sql)? }
+    let out: Vec<Statement> = []
+    let strange: Vec<(u64, str, u64)> = []
+    while true {
+        while p.take(";") {}
+        if p.words[p.i].token == .End { break }
+        p.height = 0
+        out.push(p.statement()?)
+        for (name, at) in p.strange { strange.push((out.len() - 1, name.clone(), at)) }
+        p.strange = []
+        if p.words[p.i].token != .End { p.need(";")? }
+    }
+    (move out, move strange)
+}
+
+// -- words -------------------------------------------------------------------
+
+fn Parser.pos(p: Parser) -> Pos { Pos { at: p.words[p.i].from_ + 1 } }
+fn Parser.wrong(p: Parser) -> SqlError {
+    let w = p.words[p.i]
+    if w.token == .End { return bad_at("42601", "syntax error at end of input", w.from_ + 1) }
+    syntax(p.sql[w.from_..w.to], w.from_ + 1)
+}
+fn Parser.sees_at(p: Parser, ahead: u64, w: str) -> bool {
+    if p.i + ahead >= p.words.len() { return false }
+    match p.words[p.i + ahead].token { .Word(x) => x == w, .Op(x) => x == w, _ => false }
+}
+fn Parser.sees(p: Parser, w: str) -> bool { p.sees_at(0, w) }
+fn Parser.take(mut p: Parser, w: str) -> bool { if p.sees(w) { p.i += 1; true } else { false } }
+/// Takes some words in a row, or none of them.
+fn Parser.take_all(mut p: Parser, ws: [str]) -> bool {
+    for i in 0..ws.len() { if !p.sees_at(i, ws[i]) { return false } }
+    p.i += ws.len()
+    true
+}
+fn Parser.need(mut p: Parser, w: str) fails { SqlError } { if !p.take(w) { fail p.wrong() } }
+
+/// The function that `AT TIME ZONE` is. It is written as that again when its name has the schema.
+const AT_ZONE: str = "pg_catalog.timezone"
+/// Words that cannot name a table or column without quotes.
+fn is_reserved(w: str) -> bool {
+    match w {
+        "all" | "analyse" | "analyze" | "and" | "any" | "asymmetric" | "symmetric" | "current_catalog" | "current_role" | "deferrable" | "initially" | "placing" | "variadic" | "array" | "as" | "asc" | "both" | "case" | "cast" | "check" | "collate" | "column" | "constraint" | "create" | "current_date"
+        | "current_timestamp" | "current_time" | "localtime" | "localtimestamp" | "current_user" | "default" | "desc" | "distinct" | "do" | "else" | "end" | "except" | "false" | "for" | "foreign" | "from" | "grant" | "group"
+        | "having" | "in" | "intersect" | "into" | "lateral" | "leading" | "limit" | "not" | "null" | "offset" | "on" | "only" | "or" | "order" | "primary" | "references"
+        | "returning" | "select" | "session_user" | "some" | "table" | "then" | "to" | "trailing" | "true" | "union" | "unique" | "user" | "using" | "when" | "where"
+        | "window" | "with" | "cross" | "full" | "ilike" | "inner" | "is" | "isnull" | "join" | "left" | "like" | "natural" | "notnull" | "outer" | "right" | "similar" => true,
+        _ => false,
+    }
+}
+fn Parser.name(mut p: Parser) -> str fails { SqlError } {
+    let found = match p.words[p.i].token { .Name(n) => n.clone(), .Word(w) => if is_reserved(w) { fail p.wrong() } else { w.clone() }, _ => fail p.wrong() }
+    p.i += 1
+    found
+}
+/// After `AS`, and after a point, any word is a name.
+fn Parser.label(mut p: Parser) -> str fails { SqlError } {
+    let found = match p.words[p.i].token { .Name(n) => n.clone(), .Word(w) => w.clone(), _ => fail p.wrong() }
+    p.i += 1
+    found
+}
+/// A number, as it is written.
+fn Parser.digits(mut p: Parser) -> str fails { SqlError } {
+    let .Number(n) = p.words[p.i].token else { fail p.wrong() }
+    let n = n.clone()
+    p.i += 1
+    n
+}
+fn Parser.names(mut p: Parser) -> Vec<str> fails { SqlError } {
+    p.need("(")?
+    let out = [p.name()?]
+    while p.take(",") { out.push(p.name()?) }
+    p.need(")")?
+    out
+}
+fn Parser.asks_whence(p: Parser) -> bool { p.words.any({ w => w.token == .Word("tableoid") }) }
+/// A table that something is done with, and `ONLY` when those that come from it are left alone.
+fn Parser.only_name(mut p: Parser) -> Name fails { SqlError } {
+    let only = p.take("only")
+    let inside = only && p.take("(")
+    let name = p.table_name()?
+    if inside { p.need(")")? }
+    let _ = p.take("*")
+    name.only = only
+    name
+}
+fn Parser.table_name(mut p: Parser) -> Name fails { SqlError } {
+    let pos = p.pos().at
+    let first = p.name()?
+    if !p.take(".") { return Name { name: move first } }
+    let out = Name { schema: move first, name: p.label()? }
+    if p.sees(".") { fail bad_at("0A000", "cross-database references are not implemented", pos) }
+    out
+}
+/// `and chain` or `and no chain` at the end of a transaction.
+fn Parser.chains(mut p: Parser) -> bool fails { SqlError } {
+    if !p.take("and") { return false }
+    let yes = !p.take("no")
+    p.need("chain")?
+    yes
+}
+fn Parser.if_exists(mut p: Parser) -> bool { p.take_all(["if", "exists"]) }
+fn Parser.if_missing(mut p: Parser) -> bool { p.take_all(["if", "not", "exists"]) }

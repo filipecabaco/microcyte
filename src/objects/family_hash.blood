@@ -1,0 +1,88 @@
+namespace microcyte
+// The hash by which Postgres deals rows out to the parts of a table.
+
+/// `hash_bytes_extended` of Bob Jenkins, as Postgres has it, over words of the machine that are little endian.
+@overflow(wrap) priv fn rotated(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
+@overflow(wrap) fn mixed(move s: [u32; 3]) -> [u32; 3] {
+    let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
+    a = a - c; a = a ^ rotated(c, 4); c = c + b
+    b = b - a; b = b ^ rotated(a, 6); a = a + c
+    c = c - b; c = c ^ rotated(b, 8); b = b + a
+    a = a - c; a = a ^ rotated(c, 16); c = c + b
+    b = b - a; b = b ^ rotated(a, 19); a = a + c
+    c = c - b; c = c ^ rotated(b, 4); b = b + a
+    [a, b, c]
+}
+@overflow(wrap) fn finished(move s: [u32; 3]) -> u64 {
+    let (a, b, c): (u32, u32, u32) = (s[0], s[1], s[2])
+    c = c ^ b; c = c - rotated(b, 14)
+    a = a ^ c; a = a - rotated(c, 11)
+    b = b ^ a; b = b - rotated(a, 25)
+    c = c ^ b; c = c - rotated(b, 16)
+    a = a ^ c; a = a - rotated(c, 4)
+    b = b ^ a; b = b - rotated(a, 14)
+    c = c ^ b; c = c - rotated(b, 24)
+    (b.to_u64() << 32) | c.to_u64()
+}
+priv const SEED_HIGH: u32 = 0x7A5B2236
+priv const SEED_LOW: u32 = 0x7996DCFD
+@overflow(wrap) priv fn hash_bytes(k: Vec<u8>) -> u64 {
+    let first: u32 = 0x9e3779b9u32 + k.len().to_u32() + 3923095u32
+    let s: [u32; 3] = mixed([first + SEED_HIGH, first + SEED_LOW, first])
+    let at: u64 = 0
+    while k.len() - at >= 12 {
+        s = mixed([s[0] + word_at(k, at, 4), s[1] + word_at(k, at + 4, 4), s[2] + word_at(k, at + 8, 4)])
+        at += 12
+    }
+    // The lowest byte of the last word is that of the length.
+    let left = k.len() - at
+    finished([s[0] + word_at(k, at, std.num.min(left, 4)), s[1] + (if left > 4 { word_at(k, at + 4, std.num.min(left - 4, 4)) } else { 0u32 }), s[2] + (if left > 8 { word_at(k, at + 8, left - 8) << 8 } else { 0u32 })])
+}
+fn word_at(k: Vec<u8>, at: u64, size: u64) -> u32 { let out: u32 = 0; for i in 0..size { out = out | (k[at + i].to_u32() << (8 * i).to_u32()) }; out }
+@overflow(wrap) priv fn hash_word(k: u32) -> u64 {
+    let first: u32 = 0x9e3779b9u32 + 4u32 + 3923095u32
+    let s = mixed([first + SEED_HIGH, first + SEED_LOW, first])
+    finished([s[0] + k, s[1], s[2]])
+}
+/// The same 64 bits, without a sign.
+fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { ~((-(n + 1)).to_u64()) } }
+@overflow(wrap) priv fn hash_long(n: i64) -> u64 { let u = bits_of(n); let low = (u & 0xffff_ffff).to_u32(); let high = (u >> 32).to_u32(); hash_word(low ^ (if n >= 0 { high } else { ~high })) }
+@overflow(wrap) priv fn combined(a: u64, b: u64) -> u64 { a ^ (b + 0x49a0f4dd15e5a8e3u64 + (a << 54) + (a >> 7)) }
+priv fn hash_row(key: Vec<Value>, types: Vec<Ty>) -> u64 fails { SqlError } {
+    let out: u64 = 0
+    for i in 0..key.len() {
+        let t = types[i]
+        let h: u64 = match key[i] {
+            .Null => continue,
+            // Postgres counts days and microseconds from the year 2000.
+            .Int(n) if t.is_time() && is_endless(n) => if t.is(.Date) { hash_word(if n > 0 { 0x7fffffff } else { 0x80000000 }) } else { hash_long(n) },
+            .Int(n) if t.is(.Date) => hash_word((bits_of(n - 10957) & 0xffff_ffff).to_u32()),
+            .Int(n) if t.is(.Timestamp) || t.is(.Timestamptz) => hash_long(n - 946684800000000),
+            .Int(n) => if t.is(.Int2) || t.is(.Int4) || t.is(.Date) || t.is(.Oid) || t.is(.Enum) {
+                hash_word((bits_of(n) & 0xffff_ffff).to_u32())
+            } else if t.is(.Int8) || t.is(.Timestamp) || t.is(.Timestamptz) || t.is(.Time) {
+                hash_long(n)
+            } else {
+                fail unhashed(t)
+            },
+            .Bool(on) => hash_word(if on { 1 } else { 0 }),
+            .Text(s) => if t.is(.Uuid) { hash_bytes(uuid_bytes(s)) } else if t.is_text() { hash_bytes(std.bytes.of_str(s)) } else { fail unhashed(t) },
+            .Padded(s) => hash_bytes(std.bytes.of_str(unpadded(s))),
+            .Bytes(v) => hash_bytes(v.clone()),
+            _ => fail unhashed(t),
+        }
+        out = combined(out, h)
+    }
+    out
+}
+fn uuid_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for c in std.bytes.of_str(s) {
+        if c == '-' { continue }
+        let d: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if high is .Some(h) { out.push(h * 16 + d); high = .None } else { high = .Some(d) }
+    }
+    out
+}
+priv fn unhashed(t: Ty) -> SqlError { unsupported("PARTITION BY HASH over type ${t.name()}", 0) }

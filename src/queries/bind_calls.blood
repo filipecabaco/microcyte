@@ -1,0 +1,431 @@
+namespace microcyte
+// What a call means: which function or aggregate is asked for, and what its arguments are turned into.
+
+/// The functions of enums and ranges, and types that are used as functions.
+priv fn Binder.typed_call(b: Binder, db: Db, name: str, all: Vec<Bound>, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let first = if all.len() > 0 { all[0].ty } else { ty(.Unknown) }
+    if name is "enum_range" | "enum_first" | "enum_last" && all.len() > 0 {
+        let t = if first.is(.Unknown) && all.len() == 2 { all[1].ty } else { first }
+        let .Some(i) = db.type_object(t.id, b.me) else { return .None }
+        if !t.is(.Enum) { return .None }
+        let sorts: Vec<i64> = [db.objects[i].numbers[1 + 2 * k] for k in 0..db.objects[i].texts.len()]
+        sorts.sort()
+        if name != "enum_range" { return .Some(bound(.Const(if sorts.len() == 0 { .Null } else { .Int(sorts[if name == "enum_first" { 0 } else { sorts.len() - 1 }]) }), t)) }
+        let (least, most) = (std.i64.MIN, std.i64.MAX)
+        if all.len() == 2 {
+            let ends: Vec<Option<i64>> = []
+            for a in all {
+                let n = b.turn(db, a.clone(), t)?
+                ends.push(match n { .Const(.Int(v)) => .Some(v), .Const(_) => .None, _ => fail unsupported("enum_range() with anything but constants", pos.at) })
+            }
+            least = ends[0] ?? least
+            most = ends[1] ?? most
+        }
+        return .Some(bound(.Const(.Array([Value.Int(n) for n in sorts if n >= least && n <= most])), t.list()))
+    }
+    if name is "lower" | "upper" | "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" && all.len() == 1 && first.is(.Range) {
+        let of = db.range_of(first.id)
+        return .Some(bound(.Call { f: .RangePart, args: [all[0].node.clone(), .Const(text(name))], types: [first, ty(.Text)] }, if name is "lower" | "upper" { of.base() } else { ty(.Bool) }))
+    }
+    let .Some(t) = db.type_in(called_name(name), b.me) else { return .None }
+    if t.is(.Range) && all.len() is 2 | 3 {
+        let of = db.range_of(t.id)
+        let nodes: Vec<Node> = []
+        for i in 0..2 { if !turns_into(all[i].ty, of) { return .None }; nodes.push(b.turn(db, all[i].clone(), of)?) }
+        if all.len() == 3 { if !turns_into(all[2].ty, ty(.Text)) { return .None }; nodes.push(b.turn(db, all[2].clone(), ty(.Text))?) }
+        return .Some(bound(.Call { f: .RangeMake, args: move nodes, types: [of.base(), of.base(), ty(.Text)] }, t))
+    }
+    if all.len() == 1 && db.casts_to(first, t, b.me) { return .Some(Bound { node: convert(db, all[0].clone(), t, -1, true, b.me)?, ty: t.base(), domain: t.domain }) }
+    .None
+}
+/// `to_jsonb(t)`, where `t` is a table of the query: the row as an object.
+priv fn Binder.json_row(mut b: Binder, db: Db, name: str, args: Vec<Expr>) -> Option<Bound> fails { SqlError } {
+    let .Some(row) = b.whole_row(db, name, args) else { return .None }
+    let noting = std.mem.replace(mut b.noting, false)
+    let got: Result<Bound, SqlError> = try b.expr(db, row)
+    b.noting = noting
+    let x = got?
+    if x.ty.is(.Unknown) { x.ty = ty(if name.contains("jsonb") { .Jsonb } else { .Json }) }
+    .Some(move x)
+}
+priv fn Binder.whole_row(mut b: Binder, db: Db, name: str, args: Vec<Expr>) -> Option<Expr> {
+    if args.len() != 1 || !(name is "row_to_json" | "to_json" | "to_jsonb" | "json_agg" | "jsonb_agg") { return .None }
+    let (parts, pos, star): (Vec<str>, Pos, bool) = match args[0] { .Column { parts, pos } => (parts.clone(), pos, false), .Star { table: .Some(t), pos } => ([t.clone()], pos, true), _ => return .None }
+    if parts.len() != 1 { return .None }
+    let level = b.scopes.len()
+    while level > 0 {
+        level -= 1
+        if !star && b.scopes[level].columns.any({ c => c.name == parts[0] || (c.lone && c.table == parts[0]) }) { return .None }
+        let out: Vec<Expr> = []
+        let all: Option<Expr> = .None
+        let of: i64 = 0
+        if b.scopes[level].empties.contains(parts[0]) && !(b.scopes[level].columns.len() > 0 || b.scopes[level].empties.len() > 1) {
+            return .Some(call(if name.contains("jsonb") { "jsonb_build_object" } else { "row_json" }, [], pos))
+        }
+        let sure = false
+        for at in 0..b.scopes[level].columns.len() {
+            let c = b.scopes[level].columns[at]
+            if c.hidden || (c.table != parts[0] && c.table != "$LATE${parts[0]}") { continue }
+            sure = c.sure
+            let title = c.name.clone()
+            // A row of a table has the names that its columns have now.
+            if c.from_table != 0 && c.number > 0 && db.table_of(c.from_table, b.me) is .Some(i) {
+                of = c.from_table
+                if c.number.to_u64() <= db.tables[i].columns.len() { title = db.tables[i].columns[c.number.to_u64() - 1].name.clone() }
+            }
+            let same = [o.number for o in b.scopes[level].columns if o.table == c.table && o.name == c.name].len() > 1
+            let x: Expr = .Column { parts: if same { ["$PLACE$level$PLACE$at"] } else { [c.table.clone(), c.name.clone()] }, pos }
+            let none: Expr = .IsNull { x: x.clone(), negated: false }
+            all = .Some(if all is .Some(y) { .Binary { op: "and", l: y.clone(), r: move none, pos } } else { move none })
+            out.push(.Text(move title))
+            out.push(move x)
+        }
+        if out.len() > 0 {
+            b.note_whole(pos, parts[0], of, of)
+            let n = out.len() / 2
+            let call: Expr = call(if name.contains("jsonb") { "jsonb_build_object" } else { "row_json" }, move out, pos)
+            // Next to another table there may be no such row at all.
+            if b.scopes[level].columns.find_index({ c => c.hidden && c.name == THERE && c.table == parts[0] }) is .Some(at) {
+                all = .Some(.IsNull { x: .Column { parts: ["$PLACE$level$PLACE$at"], pos }, negated: false })
+            }
+            if !sure && n < b.scopes[level].columns.len() && all is .Some(none) {
+                return .Some(.Case { on: .None, arms: [Arm { when: none.clone(), then: .Null }], other: .Some(move call) })
+            }
+            return .Some(move call)
+        }
+    }
+    // `to_jsonb(new)` in a trigger
+    if b.stored == 0 && (name.starts_with("to_") || name.starts_with("row_")) && has_name(b.vars, parts[0]) is .Some(i) && b.vars[i].shaped {
+        b.unfit = true
+        if b.vars[i].value.is_null() { return .Some(.Null) }
+        let out: Vec<Expr> = []
+        for (n, _, _) in b.vars[i].fields { out.push(.Text(n.clone())); out.push(.Column { parts: [parts[0].clone(), n.clone()], pos }) }
+        return .Some(call(if name.contains("jsonb") { "jsonb_build_object" } else { "row_json" }, move out, pos))
+    }
+    .None
+}
+/// The arguments of a call as the routine takes them.
+fn Binder.call_nodes(mut b: Binder, db: Db, m: Match, all: Vec<Bound>) -> Vec<Node> fails { SqlError } {
+    let out: Vec<Node> = []
+    let takes = m.r.takes()
+    for i in 0..m.types.len() {
+        if m.places[i] is .Some(k) {
+            if db.casts && !turns_into(all[k].ty, m.types[i]) { if db.cast_for(all[k].ty, m.types[i], b.me) is .Some(o) { b.used(o.oid, 0) } }
+            out.push(if all[k].is_row() && m.types[i].is(.Record) && m.types[i].id == 0 { as_loose(all[k]) } else { b.turn(db, all[k].clone(), m.types[i])? })
+            continue
+        }
+        let other = binder(b.me)
+        other.scopes.push(Scope {})
+        out.push(b.turn(db, other.expr(db, parse_expr(takes[i].default)?)?, m.types[i])?)
+    }
+    if m.spread { let last = out.slice(takes.len() - 1, out.len()); out.truncate(takes.len() - 1); out.push(.List(move last)) }
+    out
+}
+/// The types that these are of.
+fn Match.given(m: Match) -> Vec<Ty> {
+    if !m.spread { return m.types.clone() }
+    let n = m.r.takes().len()
+    let out = m.types.slice(0, n - 1)
+    out.push(m.types[n - 1].list())
+    out
+}
+/// Whether a function that gives rows can stand here. If not it is one of a source, or something that cannot have any.
+priv fn Binder.may_spread(b: Binder, pos: Pos) -> bool fails { SqlError } {
+    if b.scopes.len() == 0 { return false }
+    let s = b.scopes[b.scopes.len() - 1]
+    if !s.takes_sets { return false }
+    let hint = "You might be able to move the set-returning function into a LATERAL FROM item."
+    if s.no_sets != "" { fail SqlError { code: "0A000", msg: "set-returning functions are not allowed in ${s.no_sets}", pos: pos.at, hint } }
+    if s.inside_sum { fail SqlError { code: "0A000", msg: "aggregate function calls cannot contain set-returning function calls", pos: pos.at, hint } }
+    if s.inside_window { fail SqlError { code: "0A000", msg: "window function calls cannot contain set-returning function calls", pos: pos.at, hint } }
+    true
+}
+/// Puts a function that gives rows among those of the query. What stands in its place is the value of the row at hand.
+priv fn Binder.spread(mut b: Binder, was: Bound, f: SetFun, args: Vec<Node>, reads: Vec<Node>) -> Bound {
+    let top = b.scopes.len() - 1
+    // It is called for each row of those that its arguments read.
+    let level: u64 = 0
+    for k in 0..b.scopes[top].sets.len() { if reads.any({ n => reads_given(n, k) }) { level = std.num.max(level, b.scopes[top].sets[k].level + 1) } }
+    let k = b.scopes[top].sets.len()
+    b.scopes[top].sets.push(SetTarget { f, args: args.clone(), ty: was.ty, level })
+    let out = was.clone()
+    out.node = .Given(k)
+    for i in 0..out.items.len() { out.items[i].node = .Item { x: .Given(k), i: .Const(.Int(i.to_i64() + 1)) } }
+    out
+}
+priv fn no_shape(name: str) -> SqlError { SqlError { code: "0A000", msg: "could not determine row type for result of $name",
+    hint: "Provide a non-null record argument, or call the function in the FROM clause using a column definition list." } }
+/// A function of ours that gives rows, where values stand.
+priv fn Binder.spread_call(mut b: Binder, db: Db, e: Expr, f: SetFun, name: str, pos: Pos) -> Bound fails { SqlError } {
+    if f is .JsonRows(false, _) {
+        let (args, gives, to) = b.record_args(db, e, [], [])?
+        if gives.len() == 0 { fail no_shape(name) }
+        return bound(.Call { f: .JsonRecord, args: move args, types: [to] }, to)
+    }
+    if b.no_sums != "" { fail bad_at("0A000", "set-returning functions are not allowed in ${b.no_sums}", pos.at) }
+    if !b.may_spread(pos)? { fail unsupported("$name outside of FROM", pos.at) }
+    if f is .JsonRows(_, _) {
+        let (args, gives, to) = b.record_args(db, e, [], [])?
+        if gives.len() == 0 { fail no_shape(name) }
+        return b.spread(bound(.Const(.Null), to), .JsonRows(true, true), args, args)
+    }
+    let (args, gives) = b.set_args(db, e, f, name, true)?
+    let was = bound(.Const(.Null), gives[0].ty)
+    if gives.len() != 1 {
+        was = bound(.Const(.Null), ty(.Record))
+        for g in gives { was.names.push(g.name.clone()); was.row.push(g.ty); was.items.push(bound(.Const(.Null), g.ty)) }
+    }
+    b.spread(was, f, args, args)
+}
+/// A call of a routine that somebody made. `names` are those that the last arguments were given by.
+fn Binder.user_call(mut b: Binder, db: Db, n: Name, all: Vec<Bound>, names: Vec<str>, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let types = [a.whole() for a in all]
+    let .Some(m) = db.call_of(n, types, names, pos.at, b.me)? else { return .None }
+    if m.r.procedure { fail SqlError { code: "42809", msg: "${n.shown()}(${type_names(types)}) is a procedure", pos: pos.at, hint: "To call a procedure, use CALL." } }
+    if m.r.trigger() || m.gives.id == 3838 { fail bad_at("0A000", "trigger functions can only be called as triggers", pos.at) }
+    if b.lasting != "" && m.r.volatile > 0 { fail bad_at("42P17", b.lasting, pos.at) }
+    if !b.who.may(db, "f", m.r.oid, A_EXECUTE, b.me) { fail no_right("function ${m.r.name}") }
+    if m.r.many && b.no_sums != "" && b.no_sums != "GROUP BY" { fail bad_at("0A000", "set-returning functions are not allowed in ${b.no_sums}", pos.at) }
+    let nodes = b.call_nodes(db, m, all)?
+    let gives = m.gives
+    let out = bound(.User { oid: m.r.oid, args: move nodes, types: m.given(), ty: gives, strict: m.r.strict, writes: db.writes(m.r, b.me), many: m.r.many, shape: [] }, gives.base())
+    if gives.is(.Record) && gives.id == 0 {
+        // What is in it is known from its arguments.
+        let node = move out.node
+        out.node = node.clone()
+        let i: i64 = 0
+        for (name, t, size) in m.r.columns(db, b.me) {
+            i += 1
+            out.names.push(name.clone())
+            out.row.push(t.base())
+            out.items.push(Bound { node: .Item { x: node.clone(), i: .Const(.Int(i)) }, ty: t.base(), modifier: size })
+        }
+    }
+    out.domain = gives.domain
+    if m.r.many && b.may_spread(pos)? { let was = move out; return .Some(b.spread(was, .User(0), [was.node.clone()], [x.node.clone() for x in all])) }
+    .Some(move out)
+}
+/// The functions behind `information_schema.columns`, which other programs call too. They take a whole row of `pg_attribute`
+/// and one of `pg_type`, and say what a domain is made of.
+priv fn truth_of(name: str, args: Vec<Expr>) -> Option<Expr> {
+    if !name.contains("_pg_true") || args.len() != 2 { return .None }
+    let .Star { table: a, .. } = args[0] else { return .None }
+    let .Star { table: t, .. } = args[1] else { return .None }
+    let (a, t) = (quote_name(a ?? return .None), quote_name(t ?? return .None))
+    let (base, own) = match called_name(name).name { "_pg_truetypid" => ("typbasetype", "atttypid"), "_pg_truetypmod" => ("typtypmod", "atttypmod"), _ => return .None }
+    let said: Expr = parse_expr("CASE WHEN $t.typtype = 'd' THEN $t.$base ELSE $a.$own END") catch { _ => return .None }
+    .Some(said)
+}
+/// Says what functions that give rows cannot stand in, and gives what was said before.
+fn Binder.no_sets(mut b: Binder, what: str) -> str {
+    if b.scopes.len() == 0 { return "" }
+    let top = b.scopes.len() - 1
+    std.mem.replace(mut b.scopes[top].no_sets, what.clone())
+}
+fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Call { name, args, star, distinct, order, filter, pos } = e else { fail bad("XX000", "not a call") }
+    if name == AT_ZONE { return b.call(db, call("timezone", args.clone(), pos))? }
+    if is_sum(name) || db.is_own_sum(name, b.me) { return b.sum(db, e)? }
+    if window_function(name).is_some() { fail bad_at("42809", "window function $name requires an OVER clause", pos.at) }
+    if b.json_row(db, name, args)? is .Some(row) { return row }
+    if name == OBJECT_ADDRESS && args.len() == 3 { return b.row_query(db, address_query(args, pos)?)? }
+    if truth_of(name, args) is .Some(x) { return b.expr(db, x)? }
+    if name == "row_to_json" && args.len() == 1 && args[0] is .Row { .. } { if row_object(b.expr(db, args[0])?, false) is .Some(n) { return bound(n.clone(), ty(.Json)) } }
+    if name == "row_to_json" && args.len() == 1 {
+        let x = b.expr(db, args[0])?
+        if x.ty.is(.Record) { return bound(.Call { f: .AsJson, args: [if x.is_row() { as_loose(x) } else { x.node.clone() }], types: [x.ty] }, ty(.Json)) }
+        fail no_function(name, [x.ty], pos)
+    }
+    if name == "row_to_json" { fail unsupported("row_to_json() with more than a row", pos.at) }
+    if name == "merge_action" && args.len() == 0 {
+        let level = b.scopes.len()
+        while level > 0 {
+            level -= 1
+            if b.scopes[level].columns.find_index({ x => x.name == ACTION }) is .Some(i) { return b.found(level, i, pos)? }
+        }
+        fail bad_at("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", pos.at)
+    }
+    if star || distinct || order.len() > 0 || filter.is_some() {
+        if has_function(name) { fail bad_at("42809", "$name is not an aggregate function", pos.at) }
+        fail SqlError { code: "42883", msg: "function $name() does not exist", pos: pos.at }
+    }
+    if set_function(name) is .Some(f) && !db.has_routine(called_name(name), b.me) { return b.spread_call(db, e, f, name, pos)? }
+    let all: Vec<Bound> = []
+    let names: Vec<str> = []
+    let around = if name == "coalesce" { b.no_sets("COALESCE") } else { "" }
+    for a in args { if a is .Named { name: n, x, .. } { names.push(n.clone()); all.push(b.expr(db, x)?) } else { all.push(b.expr(db, a)?) } }
+    if name == "coalesce" { let _ = b.no_sets(around) }
+    if name == "make_interval" && !names.contains("VARIADIC") && all.len() < 7 {
+        let places = ["years", "months", "weeks", "days", "hours", "mins", "secs"]
+        let filled: Vec<Bound> = [bound(.Const(if i == 6 { .Float(0.0) } else { .Int(0) }), ty(if i == 6 { .Float8 } else { .Int4 })) for i in 0..7]
+        let good = true
+        let plain = all.len() - names.len()
+        for i in 0..all.len() {
+            if i < plain { filled[i] = all[i].clone(); continue }
+            if places.find_index({ w => w == names[i - plain] }) is .Some(k) { filled[k] = all[i].clone() } else { good = false }
+        }
+        if good { all = move filled; names.clear() }
+    }
+    let n = called_name(name)
+    if n.schema != "" && db.schema(n.schema, b.me).is_none() { fail bad_at("3F000", "schema \"${n.schema}\" does not exist", pos.at) }
+    if db.has_routine(n, b.me) {
+        let types = [a.ty for a in all]
+        let own = n.schema == "" && names.len() == 0 && find_function(name, types) is .Some((_, takes, _)) && takes == types && !types.any({ t => t.is(.Unknown) })
+        if !own { if b.user_call(db, n, all, names, pos)? is .Some(x) { return x } }
+    }
+    if names.len() == 0 && !all.any({ a => a.is_row() }) && db.extra_function(n, [a.ty for a in all], b.me) is .Some((f, takes, gives)) {
+        let nodes: Vec<Node> = []
+        for i in 0..all.len() { nodes.push(b.turn(db, all[i].clone(), takes[i])?) }
+        return bound(.Call { f, args: move nodes, types: move takes }, gives)
+    }
+    if n.schema != "" && names.len() == 0 { if b.typed_call(db, name, all, pos)? is .Some(found) { return found } }
+    if (n.schema != "" || names.len() > 0) && !(n.schema == "information_schema" && has_function(name)) {
+        if names.len() > 0 && has_function(name) { fail unsupported("${if names[0] == "VARIADIC" { "VARIADIC" } else { "a named argument" }} in a call of $name()", pos.at) }
+        fail SqlError { code: "42883",
+            msg: "function ${n.shown()}(${std.text.join([if i + names.len() < all.len() || names[0] == "VARIADIC" { all[i].ty.name() } else { "${names[i + names.len() - all.len()]} => ${all[i].ty.name()}" } for i in 0..all.len()], ", ")}) does not exist",
+            pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
+    }
+    if all.len() == 1 && name is "to_json" | "to_jsonb" | "row_to_json" && row_object(all[0], name == "to_jsonb") is .Some(x) {
+        return bound(x.clone(), ty(if name == "to_jsonb" { .Jsonb } else { .Json }))
+    }
+    if name is "to_json" | "to_jsonb" | "row_json" | "json_build_object" | "jsonb_build_object" | "json_build_array" | "jsonb_build_array" {
+        for i in 0..all.len() { if all[i].is_row() { all[i] = bound(as_loose(all[i]), ty(.Record)) } }
+    } else if all.any({ a => a.is_row() }) { fail unsupported("a row of values given to a function", pos.at) }
+    if name == "pg_typeof" && all.len() == 1 && all[0].domain != 0 { return bound(.Const(.Int(all[0].whole().oid())), ty(.Regtype)) }
+    if name is "enum_range" | "enum_first" | "enum_last" || (all.len() > 0 && all[0].ty.is(.Range)) { if b.typed_call(db, name, all, pos)? is .Some(found) { return found } }
+    match name {
+        "coalesce" => {
+            if all.len() == 0 { fail syntax(")", pos.at) }
+            let (nodes, t) = b.alike(db, move all, "COALESCE", place(args[args.len() - 1]))?
+            return bound(.Coalesce(move nodes), t)
+        }
+        "greatest" | "least" => {
+            let (nodes, t) = b.alike(db, move all, upper(name), pos)?
+            let n = nodes.len()
+            return bound(.Call { f: if name == "greatest" { .Greatest } else { .Least }, args: move nodes, types: Vec.filled<Ty>(n, t) }, t)
+        }
+        "nullif" if all.len() == 2 => {
+            let t = all[0].ty
+            let kept = all[0].node.clone()
+            let same = b.operator(db, "=", all[0].clone(), all[1].clone(), pos)?
+            return bound(.Case { arms: [(move same.node, Node.Const(.Null))], other: move kept }, if t.is(.Unknown) { ty(.Text) } else { t })
+        }
+        "mod" if all.len() == 2 => return b.operator(db, "%", all[0].clone(), all[1].clone(), pos)?,
+        _ => {}
+    }
+    let types = [a.ty for a in all]
+    // The extension has its own ones of these, which do not look at case.
+    if name is "replace" | "split_part" | "strpos" | "position" | "translate" | "regexp_replace" | "regexp_like" | "starts_with" && types.any({ t => t.is(.Citext) }) {
+        fail unsupported("$name() of a citext, unless it is turned into text,", pos.at)
+    }
+    let found = find_function(name, types)
+    if found.is_none() && db.casts { if db.eased(name, types, b.me) is .Some(next) { found = find_function(name, next) } }
+    let .Some((f, takes, gives)) = found else {
+        // A type's name turns a value into it: `text(1)`.
+        if b.typed_call(db, name, all, pos)? is .Some(found) { return found }
+        if set_function(name).is_some() {
+            if b.no_sums != "" { fail bad_at("0A000", "set-returning functions are not allowed in ${b.no_sums}", pos.at) }
+            fail unsupported("$name outside of FROM", pos.at)
+        }
+        let shown = type_names(types)
+        fail SqlError { code: "42883", msg: "function ${called_name(name).shown()}($shown) does not exist", pos: pos.at,
+            hint: if has_function(name) || db.has_routine(called_name(name), b.me) {
+                "No function matches the given name and argument types. You might need to add explicit type casts."
+            } else {
+                "There is no function of this name, or microcyte does not support it."
+            } }
+    }
+    let nodes: Vec<Node> = []
+    let i: u64 = 0
+    for a in move all { nodes.push(b.turn(db, move a, takes[i])?); i += 1 }
+    // The type itself is what is asked for.
+    if f is .PgTypeof { return bound(.Const(.Int(types[0].oid())), ty(.Regtype)) }
+    if f is .ToReg { return bound(.Call { f, args: move nodes, types: [gives] }, gives) }
+    bound(.Call { f, args: move nodes, types: move takes }, gives)
+}
+/// The columns that every table has, besides its own.
+fn is_system_column(name: str) -> bool { name is "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax" }
+/// An aggregate. It is computed with the groups, and read from there.
+priv fn Binder.sum(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Call { pos, .. } = e else { fail bad("XX000", "not a call") }
+    let top = b.scopes.len() - 1
+    // What is in it is looked at first.
+    if b.no_sums is "DEFAULT expressions" | "partition bound" { if e is .Call { args, .. } { for a in args { let _ = b.expr(db, a)? } } }
+    if b.no_sums != "" { fail bad_at("42803", "aggregate functions are not allowed in ${b.no_sums}", pos.at) }
+    if b.scopes[top].inside_sum { fail bad_at("42803", "aggregate function calls cannot be nested", pos.at) }
+    if !b.scopes[top].grouped { fail bad_at("42803", "aggregate functions are not allowed here", pos.at) }
+    b.lowest = std.num.min(b.lowest, top)
+    let nkeys = b.scopes[top].key_types.len()
+    if b.scopes[top].sum_exprs.find_index({ x => x == e }) is .Some(i) { return bound(.Col(nkeys + i), b.scopes[top].sums[i].ty) }
+    b.scopes[top].inside_sum = true
+    let made = b.aggregate(db, e)?
+    b.scopes[top].inside_sum = false
+    let gives = made.ty
+    b.scopes[top].sums.push(move made)
+    b.scopes[top].sum_exprs.push(e.clone())
+    bound(.Col(nkeys + b.scopes[top].sums.len() - 1), gives)
+}
+/// What an aggregate is made of, whether it runs over groups or windows.
+fn Binder.aggregate(mut b: Binder, db: Db, e: Expr) -> Aggregate fails { SqlError } {
+    let .Call { name, args, star, distinct, order, filter, pos } = e else { fail bad("XX000", "not a call") }
+    let all: Vec<Bound> = []
+    let lines = false
+    if b.json_row(db, name, args)? is .Some(row) { all.push(move row); lines = name == "json_agg" } else { for a in args { all.push(b.expr(db, a)?) } }
+    let sorts: Vec<(Node, bool, bool)> = []
+    for o in order { let x = b.expr(db, o.x)?; sorts.push((in_rank(x), o.desc, o.nulls_first)) }
+    b.no_windows = "FILTER"
+    let only: Option<Node> = if filter is .Some(f) { .Some(b.condition(db, f, "FILTER")?) } else { .None }
+    b.no_windows = ""
+    let types = [a.ty for a in all]
+    if db.is_own_sum(name, b.me) && all.any({ a => a.is_row() }) {
+        if b.own_sum(db, name, all, star, pos)? is .Some((nodes, own, gives)) {
+            return Aggregate { f: .Own, args: nodes.clone(), ty: gives, distinct, order: move sorts, filter: move only, own: .Some(own.clone()) }
+        }
+    }
+    if all.len() == 1 && name is "json_agg" | "jsonb_agg" && row_object(all[0], name == "jsonb_agg") is .Some(x) {
+        all[0] = bound(x.clone(), ty(if name == "jsonb_agg" { .Jsonb } else { .Json }))
+        types = [all[0].ty]
+        lines = name == "json_agg"
+    }
+    for i in 0..all.len() { if all[i].is_row() { all[i] = bound(as_loose(all[i]), ty(.Record)) } }
+    if all.any({ a => a.is_row() }) && !(name is "array_agg" | "count" | "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg") {
+        fail unsupported("a row of values given to an aggregate", pos.at)
+    }
+    let .Some((f, takes, gives)) = find_sum(name, types, star) else {
+        if db.is_own_sum(name, b.me) {
+            if b.own_sum(db, name, all, star, pos)? is .Some((nodes, own, gives)) {
+                return Aggregate { f: .Own, args: nodes.clone(), ty: gives, distinct, order: move sorts, filter: move only, own: .Some(own.clone()) }
+            }
+        }
+        fail no_function(name, types, pos)
+    }
+    let nodes: Vec<Node> = []
+    let i: u64 = 0
+    for a in move all { nodes.push(b.turn(db, move a, takes[i])?); i += 1 }
+    // What JSON makes of a value depends on its type.
+    if f is .JsonAgg | .JsonObjectAgg {
+        for i in 0..nodes.len() {
+            nodes[i] = .Call { f: if gives.is(.Json) && (f is .JsonAgg || i == 1) { .AsJson } else { .ToJson }, args: [nodes[i].clone()], types: [takes[i]] }
+        }
+    }
+    Aggregate { f, args: move nodes, ty: gives, distinct, order: move sorts, filter: move only, lines }
+}
+/// Whether an expression has an aggregate of this query in it.
+fn has_sum(e: Expr, own: Vec<str>) -> bool {
+    match e {
+        .Call { name, args, .. } => is_sum(name) || (own.len() > 0 && own.contains(name)) || args.any({ a => has_sum(a, own) }),
+        .Over { call, window } => (if call is .Call { args, filter, .. } { args.any({ a => has_sum(a, own) }) || (if filter is .Some(x) { has_sum(x, own) } else { false }) } else { false }) || window_has_sum(window, own),
+        .Unary { x, .. } => has_sum(x, own), .Cast { x, .. } => has_sum(x, own), .IsNull { x, .. } => has_sum(x, own), .IsBool { x, .. } => has_sum(x, own), .InQuery { x, .. } => has_sum(x, own),
+        .Binary { l, r, .. } => has_sum(l, own) || has_sum(r, own), .IsDistinct { l, r, .. } => has_sum(l, own) || has_sum(r, own),
+        .Case { on, arms, other } => (if on is .Some(x) { has_sum(x, own) } else { false }) || arms.any({ a => has_sum(a.when, own) || has_sum(a.then, own) }) || (if other is .Some(x) { has_sum(x, own) } else { false }),
+        .In { x, list, .. } => has_sum(x, own) || list.any({ y => has_sum(y, own) }),
+        .ArrayList { items, .. } | .Row { items, .. } => items.any({ y => has_sum(y, own) }),
+        .Field { x, .. } => has_sum(x, own),
+        .Quantified { x, array, .. } => has_sum(x, own) || has_sum(array, own),
+        .Item { x, i, .. } => has_sum(x, own) || has_sum(i, own),
+        .Slice { x, from_, to, .. } => has_sum(x, own) || (if from_ is .Some(y) { has_sum(y, own) } else { false }) || (if to is .Some(y) { has_sum(y, own) } else { false }),
+        _ => false,
+    }
+}
+fn window_has_sum(w: WindowSpec, own: Vec<str>) -> bool { w.partition.any({ x => has_sum(x, own) }) || w.order.any({ o => has_sum(o.x, own) }) }
+fn Binder.leave(mut b: Binder) { b.scopes.truncate(b.scopes.len() - 1) }

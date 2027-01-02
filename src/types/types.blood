@@ -1,0 +1,261 @@
+namespace microcyte
+// The types that columns and expressions have, and the errors that a statement can end with.
+
+/// An error as Postgres reports it: `code` is its SQLSTATE, `pos` the 1-based character it points at, or 0.
+@derive(Eq)
+pub struct SqlError { code: str, msg: str, pos: u64 = 0, detail: str = "", hint: str = "", table: str = "", column: str = "", constraint: str = "",
+    /// The schema of the table: its number where the error is made, and its name when it is sent.
+    space: i64 = 0, schema: str = "",
+    /// The number of a domain, and its name when it is sent.
+    of_type: i64 = 0, datatype: str = "",
+    /// Where in routines it happened, and the statement of one that it is about, with the place in that.
+    context: str = "", query: str = "", inner: u64 = 0 }
+
+fn bad(code: str, msg: str) -> SqlError { SqlError { code: code.clone(), msg: msg.clone() } }
+fn bad_at(code: str, msg: str, pos: u64) -> SqlError { SqlError { code: code.clone(), msg: msg.clone(), pos } }
+/// What Postgres can do and this server cannot. It is always said, never guessed around.
+fn unsupported(what: str, pos: u64) -> SqlError {
+    SqlError { code: "0A000", msg: "$what is not supported by microcyte", pos }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Unknown, Bool, Int2, Int4, Int8, Float8, Numeric, Text, Varchar, Char, Name, Date, Timestamp, Timestamptz,
+    Uuid, Json, Jsonb, Oid, Regclass, Regtype, Regnamespace, Regrole, Regconfig, Regdictionary, Regproc, Regprocedure, Void, Bytea, Time, Interval, Citext, Refcursor,
+    Float4, Bpchar, Bit, Varbit, Timetz, Money, Inet, Cidr, Macaddr, Point, Xid, Xid8, Lsn, Snapshot,
+    /// Those of the extensions ltree and isn.
+    Ltree, Lquery, Ltxtquery, Isbn, Isbn13,
+    /// Those that need `id` to say which one is meant. An `Opaque` one can be a column, and only null can be in it.
+    Enum, Record, Range, Opaque,
+    /// A name that nobody looked up yet.
+    Named,
+}
+/// `id` is the number of a type that is not a kind of its own. `domain` is the number of the domain that a column is of; everything
+/// else about it is of the type that the domain is made of. Expressions are never of a domain. Less than 0, it is an array of that domain.
+@derive(Copy, Eq)
+pub struct Ty { kind: Kind, array: bool = false, id: i64 = 0, domain: i64 = 0 }
+
+fn ty(kind: Kind) -> Ty { Ty { kind } }
+fn array_of(kind: Kind) -> Ty { Ty { kind, array: true } }
+/// `int2vector` and `oidvector`, which the catalog has: arrays that are counted from 0 and written without braces. Their number tells them from others.
+const SHORT_VECTOR: i64 = 22
+const OID_VECTOR: i64 = 30
+fn vector_of(kind: Kind) -> Ty { Ty { kind, array: true, id: if kind is .Int2 { SHORT_VECTOR } else { OID_VECTOR } } }
+fn Ty.is_vector(t: Ty) -> bool { t.array && (t.id == SHORT_VECTOR || t.id == OID_VECTOR) }
+/// The type of what is in an array, and that of an array of such.
+fn Ty.item(t: Ty) -> Ty { Ty { kind: t.kind, id: if t.is_vector() { 0 } else { t.id }, domain: if t.domain < 0 { -t.domain } else { 0 } } }
+fn Ty.list(t: Ty) -> Ty { Ty { kind: t.kind, array: true, id: t.id, domain: if t.domain > 0 && !t.array { -t.domain } else { 0 } } }
+fn Ty.base(t: Ty) -> Ty { Ty { kind: t.kind, array: t.array, id: t.id } }
+/// Whether Postgres can put values of a type in a hash table.
+fn no_column(column: str, table: str) -> SqlError { bad("42703", "column \"$column\" of relation \"$table\" does not exist") }
+/// There is no function `name` that takes values of those types.
+fn no_function(name: str, types: Vec<Ty>, pos: Pos) -> SqlError {
+    SqlError { code: "42883", msg: "function $name(${type_names(types)}) does not exist", pos: pos.at,
+        hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
+}
+fn type_names(types: Vec<Ty>) -> str { std.text.join([t.name() for t in types], ", ") }
+fn Ty.hashes(t: Ty) -> bool { !(t.kind is .Bit | .Varbit | .Money | .Opaque | .Point) }
+
+/// Types of Postgres that share a kind: name, oid, oid of the array, size and category.
+const BUILT: [(str, i64, i64, i64, str); 40] = [
+    ("tsvector", 3614, 3643, -1, "U"), ("tsquery", 3615, 3645, -1, "U"), ("xml", 142, 143, -1, "U"), ("jsonpath", 4072, 4073, -1, "U"), ("box", 603, 1020, 32, "G"), ("line", 628, 629, 24, "G"),
+    ("lseg", 601, 1018, 32, "G"), ("path", 602, 1019, -1, "G"), ("polygon", 604, 1027, -1, "G"), ("circle", 718, 719, 24, "G"), ("macaddr8", 774, 775, 8, "U"),
+    ("txid_snapshot", 2970, 2949, -1, "U"), ("regoper", 2203, 2208, 4, "N"),
+    ("regoperator", 2204, 2209, 4, "N"), ("regcollation", 4191, 4192, 4, "N"), ("tid", 27, 1010, 6, "U"), ("cid", 29, 1012, 4, "U"),
+    ("int4multirange", 4451, 6150, -1, "R"), ("nummultirange", 4532, 6151, -1, "R"), ("tsmultirange", 4533, 6152, -1, "R"), ("tstzmultirange", 4534, 6153, -1, "R"), ("datemultirange", 4535, 6155, -1, "R"),
+    ("int8multirange", 4536, 6157, -1, "R"),
+    ("int4range", 3904, 3905, -1, "R"), ("numrange", 3906, 3907, -1, "R"), ("tsrange", 3908, 3909, -1, "R"), ("tstzrange", 3910, 3911, -1, "R"), ("daterange", 3912, 3913, -1, "R"), ("int8range", 3926, 3927, -1, "R"),
+    ("trigger", 2279, 0, 4, "P"), ("record", 2249, 2287, -1, "P"), ("event_trigger", 3838, 0, 4, "P"),
+    ("anyelement", 2283, 0, 4, "P"), ("anyarray", 2277, 0, -1, "P"), ("anynonarray", 2776, 0, 4, "P"), ("anyenum", 3500, 0, 4, "P"), ("anycompatible", 5077, 0, 4, "P"),
+    ("anycompatiblearray", 5078, 0, -1, "P"), ("anycompatiblenonarray", 5079, 0, 4, "P"), ("anycompatiblerange", 5080, 0, -1, "P"),
+]
+fn built(id: i64) -> Option<u64> { if id == 0 || id >= FIRST_OID { return .None }; for i in 0..BUILT.len() { if BUILT[i].1 == id { return .Some(i) } }; .None }
+priv fn built_type(i: u64) -> Ty {
+    let n = BUILT[i].1
+    Ty { kind: if n == 2249 { .Record } else if n >= 3904 && n <= 3926 { .Range } else { .Opaque }, id: if n == 2249 { 0 } else { n } }
+}
+
+/// One line per type: its name in errors and `format_type`, its oid, its array's oid, its size and its category.
+struct Info { name: str, oid: i64, array: i64, size: i64, category: str }
+fn info(k: Kind) -> Info {
+    let (name, oid, array, size, category): (str, i64, i64, i64, str) = match k {
+        .Unknown => ("unknown", 705, 0, -2, "X"),
+        .Bool => ("boolean", 16, 1000, 1, "B"),
+        .Int2 => ("smallint", 21, 1005, 2, "N"),
+        .Int4 => ("integer", 23, 1007, 4, "N"),
+        .Int8 => ("bigint", 20, 1016, 8, "N"),
+        .Float8 => ("double precision", 701, 1022, 8, "N"),
+        .Numeric => ("numeric", 1700, 1231, -1, "N"),
+        .Text => ("text", 25, 1009, -1, "S"),
+        .Varchar => ("character varying", 1043, 1015, -1, "S"),
+        .Char => ("\"char\"", 18, 1002, 1, "Z"),
+        .Name => ("name", 19, 1003, 64, "S"),
+        .Date => ("date", 1082, 1182, 4, "D"),
+        .Timestamp => ("timestamp without time zone", 1114, 1115, 8, "D"),
+        .Timestamptz => ("timestamp with time zone", 1184, 1185, 8, "D"),
+        .Uuid => ("uuid", 2950, 2951, 16, "U"),
+        .Refcursor => ("refcursor", 1790, 2201, -1, "U"),
+        .Json => ("json", 114, 199, -1, "U"),
+        .Jsonb => ("jsonb", 3802, 3807, -1, "U"),
+        .Oid => ("oid", 26, 1028, 4, "N"),
+        .Regclass => ("regclass", 2205, 2210, 4, "N"),
+        .Regtype => ("regtype", 2206, 2211, 4, "N"),
+        .Regnamespace => ("regnamespace", 4089, 4090, 4, "N"),
+        .Regrole => ("regrole", 4096, 4097, 4, "N"),
+        .Regconfig => ("regconfig", 3734, 3735, 4, "N"),
+        .Regdictionary => ("regdictionary", 3769, 3770, 4, "N"),
+        .Regproc => ("regproc", 24, 1008, 4, "N"),
+        .Regprocedure => ("regprocedure", 2202, 2207, 4, "N"),
+        .Void => ("void", 2278, 0, 4, "P"),
+        .Bytea => ("bytea", 17, 1001, -1, "U"),
+        .Time => ("time without time zone", 1083, 1183, 8, "D"),
+        .Interval => ("interval", 1186, 1187, 16, "T"),
+        // An extension in Postgres, where it has another number in every database.
+        .Citext => ("citext", 16300, 16301, -1, "S"),
+        .Ltree => ("ltree", 16302, 16303, -1, "U"),
+        .Lquery => ("lquery", 16304, 16305, -1, "U"),
+        .Ltxtquery => ("ltxtquery", 16306, 16307, -1, "U"),
+        .Isbn => ("isbn", 16308, 16309, 8, "U"),
+        .Isbn13 => ("isbn13", 16310, 16311, 8, "U"),
+        .Float4 => ("real", 700, 1021, 4, "N"),
+        .Bpchar => ("character", 1042, 1014, -1, "S"),
+        .Bit => ("bit", 1560, 1561, -1, "V"),
+        .Varbit => ("bit varying", 1562, 1563, -1, "V"),
+        .Timetz => ("time with time zone", 1266, 1270, 12, "D"),
+        .Money => ("money", 790, 791, 8, "N"),
+        .Inet => ("inet", 869, 1041, -1, "I"),
+        .Cidr => ("cidr", 650, 651, -1, "I"),
+        .Macaddr => ("macaddr", 829, 1040, 6, "U"),
+        .Point => ("point", 600, 1017, 16, "G"),
+        .Xid => ("xid", 28, 1011, 4, "U"),
+        .Xid8 => ("xid8", 5069, 271, 8, "U"),
+        .Lsn => ("pg_lsn", 3220, 3221, 8, "U"),
+        .Snapshot => ("pg_snapshot", 5038, 5039, -1, "U"),
+        .Record => ("record", 2249, 2287, -1, "P"),
+        .Enum => ("anyenum", 3500, 0, 4, "E"),
+        .Range => ("anyrange", 3831, 0, -1, "R"),
+        .Opaque | .Named => ("unknown", 705, 0, -2, "X"),
+    }
+    Info { name, oid, array, size, category }
+}
+/// Its name. That of a type that somebody made is a mark with its number, which `Db.spelled` turns into the name.
+fn Ty.name(t: Ty) -> str {
+    if t.domain < 0 { return "${type_mark(-t.domain)}[]" }
+    if t.domain != 0 { return type_mark(t.domain) }
+    if t.is_vector() { return if t.id == SHORT_VECTOR { "int2vector" } else { "oidvector" } }
+    let one = if built(t.id) is .Some(i) { BUILT[i].0.clone() } else if t.id != 0 { type_mark(t.id) } else { info(t.kind).name }
+    if t.array { "$one[]" } else { one }
+}
+fn type_mark(oid: i64) -> str { "\"\u{1}$oid\"" }
+/// The array of a type that somebody made has the number after it.
+fn Ty.oid(t: Ty) -> i64 {
+    if t.domain < 0 { return 1 - t.domain }
+    if t.domain != 0 { return t.domain }
+    if t.is_vector() { return t.id }
+    if built(t.id) is .Some(i) { return if t.array { BUILT[i].2 } else { BUILT[i].1 } }
+    if t.id != 0 { return if t.array { t.id + 1 } else { t.id } }
+    let i = info(t.kind)
+    if t.array { i.array } else { i.oid }
+}
+fn Ty.size(t: Ty) -> i64 { if t.array { -1 } else if built(t.id) is .Some(i) { BUILT[i].3 } else { info(t.kind).size } }
+/// Whether values of a type can be put in an order, and be told apart.
+fn Ty.sorts(t: Ty) -> bool { !(t.kind is .Lquery | .Ltxtquery | .Json | .Point | .Opaque | .Refcursor | .Xid | .Snapshot) && !(t.kind is .Record && t.id == 0) }
+fn Ty.is(t: Ty, kind: Kind) -> bool { !t.array && t.kind == kind }
+fn Ty.is_int(t: Ty) -> bool { !t.array && t.kind is .Int2 | .Int4 | .Int8 }
+fn Ty.is_number(t: Ty) -> bool { t.is_int() || t.is(.Float8) || t.is(.Numeric) || t.is(.Float4) }
+fn Ty.is_float(t: Ty) -> bool { t.is(.Float8) || t.is(.Float4) }
+fn Ty.is_text(t: Ty) -> bool { !t.array && t.kind is .Text | .Varchar | .Name | .Char }
+fn Ty.is_oid(t: Ty) -> bool { !t.array && t.kind is .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure }
+fn Ty.is_time(t: Ty) -> bool { !t.array && t.kind is .Date | .Timestamp | .Timestamptz }
+fn Ty.is_json(t: Ty) -> bool { !t.array && t.kind is .Json | .Jsonb }
+
+const KINDS: [Kind; 51] = [
+    .Ltree, .Lquery, .Ltxtquery, .Isbn, .Isbn13,
+    .Refcursor, .Xid, .Xid8, .Lsn, .Snapshot,
+    .Regproc, .Regprocedure, .Regconfig, .Regdictionary,
+    .Float4, .Bpchar, .Bit, .Varbit, .Timetz, .Money, .Inet, .Cidr, .Macaddr, .Point,
+    .Bytea, .Time, .Interval, .Citext,
+    .Bool, .Int2, .Int4, .Int8, .Float8, .Numeric, .Text, .Varchar, .Char, .Name, .Date, .Timestamp, .Timestamptz,
+    .Uuid, .Json, .Jsonb, .Oid, .Regclass, .Regtype, .Regnamespace, .Regrole, .Unknown, .Void,
+]
+fn type_of_oid(oid: i64) -> Option<Ty> {
+    for k in KINDS {
+        let i = info(k)
+        if i.oid == oid { return .Some(ty(k)) }
+        if i.array == oid && oid != 0 { return .Some(array_of(k)) }
+    }
+    if oid == 0 { return .None }
+    if oid == SHORT_VECTOR { return .Some(vector_of(.Int2)) }
+    if oid == OID_VECTOR { return .Some(vector_of(.Oid)) }
+    for i in 0..BUILT.len() { if BUILT[i].1 == oid { return .Some(built_type(i)) }; if BUILT[i].2 == oid { return .Some(built_type(i).list()) } }
+    .None
+}
+/// The extension without which there is no such type. A `citext` is known without it too, and only its columns need it.
+fn brought_by(k: Kind) -> str { match k { .Ltree | .Lquery | .Ltxtquery => "ltree", .Isbn | .Isbn13 => "isn", _ => "" } }
+/// The names of types that extensions brought.
+const BROUGHT: [(str, str, Kind); 6] = [("isn", "isbn", .Isbn), ("isn", "isbn13", .Isbn13),("citext", "citext", .Citext), ("ltree", "lquery", .Lquery), ("ltree", "ltxtquery", .Ltxtquery), ("ltree", "ltree", .Ltree)]
+/// The type that a name in SQL means.
+fn type_named(name: str) -> Option<Ty> {
+    if kind_named(name) is .Some(k) { return .Some(ty(k)) }
+    if name == "int2vector" { return .Some(vector_of(.Int2)) }
+    if name == "oidvector" { return .Some(vector_of(.Oid)) }
+    for i in 0..BUILT.len() { if BUILT[i].0 == name { return .Some(built_type(i)) } }
+    .None
+}
+priv fn kind_named(name: str) -> Option<Kind> {
+    .Some(match name {
+        "real" | "float4" => Kind.Float4, "bpchar" | "character" => .Bpchar, "bit" => .Bit, "varbit" | "bit varying" => .Varbit, "timetz" | "time with time zone" => .Timetz, "money" => .Money,
+        "inet" => .Inet, "cidr" => .Cidr, "macaddr" => .Macaddr, "point" => .Point, "xid" => .Xid, "xid8" => .Xid8, "pg_lsn" => .Lsn, "pg_snapshot" => .Snapshot,
+        "bool" | "boolean" => Kind.Bool,
+        "int2" | "smallint" => .Int2,
+        "int4" | "int" | "integer" => .Int4,
+        "int8" | "bigint" => .Int8,
+        "float8" | "float" | "double precision" => .Float8,
+        "numeric" | "decimal" => .Numeric,
+        "text" => .Text,
+        "varchar" | "character varying" => .Varchar,
+        "char" => .Char,
+        "name" => .Name,
+        "date" => .Date,
+        "timestamp" | "timestamp without time zone" => .Timestamp,
+        "timestamptz" | "timestamp with time zone" => .Timestamptz,
+        "bytea" => .Bytea,
+        "time" | "time without time zone" => .Time,
+        "interval" => .Interval,
+        "citext" => .Citext, "refcursor" => .Refcursor,
+        "uuid" => .Uuid,
+        "json" => .Json,
+        "jsonb" => .Jsonb,
+        "oid" => .Oid,
+        "regclass" => .Regclass,
+        "regtype" => .Regtype,
+        "unknown" => .Unknown,
+        "regnamespace" => .Regnamespace,
+        "regrole" => .Regrole,
+        "regconfig" => .Regconfig,
+        "regdictionary" => .Regdictionary,
+        "regproc" => .Regproc,
+        "regprocedure" => .Regprocedure,
+        _ => return .None,
+    })
+}
+/// A type with its modifier, such as `numeric(10,2)`. The modifier is Postgres's own number, or -1.
+fn format_type(t: Ty, modifier: i64) -> str {
+    if t.is_vector() { return t.name() }
+    let base = t.item().name()
+    if t.domain != 0 { return t.name() }
+    let text = if modifier < 0 && t.kind is .Bpchar { "bpchar" } else if modifier >= 0 && t.kind is .Bit | .Varbit { "$base($modifier)" } else if modifier >= 0 && t.kind is .Timetz { "time($modifier) with time zone" } else if t.kind is .Interval { "interval${span_fields(modifier)}" } else if t.kind is .Time && modifier >= 0 { "time($modifier) without time zone" } else if t.kind is .Timestamp | .Timestamptz && modifier >= 0 { "timestamp($modifier) ${if t.kind is .Timestamp { "without" } else { "with" }} time zone" } else if modifier < 4 { base } else {
+        match t.kind {
+            .Varchar | .Bpchar => "$base(${modifier - 4})",
+            .Numeric => "$base(${(modifier - 4) >> 16},${numeric_scale(modifier)})",
+            _ => base,
+        }
+    }
+    if t.array { "$text[]" } else { text }
+}
+
+/// The digits after the point that a modifier of `numeric` says. They can be fewer than none.
+fn numeric_scale(modifier: i64) -> i64 { (((modifier - 4) & 0x7ff) ^ 1024) - 1024 }
+
+fn lower(s: str) -> str { std.text.ascii_lower_str(s).clone() }
+fn upper(s: str) -> str { std.text.ascii_upper_str(s).clone() }

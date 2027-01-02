@@ -1,0 +1,119 @@
+namespace microcyte
+// Functions of JSON that are only a calculation. `more_call` picks them.
+
+fn Json.pretty(j: Json, mut out: std.bytes.Bytes, depth: u64) {
+    let gap = "    ".repeat(depth + 1)
+    match j {
+        .List(xs) => {
+            out.push_str("[\n")
+            for i in 0..xs.len() { out.push_str(gap); xs[i].pretty(mut out, depth + 1); if i + 1 < xs.len() { out.push_byte(',') }; out.push_byte('\n') }
+            out.push_str("    ".repeat(depth))
+            out.push_byte(']')
+        }
+        .Object(fs) => {
+            out.push_str("{\n")
+            for i in 0..fs.len() {
+                out.push_str(gap)
+                out.push_str(json_quote(fs[i].key))
+                out.push_str(": ")
+                fs[i].value.pretty(mut out, depth + 1)
+                if i + 1 < fs.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            out.push_str("    ".repeat(depth))
+            out.push_byte('}')
+        }
+        x => out.push_str(x.show()),
+    }
+}
+/// Without the fields that are null, and if asked for the items too.
+fn Json.stripped(j: Json, items: bool) -> Json {
+    match j {
+        .List(xs) => .List([x.stripped(items) for x in xs if !(items && x is .Null)]),
+        .Object(fs) => .Object([Field { key: f.key.clone(), value: f.value.stripped(items) } for f in fs if !(f.value is .Null)]),
+        x => x.clone(),
+    }
+}
+priv fn json_insert(j: Json, path: Vec<Value>, at: u64, new: Json, behind: bool) -> Json fails { SqlError } {
+    if at >= path.len() { return j.clone() }
+    if path[at].is_null() { fail bad("22004", "path element at position ${at + 1} is null") }
+    let key = words_of(path[at])
+    let last = at + 1 == path.len()
+    match j {
+        .Object(fs) => {
+            let all = fs.clone()
+            if all.find_index({ f => f.key == key }) is .Some(i) {
+                if last { fail SqlError { code: "22023", msg: "cannot replace existing key", hint: "Try using the function jsonb_set to replace key value." } }
+                all[i].value = json_insert(all[i].value.clone(), path, at + 1, new, behind)?
+            } else if last { all.push(Field { key: move key, value: new.clone() }) }
+            .Object(ordered(move all))
+        }
+        .List(xs) => {
+            let n: i64 = std.num.parse_i64(key) catch { _ => fail bad("22P02", "path element at position ${at + 1} is not an integer: \"$key\"") }
+            let size = xs.len().to_i64()
+            let i = if n < 0 { size + n } else { n }
+            if last {
+                let spot = if i < 0 { 0 } else if i >= size { size } else if behind { i + 1 } else { i }
+                let more: Vec<Json> = []
+                for k in 0..xs.len() { if k.to_i64() == spot { more.push(new.clone()) }; more.push(xs[k].clone()) }
+                if spot == size { more.push(new.clone()) }
+                return .List(move more)
+            }
+            let all = xs.clone()
+            if i >= 0 && i < size { all[i.to_u64()] = json_insert(all[i.to_u64()].clone(), path, at + 1, new, behind)? }
+            .List(move all)
+        }
+        x => if at == 0 { fail bad("22023", "cannot set path in scalar") } else { x.clone() },
+    }
+}
+/// The keys and values of one array with both, or rows of two, or of two arrays.
+priv fn pairs(vs: Vec<Value>) -> Vec<(str, Value)> fails { SqlError } {
+    let out: Vec<(str, Value)> = []
+    let (keys, rest): (Vec<Value>, Vec<Value>) = (cells(vs[0]), if vs.len() > 1 { cells(vs[1]) } else { [] })
+    if vs.len() > 1 {
+        if vs[0] is .Grid { sides, .. } { if sides.len() > 1 { fail bad("2202E", "wrong number of array subscripts") } }
+        if keys.len() != rest.len() { fail bad("2202E", "mismatched array dimensions") }
+    } else {
+        if vs[0] is .Grid { sides, .. } {
+            if sides.len() > 2 { fail bad("2202E", "wrong number of array subscripts") }
+            if sides.len() == 2 && sides[1].1 != 2 { fail bad("2202E", "array must have two columns") }
+        }
+        if keys.len() % 2 == 1 { fail bad("2202E", "array must have even number of elements") }
+    }
+    for i in 0..(if vs.len() > 1 { keys.len() } else { keys.len() / 2 }) {
+        let k = if vs.len() > 1 { keys[i].clone() } else { keys[2 * i].clone() }
+        if k.is_null() { fail bad("22004", "null value not allowed for object key") }
+        out.push((words_of(k), if vs.len() > 1 { rest[i].clone() } else { keys[2 * i + 1].clone() }))
+    }
+    out
+}
+/// The functions ArrayJson.
+fn array_json_call(mut c: Ctx, db: Db, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    let s = json_text_of(db, vs[0], types[0], c.me)?
+    if vs[1] is .Bool(true) {
+        let xs = Json.parse(s)?
+        if xs is .List(all) { if !(vs[0] is .Grid { .. }) { return .Text("[${std.text.join([x.show() for x in all], ",\n ")}]") } }
+        fail unsupported("array_to_json of more than one dimension with lines", 0)
+    }
+    .Text(move s)
+}
+/// The functions JsonSetLax.
+fn json_set_lax_call(mut c: Ctx, db: Db, vs: Vec<Value>, types: Vec<Ty>) -> Value needs { Machine } fails { SqlError } {
+    if vs[0].is_null() || vs[1].is_null() || (vs.len() > 3 && vs[3].is_null()) { return .Null }
+    let how = if vs.len() > 4 { words_of(vs[4]) } else { "use_json_null" }
+    if !(how is "raise_exception" | "use_json_null" | "delete_key" | "return_target") {
+        fail bad("22023", "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"")
+    }
+    let args: Vec<Value> = [vs[0].clone(), vs[1].clone(), vs[2].clone(), if vs.len() > 3 { vs[3].clone() } else { .Bool(true) }]
+    if vs[2].is_null() {
+        match how {
+            "raise_exception" => fail SqlError { code: "22004", msg: "JSON value must not be null",
+                detail: "Exception was raised because null_value_treatment is \"raise_exception\".",
+                hint: "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed." },
+            "return_target" => return vs[0].clone(),
+            "delete_key" => fail unsupported("\"delete_key\" in jsonb_set_lax", 0),
+            _ => args[2] = text("null"),
+        }
+    }
+    call_function(mut c, db, .JsonSet, args, types)?
+}

@@ -1,6 +1,6 @@
-# Writes src/accents.blood: what the extension `unaccent` puts in place of characters.
+# Writes src/extensions/accents.blood: what the extension `unaccent` puts in place of characters.
 #
-#     elixir tools/accents.exs src/accents.blood
+#     elixir tools/accents.exs src/extensions/accents.blood
 #
 # The table comes from two places only: the Unicode decompositions that Erlang has built in, and the lists below,
 # which were written by hand for letters and signs that do not decompose.

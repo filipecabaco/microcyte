@@ -1,0 +1,431 @@
+namespace microcyte
+// Statements with parameters: which type each one has, found by planning the statement without running it.
+
+/// Takes the types that a plan gives to parameters. The first use decides.
+fn Ctx.learn(mut c: Ctx, n: Node) {
+    match n {
+        .Param { n: at, ty: t } => c.learn_type(at, t),
+        .Const(_) | .Col(_) | .Outer { .. } | .Window(_) | .Given(_) => {}
+        .And(a, b) | .Or(a, b) => { c.learn(a); c.learn(b) }
+        .Not(x) => c.learn(x),
+        .Compare { l, r, .. } => { c.learn(l); c.learn(r) }
+        .Math { l, r, .. } => { c.learn(l); c.learn(r) }
+        .IsDistinct { l, r, .. } => { c.learn(l); c.learn(r) }
+        .Cast { x, .. } => c.learn(x),
+        .Case { arms, other } => { for i in 0..arms.len() { c.learn(arms[i].0); c.learn(arms[i].1) }; c.learn(other) }
+        .Coalesce(xs) | .List(xs) => for x in xs { c.learn(x) },
+        .In { x, list, .. } => { c.learn(x); for y in list { c.learn(y) } }
+        .Sub { query, x, .. } => { if x is .Some(y) { c.learn(y) }; c.learn_query(query) }
+        .Quantified { x, array, .. } | .Each { x, array, .. } => { c.learn(x); c.learn(array) }
+        .IsNull { x, .. } => c.learn(x),
+        .IsBool { x, .. } => c.learn(x),
+        .Item { x, i } => { c.learn(x); c.learn(i) }
+        .Call { args, .. } => for x in args { c.learn(x) },
+        .User { args, .. } => for x in args { c.learn(x) },
+    }
+}
+fn Ctx.learn_type(mut c: Ctx, at: u64, t: Ty) {
+    if t.is(.Unknown) { return }
+    let t = t.base()
+    while c.learned.len() < at { c.learned.push(ty(.Unknown)) }
+    if c.learned[at - 1].is(.Unknown) { c.learned[at - 1] = t }
+}
+fn Ctx.learn_query(mut c: Ctx, q: Query) {
+    for i in 0..q.with_.len() { c.learn_query(q.with_[i].1) }
+    match q.body {
+        .Core(p) => {
+            if p.from_ is .Some(f) { c.learn_feed(f) }
+            for x in p.where_ { c.learn(x) }
+            for x in p.targets { c.learn(x) }
+            for s in p.sets { for x in s.args { c.learn(x) } }
+            if p.group is .Some(g) {
+                for x in g.keys { c.learn(x) }
+                for s in g.sums { c.learn_sum(s) }
+            }
+            if p.having is .Some(x) { c.learn(x) }
+            for w in p.windows { c.learn_window(w) }
+        }
+        .Values(rows) => for r in rows { for x in r { c.learn(x) } },
+        .Nested(inner) => c.learn_query(inner),
+        .Set { l, r, .. } => { c.learn_query(l); c.learn_query(r) }
+        .Loop { first, step, .. } => { c.learn_query(first); c.learn_query(step) }
+    }
+    if q.limit is .Some(x) { c.learn(x) }
+    if q.offset is .Some(x) { c.learn(x) }
+}
+fn Ctx.learn_sum(mut c: Ctx, s: Aggregate) {
+    for x in s.args { c.learn(x) }
+    for i in 0..s.order.len() { c.learn(s.order[i].0) }
+    if s.filter is .Some(x) { c.learn(x) }
+}
+fn Ctx.learn_feed(mut c: Ctx, f: Feed) {
+    match f {
+        .Query { query, .. } => c.learn_query(query),
+        .Beside { feed } => c.learn_feed(feed),
+        .Call { args, .. } => for x in args { c.learn(x) },
+        .Join { l, r, on, .. } => { c.learn_feed(l); c.learn_feed(r); for x in on { c.learn(x) } }
+        _ => {}
+    }
+}
+
+/// A statement that a client prepared.
+pub struct Prepared { sql: str, statement: Option<Statement>, types: Vec<Ty>, columns: Vec<OutColumn>, has_rows: bool, writes_all: bool, called: Vec<str> = [],
+    /// It came as `PREPARE`. How often it ran, and when it came.
+    named: bool = false, uses: i64 = 0, since: i64 = 0 }
+/// A prepared statement with its values. Rows that the client did not take yet wait in `answer`.
+pub struct Portal { name: str, of: Prepared, values: Vec<Value>, formats: Vec<bool>, answer: Option<Answer> = .None, at: u64 = 0 }
+
+fn Session.prepare(mut s: Session, mut db: Db, mut g: Shared, sql: str, move types: Vec<Ty>) -> Prepared needs { Machine } fails { SqlError } {
+    let (all, strange) = parse_all(sql)?
+    for n in cuts(sql) { s.said.push(n.clone()) }
+    if all.len() == 1 { db.has_collations(strange, 0, s.me)? }
+    if all.len() > 1 { fail bad("42601", "cannot insert multiple commands into a prepared statement") }
+    let w = lower(sql)
+    let out = Prepared { sql: sql.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(sql).1 }
+    if all.len() == 0 { return out }
+    s.plan_ahead(mut db, mut g, sql, all[0], move types, move out)?
+}
+/// Finds the types of the parameters of a statement, and what it answers with.
+fn Session.plan_ahead(mut s: Session, mut db: Db, mut g: Shared, sql: str, st: Statement, move types: Vec<Ty>, move out: Prepared) -> Prepared needs { Machine } fails { SqlError } {
+    if s.state is .Failed && !ends(st) { fail bad("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+    match st {
+        .Select(_) | .With { .. } | .Merge { .. } | .Locking { .. } | .Insert { .. } | .Update { .. } | .Delete { .. } | .Declare(_) | .CallRoutine(_) => {
+            let first = s.context(mut db, mut g)
+            first.planning = true
+            first.params = [(t, Value.Null) for t in types]
+            let tried: Result<Answer, SqlError> = try first.run(mut db, st)
+            first.leave(mut db, mut g)
+            let _ = tried?
+            for i in 0..first.learned.len() { if i < types.len() { if types[i].is(.Unknown) { types[i] = first.learned[i] } } else { types.push(first.learned[i]) } }
+            // What nothing was asked of is text, also when the plan has no place for it.
+            for word in lex(sql)? { if word.token is .Param(n) { while types.len() < n { types.push(ty(.Unknown)) } } }
+            types = [if t.is(.Unknown) { ty(.Text) } else { t } for t in types]
+            // And now with the types, as it will run.
+            let again = s.context(mut db, mut g)
+            again.planning = true
+            again.params = [(t, Value.Null) for t in types]
+            let planned: Result<Answer, SqlError> = try again.run(mut db, st)
+            again.leave(mut db, mut g)
+            let a = planned?
+
+            out.columns = a.columns.clone()
+            out.has_rows = a.has_rows
+        }
+        .Explain(x) => {
+            let held = s.plan_ahead(mut db, mut g, sql, x.st, types.clone(), out.clone())?
+            out.columns = x.columns()
+            out.has_rows = true
+            types = held.types.clone()
+        }
+        .Fetch { name, moves: false, .. } => {
+            let k = s.cursors.find_index({ x => x.name == name }) ?? fail no_cursor(name)
+            out.columns = s.cursors[k].columns.clone()
+            out.has_rows = true
+        }
+        .Execute { name, into: .None, .. } => {
+            let .Some(p) = s.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
+            out.columns = p.columns.clone()
+            out.has_rows = p.has_rows
+        }
+        .Show(name) => { out.columns = [OutColumn { name: name.clone(), ty: ty(.Text), modifier: -1 }]; out.has_rows = true }
+        _ => {}
+    }
+    out.types = move types
+    out.statement = .Some(st.clone())
+    out
+}
+
+// -- binary values -----------------------------------------------------------
+
+/// 2000-01-01, from which Postgres counts days in binary values.
+priv const EPOCH_DAYS: i64 = 10_957
+const EPOCH_US: i64 = 946_684_800_000_000
+
+fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails { SqlError } {
+    if t.array {
+        let sides = sides_of(v, t)
+        let xs = cells(v)
+        push_i32(mut out, sides.len().to_i64())
+        push_i32(mut out, if xs.any({ x => x.is_null() }) { 1 } else { 0 })
+        push_i32(mut out, t.item().oid())
+        if xs.len() == 0 { return }
+        for s in sides { push_i32(mut out, s.1); push_i32(mut out, s.0) }
+        for x in xs { push_sized(mut out, db, x, t.item(), me)? }
+        return
+    }
+    match (v, t.kind) {
+        (.Int(_), .Enum) => { out.push_str(show_typed(db, v, t, me)); return }
+        (.Int(n), .Money | .Xid8 | .Lsn) => { push_i64(mut out, n); return }
+        (.Float(f), .Float4) => { out.push_u32_be(std.f32.to_bits(f.to_f32())); return }
+        (.Text(s), .Bit | .Varbit) => {
+            push_i32(mut out, s.len().to_i64())
+            let byte: u8 = 0
+            for i in 0..(s.len() + 7) / 8 * 8 {
+                byte = byte << 1
+                if i < s.len() && s.byte(i) == '1' { byte = byte | 1 }
+                if i % 8 == 7 { out.push_byte(byte); byte = 0 }
+            }
+            return
+        }
+        (.Int(_), .Isbn | .Isbn13) => fail bad("42883", "no binary output function available for type ${t.name()}"),
+        // These begin with the number of how they are written.
+        (.Bytes(b), .Ltree) => { out.push_byte(1); out.push_str(show_tree(b)); return }
+        (.Text(s), .Lquery | .Ltxtquery) => { out.push_byte(1); out.push_str(s); return }
+        (.Bytes(b), .Inet | .Cidr) => {
+            let (bytes, bits) = address_parts(b)
+            out.push_byte(if bytes.len() == 4 { 2 } else { 3 })
+            out.push_byte(bits.to_u8())
+            out.push_byte(if t.is(.Cidr) { 1 } else { 0 })
+            out.push_byte(bytes.len().to_u8())
+            out.push_bytes(bytes)
+            return
+        }
+        (.Array(vs), .Timetz) => { if vs[0] is .Int(us) && vs[1] is .Int(west) { push_i64(mut out, us - west * 1_000_000); push_i32(mut out, west) }; return }
+        (.Array(vs), .Point) => { for x in vs { push_binary(mut out, db, x, ty(.Float8), me)? }; return }
+        (.Loose(parts), _) => { push_i32(mut out, parts.len().to_i64()); for x in parts { push_i32(mut out, x.0.oid()); push_sized(mut out, db, x.1, x.0, me)? }; return }
+        (.Array(vs), .Record) => {
+            let fields = db.fields(t.id, me)
+            push_i32(mut out, vs.len().to_i64())
+            for i in 0..vs.len() { let f = fields[i].1.base(); push_i32(mut out, f.oid()); push_sized(mut out, db, vs[i], f, me)? }
+            return
+        }
+        (.Array(vs), .Range) => {
+            if !flag_of(vs, 0) { out.push_byte(1); return }
+            let of = db.range_of(t.id).base()
+            out.push_byte((if flag_of(vs, 1) { if flag_of(vs, 3) { 0u8 } else { 2 } } else { 8 }) | (if flag_of(vs, 4) { 16u8 } else if flag_of(vs, 6) { 4 } else { 0 }))
+            if flag_of(vs, 1) { push_sized(mut out, db, vs[2], of, me)? }
+            if !flag_of(vs, 4) { push_sized(mut out, db, vs[5], of, me)? }
+            return
+        }
+        _ => {}
+    }
+    match v {
+        .Null => {}
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 }),
+        .Int(n) => match t.kind {
+            .Int2 => push_i16(mut out, n),
+            .Int8 | .Time => push_i64(mut out, n),
+            .Date => push_i32(mut out, if is_endless(n) { if n > 0 { 2147483647 } else { -2147483648 } } else { n - EPOCH_DAYS }),
+            .Timestamp | .Timestamptz => push_i64(mut out, if is_endless(n) { n } else { n.checked_sub(EPOCH_US) ?? fail out_of_range(t) }),
+            _ => push_i32(mut out, n),
+        },
+        .Float(f) => out.push_u64_be(std.f64.to_bits(f)),
+        .Bytes(b) => out.push_bytes(b),
+        .Cased(s) | .Padded(s) => out.push_str(s),
+        .Span(s) => { push_i64(mut out, s.us); push_i32(mut out, s.days); push_i32(mut out, s.months) }
+        .Num(d) => push_numeric(mut out, d.to_str()),
+        .Text(s) => match t.kind {
+            .Uuid => {
+                let high = true
+                let byte: u8 = 0
+                for i in 0..s.len() {
+                    let c = s.byte(i)
+                    if c == '-' { continue }
+                    let x: u8 = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+                    if high { byte = x << 4 } else { out.push_byte(byte | x) }
+                    high = !high
+                }
+            }
+            .Jsonb => { out.push_byte(1); out.push_str(s) }
+            .Opaque => if t.is_path() { out.push_byte(1); out.push_str(s) } else { push_words(mut out, s, t)? },
+            _ => out.push_str(s),
+        },
+        .Array(_) | .Grid { .. } | .Loose(_) => {}
+    }
+}
+/// A value with its length before it, which is -1 for a null.
+fn push_sized(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails { SqlError } {
+    if v.is_null() { push_i32(mut out, -1); return }
+    let at = out.len()
+    out.push_u32_be(0)
+    push_binary(mut out, db, v, t, me)?
+    out.put_u32_be(at, (out.len() - at - 4).to_u32())
+}
+/// Digits in groups of four, counted from the decimal point.
+priv fn push_numeric(mut out: std.bytes.Bytes, s: str) {
+    let negative = s.starts_with("-")
+    let plain = if negative { s[1..s.len()].clone() } else { s.clone() }
+    let cut = std.bytes.find_byte(plain, 0, plain.len(), '.')
+    let whole = plain[0..cut].clone()
+    let part = if cut < plain.len() { plain[cut + 1..plain.len()].clone() } else { "" }
+    let scale = part.len()
+    whole = "${"0".repeat((4 - whole.len() % 4) % 4)}$whole"
+    part = "$part${"0".repeat((4 - part.len() % 4) % 4)}"
+    let digits: Vec<i64> = []
+    let all = "$whole$part"
+    for i in 0..all.len() / 4 {
+        let n: i64 = 0
+        for k in 0..4 { n = n * 10 + (all.byte(i * 4 + k) - '0').to_i64() }
+        digits.push(n)
+    }
+    let weight = whole.len().to_i64() / 4 - 1
+    let from: u64 = 0
+    while from < digits.len() && digits[from] == 0 { from += 1; weight -= 1 }
+    let to = digits.len()
+    while to > from && digits[to - 1] == 0 { to -= 1 }
+    if from == to { weight = 0 }
+    push_i16(mut out, (to - from).to_i64())
+    push_i16(mut out, weight)
+    push_i16(mut out, if negative && from < to { 0x4000 } else { 0 })
+    push_i16(mut out, scale.to_i64())
+    for i in from..to { push_i16(mut out, digits[i]) }
+}
+
+priv fn wrong_format() -> SqlError { bad("22P03", "incorrect binary data format in bind parameter") }
+priv fn text_of(d: [u8]) -> str fails { SqlError } {
+    if d.any({ b => b == 0 }) { fail bad("22021", "invalid byte sequence for encoding \"UTF8\": 0x00") }
+    std.bytes.to_str(d) catch { std.Malformed { .. } => fail bad("22021", "invalid byte sequence for encoding \"UTF8\"") }
+}
+/// Reads a parameter that was sent as text.
+fn read_text(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
+    let s = text_of(d)?
+    read_typed(db, s, t, me)?
+}
+fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
+    let r = std.bytes.Reader.new(d)
+    if t.array {
+        let dims = r.u32_be() ?? fail wrong_format()
+        let _ = r.u32_be() ?? fail wrong_format()
+        let oid = r.u32_be() ?? fail wrong_format()
+        // An array of another type would be read as something it is not.
+        if oid.to_i64() != t.item().oid() && !(t.is(.Text) || t.kind is .Varchar | .Text) {
+            fail SqlError { code: "42804", msg: "binary data has array element type $oid instead of expected ${t.item().oid()}" }
+        }
+        if dims == 0 { return .Array([]) }
+        if dims > 6 { fail bad("54000", "number of array dimensions ($dims) exceeds the maximum allowed (6)") }
+        let sides: Vec<(i64, i64)> = []
+        let n: u64 = 1
+        for _ in 0..dims {
+            let size = (r.u32_be() ?? fail wrong_format()).to_u64()
+            let low = (r.u32_be() ?? fail wrong_format()).to_i32().to_i64()
+            if size > d.len() { fail wrong_format() }
+            n *= size
+            if n > d.len() { fail wrong_format() }
+            sides.push((low, size.to_i64()))
+        }
+        let out: Vec<Value> = []
+        for _ in 0..n {
+            let len = r.u32_be() ?? fail wrong_format()
+            if len == 0xffff_ffff { out.push(.Null); continue }
+            let .Some(item) = r.take(len.to_u64()) else { fail wrong_format() }
+            out.push(read_binary(db, item, t.item(), me)?)
+        }
+        if r.remaining() != 0 { fail wrong_format() }
+        return if t.is_vector() { .Array(move out) } else { grid(move sides, move out) }
+    }
+    if t.is(.Enum) { return read_typed(db, text_of(d)?, t, me)? }
+    if t.is(.Range) {
+        if d.len() == 0 { fail wrong_format() }
+        let flags = r.u8() ?? 0
+        if flags & 1 != 0 { return no_range() }
+        let of = db.range_of(t.id).base()
+        let ends: Vec<Value> = [.Null, .Null]
+        for (i, none) in [(0u64, 8u8), (1u64, 16u8)] {
+            if flags & none != 0 { continue }
+            let len = (r.u32_be() ?? fail wrong_format()).to_u64()
+            let .Some(item) = r.take(len) else { fail wrong_format() }
+            ends[i] = read_binary(db, item, of, me)?
+        }
+        return range_from(ends[0], ends[1], flags & 2 != 0, flags & 4 != 0, of)?
+    }
+    if t.is(.Record) {
+        let fields = db.fields(t.id, me)
+        if (r.u32_be() ?? fail wrong_format()).to_u64() != fields.len() { fail bad("42804", "wrong number of columns") }
+        let out: Vec<Value> = []
+        for f in fields {
+            let oid = r.u32_be() ?? fail wrong_format()
+            if oid.to_i64() != f.1.base().oid() { fail bad("42804", "binary data has type $oid instead of expected ${f.1.base().oid()} in record column ${out.len() + 1}") }
+            let len = r.u32_be() ?? fail wrong_format()
+            if len == 0xffff_ffff { out.push(.Null); continue }
+            let .Some(item) = r.take(len.to_u64()) else { fail wrong_format() }
+            let v = read_binary(db, item, f.1.base(), me)?
+            out.push(if f.2 < 0 { move v } else { fit(v, f.1.base(), f.2, false)? })
+        }
+        return .Array(move out)
+    }
+    if t.kind is .Bit | .Varbit {
+        let count = (r.u32_be() ?? fail wrong_format()).to_u64()
+        if d.len() != 4 + (count + 7) / 8 { fail wrong_format() }
+        let out = ""
+        for i in 0..count { out.push(if (d[4 + i / 8].to_u64() >> (7 - i % 8)) & 1 == 1 { "1" } else { "0" }) }
+        return .Text(move out)
+    }
+    if t == vector_type() { return pull_vector(d)? }
+    if t.kind is .Isbn | .Isbn13 { fail bad("42883", "no binary input function available for type ${t.name()}") }
+    if t.kind is .Ltree | .Lquery | .Ltxtquery {
+        if d.len() == 0 || d[0] != 1 { fail bad("XX000", "unsupported ${t.name()} version number ${if d.len() == 0 { 0 } else { d[0].to_i64() }}") }
+        return parse_value(std.text.from_utf8_lossy(d[1..d.len()]), t)?
+    }
+    if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque | .Snapshot { fail unsupported("a binary value of type ${t.name()}", 0) }
+    let size: u64 = match t.kind {
+        .Bool => 1, .Float4 => 4, .Money | .Xid8 | .Lsn => 8, .Int2 => 2,
+        .Xid | .Int4 | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => 4,
+        .Int8 | .Float8 | .Timestamp | .Timestamptz | .Time => 8, .Uuid | .Interval => 16, _ => d.len(),
+    }
+    if d.len() != size { fail wrong_format() }
+    match t.kind {
+        .Bool => .Bool(d[0] != 0),
+        .Int2 | .Int4 | .Xid | .Date | .Oid | .Regclass | .Regtype | .Regnamespace | .Regrole | .Regconfig | .Regdictionary | .Regproc | .Regprocedure => {
+            let n: i64 = 0
+            for b in d { n = n * 256 + b.to_i64() }
+            let top: i64 = if size == 2 { 0x8000 } else { 0x8000_0000 }
+            if !t.is_oid() && !t.is(.Xid) && n >= top { n -= top * 2 }
+            if t.is(.Date) && n is 2147483647 | -2147483648 { return .Int(if n > 0 { NEVER } else { ALWAYS }) }
+            if t.is(.Date) { n += EPOCH_DAYS; check_time(n, 3_652_059, t)? }
+            .Int(n)
+        }
+        .Bytea => .Bytes(d.to_vec()),
+        .Time => { let n = signed(r.u64_be() ?? 0); if n < 0 || n > DAY_US { fail bad("22008", "time out of range") }; .Int(n) }
+        .Interval => {
+            let us = signed(r.u64_be() ?? 0)
+            let days = (r.u32_be() ?? 0).to_i64()
+            let months = (r.u32_be() ?? 0).to_i64()
+            .Span(Span { months: if months >= 0x8000_0000 { months - 0x1_0000_0000 } else { months }, days: if days >= 0x8000_0000 { days - 0x1_0000_0000 } else { days }, us })
+        }
+        .Int8 | .Money | .Xid8 | .Lsn => .Int(signed(r.u64_be() ?? 0)),
+        .Float4 => .Float(std.f32.from_bits(r.u32_be() ?? 0).to_f64()),
+        .Timestamp | .Timestamptz => {
+            let n = signed(r.u64_be() ?? 0).checked_add(EPOCH_US) ?? fail out_of_range(t)
+            check_time(n, 315_537_897_600_000_000, t)?
+            .Int(n)
+        }
+        .Float8 => .Float(std.f64.from_bits(r.u64_be() ?? 0)),
+        .Uuid => { let hex: Vec<u8> = []; for b in d { hex.push_hex(b.to_u64(), 2, .Lower) }; parse_value(std.text.from_utf8_lossy(hex), t)? }
+        .Jsonb => { if d.len() == 0 || d[0] != 1 { fail bad("XX000", "unsupported jsonb version number") }; parse_value(text_of(d[1..d.len()])?, t)? }
+        .Numeric => read_numeric(d)?,
+        _ => parse_value(text_of(d)?, t)?,
+    }
+}
+/// Years that this server can write: 1 to 9999.
+priv fn check_time(n: i64, most: i64, t: Ty) fails { SqlError } { if n < -most || n > most { fail out_of_range(t) } }
+priv fn read_numeric(d: [u8]) -> Value fails { SqlError } {
+    let r = std.bytes.Reader.new(d)
+    let count = (r.u16_be() ?? fail wrong_format()).to_u64()
+    let weight = (r.u16_be() ?? fail wrong_format()).to_i64()
+    if weight >= 0x8000 { weight -= 0x1_0000 }
+    let sign = r.u16_be() ?? fail wrong_format()
+    let scale = (r.u16_be() ?? fail wrong_format()).to_u64()
+    if d.len() != 8 + count * 2 { fail wrong_format() }
+    if sign != 0 && sign != 0x4000 { fail unsupported("a numeric that is NaN or infinite", 0) }
+    // More than this is more than 28 digits anyway.
+    if weight > 7 || weight < -8 || scale > 40 || count > 16 { if count > 0 { fail too_precise() } }
+    let digits: Vec<i64> = []
+    for _ in 0..count { let n = (r.u16_be() ?? 0).to_i64(); if n > 9999 { fail wrong_format() }; digits.push(n) }
+    let whole = "0"
+    let part = ""
+    if weight < -1 { for _ in 0..(-1 - weight).to_u64() { part = "${part}0000" } }
+    for i in 0..count {
+        let place = weight - i.to_i64()
+        if place >= 0 { whole = "$whole${pad(digits[i], 4)}" } else { part = "$part${pad(digits[i], 4)}" }
+    }
+    // Zeros at the end of the whole part are not sent.
+    let had = std.num.min(count.to_i64(), weight + 1)
+    if weight >= 0 { for _ in 0..(weight + 1 - had).to_u64() { whole = "${whole}0000" } }
+    if part.len() > scale { part = part[0..scale].clone() } else { part = "$part${"0".repeat(scale - part.len())}" }
+    .Num(parse_numeric("${if sign == 0 { "" } else { "-" }}$whole${if scale > 0 { "." } else { "" }}$part")?)
+}
+fn push_i64(mut out: std.bytes.Bytes, n: i64) { push_i32(mut out, n >> 32); push_i32(mut out, n) }
+fn signed(n: u64) -> i64 {
+    let high = (n >> 32).to_i64()
+    (if high >= 0x8000_0000 { high - 0x1_0000_0000 } else { high }) * 0x1_0000_0000 + (n & 0xffff_ffff).to_i64()
+}

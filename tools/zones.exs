@@ -1,8 +1,8 @@
-# Writes src/zone_data.blood: what the clocks of each time zone of the IANA did and will do.
+# Writes src/types/zone_data.blood: what the clocks of each time zone of the IANA did and will do.
 #
 #     curl -O https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz && tar -xzf tzdata2026f.tar.gz -C SOURCE
 #     cd SOURCE && zic -b slim -d COMPILED africa antarctica asia australasia europe northamerica southamerica etcetera factory backward
-#     elixir tools/zones.exs COMPILED 2026f src/zone_data.blood
+#     elixir tools/zones.exs COMPILED 2026f src/types/zone_data.blood
 #
 # The data of the IANA is in the public domain.
 

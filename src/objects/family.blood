@@ -1,0 +1,382 @@
+namespace microcyte
+// Tables that others come from: partitions, and tables that inherit.
+//
+// Every one of them has rows of its own. A query of a table reads those that come from it too, a row that is stored in a
+// table with partitions goes to the one that it belongs in, and a change of columns, constraints or indexes goes down.
+//
+// Two kinds of objects say who belongs to whom. A `Kin` belongs to the child: its parent, how (`HEIR`, `PART`, or `TWIN` for
+// an index of a partition that comes from one of the whole table), and for a partition its bound. A `Split` belongs to a
+// table with partitions: `range`, `list` or `hash`, and the parts of its key.
+
+const HEIR: i64 = 0
+const PART: i64 = 1
+const TWIN: i64 = 2
+
+/// An end of a range.
+pub enum Rim { Least, At(Value), Most }
+pub enum Limit { Default, List(Vec<Value>), Range { from_: Vec<Rim>, to: Vec<Rim> }, Hash { by: i64, left: i64 } }
+/// A bound as it is written.
+pub enum BoundSpec { Default, List(Vec<Expr>), Range { from_: Vec<Expr>, to: Vec<Expr> }, Hash { by: i64, left: i64 } }
+pub struct SplitSpec { how: str, parts: Vec<IndexPart>, pos: u64 = 0 }
+
+// -- who belongs to whom -----------------------------------------------------
+
+/// The tables that come from this one, the ones that were there first in front.
+fn Db.kin_of(db: Db, oid: i64, me: u64) -> Vec<Object> {
+    if !db.family { return [] }
+    [o.clone() for o in db.objects if o.class is .Kin && o.numbers[1] != TWIN && o.numbers[0] == oid && o.there(me)]
+}
+/// The tables that this one comes from.
+fn Db.parents_of(db: Db, oid: i64, me: u64) -> Vec<Object> {
+    if !db.family { return [] }
+    [o.clone() for o in db.objects if o.class is .Kin && o.numbers[1] != TWIN && o.on == oid && o.there(me)]
+}
+fn Db.split_of(db: Db, oid: i64, me: u64) -> Option<Object> {
+    if !db.family { return .None }
+    for o in db.objects { if o.class is .Split && o.on == oid && o.there(me) { return .Some(o.clone()) } }
+    .None
+}
+/// What makes a table a partition.
+fn Db.part_of(db: Db, oid: i64, me: u64) -> Option<Object> { for o in db.parents_of(oid, me) { if o.numbers[1] == PART { return .Some(o.clone()) } }; .None }
+/// A table and all that it is a part of.
+fn Db.wholes(db: Db, oid: i64, me: u64) -> Vec<i64> {
+    let out: Vec<i64> = [oid]
+    while db.family { let .Some(o) = db.part_of(out[out.len() - 1], me) else { break }; out.push(o.numbers[0]) }
+    out
+}
+/// The index of the whole table that an index of a partition comes from.
+fn Db.twin_of(db: Db, index: i64, me: u64) -> Option<i64> {
+    if !db.family { return .None }
+    for o in db.objects { if o.class is .Kin && o.numbers[1] == TWIN && o.numbers[2] == index && o.there(me) { return .Some(o.numbers[0]) } }
+    .None
+}
+fn Db.twins(db: Db, index: i64, me: u64) -> Vec<i64> { [o.numbers[2] for o in db.objects if o.class is .Kin && o.numbers[1] == TWIN && o.numbers[0] == index && o.there(me)] }
+fn Db.has_twins(db: Db, index: i64, me: u64) -> bool { db.twins(index, me).len() > 0 }
+/// The rows of `pg_partition_tree`.
+fn Db.part_tree(db: Db, oid: i64, level: i64, me: u64, mut out: Vec<Vec<Value>>) {
+    let work: Vec<(i64, i64)> = [(oid, level)]
+    let i: u64 = 0
+    while i < work.len() {
+        let (at, deep) = work[i]
+        let whole = db.part_of(at, me)
+        out.push([.Int(at), if whole is .Some(o) { .Int(o.numbers[0]) } else { .Null }, .Bool(db.split_of(at, me).is_none()), .Int(deep)])
+        for o in db.kin_of(at, me) { if o.numbers[1] == PART { work.push((o.on, deep + 1)) } }
+        i += 1
+    }
+}
+/// What rows of a partition have to meet, as a condition. Some of these have no text here.
+fn Db.part_rule(db: Db, oid: i64, me: u64) -> str {
+    let out: Vec<str> = []
+    let at = oid
+    while db.part_of(at, me) is .Some(o) {
+        let whole = o.numbers[0]
+        let s = db.split_of(whole, me) ?? break
+        let t = db.tables[db.table_of(whole, me) ?? break]
+        let types = key_types(db, s, t, me)
+        let i = split_index(s, t)
+        let names = [t.part_text(i, k) for k in 0..i.columns.len()]
+        match limit_of(o, types) {
+            .Default => return "",
+            .Hash { by, left } => first_in(mut out, "satisfies_hash_partition('$whole'::oid, $by, $left, ${std.text.join(names, ", ")})"),
+            .List(vs) => {
+                let given = [typed_text(v, types[0]) for v in vs if !v.is_null()]
+                let hit = if given.len() == 1 { "(${names[0]} = ${given[0]})" } else { "(${names[0]} = ANY (ARRAY[${std.text.join(given, ", ")}]))" }
+                first_in(mut out, if given.len() == 0 { "(${names[0]} IS NULL)" } else if given.len() < vs.len() { "((${names[0]} IS NULL) OR $hit)" } else { "(${names[0]} IS NOT NULL) AND $hit" })
+            }
+            .Range { from_, to } => {
+                if names.len() != 1 { return "" }
+                let parts: Vec<str> = ["(${names[0]} IS NOT NULL)"]
+                if from_[0] is .At(v) { parts.push("(${names[0]} >= ${typed_text(v, types[0])})") }
+                if to[0] is .At(v) { parts.push("(${names[0]} < ${typed_text(v, types[0])})") }
+                first_in(mut out, std.text.join(parts, " AND "))
+            }
+        }
+        at = whole
+    }
+    if out.len() == 0 { return "" }
+    let all = std.text.join(out, " AND ")
+    if all.contains(" AND ") { "($all)" } else { all }
+}
+priv fn typed_text(v: Value, t: Ty) -> str { let s = bound_value(v, t); if s.starts_with("'") { "$s::${format_type(t, -1)}" } else { s } }
+fn Db.add_kin(mut db: Db, child: i64, parent: i64, how: i64, more: i64, move texts: Vec<str>, temp: bool, me: u64) {
+    let oid = db.new_oid()
+    db.put_object(Object { class: .Kin, oid, on: child, numbers: [parent, how, more], texts: move texts, temp }, me)
+}
+
+/// One table of a family. `map` says where the columns of the first one are here, and is empty when they are at the same places.
+pub struct Heir { at: u64, map: Vec<u64> }
+fn column_map(from: Table, to: Table) -> Vec<u64> {
+    let out = [to.column(k.name) ?? 0 for k in from.columns]
+    let same = true
+    for i in 0..out.len() { if out[i] != i { same = false } }
+    if same { [] } else { out }
+}
+/// A row of a member as the first table has it.
+fn Heir.lift(m: Heir, row: Vec<Value>, width: u64) -> Vec<Value> {
+    if m.map.len() == 0 { if row.len() == width { row.clone() } else { row.slice(0, width) } } else { [row[k].clone() for k in m.map] }
+}
+/// The other way: a row for the member. What only it has comes from `was`.
+fn Heir.lower(m: Heir, row: Vec<Value>, was: Vec<Value>, width: u64) -> Vec<Value> {
+    if m.map.len() == 0 && row.len() == width { return row.clone() }
+    let out = if was.len() == width { was.clone() } else { Vec.filled<Value>(width, .Null) }
+    for i in 0..row.len() { let k = if m.map.len() == 0 { i } else { m.map[i] }; out[k] = row[i].clone() }
+    out
+}
+/// The tables whose rows are read for this one. One with partitions has none itself.
+fn Db.members(db: Db, at: u64, me: u64) -> Vec<Heir> {
+    let out: Vec<Heir> = [Heir { at, map: [] }]
+    if !db.family { return out }
+    if db.split_of(db.tables[at].oid, me).is_some() { out = [] }
+    db.gather(at, at, me, mut out)
+    out
+}
+priv fn Db.gather(db: Db, root: u64, at: u64, me: u64, mut out: Vec<Heir>) {
+    let kids = db.kin_of(db.tables[at].oid, me)
+    if db.split_of(db.tables[at].oid, me) is .Some(s) { kids = in_order(kids, key_types(db, s, db.tables[at], me)) }
+    for o in kids {
+        let .Some(i) = db.table_of(o.on, me) else { continue }
+        // With several parents a table can come from the first one in several ways.
+        if out.any({ m => m.at == i }) { continue }
+        if db.split_of(o.on, me).is_none() { out.push(Heir { at: i, map: column_map(db.tables[root], db.tables[i]) }) }
+        db.gather(root, i, me, mut out)
+    }
+}
+/// All tables below this one.
+fn Db.below_table(db: Db, oid: i64, me: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !db.family { return out }
+    let work: Vec<i64> = [oid]
+    let i: u64 = 0
+    while i < work.len() { for o in db.kin_of(work[i], me) { if !work.contains(o.on) { work.push(o.on); out.push(o.on) } }; i += 1 }
+    out
+}
+
+// -- keys and bounds ---------------------------------------------------------
+
+/// The parts of a key as an index has them.
+fn split_index(o: Object, t: Table) -> Index {
+    let i = Index.new("", 0, [], false, false, 0)
+    for k in 1..o.texts.len() {
+        let s = o.texts[k].clone()
+        if s.starts_with("c:") { i.columns.push(t.column(s[2..s.len()]) ?? 0); i.texts.push("") } else { i.columns.push(EXPRESSION); i.texts.push(s[2..s.len()].clone()) }
+    }
+    i
+}
+priv fn key_nodes(db: Db, o: Object, t: Table, me: u64) -> (Vec<Node>, Vec<Ty>) fails { SqlError } {
+    let (nodes, types): (Vec<Node>, Vec<Ty>) = ([], [])
+    for k in 1..o.texts.len() {
+        let s = o.texts[k].clone()
+        if s.starts_with("c:") {
+            let i = t.column(s[2..s.len()]) ?? fail bad("42703", "column \"${s[2..s.len()]}\" does not exist")
+            nodes.push(.Col(i))
+            types.push(t.columns[i].ty)
+            continue
+        }
+        let b = table_binder(t, me)
+
+        let text = s[2..s.len()].clone()
+        let e = parse_expr(text)?
+        let x = b.expr(db, e)?
+        types.push(x.ty)
+        nodes.push(move x.node)
+    }
+    (move nodes, move types)
+}
+priv fn key_types(db: Db, o: Object, t: Table, me: u64) -> Vec<Ty> { let all = try key_nodes(db, o, t, me); if all is .Ok(x) { x.1.clone() } else { [] } }
+/// `RANGE (a, lower(b))`
+fn Db.split_text(db: Db, oid: i64, me: u64) -> Option<str> {
+    let o = db.split_of(oid, me) ?? return .None
+    let t = db.tables[db.table_of(oid, me) ?? return .None]
+    let i = split_index(o, t)
+    .Some("${upper(o.texts[0])} (${std.text.join([t.part_text(i, k) for k in 0..i.columns.len()], ", ")})")
+}
+fn bound_text(o: Object) -> str { if o.numbers[1] == PART { o.texts[0].clone() } else { "" } }
+
+/// A bound with its values as text, after the text that is shown. `limit_of` reads it back.
+priv fn limit_texts(l: Limit, types: Vec<Ty>) -> Vec<str> {
+    let out: Vec<str> = [limit_text(l, types)]
+    match l {
+        .Default => out.push("d"),
+        .Hash { by, left } => { out.push("h"); out.push("$by"); out.push("$left") }
+        .List(vs) => { out.push("l"); for v in vs { out.push(if v.is_null() { "n" } else { "v${show_value(v, types[0])}" }) } }
+        .Range { from_, to } => { out.push("r"); rims(from_, types, mut out); rims(to, types, mut out) }
+    }
+    out
+}
+priv fn rims(side: Vec<Rim>, types: Vec<Ty>, mut out: Vec<str>) {
+    for i in 0..side.len() { out.push(match side[i] { .Least => "-", .Most => "+", .At(v) => "v${show_value(v, types[i])}" }) }
+}
+priv fn limit_text(l: Limit, types: Vec<Ty>) -> str {
+    match l {
+        .Default => "DEFAULT",
+        .Hash { by, left } => "FOR VALUES WITH (modulus $by, remainder $left)",
+        .List(vs) => "FOR VALUES IN (${std.text.join([bound_value(v, types[0]) for v in vs], ", ")})",
+        .Range { from_, to } => "FOR VALUES FROM (${edges_text(from_, types)}) TO (${edges_text(to, types)})",
+    }
+}
+priv fn edges_text(e: Vec<Rim>, types: Vec<Ty>) -> str {
+    std.text.join([match e[i] { .Least => "MINVALUE", .Most => "MAXVALUE", .At(v) => bound_value(v, types[i]) } for i in 0..e.len()], ", ")
+}
+priv fn bound_value(v: Value, t: Ty) -> str {
+    if v.is_null() { return "NULL" }
+    let s = show_value(v, t)
+    if t.is(.Bool) { return if v is .Bool(true) { "true" } else { "false" } }
+    if (t.is_int() || t.is(.Numeric) || t.is(.Float8) || t.is(.Float4)) && !s.starts_with("-") && s != "NaN" && s != "Infinity" { return s }
+    "'${s.replace("'", "''")}'"
+}
+fn limit_of(o: Object, types: Vec<Ty>) -> Limit {
+    if o.texts.len() < 2 { return .Default }
+    let values = [o.texts[k].clone() for k in 2..o.texts.len()]
+    match o.texts[1] {
+        "h" => .Hash { by: std.num.parse_i64(values[0]) ?? 1, left: std.num.parse_i64(values[1]) ?? 0 },
+        "l" => .List([kept_value(s, types, 0) for s in values]),
+        "r" => { let half = values.len() / 2; .Range { from_: [kept_edge(values[i], types, i) for i in 0..half], to: [kept_edge(values[half + i], types, i) for i in 0..half] } }
+        _ => .Default,
+    }
+}
+priv fn kept_value(s: str, types: Vec<Ty>, i: u64) -> Value {
+    if s == "n" || i >= types.len() { return .Null }
+    let text = s[1..s.len()].clone()
+    let v = try parse_value(text, types[i])
+    if v is .Ok(x) { x.clone() } else { .Null }
+}
+priv fn kept_edge(s: str, types: Vec<Ty>, i: u64) -> Rim { if s == "-" { .Least } else if s == "+" { .Most } else { .At(kept_value(s, types, i)) } }
+
+priv fn edge_order(a: Rim, b: Rim) -> std.Ordering {
+    match a {
+        .Least => if b is .Least { .Equal } else { .Less },
+        .Most => if b is .Most { .Equal } else { .Greater },
+        .At(x) => match b { .Least => .Greater, .Most => .Less, .At(y) => compare(x, y) },
+    }
+}
+priv fn edges_order(a: Vec<Rim>, b: Vec<Rim>) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let o = edge_order(a[i], b[i])
+        if o != .Equal { return o }
+        // After an end that is open, nothing else counts.
+        if !(a[i] is .At(_)) { return .Equal }
+    }
+    .Equal
+}
+/// The order in which Postgres has the partitions: by their bounds, and the default one last.
+priv fn in_order(move kids: Vec<Object>, types: Vec<Ty>) -> Vec<Object> {
+    let all: Vec<(Limit, Object)> = [(limit_of(o, types), o.clone()) for o in kids]
+    all.sort_by({ (a: (Limit, Object), b: (Limit, Object)) -> std.Ordering => limits_order(a.0, b.0) })
+    [x.1.clone() for x in all]
+}
+priv fn limits_order(a: Limit, b: Limit) -> std.Ordering {
+    if a is .Default || b is .Default { return if !(b is .Default) { .Greater } else if !(a is .Default) { .Less } else { .Equal } }
+    if a is .Range { from_: x, .. } && b is .Range { from_: y, .. } { return edges_order(x, y) }
+    if a is .List(x) && b is .List(y) { return edge_order(least_of(x), least_of(y)) }
+    if a is .Hash { by: x, left: p } && b is .Hash { by: y, left: q } { return if x != y { x.cmp(y) } else { p.cmp(q) } }
+    .Equal
+}
+priv fn least_of(vs: Vec<Value>) -> Rim {
+    let out: Rim = .Most
+    for v in vs { if !v.is_null() && edge_order(.At(v.clone()), out) == .Less { out = .At(v.clone()) } }
+    out
+}
+/// Whether a key is inside of a bound. Nothing is inside of the default one, which takes what is left.
+fn Limit.holds(l: Limit, key: Vec<Value>, types: Vec<Ty>) -> bool fails { SqlError } {
+    match l {
+        .Default => false,
+        .List(vs) => vs.any({ v => if v.is_null() || key[0].is_null() { v.is_null() && key[0].is_null() } else { compare(v, key[0]) == .Equal } }),
+        .Range { from_, to } => {
+            if key.any({ v => v.is_null() }) { return false }
+            let k: Vec<Rim> = [.At(v.clone()) for v in key]
+            edges_order(from_, k) != .Greater && edges_order(k, to) == .Less
+        }
+        .Hash { by, left } => remainder(hash_row(key, types)?, by.to_u64()) == left.to_u64(),
+    }
+}
+priv fn remainder(h: u64, by: u64) -> u64 { h % by }
+
+// -- where a row belongs -----------------------------------------------------
+
+/// A table with partitions and what is below, to find the place of rows. The first one is that of the statement.
+pub struct Branch { at: u64, split: bool, nodes: Vec<Node>, types: Vec<Ty>, kids: Vec<(Limit, u64)>, member: Heir }
+/// The keys are read from rows as the first table has them.
+fn Db.branches(db: Db, root: u64, me: u64) -> Vec<Branch> fails { SqlError } {
+    let out: Vec<Branch> = []
+    let work: Vec<u64> = [root]
+    let i: u64 = 0
+    while i < work.len() {
+        let t = db.tables[work[i]]
+        let b = Branch { at: work[i], split: false, nodes: [], types: [], kids: [], member: Heir { at: work[i], map: column_map(db.tables[root], t) } }
+        if db.split_of(t.oid, me) is .Some(s) {
+            b.split = true
+            let (nodes, types) = key_nodes(db, s, db.tables[root], me)?
+            for o in db.kin_of(t.oid, me) { if db.table_of(o.on, me) is .Some(k) { b.kids.push((limit_of(o, types), work.len())); work.push(k) } }
+            b.nodes = move nodes
+            b.types = move types
+        }
+        out.push(move b)
+        i += 1
+    }
+    out
+}
+fn Ctx.key_of_row(mut c: Ctx, db: Db, nodes: Vec<Node>, row: Vec<Value>) -> Vec<Value> needs { Machine } fails { SqlError } {
+    c.base = 0
+    let out: Vec<Value> = []
+    for n in nodes { out.push(c.eval(db, n, row)?) }
+    out
+}
+priv fn shown_keys(db: Db, o: Object, t: Table, key: Vec<Value>, types: Vec<Ty>, me: u64) -> str {
+    let i = split_index(o, t)
+    "(${std.text.join([t.part_text(i, k) for k in 0..i.columns.len()], ", ")}) = (${std.text.join([if key[k].is_null() { "null" } else { show_typed(db, key[k], types[k], me) } for k in 0..key.len()], ", ")})"
+}
+/// The place among the branches of the partition that a row belongs in.
+fn Ctx.route(mut c: Ctx, db: Db, all: Vec<Branch>, row: Vec<Value>) -> u64 needs { Machine } fails { SqlError } {
+    let i: u64 = 0
+    while all[i].split {
+        c.step(1)?
+        let key = c.key_of_row(db, all[i].nodes, row)?
+        let (hit, rest): (Option<u64>, Option<u64>) = (.None, .None)
+        for (limit, k) in all[i].kids { if limit is .Default { rest = .Some(k) } else if limit.holds(key, all[i].types)? { hit = .Some(k); break } }
+        i = hit ?? rest ?? {
+            let t = db.tables[all[i].at]
+            let o = db.split_of(t.oid, c.me) ?? fail bad("XX000", "a table without a key")
+            fail SqlError { code: "23514", msg: "no partition of relation \"${t.name}\" found for row",
+                detail: if c.tells(db, t, []) || c.tells(db, t, split_index(o, t).names_in(t)) {
+                    "Partition key of the failing row contains ${shown_keys(db, o, t, key, all[i].types, c.me)}."
+                } else {
+                    ""
+                },
+                table: t.name.clone(), space: t.schema }
+        }
+    }
+    i
+}
+/// What the rows of a partition have to meet, for one table that it is a part of. With the default one, that is what the others do not have.
+pub struct Fence { nodes: Vec<Node>, types: Vec<Ty>, limit: Limit, others: Vec<Limit> }
+fn Db.fences_of(db: Db, at: u64, me: u64) -> Vec<Fence> fails { SqlError } {
+    let out: Vec<Fence> = []
+    let oid = db.tables[at].oid
+    while db.part_of(oid, me) is .Some(o) {
+        let whole = o.numbers[0]
+        let s = db.split_of(whole, me) ?? break
+        let (nodes, types) = key_nodes(db, s, db.tables[at], me)?
+        let limit = limit_of(o, types)
+        let others: Vec<Limit> = if limit is .Default { [limit_of(k, types) for k in db.kin_of(whole, me) if k.on != oid] } else { [] }
+        out.push(Fence { nodes: move nodes, types: move types, limit: move limit, others: move others })
+        oid = whole
+    }
+    out
+}
+fn Ctx.inside_of(mut c: Ctx, db: Db, all: Vec<Fence>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+    for f in all {
+        let key = c.key_of_row(db, f.nodes, row)?
+        if f.limit is .Default { for o in f.others { if o.holds(key, f.types)? { return false } } } else if !f.limit.holds(key, f.types)? { return false }
+    }
+    true
+}
+/// Fails for a row that does not belong in a partition.
+fn Ctx.fenced(mut c: Ctx, db: Db, at: u64, row: Vec<Value>) needs { Machine } fails { SqlError } {
+    if !db.family { return }
+    let i = c.fences.find_index({ f => f.0 == at }) ?? { c.fences.push((at, db.fences_of(at, c.me)?)); c.fences.len() - 1 }
+    if c.fences[i].1.len() == 0 { return }
+    let all = c.fences[i].1.clone()
+    if c.inside_of(db, all, row)? { return }
+    let t = db.tables[at]
+    fail SqlError { code: "23514", msg: "new row for relation \"${t.name}\" violates partition constraint", detail: c.failing(db, t, row), table: t.name.clone(), space: t.schema }
+}

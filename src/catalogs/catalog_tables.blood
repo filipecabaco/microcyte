@@ -1,0 +1,368 @@
+namespace microcyte
+// The rows of the tables of the catalog, such as `pg_class` and `pg_constraint`, made from what the database holds. `raw_rows` in system.blood picks the function.
+
+/// The rows of pg_class.
+fn Ctx.pg_class_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        let referred = db.tables.any({ o => o.there(c.me) && o.foreign.any({ f => f.target == x.oid }) })
+        out.push(with_look(class_row(x.oid, x.name, x.schema, if x.kind != "" { x.kind } else if x.is_far() { "f" } else if db.split_of(x.oid, c.me).is_some() { "p" } else { "r" }, x.columns.len(), row_count(x, c.me).to_f64(), x.indexes.len() > 0, x.checks.len(), x.foreign.len() > 0 || referred || db.fires(x.oid, c.me)),
+            x, x.options))
+        if db.ruled && db.objects.any({ o => o.class is .Rule && o.on == x.oid && o.there(c.me) }) { let last = out.len() - 1; out[last][18] = b(true) }
+        let here = out.len() - 1
+        out[here][3] = n(x.oid)
+        if db.family {
+            let last = out.len() - 1
+            out[last][20] = b(db.kin_of(x.oid, c.me).len() > 0)
+            if db.part_of(x.oid, c.me) is .Some(o) { out[last][25] = b(true); out[last][28] = t(bound_text(o)) }
+        }
+        for k in x.indexes {
+            out.push(with_look(class_row(k.oid, k.name, x.schema, if db.split_of(x.oid, c.me).is_some() { "I" } else { "i" }, k.columns.len(), row_count(x, c.me).to_f64(), false, 0, false),
+                x, k.options))
+            if db.family { let last = out.len() - 1; out[last][20] = b(db.has_twins(k.oid, c.me)); out[last][25] = b(db.twin_of(k.oid, c.me).is_some()) }
+        }
+    }
+    for q in c.sequences { if there(db, q, c.me) { out.push(class_row(q.oid, q.name, sequence_schema(db, q, c.me), "S", 3, 1.0, false, 0, false)) } }
+    for o in types_of(db, A_RECORD, c.me) {
+        let row = class_row(o.oid + 2, o.name, o.schema, "c", o.texts.len(), 0.0, false, 0, false)
+        row[3] = n(o.oid)
+        out.push(move row)
+    }
+    for i in 0..SYSTEM_NAMES.len() { out.push(class_row(system_oid(i), SYSTEM_NAMES[i], CATALOG, "r", 0, 0.0, false, 0, false)) }
+}
+/// The rows of pg_namespace.
+fn Ctx.pg_namespace_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    out.push([n(CATALOG), t("pg_catalog"), n(OWNER), NO])
+    for s in db.schemas { if s.there(c.me) { out.push([n(s.oid), t(s.name), n(OWNER), NO]) } }
+    out.push([n(INFORMATION), t("information_schema"), n(OWNER), NO])
+    let others: Vec<i64> = []
+    for i in mine { let s = db.tables[i].schema; if s < 0 && !others.contains(s) { others.push(s); out.push([n(s), .Text(db.schema_name(s)), n(OWNER), NO]) } }
+}
+/// The rows of pg_description.
+fn Ctx.pg_description_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    notes_elsewhere(c, db, mut out)
+    for i in mine {
+        let x = db.tables[i]
+        if x.note != "" { out.push([n(x.oid), n(1259), n(0), t(x.note)]) }
+        for j in 0..x.columns.len() { if x.columns[j].note != "" { out.push([n(x.oid), n(1259), n(j.to_i64() + 1), t(x.columns[j].note)]) } }
+        for k in x.indexes { if k.note != "" { out.push([n(k.oid), n(1259), n(0), t(k.note)]) } }
+    }
+}
+/// The rows of pg_attrdef.
+fn Ctx.pg_attrdef_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        for j in 0..x.columns.len() {
+            if x.columns[j].default != "" {
+                out.push([n(x.oid * 1000 + j.to_i64()), n(x.oid), n(j.to_i64() + 1), .Text(shown_default(db, x.columns[j].default, c.me))])
+            } else if x.columns[j].made_of != "" {
+                out.push([n(x.oid * 1000 + j.to_i64()), n(x.oid), n(j.to_i64() + 1), .Text(dressed(db, .Some(x.clone()), x.columns[j].made_of, false, c.me))])
+            }
+        }
+    }
+}
+/// The rows of pg_type.
+fn Ctx.pg_type_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    made_types(db, c.me, mut out)
+    for i in mine { let x = db.tables[i]
+    out.push(type_row(x.oid, x.name, x.schema, -1, "c", "C", x.oid, 0, x.oid + 1, "record_"))
+    out.push(array_row(x.oid + 1, "_${x.name}", x.schema, x.oid)) }
+    out.push(type_row(SHORT_VECTOR, "int2vector", CATALOG, -1, "b", "A", 0, 21, 1006, "int2vector"))
+    out.push(type_row(OID_VECTOR, "oidvector", CATALOG, -1, "b", "A", 0, 26, 1013, "oidvector"))
+    for k in KINDS {
+        let i = info(k)
+        let short = short_name(ty(k))
+        let home = CATALOG
+        if brought_by(k) != "" { let .Some(x) = db.extension(brought_by(k), c.me) else { continue }; home = x.schema }
+        // Drivers choose how to read a type by the names of its functions.
+        let stem = if k is .Ltree | .Lquery | .Ltxtquery | .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void | .Lsn | .Snapshot {
+            "${short}_"
+        } else {
+            short.clone()
+        }
+        let collation = kind_collation(k)
+        out.push([n(i.oid), t(short), n(home), n(OWNER), n(i.size), b(i.size > 0), t(if k is .Unknown | .Void { "p" } else { "b" }), t(i.category),
+            b(k is .Text | .Bool | .Float8 | .Timestamptz | .Oid), b(true), t(","), n(0), n(0), n(i.array), t("${stem}in"), t("${stem}out"), t("${stem}recv"),
+            t("${stem}send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
+        if i.array != 0 {
+            out.push([n(i.array), t("_$short"), n(home), n(OWNER), n(-1), b(false), t("b"), t("A"), b(false), b(true), t(","), n(0), n(i.oid), n(0), t("array_in"),
+                t("array_out"), t("array_recv"), t("array_send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
+        }
+    }
+}
+/// The rows of pg_range.
+fn Ctx.pg_range_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for (r, of, many) in RANGES { out.push([n(r), n(of), n(many), n(0), n(class_number(403, type_of_oid(of) ?? ty(.Int4), "")), n(0), n(0)]) }
+    for o in types_of(db, A_RANGE, c.me) {
+        let of = db.range_of(o.oid)
+        out.push([n(o.oid), n(of.oid()), n(o.oid + 2), n(if of.kind is .Text | .Varchar { 100 } else { 0 }), n(class_number(403, of, "")), n(0), n(0)])
+    }
+}
+/// The rows of pg_index.
+fn Ctx.pg_index_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        for k in x.indexes {
+            let count = k.columns.len().to_i64()
+            let all = k.columns.clone()
+            for i in k.include { all.push(i) }
+            let types: Vec<Ty> = if k.whole() {
+                [x.columns[i].ty for i in k.columns]
+            } else {
+                (index_plan(db, x, k, c.me) catch { _ => IndexPlan { parts: [], types: [], filter: [] } }).types
+            }
+            let method: i64 = if method_number(db, if k.how == "" { "btree" } else { k.how }, c.me) is .Some(m) { m.0 } else { 403 }
+            let classes: Vec<Value> = [{
+                let said = if i < k.marks.len() { class_said(k.marks[i]) } else { "" }
+                let own = if said == "" { Option<Object>.None } else { db.thing(.OpClass, plain(said), method, c.me) }
+                n(if own is .Some(o) { o.oid } else { class_number(method, types[i], said) })
+            } for i in 0..types.len()]
+            let options: Vec<Value> = []
+            for i in 0..k.columns.len() {
+                let m = if i < k.marks.len() { k.marks[i].clone() } else { "" }
+                let desc = m.contains(" DESC")
+                options.push(n((if desc { 1 } else { 0 }) + (if m.contains("NULLS FIRST") || (desc && !m.contains("NULLS LAST")) { 2 } else { 0 })))
+            }
+            out.push([n(k.oid), n(x.oid), n(all.len().to_i64()), n(count), b(k.unique || k.over()), b(k.state.contains("n")), b(k.primary), b(k.state.contains("x")),
+                b(!k.state.contains("d")), b(k.state.contains("C")), b(!k.state.contains("o") && !k.state.contains("Z")), b(!k.state.contains("R")), b(true), b(k.state.contains("I")), places(all),
+                .Array([n(if i < types.len() { db.index_collation(x, k, i, types[i], c.me) } else { 0 }) for i in 0..k.columns.len()]), .Array(move options),
+                some(std.text.join([dressed(db, .Some(x.clone()), k.texts[i], false, c.me) for i in 0..k.columns.len() if k.columns[i] == EXPRESSION], ", ").replace(", \nCASE", ",\nCASE")),
+                if k.filter == "" { NO } else { t(dressed(db, .Some(x.clone()), k.filter, false, c.me)) }, .Array(move classes)])
+        }
+    }
+}
+/// The rows of pg_constraint.
+fn Ctx.pg_constraint_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        for g in db.triggers(db.tables[i].oid, c.me) {
+            if g.constraint != 0 { out.push(with_state(constraint_row(db.tables[i].schema, g.constraint, g.name, "t", g.table, 0, 0, " ", " ", NO, NO, NO), g.state())) }
+        }
+    }
+    for o in types_of(db, A_DOMAIN, c.me) {
+        for k in 0..(o.numbers.len() - 5) / 2 {
+            let row = constraint_row(o.schema, o.numbers[5 + 2 * k], o.texts[1 + 2 * k], "c", 0, 0, 0, " ", " ", NO, NO, t(o.texts[2 + 2 * k]))
+            row[9] = n(o.oid)
+            row[7] = b(o.numbers[6 + 2 * k] == 0)
+            out.push(move row)
+        }
+        if o.no_null() is .Some(name) { let row = constraint_row(o.schema, o.numbers[4], name, "n", 0, 0, 0, " ", " ", NO, NO, NO); row[9] = n(o.oid); out.push(move row) }
+    }
+    for i in mine {
+        let x = db.tables[i]
+        let from = [db.tables[i].clone() for i in [db.table_of(o.numbers[0], c.me) ?? 0 for o in db.parents_of(x.oid, c.me)]]
+        let part = db.part_of(x.oid, c.me).is_some()
+        for k in x.indexes { if k.constraint {
+            let row = with_state(constraint_row(x.schema, k.constraint_oid, k.name, if k.primary { "p" } else if k.state.contains("x") && !k.over() { "x" } else { "u" }, x.oid, k.oid, 0, " ", " ", places(k.columns), NO, NO),
+                k.state)
+            if db.twin_of(k.oid, c.me) is .Some(above) {
+                for p in from { for y in p.indexes { if y.oid == above { row[11] = n(y.constraint_oid); row[16] = b(false); row[17] = n(1) } } }
+            }
+            out.push(move row)
+        } }
+        for i in 0..x.columns.len() {
+            let k = x.columns[i]
+            if !k.not_null { continue }
+            let row = with_state(constraint_row(x.schema, k.rule_oid, k.rule, "n", x.oid, 0, 0, " ", " ", places([i]), NO, NO), k.mode)
+            let times = [p.oid for p in from if p.columns.any({ y => y.name == k.name && y.not_null && !y.mode.contains("i") })].len()
+            row[16] = b(times == 0 || (k.mode.contains("l") && !part))
+            row[17] = n(times.to_i64())
+            row[18] = b(k.mode.contains("i"))
+            out.push(move row)
+        }
+        for k in x.checks {
+            let row = with_state(constraint_row(x.schema, k.oid, k.name, "c", x.oid, 0, 0, " ", " ", places(named_columns(db, x, k.text, c.me)), NO, t(k.text)), k.state)
+            let times = [p.oid for p in from if p.checks.any({ y => y.name == k.name && !y.state.contains("i") })].len()
+            if times > 0 { row[16] = b(!part && k.state.contains("l")); row[17] = n(times.to_i64()) }
+            out.push(move row)
+        }
+        for f in x.foreign {
+            let above: i64 = 0
+            if part { for p in from { for g in p.foreign { if g.target == f.target && places_in(p, x, g.columns) == f.columns { above = g.oid } } } }
+            out.push(with_parent(above,
+                with_state(constraint_row(x.schema, f.oid, f.name, "f", x.oid, 0, f.target, action_letter(f.on_update), action_letter(f.on_delete), places(f.columns), places(f.target_columns), NO),
+                    f.state)))
+        }
+    }
+}
+/// The rows of pg_auth_members.
+fn Ctx.pg_auth_members_lines(c: Ctx, mut out: Vec<Vec<Value>>) {
+    if c.users is .Some(u) {
+        for i in 0..u.members.len() {
+            let m = u.members[i]
+            if u.hides(c.login, c.database, m.role, u.name_of(m.role, c.login) ?? "") || u.hides(c.login, c.database, m.member, u.name_of(m.member, c.login) ?? "") {
+                continue
+            }
+            out.push([n(FIRST_OID + i.to_i64()), n(m.role), n(m.member), n(m.by), b(m.admin), b(m.inherit), b(m.set)])
+        }
+    }
+}
+/// The rows of pg_db_role_setting.
+fn Ctx.pg_db_role_setting_lines(c: Ctx, mut out: Vec<Vec<Value>>) {
+    if c.users is .Some(u) {
+        let done_: Vec<(str, str)> = []
+        for (d, r, k, _) in u.settings {
+            if k.starts_with("@") || k.starts_with("!") { continue }
+            if done_.contains((d.clone(), r.clone())) { continue }
+            done_.push((d.clone(), r.clone()))
+            let place: i64 = if d == "*" { 0 } else if c.databases.find_index({ x => x.0 == d }) is .Some(i) { 5 + i.to_i64() } else { continue }
+            out.push([n(place), n(if r == "*" { 0 } else { u.number_of(r) ?? 0 }), .Array([Value.Text("${s.2}=${s.3}") for s in u.settings if s.0 == d && s.1 == r])])
+        }
+    }
+}
+/// The rows of pg_policy.
+fn Ctx.pg_policy_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for p in db.policies(0, c.me) {
+        out.push([n(p.oid), t(p.name), n(p.table), t(p.cmd), b(p.permissive), .Array([n(r) for r in p.roles]),
+            if p.using == "" { NO } else { .Text(policy_shown(db, p.using, p.table, c.me)) },
+            if p.check == "" { NO } else { .Text(policy_shown(db, p.check, p.table, c.me)) }])
+    }
+}
+/// The rows of pg_rewrite.
+fn Ctx.pg_rewrite_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if x.kind != "" { out.push([n(x.oid + 1), t("_RETURN"), n(x.oid), t("1"), t("O"), b(true), if x.view == "" { NO } else { t(where_from(db, x, c.me)) }]) }
+    }
+    for row in c.thing_rows(db, name) { out.push(row.clone()) }
+}
+/// The rows of pg_sequence.
+fn Ctx.pg_sequence_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for q in c.sequences {
+        if !there(db, q, c.me) { continue }
+        out.push([n(q.oid), n(ty(q.kind).oid()), n(q.start), n(q.by), n(q.most), n(q.least), n(q.cache), b(q.cycle)])
+    }
+}
+/// The rows of pg_proc.
+fn Ctx.pg_proc_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for r in db.routines(c.me) {
+        let takes = r.takes()
+        let kinds: Vec<Value> = [n(a.ty.oid()) for a in r.args]
+        let plain_ = r.args.all({ a => a.mode == "i" })
+        let defaults: i64 = 0
+        for a in takes { if a.default != "" { defaults += 1 } }
+        let sets: Vec<Value> = []
+        if !r.sums() { for (k, v) in r.settings { sets.push(.Text("$k=$v")) } }
+        let last = if takes.len() > 0 && takes[takes.len() - 1].mode == "v" { takes[takes.len() - 1].ty.item().oid() } else { 0 }
+        out.push([n(r.oid), t(r.name), n(r.schema), n(OWNER), n(if r.sums() { 12 } else if r.language == 0 { 14 } else { PLPGSQL }), .Float(std.num.parse_f64(r.cost) ?? 100.0), .Float(std.num.parse_f64(r.rows) ?? (if r.many { 1000.0 } else { 0.0 })), n(last), t(if r.sums() { "a" } else if r.procedure { "p" } else { "f" }), b(r.definer), b(r.leak), b(r.strict), b(r.many), t(match r.volatile { 0 => "i", 1 => "s", _ => "v" }), t(match r.parallel { 0 => "u", 1 => "r", _ => "s" }),
+            n(takes.len().to_i64()), n(defaults), n(if r.procedure && r.outs().len() == 0 { 2278 } else { r.gives.oid() }), .Array([n(a.ty.oid()) for a in takes]),
+            if plain_ { NO } else { .Array(move kinds) }, if plain_ { NO } else { .Array([t(a.mode) for a in r.args]) },
+            if r.args.any({ a => a.name != "" }) { .Array([t(a.name) for a in r.args]) } else { NO },
+            some(std.text.join([a.default.clone() for a in takes if a.default != ""], ", ")), t(if r.sums() { "aggregate_dummy" } else if r.atomic > 0 { "" } else { r.body }), NO, if r.atomic > 0 { t(r.body) } else { NO }, if sets.len() > 0 { .Array(move sets) } else { NO }, NO])
+    }
+}
+/// The rows of pg_inherits.
+fn Ctx.pg_inherits_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for o in db.objects {
+        if o.class is .Kin && o.there(c.me) {
+            out.push([n(if o.numbers[1] == TWIN { o.numbers[2] } else { o.on }), n(o.numbers[0]), n(if o.numbers[1] == HEIR { o.numbers[2] } else { 1 }), b(false)])
+        }
+    }
+}
+/// The rows of pg_partitioned_table.
+fn Ctx.pg_partitioned_table_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if db.split_of(x.oid, c.me) is .Some(o) {
+            let rest: i64 = 0
+            for k in db.kin_of(x.oid, c.me) { if bound_text(k) == "DEFAULT" { rest = k.on } }
+            let k = split_index(o, x)
+            out.push([n(x.oid), t(match o.texts[0] { "range" => "r", "list" => "l", _ => "h" }), n(k.columns.len().to_i64()), n(rest), places(k.columns),
+                .Array([n(0) for _ in k.columns]), .Array([n(0) for _ in k.columns]),
+                some(std.text.join([x.part_text(k, i) for i in 0..k.columns.len() if k.columns[i] == EXPRESSION], ", "))])
+        }
+    }
+}
+/// The rows of pg_trigger.
+fn Ctx.pg_trigger_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for o in db.objects {
+        if !(o.class is .Trigger) || !o.there(c.me) { continue }
+        let x = o.trigger()
+        let .Some(at) = db.table_of(x.table, c.me) else { continue }
+        out.push([n(x.oid), n(x.table), n(0), t(x.name), n(x.function), n(x.bits()), t(match x.code { 79 => "O", 68 => "D", 82 => "R", _ => "A" }), b(false), n(0), n(0),
+            n(x.constraint), b(x.late > 0), b(x.late == 2), n(x.args.len().to_i64()),
+            .Array([n(db.tables[at].column(k).unwrap_or(0).to_i64() + 1) for k in x.columns]), .Array([t(a) for a in x.args]), some(x.when), some(x.old), some(x.new)])
+    }
+}
+/// The types that somebody made of one sort.
+priv fn types_of(db: Db, what: i64, me: u64) -> Vec<Object> { [o.clone() for o in db.objects if o.class is .Type && o.numbers[0] == what && o.there(me)] }
+/// Each range that Postgres has: its number, that of what it is of, and that of many of them.
+priv const RANGES: [(i64, i64, i64); 6] = [(3904, 23, 4451), (3906, 1700, 4532), (3908, 1114, 4533), (3910, 1184, 4534), (3912, 1082, 4535), (3926, 20, 4536)]
+priv fn type_row(oid: i64, name: str, space: i64, size: i64, sort: str, category: str, relation: i64, of: i64, many: i64, stem: str) -> Vec<Value> {
+    [n(oid), t(name), n(space), n(OWNER), n(size), b(size > 0 && size <= 8), t(sort), t(category), b(false), b(sort != "?"), t(","), n(relation), n(of), n(many),
+        t("${stem}in"), t("${stem}out"), t("${stem}recv"), t("${stem}send"), b(false), n(0), n(-1), n(0), n(0), NO, NO, n(0), n(0), n(0), n(0), t("i"),
+        t(if size < 0 { "x" } else { "p" })]
+}
+priv fn array_row(oid: i64, name: str, space: i64, of: i64) -> Vec<Value> { type_row(oid, name, space, -1, "b", "A", 0, of, 0, "array_") }
+/// The rows of types that somebody made, and of those that share a kind.
+priv fn made_types(db: Db, me: u64, mut out: Vec<Vec<Value>>) {
+    for (name, oid, array, size, category) in BUILT {
+        let many = name.ends_with("multirange")
+        out.push(type_row(oid, name, CATALOG, size, if many { "m" } else if category == "R" { "r" } else if category == "P" { "p" } else { "b" }, category, 0, 0, array,
+            if many { "multirange_" } else if category == "R" { "range_" } else if name.contains("_") || name == "record" { "${name}_" } else { name }))
+        if array != 0 { out.push(array_row(array, "_$name", CATALOG, oid)) }
+    }
+    for o in db.objects {
+        if !(o.class is .Type) || !o.there(me) { continue }
+        let what = o.numbers[0]
+        if what == A_SHELL { out.push(type_row(o.oid, o.name, o.schema, 4, "p", "P", 0, 0, 0, "shell_")); let last = out.len() - 1; out[last][9] = b(false); continue }
+        if what == AN_ENUM { out.push(type_row(o.oid, o.name, o.schema, 4, "e", "E", 0, 0, o.oid + 1, "enum_")) }
+        if what == A_RECORD { out.push(type_row(o.oid, o.name, o.schema, -1, "c", "C", o.oid + 2, 0, o.oid + 1, "record_")) }
+        if what == A_RANGE { out.push(type_row(o.oid, o.name, o.schema, -1, "r", "R", 0, 0, o.oid + 1, "range_")); out.push(type_row(o.oid + 2, o.texts[0], o.schema, -1, "m", "R", 0, 0, 0, "multirange_")) }
+        if what == A_DOMAIN {
+            let of = db.type_coded(o.numbers[1], o.numbers[2] != 0) ?? ty(.Text)
+            // The domain that it is made of, if that is what it is.
+            let row = type_row(o.oid, o.name, o.schema, of.size(), "d", if of.array { "A" } else { type_category(of) }, 0, 0, o.oid + 1, "domain_")
+            row[15] = t(if of.array {
+                "array_out"
+            } else {
+                "${short_name(of.base())}${if of.kind is .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Bit | .Varbit { "_" } else { "" }}out"
+            })
+            row[18] = b(o.numbers[4] != 0)
+            row[19] = n(of.oid())
+            row[20] = n(o.numbers[3])
+            row[22] = n(if o.on != 0 { o.on } else { db.type_collation(of, me) })
+            row[23] = some(o.texts[0])
+            out.push(move row)
+        }
+        out.push(array_row(o.oid + 1, "_${o.name}", o.schema, o.oid))
+    }
+}
+priv fn type_category(k: Ty) -> str { if built(k.id) is .Some(i) { BUILT[i].4.clone() } else if k.kind is .Record { "C" } else { info(k.kind).category } }
+/// What a key in the log says about a constraint, as the catalog has it.
+priv fn with_state(move row: Vec<Value>, state: str) -> Vec<Value> {
+    row[19] = b(state.contains("w") || state.contains("P"))
+    row[4] = b(state.contains("d"))
+    row[5] = b(state.contains("D"))
+    row[6] = b(!state.contains("e"))
+    row[7] = b(!state.contains("v"))
+    if state.contains("f") { row[15] = t("f") }
+    if state.contains("i") { row[18] = b(true) }
+    row
+}
+priv fn constraint_row(space: i64, oid: i64, name: str, kind: str, table: i64, index: i64, target: i64, updates: str, deletes: str, keys: Value, theirs: Value, text: Value) -> Vec<Value> {
+    [n(oid), t(name), n(space), t(kind), b(false), b(false), b(true), b(true), n(table), n(0), n(index), n(0), n(target), t(updates), t(deletes),
+        t(if kind == "f" { "s" } else { " " }), b(true), n(0), b(kind != "c"), b(false), keys.clone(), theirs.clone(), text.clone()]
+}
+/// What was said about things that are not tables.
+priv fn notes_elsewhere(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    for q in c.sequences { if q.note != "" && there(db, q, c.me) { out.push([n(q.oid), n(1259), n(0), t(q.note)]) } }
+    for o in db.objects_on(.Note, 0, c.me) { if o.texts[0] != "" { out.push([n(o.on), n(o.numbers[0]), n(0), t(o.texts[0])]) } }
+    if db.objects_on(.Note, PUBLIC, c.me).len() == 0 { out.push([n(PUBLIC), n(2615), n(0), t(other_note(db, PUBLIC, c.me))]) }
+    for o in db.objects_on(.Extension, 0, c.me) { if other_note(db, o.oid, c.me) == "" { out.push([n(o.oid), n(IN_EXTENSION), n(0), t(extension_note(o.name))]) } }
+    if other_note(db, language_extension().oid, c.me) == "" { out.push([n(language_extension().oid), n(IN_EXTENSION), n(0), t(extension_note("plpgsql"))]) }
+}
+priv fn class_row(oid: i64, name: str, space: i64, kind: str, columns: u64, tuples: f64, indexed: bool, checks: u64, refers: bool) -> Vec<Value> {
+    [n(oid), t(name), n(space), n(0), n(0), n(OWNER), n(match kind { "r" => 2, "i" | "I" => 403, _ => 0 }), n(oid), n(0), n(0), .Float(tuples), n(0), b(indexed), b(false), t("p"), t(kind), n(columns.to_i64()), n(checks.to_i64()), b(false), b(refers), b(false), b(false), b(false), b(true),
+        t(if kind is "r" | "m" | "p" { "d" } else { "n" }), b(false), NO, NO, NO]
+}
+/// Fills in what `class_row` has no place for: whether it is temporary or unlogged, and its options.
+priv fn with_look(move row: Vec<Value>, x: Table, options: Vec<str>) -> Vec<Value> {
+    if x.temp != 0 { row[14] = t("t") } else if x.state.contains("u") { row[14] = t("u") }
+    if x.kind == "" && row[15] is .Text("r" | "p") { row[4] = n(x.of); row[21] = b(x.state.contains("r")); row[22] = b(x.state.contains("R")) }
+    if row[15] is .Text("r" | "p" | "m") { for (letter, shown) in [("A", "f"), ("N", "n"), ("X", "i")] { if x.state.contains(letter) { row[24] = t(shown) } } }
+    if x.kind != "" { row[18] = b(true); if x.state.contains("p") { row[23] = b(false) } }
+    if options.len() > 0 { row[27] = .Array([t(o) for o in options]) }
+    row
+}
+/// A constraint of a partition that comes from one of the whole table.
+priv fn with_parent(above: i64, move row: Vec<Value>) -> Vec<Value> { if above != 0 { row[11] = n(above); row[16] = b(false); row[17] = n(1) }; row }

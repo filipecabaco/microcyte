@@ -1,0 +1,159 @@
+namespace microcyte
+// PL/pgSQL: `CREATE FUNCTION`, `DO` and `CALL`.
+
+/// Looks whether a new routine makes sense, as far as that shows without running it.
+fn Ctx.check_routine(mut c: Ctx, mut db: Db, r: Routine, within: u64) needs { Machine } fails { SqlError } {
+    let code: Code = code_of(db, r, c.me) catch { e => fail e.inside(within) }
+    if !code.sql {
+        for s in code.steps {
+            let .Return(x) = s else { continue }
+            if x.is_some() {
+                if r.many { fail SqlError { code: "42804", msg: "RETURN cannot have a parameter in function returning set", hint: "Use RETURN NEXT or RETURN QUERY." } }
+                if r.procedure { fail bad("42804", "RETURN cannot have a parameter in a procedure") }
+                if r.gives.is(.Void) { fail bad("42804", "RETURN cannot have a parameter in function returning void") }
+                if r.outs().len() > 0 { fail bad("42804", "RETURN cannot have a parameter in function with OUT parameters") }
+            } else if !(r.many || r.procedure || r.gives.is(.Void) || r.gives.id == 3838 || r.outs().len() > 0) { fail bad("42601", "missing expression at or near \";\"") }
+        }
+        return
+    }
+    if r.args.any({ a => is_any(a.ty) }) { return }
+    let takes = r.takes()
+    let f = c.open(db, r, [.Null for _ in takes], [a.ty for a in takes], r.gives)?
+    let before = db.search.clone()
+    if c.other_path(db, r) is .Some(p) { db.search = p.clone() }
+    let steps = code.steps.clone()
+    c.swap(db, mut f)
+    let planning = c.planning
+    let learned = std.mem.take(mut c.learned)
+    c.planning = true
+    let ran: Result<(), SqlError> = try {
+        for s in steps {
+            let last = s is .Last { .. }
+            let st: Statement = match s { .Last { st, .. } => typed_last(st, f), .Run { st, .. } => st.clone(), _ => continue }
+            if !(st is .Select(_) | .With { .. } | .Merge { .. } | .Locking { .. } | .Insert { .. } | .Update { .. } | .Delete { .. }) {
+                if last && !r.gives.is(.Void) {
+                    fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${r.gives.name()}",
+                        detail: "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING." }
+                }
+                continue
+            }
+            let a = c.run(mut db, st)?
+            if last && !r.gives.is(.Void) {
+                let why = if a.columns.len() == 0 {
+                    "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING."
+                } else {
+                    fits_result(db, f, a.columns, c.me)
+                }
+                if why != "" { fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${r.gives.name()}", detail: move why } }
+            }
+        }
+    }
+    c.planning = planning
+    c.learned = move learned
+    c.swap(db, mut f)
+    db.search = move before
+    if ran is .Err(e) {
+        let out = e.clone()
+        let at = out.pos
+        out = e.inside(within)
+        if out.context == "" && at == 0 { out.context = "SQL function \"${r.name}\"" }
+        fail move out
+    }
+}
+fn Ctx.do_block(mut c: Ctx, mut db: Db, body: str, language: str, within: u64) -> Answer needs { Machine } fails { SqlError } {
+    if language != "plpgsql" {
+        fail if language == "sql" { bad("0A000", "language \"sql\" does not support inline code execution") } else { bad("42704", "language \"$language\" does not exist") }
+    }
+    c.may_speak(db, language)?
+    let r = Routine { name: "inline_code_block", gives: ty(.Void), language: 1, body: body.clone() }
+    let f = c.open(db, r, [], [], ty(.Void)) catch { e => fail e.inside(within) }
+    c.carry(mut db, move f)?
+}
+/// Runs a procedure or a block, and gives what comes back of it.
+priv fn Ctx.carry(mut c: Ctx, mut db: Db, move f: Frame) -> Answer needs { Machine } fails { SqlError } {
+    let (has, gives, outs, tag) = (f.r.outs(), f.gives, f.outs.clone(), if f.r.oid == 0 { "DO" } else { "CALL" })
+    if has.len() == 0 { let _ = c.perform(mut db, move f)?; return done(tag) }
+    let got = c.perform(mut db, move f)?
+    let row: Vec<Value> = if got.len() == 0 {
+        Vec.filled<Value>(has.len(), .Null)
+    } else if has.len() == 1 && !gives.is(.Record) {
+        [got[0].clone()]
+    } else if got[0] is .Array(vs) {
+        vs.clone()
+    } else {
+        Vec.filled<Value>(has.len(), .Null)
+    }
+    Answer { tag: move tag, columns: [OutColumn { name: a.name.clone(), ty: a.ty, modifier: -1 } for a in has], rows: [move row], has_rows: true, outs: move outs }
+}
+/// Goes on with routines that ended the transaction, each with what the one inside of it gave.
+fn Ctx.resume(mut c: Ctx, mut db: Db) -> Answer needs { Machine } fails { SqlError } {
+    let all = std.mem.take(mut c.parked)
+    let a = done("")
+    c.first = true
+    for i in 0..all.len() {
+        let f = all[i].clone()
+        if i > 0 { f.got.push(a.clone()) }
+        c.inside = all.len() - 1 - i
+        let ran: Result<Answer, SqlError> = try c.carry(mut db, move f)
+        match ran {
+            .Ok(x) => a = x.clone(),
+            .Err(e) => {
+                let out = e.clone()
+                for j in i + 1..all.len() { let g = all[j].clone(); out = c.told(mut g, out); if out.code == TURN { c.parked.push(move g) } }
+                fail move out
+            }
+        }
+    }
+    a
+}
+fn Ctx.call_routine(mut c: Ctx, mut db: Db, x: Expr) -> Answer needs { Machine } fails { SqlError } {
+    let .Call { name, args, pos, .. } = x else { fail bad("42601", "not a call") }
+    let b = c.binder()
+    b.scopes.push(Scope {})
+    b.no_sums = "CALL arguments"
+    let n = called_name(name)
+    // An argument that only takes something back has to be there, though its value does not matter.
+    let all: Vec<Bound> = []
+    let names: Vec<str> = []
+    let real = [r.clone() for r in db.routines_named(n, c.me) if r.procedure]
+    for a in args { if a is .Named { name, x, .. } { names.push(name.clone()); all.push(b.expr(db, x)?) } else { all.push(b.expr(db, a)?) } }
+    let outs: Vec<u64> = []
+    for r in real {
+        // Procedures are found by all of their arguments, and not only by those that go in.
+        if names.len() == 0 && r.args.len() == all.len() && r.args.any({ a => a.mode == "o" }) {
+            let kept: Vec<Bound> = []
+            for i in 0..r.args.len() { if r.args[i].mode != "o" { kept.push(all[i].clone()) }; if r.args[i].mode is "o" | "b" { outs.push(i) } }
+            all = move kept
+            break
+        }
+        if r.args.len() == all.len() { for i in 0..r.args.len() { if r.args[i].mode == "b" { outs.push(i) } }; break }
+    }
+    let types = [a.ty for a in all]
+    let shown = type_names(types)
+    let .Some(m) = db.call_of(n, types, names, pos.at, c.me)? else {
+        fail SqlError { code: "42883", msg: "procedure ${n.shown()}($shown) does not exist", pos: pos.at,
+            hint: "No procedure matches the given name and argument types. You might need to add explicit type casts." }
+    }
+    if !m.r.procedure { fail SqlError { code: "42809", msg: "${n.shown()}($shown) is not a procedure", pos: pos.at, hint: "To call a function, use SELECT." } }
+    let nodes = b.call_nodes(db, m, all)?
+    if c.planning {
+        for k in nodes { c.learn(k) }
+        let has = m.r.outs()
+        return Answer { tag: "CALL", columns: [OutColumn { name: a.name.clone(), ty: a.ty, modifier: -1 } for a in has], has_rows: has.len() > 0 }
+    }
+    let vs: Vec<Value> = []
+    for k in nodes { vs.push(c.compute(mut db, k, [])?) }
+    let gives = m.gives
+    let f = c.open(db, m.r, move vs, m.given(), gives)?
+    f.outs = move outs
+    c.carry(mut db, move f)?
+}
+/// What stands for a point inside one of the names of a call.
+const DOT: str = "\u{2}"
+fn dotted_name(name: str) -> str { if name.contains(DOT) { name.replace(DOT, ".") } else { name.clone() } }
+/// A name in a call, which has its schema before a point.
+fn called_name(name: str) -> Name {
+    let cut = name.split_once(".") catch { _ => return plain(dotted_name(name)) }
+    if cut.before == "" || cut.after == "" { return plain(dotted_name(name)) }
+    Name { schema: dotted_name(cut.before), name: dotted_name(cut.after) }
+}

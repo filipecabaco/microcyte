@@ -185,7 +185,7 @@ blood build microcyte.main --target wasm32-unknown-unknown --emit cdylib --wasm-
 This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 9 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
 around it passes in the bytes of each client, takes the answers out, and stores what the module asks it to
 save. What it saves without a name are the users, and it has to give them back at the next start: without them,
-nobody is asked for a password. An answer is held back until that is stored. `src/web.blood` describes the functions, and
+nobody is asked for a password. An answer is held back until that is stored. `src/server/web.blood` describes the functions, and
 `compare/wasm.mjs` is a small host that serves the module on a port, for tests only: it saves nothing.
 
 ## What it has

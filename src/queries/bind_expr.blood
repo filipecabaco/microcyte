@@ -1,0 +1,646 @@
+namespace microcyte
+// What an expression means: its type, and the node that is worked out for each row.
+
+fn Binder.condition(mut b: Binder, db: Db, e: Expr, what: str) -> Node fails { SqlError } {
+    let x = b.expr(db, e)?
+    if !turns_into(x.ty, ty(.Bool)) { fail bad_at("42804", "argument of $what must be type boolean, not type ${x.ty.name()}", place(e).at) }
+    b.turn(db, move x, ty(.Bool))?
+}
+/// Where an expression stands, for an error about it.
+fn place(e: Expr) -> Pos {
+    match e {
+        .Column { pos, .. } => pos, .Star { pos, .. } => pos, .Unary { pos, .. } => pos, .Call { pos, .. } => pos, .Over { call, .. } => place(call),
+        .Param { pos, .. } => pos, .Scalar { pos, .. } => pos, .ArrayList { pos, .. } => pos,
+        .Row { pos, .. } => pos, .Field { pos, .. } => pos,
+        .Binary { l, .. } => place(l), .Cast { x, .. } => place(x), .In { x, .. } => place(x), .Item { x, .. } => place(x), .Slice { x, .. } => place(x),
+        _ => Pos {},
+    }
+}
+fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let top = b.scopes.len() - 1
+    if b.scopes[top].grouped && !b.scopes[top].inside_sum {
+        if b.scopes[top].keys.find_index({ k => k == e }) is .Some(i) {
+            let t = b.scopes[top].key_types[i]
+            b.lowest = std.num.min(b.lowest, top)
+            if b.noting && e is .Column { pos, .. } && b.scopes[top].key_columns[i] < b.scopes[top].columns.len() {
+                b.refs.push((pos.at, b.scopes[top].columns[b.scopes[top].key_columns[i]].table.clone()))
+            }
+            return Bound { node: .Col(i), ty: t.ty, modifier: t.modifier, domain: t.domain, coll: t.coll }
+        }
+    }
+    let bool_ = ty(.Bool)
+    match e {
+        .Null => bound(.Const(.Null), ty(.Unknown)),
+        .Bool(v) => bound(.Const(.Bool(v)), bool_),
+        .Text(s) => Bound { node: .Const(text(s)), ty: ty(.Unknown), lasting: (b.fixed || b.stored > 0) && may_be_moment(s) },
+        .Number(n) => {
+            if !(n.contains(".") || n.contains("e") || n.contains("E")) {
+                let v = try { std.num.parse_i64(n)? } catch { _ => return bound(.Const(.Num(parse_numeric(n)?)), ty(.Numeric)) }
+                return bound(.Const(.Int(v)), ty(if int_fits(v, .Int4) { .Int4 } else { .Int8 }))
+            }
+            bound(.Const(.Num(parse_numeric(n)?)), ty(.Numeric))
+        }
+        .Param { n, pos } => {
+            if n == 0 || n > 65_535 || (n > b.params.len() && !b.planning) { fail bad_at("42P02", "there is no parameter $$$n", pos.at) }
+            if n > b.params.len() || b.params[n - 1].0.is(.Unknown) { return bound(.Param { n, ty: ty(.Unknown) }, ty(.Unknown)) }
+            let t = b.params[n - 1].0
+            if b.generic { return bound(.Param { n, ty: t }, t.base()) }
+            b.unfit = true
+            let given = Node.Const(b.params[n - 1].1.clone())
+            bound(if t.id >= FIRST_OID && db.vets(t.base()) { .Call { f: .Guard, args: [move given], types: [t.base()] } } else { move given }, t.base())
+        }
+        .Column { parts, pos } => {
+            // `s.t.c` has to be of that very table.
+            if parts.len() == 3 && !(parts[0] is "pg_catalog" | "information_schema") && (b.stored > 0 || find_var(b.vars, parts).is_none()) {
+                let there = if db.table(Name { schema: parts[0].clone(), name: parts[1].clone() }, b.me) is .Some(i) { db.tables[i].oid } else { 0 }
+                if there == 0 || !b.scopes.any({ s => s.columns.any({ c => c.table == parts[1] && c.from_table == there }) }) {
+                    fail bad_at("42P01", "missing FROM-clause entry for table \"${parts[1]}\"", pos.at)
+                }
+            }
+            if parts[0] == CURRENT { fail unsupported("WHERE CURRENT OF here", pos.at) }
+            if parts.len() > 3 { fail bad_at("0A000", "cross-database references are not implemented: ${std.text.join(parts, ".")}", pos.at) }
+            b.column(db, parts, pos)?
+        }
+        .Star { table, pos } => {
+            if table is .Some(t) {
+                if b.whole_of(db, t, pos)? is .Some(row) { return row }
+                if b.stored == 0 && has_name(b.vars, t) is .Some(i) { b.unfit = true; return b.vars[i].bound(.None, pos)? }
+                fail bad_at("42P01", "missing FROM-clause entry for table \"$t\"", pos.at)
+            }
+            fail syntax("*", pos.at)
+        }
+        .Named { pos, .. } => fail bad_at("42601", "syntax error at or near \"=>\"", pos.at),
+        .Unary { op, x, pos } => {
+            if op == "not" { return bound(.Not((b.condition(db, x, "NOT")?)), bool_) }
+            let v = b.expr(db, x)?
+            if goes_first(op) || parted_op(op).0 != "" { return b.before(db, op, move v, pos)? }
+            if db.opers {
+                for easy in [false, true] {
+                    if easy && (v.ty.is_number() || v.ty.is(.Interval)) { continue }
+                    if b.own_operator(db, op, [v.clone()], pos, easy)? is .Some(found) { return found }
+                }
+            }
+            if op == "~" && v.ty.is_int() { let t = v.ty; return bound(.Call { f: .BitNot, args: [move v.node], types: [t] }, t) }
+            if op == "~" || !(v.ty.is_number() || v.ty.is(.Interval)) {
+                fail SqlError { code: "42883", msg: "operator does not exist: $op ${v.ty.name()}", pos: pos.at,
+                    hint: "No operator matches the given name and argument type. You might need to add an explicit type cast." }
+            }
+            let t = v.ty
+            bound(.Call { f: .Neg, args: [move v.node], types: [t] }, t)
+        }
+        .Binary { op, l, r, pos } => {
+            if op == "and" { return bound(.And((b.condition(db, l, "AND")?), (b.condition(db, r, "AND")?)), bool_) }
+            if op == "or" { return bound(.Or((b.condition(db, l, "OR")?), (b.condition(db, r, "OR")?)), bool_) }
+            let x = b.expr(db, l)?
+            // `(a, b) > (select c, d from t)`
+            let y = if x.is_row() && r is .Scalar { query, .. } { b.row_query(db, query)? } else { b.expr(db, r)? }
+            if r is .Scalar { .. } && x.is_row() && x.row.len() != y.row.len() {
+                fail bad_at("42601", "subquery has too ${if y.row.len() < x.row.len() { "few" } else { "many" }} columns", pos.at)
+            }
+            b.operator(db, op, move x, move y, pos)?
+        }
+        .Call { .. } => b.call(db, e)?,
+        .Over { .. } => b.over(db, e)?,
+        .Row { items, pos } => {
+            let out = bound(.List([]), ty(.Record))
+            let nodes: Vec<Node> = []
+            for x in b.spread_stars(db, items)? { let y = b.expr(db, x)?; out.row.push(y.ty); nodes.push(y.node.clone()); out.items.push(move y) }
+            out.node = .List(move nodes)
+            out
+        }
+        .Field { .. } => b.field_of(db, e)?,
+        .Cast { .. } => b.cast_expr(db, e)?,
+        .Case { .. } => b.case_expr(db, e)?,
+        .In { .. } => b.in_list(db, e)?,
+        .InQuery { .. } => b.in_query(db, e)?,
+        .Exists { query } => {
+            let (q, correlated) = b.subquery(db, query)?
+            b.ids += 1
+            bound(.Sub { id: b.ids, query: move q, use_: .Exists, x: .None, correlated }, bool_)
+        }
+        .Scalar { query, pos } => {
+            let (q, correlated) = b.subquery(db, query)?
+            if q.columns.len() != 1 { fail bad_at("42601", "subquery must return only one column", pos.at) }
+            let (t, modifier) = (q.columns[0].ty, q.columns[0].modifier)
+            b.ids += 1
+            Bound { node: .Sub { id: b.ids, query: move q, use_: .Scalar, x: .None, correlated }, ty: t.base(), modifier, domain: t.domain }
+        }
+        .ArrayQuery { query, pos } => {
+            let (q, correlated) = b.subquery(db, query)?
+            if q.columns.len() != 1 { fail bad_at("42601", "subquery must return only one column", pos.at) }
+            let t = q.columns[0].ty.base()
+            b.ids += 1
+            let node: Node = .Sub { id: b.ids, query: move q, use_: .Array, x: .None, correlated }
+            bound(if t.array { .Call { f: .ArrayStack, args: [move node], types: [t] } } else { move node }, t.list())
+        }
+        .ArrayList { items, pos } => {
+            if items.len() == 0 {
+                fail SqlError { code: "42P18", msg: "cannot determine type of empty array", pos: pos.at, hint: "Explicitly cast to the desired type, for example ARRAY[]::integer[]." }
+            }
+            let all: Vec<Bound> = []
+            for x in items { all.push(b.expr(db, x)?) }
+            let (nodes, t) = b.alike(db, move all, "ARRAY", pos)?
+            if t.array { return bound(.Call { f: .ArrayStack, args: [.List(move nodes)], types: [t] }, t.item().list()) }
+            bound(.List(move nodes), t.list())
+        }
+        .Quantified { .. } => b.quantified(db, e)?,
+        .IsNull { x, negated } => {
+            let v = b.expr(db, x)?
+            if !v.ty.is(.Record) { return bound(.IsNull { x: move v.node, negated }, bool_) }
+            // A composite value is null when all of its fields are, and is not when none is.
+            let parts: Vec<Node> = if v.is_row() {
+                if v.node is .List(xs) { xs.clone() } else { [] }
+            } else {
+                [Node.Item { x: v.node.clone(), i: .Const(.Int(i.to_i64() + 1)) } for i in 0..db.fields(v.ty.id, b.me).len()]
+            }
+            let all: Node = .Const(.Bool(true))
+            for n in parts { all = .And(move all, .IsNull { x: n.clone(), negated }) }
+            if v.is_row() || negated { bound(move all, bool_) } else { bound(.Or(.IsNull { x: move v.node, negated: false }, move all), bool_) }
+        }
+        .IsBool { x, want, negated } => bound(.IsBool { x: (b.condition(db, x, "IS TRUE")?), want, negated }, bool_),
+        .IsDistinct { .. } => b.is_distinct(db, e)?,
+        .Slice { pos, .. } => b.bracketed(db, e, pos)?,
+        .Item { x, i, pos } => {
+            if x is .Item { .. } | .Slice { .. } { return b.bracketed(db, e, pos)? }
+            let v = b.expr(db, x)?
+            if v.ty.is(.Jsonb) && !v.ty.array { return b.bracketed(db, e, pos)? }
+            if !v.ty.array && !v.ty.is(.Name) { fail bad_at("42804", "cannot subscript type ${v.ty.name()} because it does not support subscripting", pos.at) }
+            let n = b.expr(db, i)?
+            // The arguments of a trigger are counted from 0.
+            if x is .Column { parts, .. } && parts.len() == 1 && parts[0] == "tg_argv" && has_name(b.vars, "tg_argv").is_some() {
+                n = b.operator(db, "+", move n, bound(.Const(.Int(1)), ty(.Int4)), pos)?
+            }
+            if v.ty.is_vector() { n = b.operator(db, "+", move n, bound(.Const(.Int(1)), ty(.Int4)), pos)? }
+            let t = if v.ty.array { v.ty.item() } else { ty(.Char) }
+            bound(.Item { x: move v.node, i: (b.turn(db, move n, ty(.Int4))?) }, t)
+        }
+    }
+}
+priv fn Binder.field_of(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Field { x, name, pos } = e else { fail bad("XX000", "another kind of expression") }
+    // `(t).a` is the column `t.a`.
+    if x is .Column { parts, .. } && parts.len() == 1 && b.scopes.len() > 0 {
+        let s = b.scopes[b.scopes.len() - 1]
+        if !s.columns.any({ k => k.name == parts[0] && !k.table.starts_with(LATE) }) && s.columns.any({ k => k.table == parts[0] && k.name == name }) {
+            b.wholes.push((place(x).at, parts[0].clone(), 0))
+            return b.column(db, [parts[0].clone(), name.clone()], pos)?
+        }
+    }
+    let v = b.expr(db, x)?
+    if v.is_row() && v.names.find_index({ n => n == name }) is .Some(i) { return v.items[i].clone() }
+    if v.is_row() { fail bad_at("42703", "could not identify column \"$name\" in record data type", pos.at) }
+    if !v.ty.is(.Record) { fail bad_at("42809", "column notation .$name applied to type ${v.ty.name()}, which is not a composite type", pos.at) }
+    let fields = db.fields(v.ty.id, b.me)
+    let .Some(i) = fields.find_index({ f => f.0 == name }) else {
+        if !v.ty.array && v.ty.id != 0 && db.has_routine(plain(name), b.me) { if b.user_call(db, plain(name), [v.clone()], [], pos)? is .Some(x) { return x } }
+        fail bad_at("42703", "column \"$name\" not found in data type ${v.ty.name()}", pos.at)
+    }
+    Bound { node: .Item { x: move v.node, i: .Const(.Int(i.to_i64() + 1)) }, ty: fields[i].1.base(), modifier: fields[i].2, domain: fields[i].1.domain }
+}
+priv fn Binder.cast_expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Cast { x, to, modifier, named, pos } = e else { fail bad("XX000", "another kind of expression") }
+    if to.is(.Unknown) && !to.array { let e = b.expr(db, x)?; if e.ty.is(.Unknown) { return e } }
+    let to = db.meant(to, named, pos.at, b.me)?
+    if b.stored == 0 && named.schema != "" && db.schema(named.schema, b.me) is .Some(s) { b.who.enters(db, s, b.me)? }
+    // Read as what it is meant to be: `1e100` does not fit in a numeric here.
+    if x is .Number(n) && (to == ty(.Float8) || to == ty(.Float4)) { return bound(.Const(parse_value(n, to)?), to) }
+    if x is .ArrayList { items, .. } && items.len() == 0 && to.array { return bound(.Const(.Array([])), to) }
+    // The cast is of each item: `array['a', 1]::text[]`.
+    if x is .ArrayList { items, .. } && to.array {
+        let nodes: Vec<Node> = []
+        let nested = items[0] is .ArrayList { .. } | .ArrayQuery { .. } || (if items[0] is .Column { .. } { b.expr(db, items[0])?.ty.array } else if items[0] is .Cast { to: inner, .. } { inner.array } else { false })
+        for item in items { let one = b.expr(db, .Cast { x: item.clone(), to: if nested { to } else { to.item() }, modifier, named: plain(""), pos })?; nodes.push(move one.node) }
+        if nested { return Bound { node: .Call { f: .ArrayStack, args: [.List(move nodes)], types: [to] }, ty: to, modifier } }
+        return Bound { node: .List(move nodes), ty: to, modifier }
+    }
+    let v = b.expr(db, x)?
+    if db.casts && db.cast_for(v.ty, to, b.me) is .Some(o) {
+        b.used(o.oid, 0)
+        let how = o.texts[0]
+        if how.starts_with("#") && !b.who.may(db, "f", std.num.parse_i64(how[1..how.len()]) ?? 0, A_EXECUTE, b.me) {
+            fail no_right("function ${if db.routine(std.num.parse_i64(how[1..how.len()]) ?? 0, b.me) is .Some(r) { r.name.clone() } else { "" }}")
+        }
+    } else if !v.ty.is(.Unknown) && !casts_into(v.ty, to) { fail bad_at("42846", "cannot cast type ${v.ty.name()} to ${to.name()}", pos.at) }
+    let coll = if kind_collation(to.kind) == 0 { 0 } else { v.coll }
+    let node = convert(db, move v, to, modifier, true, b.me) catch { e => fail placed(move e, place(x)) }
+    if b.noting && to.is(.Regclass) && node is .Const(.Int(oid)) { b.used(oid, 0) }
+    Bound { node: move node, ty: to.base(), modifier, domain: to.domain, coll }
+}
+priv fn Binder.case_expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Case { on, arms, other } = e else { fail bad("XX000", "another kind of expression") }
+    let results: Vec<Bound> = []
+    let tests: Vec<Node> = []
+    let around = b.no_sets("CASE")
+    for a in arms {
+        tests.push(if on is .Some(x) { let same = b.expr(db, .Binary { op: "=", l: x.clone(), r: (a.when.clone()), pos: place(a.when) })?; move same.node } else { b.condition(db, a.when, "CASE/WHEN")? })
+        results.push(b.expr(db, a.then)?)
+    }
+    results.push(if other is .Some(x) { b.expr(db, x)? } else { bound(.Const(.Null), ty(.Unknown)) })
+    let _ = b.no_sets(around)
+    let (nodes, t) = b.alike(db, move results, "CASE", Pos {})?
+    let last = nodes.pop() ?? Node.Const(.Null)
+    let pairs: Vec<(Node, Node)> = []
+    for i in 0..nodes.len() { pairs.push((tests[i].clone(), nodes[i].clone())) }
+    bound(.Case { arms: move pairs, other: move last }, t)
+}
+priv fn Binder.in_list(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .In { x, list, negated, pos } = e else { fail bad("XX000", "another kind of expression") }
+    let all: Vec<Bound> = [b.expr(db, x)?]
+    for y in list { all.push(b.expr(db, y)?) }
+    if all.any({ a => a.is_row() }) {
+        let first = b.rows(db, "=", all[0].clone(), all[1].clone(), pos)?
+        let out = move first.node
+        for i in 2..all.len() { let next = b.rows(db, "=", all[0].clone(), all[i].clone(), pos)?; out = .Or(move out, move next.node) }
+        return bound(if negated { .Not(move out) } else { move out }, ty(.Bool))
+    }
+    let (left, right) = (all[0].ty, all[1].ty)
+    if common_type([a.ty for a in all]).is_none() { fail no_operator("=", left, right, pos) }
+    let (nodes, _) = b.alike(db, move all, "IN", pos)?
+    let first = nodes[0].clone()
+    nodes = nodes.slice(1, nodes.len())
+    bound(.In { x: move first, list: move nodes, negated }, ty(.Bool))
+}
+priv fn Binder.in_query(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .InQuery { x, query, negated, pos } = e else { fail bad("XX000", "another kind of expression") }
+    let v = b.expr(db, x)?
+    let (q, correlated) = b.subquery(db, query)?
+    let wide: u64 = if v.is_row() { v.row.len() } else { 1 }
+    if q.columns.len() != wide { fail bad_at("42601", "subquery has too ${if q.columns.len() > wide { "many" } else { "few" }} columns", pos.at) }
+    if v.is_row() {
+        let all: Vec<Ty> = []
+        let left: Vec<Node> = []
+        for i in 0..wide {
+            let t = q.columns[i].ty.base()
+            let .Some(both) = common_type([v.row[i], t]) else { fail no_operator("=", v.row[i], t, pos) }
+            left.push(b.turn(db, v.items[i].clone(), both)?)
+            all.push(both)
+        }
+        retype(db, mut q, all, b.me)?
+        b.ids += 1
+        return bound(.Sub { id: b.ids, query: move q, use_: if negated { .NotIn } else { .In }, x: .Some(.List(move left)), correlated }, ty(.Bool))
+    }
+    let t = q.columns[0].ty.base()
+    let .Some(both) = common_type([v.ty, t]) else { fail no_operator("=", v.ty, t, pos) }
+    let left = b.turn(db, move v, both)?
+    retype(db, mut q, [both], b.me)?
+    b.ids += 1
+    bound(.Sub { id: b.ids, query: move q, use_: if negated { .NotIn } else { .In }, x: .Some(move left), correlated }, ty(.Bool))
+}
+priv fn Binder.quantified(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .Quantified { op, x, array, all, pos } = e else { fail bad("XX000", "another kind of expression") }
+    let .Some(how) = comparison(op) else {
+        let v = b.expr(db, x)?
+        let list = b.expr(db, array)?
+        if list.ty.is(.Unknown) {
+            let of = if v.ty.is(.Unknown) { array_of(.Text) } else if op == "@@" && v.ty == vector_type() { sought_type().list() } else { v.ty.list() }
+            list = bound(b.turn(db, move list, of)?, of)
+        }
+        if !list.ty.array { fail bad_at("42809", "op ANY/ALL (array) requires array on right side", pos.at) }
+        return b.with_each(db, op, move v, move list, all, pos)?
+    }
+    let v = b.expr(db, x)?
+    let list = b.expr(db, array)?
+    if list.ty.is(.Unknown) { let of = if v.ty.is(.Unknown) { array_of(.Text) } else { v.ty.list() }; list = bound(b.turn(db, move list, of)?, of) }
+    if !list.ty.array { fail bad_at("42809", "op ANY/ALL (array) requires array on right side", pos.at) }
+    let item = list.ty.item()
+    let .Some(both) = common_type([v.ty, item]) else { fail no_operator(op, v.ty, item, pos) }
+    let left = b.turn(db, move v, both)?
+    let from = list.ty
+    let right = if both == item { move list.node } else { Node.Cast { x: move list.node, from_: from, to: both.list(), modifier: -1, explicit: false } }
+    bound(.Quantified { op: how, x: move left, array: move right, all }, ty(.Bool))
+}
+priv fn Binder.is_distinct(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
+    let .IsDistinct { l, r, negated, pos } = e else { fail bad("XX000", "another kind of expression") }
+    let x = b.expr(db, l)?
+    let y = b.expr(db, r)?
+    if x.is_row() && y.is_row() {
+        if x.items.len() != y.items.len() { fail bad_at("42601", "unequal number of entries in row expressions", pos.at) }
+        if as_values(x, y) { return bound(.IsDistinct { l: as_loose(x), r: as_loose(y), negated }, ty(.Bool)) }
+        let any: Node = .Const(.Bool(!negated))
+        for i in 0..x.items.len() {
+            let (a, c) = b.sides(db, "=", x.items[i].clone(), y.items[i].clone(), pos)?
+            let one: Node = .IsDistinct { l: move a, r: move c, negated }
+            any = if negated { .Or(move any, move one) } else { .And(move any, move one) }
+        }
+        return bound(move any, ty(.Bool))
+    }
+    // A row of a table or subquery is only null when there is none.
+    if (x.is_row() && y.is_null()) || (y.is_row() && x.is_null()) {
+        let row = if x.is_row() { x.clone() } else { y.clone() }
+        return bound(if row.gone is .Some(none) { if negated { .Not(none.clone()) } else { none.clone() } } else { .Const(.Bool(negated)) }, ty(.Bool))
+    }
+    let (a, c) = b.sides(db, "=", move x, move y, pos)?
+    bound(.IsDistinct { l: move a, r: move c, negated }, ty(.Bool))
+}
+/// Compares rows of values, field by field.
+/// A query for a single row, which is a row of values.
+fn Binder.row_query(mut b: Binder, db: Db, query: Select) -> Bound fails { SqlError } {
+    let (q, correlated) = b.subquery(db, query)?
+    b.ids += 1
+    let out = bound(.Const(.Null), ty(.Record))
+    let columns = q.columns.clone()
+    out.node = .Sub { id: b.ids, query: move q, use_: .Row, x: .None, correlated }
+    let i: i64 = 0
+    for k in columns {
+        i += 1
+        out.names.push(k.name.clone())
+        out.row.push(k.ty.base())
+        out.items.push(Bound { node: .Item { x: out.node.clone(), i: .Const(.Int(i)) }, ty: k.ty.base(), modifier: k.modifier, domain: k.ty.domain })
+    }
+    out
+}
+/// `*=` and `*<>`: whether two rows are the same in every detail.
+priv fn Binder.images(b: Binder, db: Db, op: str, x: Bound, y: Bound, pos: Pos) -> Bound fails { SqlError } {
+    let bool_ = ty(.Bool)
+    if x.is_null() || y.is_null() { return bound(.Const(.Null), bool_) }
+    if !x.ty.is(.Record) || !y.ty.is(.Record) { fail no_operator(op, x.ty, y.ty, pos) }
+    // Two that are written out are compared item by item, by an operator that no items have.
+    if x.is_row() && y.is_row() && x.names.len() + y.names.len() == 0 && x.row.len() == y.row.len() && x.row.len() > 0 { fail no_operator(op, x.row[0], y.row[0], pos) }
+    // The types of both, one after the other.
+    let types = [t.base() for t in b.parts_in(db, x)]
+    for t in b.parts_in(db, y) { types.push(t.base()) }
+    let same: Node = .Call { f: .Plus(.SameImage), args: [as_loose(x), as_loose(y)], types: move types }
+    bound(if op == "*=" { move same } else { .Not(move same) }, bool_)
+}
+priv fn Binder.parts_in(b: Binder, db: Db, x: Bound) -> Vec<Ty> { if x.is_row() { x.row.clone() } else { [f.1 for f in db.fields(x.ty.id, b.me)] } }
+priv fn Binder.rows(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
+    let bool_ = ty(.Bool)
+    let .Some(how) = comparison(op) else { fail unsupported("the operator $op with a row of values", pos.at) }
+    if !x.is_row() || !y.is_row() {
+        let t = if x.is_row() { y.ty } else { x.ty }
+        if x.is_null() || y.is_null() { return bound(.Const(.Null), bool_) }
+        if !t.is(.Record) { fail unsupported("comparing a row of values with ${t.name()}", pos.at) }
+        return bound(.Compare { op: how, l: b.turn(db, move x, t)?, r: b.turn(db, move y, t)? }, bool_)
+    }
+    if x.row.len() != y.row.len() { fail bad_at("42601", "unequal number of entries in row expressions", pos.at) }
+    if x.items.len() != x.row.len() || y.items.len() != y.row.len() { fail unsupported("comparing these rows", pos.at) }
+    if as_values(x, y) { return bound(.Compare { op: how, l: as_loose(x), r: as_loose(y) }, bool_) }
+    let (xs, ys) = ([i.node.clone() for i in x.items], [i.node.clone() for i in y.items])
+    if xs.len() == 0 { fail bad_at("0A000", "cannot compare rows of zero length", pos.at) }
+    let out: Option<Node> = .None
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        if x.items[i].is_row() || y.items[i].is_row() { fail unsupported("comparing a row in a row", pos.at) }
+        let (l, r) = b.sides(db, op, bound(xs[i].clone(), x.row[i]), bound(ys[i].clone(), y.row[i]), pos)?
+        out = .Some(if out is .Some(rest) {
+            match how {
+                .Eq => .And(.Compare { op: how, l: move l, r: move r }, rest.clone()),
+                .Ne => .Or(.Compare { op: how, l: move l, r: move r }, rest.clone()),
+                _ => {
+                    let strict: Cmp = if how is .Lt | .Le { .Lt } else { .Gt }
+                    .Or(.Compare { op: strict, l: l.clone(), r: r.clone() }, .And(.Compare { op: .Eq, l: move l, r: move r }, rest.clone()))
+                }
+            }
+        } else { Node.Compare { op: how, l: move l, r: move r } })
+    }
+    bound(out ?? Node.Const(.Null), bool_)
+}
+fn placed(move e: SqlError, pos: Pos) -> SqlError { if e.pos == 0 { e.pos = pos.at }; e }
+
+/// Turns expressions into one type that fits all of them.
+fn Binder.alike(b: Binder, db: Db, move xs: Vec<Bound>, what: str, pos: Pos) -> (Vec<Node>, Ty) fails { SqlError } {
+    let types = [x.ty for x in xs]
+    if xs.any({ x => x.is_row() }) { fail unsupported("a row of values in $what", pos.at) }
+    let .Some(t) = common_type(types) else {
+        let first = types[0]
+        for u in types {
+            if common_type([first, u]).is_none() { fail bad_at("42804", "$what types ${first.name()} and ${u.name()} cannot be matched", pos.at) }
+            if first.is(.Unknown) { first = u }
+        }
+        fail bad_at("42804", "$what types cannot be matched", pos.at)
+    }
+    let out: Vec<Node> = []
+    for x in move xs { out.push(b.turn(db, move x, t)?) }
+    (move out, t)
+}
+fn comparison(op: str) -> Option<Cmp> { .Some(match op { "=" => Cmp.Eq, "<>" => .Ne, "<" => .Lt, "<=" => .Le, ">" => .Gt, ">=" => .Ge, _ => return .None }) }
+/// Both sides of a comparison, in one type.
+fn Binder.sides(b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> (Node, Node) fails { SqlError } {
+    let (l, r) = (x.ty, y.ty)
+    let .Some(t) = common_type([l, r]) else { fail no_operator(op, l, r, pos) }
+    // A `real` with a number of another type is compared as a `double precision`.
+    if t.is(.Float4) && !(l.is(.Unknown) || r.is(.Unknown)) && l != r { t = ty(.Float8) }
+    if t.is(.Xid) && op is "=" | "<>" {
+    } else if !t.sorts() || (t.is(.Jsonb) && op != "=" && op != "<>") {
+        fail if t.is(.Opaque) { unsupported("comparing values of type ${t.name()}", pos.at) } else { no_operator(op, l, r, pos) }
+    }
+    let a = b.turn(db, move x, t) catch { e => fail placed(move e, pos) }
+    (move a, b.turn(db, move y, t) catch { e => fail placed(move e, pos) })
+}
+/// Arithmetic with moments and intervals.
+priv fn Binder.times(b: Binder, db: Db, op: str, how: Math, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
+    let (l, r) = (x.ty, y.ty)
+    let span = ty(.Interval)
+    // A bare literal or parameter is what the other side needs. A difference is of two of the same type.
+    if l.is(.Unknown) { l = if how is .Mul { ty(.Float8) } else if how is .Sub { r } else { span } }
+    if r.is(.Unknown) {
+        if l.is(.Date) { fail ambiguous_operator(op, l, r, pos) }
+        r = if how is .Mul | .Div { ty(.Float8) } else if how is .Sub { l } else { span }
+    }
+    let moment = l.is_time() || l.kind is .Time | .Timetz
+    if l.is(span.kind) && (r.is_time() || r.kind is .Time | .Timetz) && how is .Add {
+        return b.times(db, op, how, move y, Bound { node: b.turn(db, move x, span)?, ty: span }, pos)?
+    }
+    if l.is_number() && r.is(.Interval) && how is .Mul { return b.times(db, op, how, move y, Bound { node: b.turn(db, move x, ty(.Float8))?, ty: ty(.Float8) }, pos)? }
+    let plus = how is .Add | .Sub
+    let (left, right, gives) = if moment && r.is(.Interval) && plus { let t = if l.is(.Date) { ty(.Timestamp) } else { l }; (t, span, t) }
+        else if l.is(.Interval) && r.is(.Interval) && plus { (span, span, span) }
+        else if l.is(.Interval) && r.is_number() && how is .Mul | .Div { (span, ty(.Float8), span) }
+        else if l.is(.Time) && r.is(.Time) && how is .Sub { (l, r, span) }
+        else if l.is_time() && r.is_time() && how is .Sub { let t = common_type([l, r]) ?? fail no_operator(op, l, r, pos); (t, t, span) }
+        else { fail no_operator(op, l, r, pos) }
+    let a = b.turn(db, move x, left) catch { e => fail placed(move e, pos) }
+    let c = b.turn(db, move y, right) catch { e => fail placed(move e, pos) }
+    bound(.Math { op: how, kind: gives.kind, l: move a, r: move c }, gives)
+}
+fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
+    let (l, r) = (x.ty, y.ty)
+    let bool_ = ty(.Bool)
+    if op is "*=" | "*<>" && (l.is(.Record) || r.is(.Record)) && !l.array && !r.array { return b.images(db, op, x, y, pos)? }
+    if x.is_row() || y.is_row() { return b.rows(db, op, move x, move y, pos)? }
+    if l.is(.Range) || r.is(.Range) { if b.ranges(db, op, x, y, pos)? is .Some(found) { return found } }
+    if op == "@@" && l.is(.Jsonb) && (r.is(.Unknown) || r.is_path()) {
+        return bound(.Call { f: .Plus(.PathMatch), args: [move x.node, b.turn(db, move y, path_type())?, .Const(.Text("{}")), .Const(.Bool(true))], types: [l, path_type(), l, bool_] },
+            bool_)
+    }
+    if op is "@@" | "@@@" || l.is_words() || r.is_words() { if b.words(db, op, x, y, pos)? is .Some(found) { return found } }
+    if op is "%" | "<->" && db.extra_operator(op, l, r, b.me) is .Some((f, takes, gives)) {
+        return bound(.Call { f, args: [b.turn(db, move x, takes[0])?, b.turn(db, move y, takes[1])?], types: move takes }, gives)
+    }
+    if l.is(.Lsn) || r.is(.Lsn) { if b.places(db, op, x, y)? is .Some(found) { return found } }
+    if comparison(op) is .Some(how) {
+        if op != "=" && op != "<>" && (l.is(.Jsonb) || r.is(.Jsonb)) && common_type([l, r]) is .Some(t) {
+            let (a, c) = (bound(b.turn(db, move x, t)?, t), bound(b.turn(db, move y, t)?, t))
+            return bound(.Compare { op: how, l: in_rank(a), r: in_rank(c) }, bool_)
+        }
+        let (a, c) = b.sides(db, op, move x, move y, pos)?
+        return bound(.Compare { op: how, l: move a, r: move c }, bool_)
+    }
+    match op {
+        "-" if l.is(.Jsonb) => {
+            let t = if r.is(.Unknown) { ty(.Text) } else { r }
+            if !(t.is_text() || t.is(.Int4) || t == array_of(.Text)) { fail no_operator(op, l, r, pos) }
+            let kept = if t.is_text() { ty(.Text) } else { t }
+            bound(.Call { f: .JsonRemove, args: [move x.node, b.turn(db, move y, kept)?], types: [l, kept] }, l)
+        }
+        "&" | "|" | "#" | "<<" | ">>" => {
+            let shifts = op == "<<" || op == ">>"
+            let t = if shifts { l } else { common_type([l, r]) ?? ty(.Text) }
+            if !t.is_int() || !turns_into(r, if shifts { ty(.Int4) } else { t }) { fail no_operator(op, l, r, pos) }
+            let f: Fun = match op { "&" => Fun.BitAnd, "|" => .BitOr, "#" => .BitXor, "<<" => .BitLeft, _ => .BitRight }
+            bound(.Call { f, args: [b.turn(db, move x, t)?, b.turn(db, move y, if shifts { ty(.Int4) } else { t })?], types: [t, t] }, t)
+        }
+        "+" | "-" | "*" | "/" | "%" | "^" => calculation(mut b, db, op, move x, move y, l, r, pos)?,
+        "||" => putting_together(mut b, db, op, move x, move y, l, r, pos)?,
+        "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" => likeness(mut b, db, op, move x, move y, l, r, bool_, pos)?,
+        "->" | "->>" => json_part(mut b, db, op, move x, move y, l, r, pos)?,
+        "#>" | "#>>" => {
+            if !l.is_json() || !turns_into(r, array_of(.Text)) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: if op == "#>" { .JsonPath } else { .JsonPathText }, args: [move x.node, b.turn(db, move y, array_of(.Text))?], types: [l, array_of(.Text)] }, if op == "#>" { l } else { ty(.Text) })
+        }
+        "#-" | "?|" | "?&" => {
+            if !l.is(.Jsonb) || !turns_into(r, array_of(.Text)) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: match op { "#-" => .JsonCut, "?|" => .JsonHasAny, _ => .JsonHasAll }, args: [move x.node, b.turn(db, move y, array_of(.Text))?], types: [l, array_of(.Text)] },
+                if op == "#-" { l } else { bool_ })
+        }
+        "^@" => {
+            if !turns_into(l, ty(.Text)) || !turns_into(r, ty(.Text)) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: .StartsWith, args: [b.turn(db, move x, ty(.Text))?, b.turn(db, move y, ty(.Text))?], types: [ty(.Text), ty(.Text)] }, bool_)
+        }
+        "?" => {
+            if !l.is(.Jsonb) || !turns_into(r, ty(.Text)) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: .JsonHasKey, args: [move x.node, b.turn(db, move y, ty(.Text))?], types: [l, ty(.Text)] }, bool_)
+        }
+        "&&" if l.array || r.array => {
+            let t = if l.is(.Unknown) { r } else { l }
+            if !turns_into(l, t) || !turns_into(r, t) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: .ArrayOverlap, args: [b.turn(db, move x, t)?, b.turn(db, move y, t)?], types: [t, t] }, bool_)
+        }
+        "@?" if l.is(.Jsonb) && (r.is(.Unknown) || r.is_path()) => bound(.Call { f: .Plus(.PathExists), args: [move x.node, b.turn(db, move y, path_type())?, .Const(.Text("{}")), .Const(.Bool(true))], types: [l, path_type(), l, bool_] },
+            bool_),
+        "@>" | "<@" => {
+            if op == "<@" { return b.operator(db, "@>", move y, move x, pos)? }
+            let t = if l.is(.Unknown) { r } else { l }
+            if !(t.is(.Jsonb) || t.array) || !turns_into(l, t) || !turns_into(r, t) { fail no_operator(op, l, r, pos) }
+            bound(.Call { f: if t.array { .ArrayContains } else { .JsonContains }, args: [b.turn(db, move x, t)?, b.turn(db, move y, t)?], types: [t, t] }, bool_)
+        }
+        _ => fail no_operator(op, l, r, pos),
+    }
+}
+/// The operators `+` `-` `*` `/` `%` `^`.
+fn calculation(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, l: Ty, r: Ty, pos: Pos) -> Bound fails { SqlError } {
+    let how: Math = match op { "+" => Math.Add, "-" => .Sub, "*" => .Mul, "/" => .Div, "%" => .Rem, _ => .Pow }
+    if op == "+" && (l.is_int() || l.kind is .Time | .Timetz) && r.is(.Date) { return b.built_operator(db, op, move y, move x, pos)? }
+    if op == "+" && l.is(.Date) && r.is(.Timetz) { return bound(.Math { op: .Add, kind: .Timestamptz, l: move x.node, r: move y.node }, ty(.Timestamptz)) }
+    if op == "+" && l.is(.Date) && r.is(.Time) {
+        let (day, of_day) = (b.turn(db, move x, ty(.Timestamp))?, convert(db, move y, ty(.Interval), -1, true, b.me)?)
+        return bound(.Math { op: .Add, kind: .Timestamp, l: move day, r: move of_day }, ty(.Timestamp))
+    }
+    if l.is(.Date) && r.is_int() || (l.is(.Date) && r.is(.Unknown) && false) {
+        if op == "+" || op == "-" { return bound(.Math { op: how, kind: .Date, l: move x.node, r: move y.node }, l) }
+    }
+    if op == "-" && l.is(.Date) && (r.is(.Date) || r.is(.Unknown)) { return bound(.Math { op: how, kind: .Int4, l: move x.node, r: (b.turn(db, move y, l)?) }, ty(.Int4)) }
+    if l.is_time() || r.is_time() || l.is(.Interval) || r.is(.Interval) || l.kind is .Time | .Timetz || r.kind is .Time | .Timetz {
+        return b.times(db, op, how, move x, move y, pos)?
+    }
+    let t = common_type([l, r]) ?? ty(.Text)
+    if l.is(.Unknown) && r.is(.Unknown) {
+        fail ambiguous_operator(op, l, r, pos)
+    }
+    if how is .Pow && t.is_int() { t = ty(.Float8) }
+    if t.is(.Float4) && !(l.is(.Unknown) || r.is(.Unknown)) && l != r { t = ty(.Float8) }
+    if !t.is_number() { fail no_operator(op, l, r, pos) }
+    let a = b.turn(db, move x, t)?
+    let c = b.turn(db, move y, t)?
+    bound(.Math { op: how, kind: t.kind, l: move a, r: move c }, t)
+}
+/// The operators `||`.
+fn putting_together(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, left: Ty, right: Ty, pos: Pos) -> Bound fails { SqlError } {
+    let (l, r) = (left, right)
+    if l.array || r.array {
+        let .Some(alike) = of_one_item([l, r]) else { fail no_operator(op, l, r, pos) }
+        if alike[0] != l { x = bound(b.turn(db, move x, alike[0])?, alike[0]) }
+        if alike[1] != r { y = bound(b.turn(db, move y, alike[1])?, alike[1]) }
+        l = alike[0]
+        r = alike[1]
+        let t = if l.array { l } else { r }
+        if l.array && r.array { return bound(.Call { f: .ArrayJoin, args: [move x.node, move y.node], types: [l, r] }, t) }
+        if l.array {
+            let item = b.turn(db, move y, if r.is(.Unknown) { t } else { t.item() })?
+            return bound(.Call { f: if r.is(.Unknown) { .ArrayJoin } else { .ArrayAppend }, args: [move x.node, move item], types: [t, t] }, t)
+        }
+        if l.is(.Unknown) { return bound(.Call { f: .ArrayJoin, args: [b.turn(db, move x, t)?, move y.node], types: [t, t] }, t) }
+        return bound(.Call { f: .ArrayPrepend, args: [b.turn(db, move x, t.item())?, move y.node], types: [t.item(), t] }, t)
+    }
+    if l.is(.Jsonb) || r.is(.Jsonb) {
+        let j = ty(.Jsonb)
+        if !turns_into(l, j) || !turns_into(r, j) { fail no_operator(op, l, r, pos) }
+        return bound(.Call { f: .JsonJoin, args: [b.turn(db, move x, j)?, b.turn(db, move y, j)?], types: [j, j] }, j)
+    }
+    if l.is(.Bytea) || r.is(.Bytea) {
+        let t = ty(.Bytea)
+        if !turns_into(l, t) || !turns_into(r, t) { fail no_operator(op, l, r, pos) }
+        return bound(.Call { f: .JoinBytes, args: [b.turn(db, move x, t)?, b.turn(db, move y, t)?], types: [t, t] }, t)
+    }
+    if (l.is(.Bit) || l.is(.Varbit)) && (r.is(.Bit) || r.is(.Varbit)) {
+        let t = ty(.Varbit)
+        return bound(.Call { f: .Join, args: [move x.node, move y.node], types: [t, t] }, t)
+    }
+    if !(l.is_text() || r.is_text() || l.is(.Citext) || r.is(.Citext) || (l.is(.Unknown) || r.is(.Unknown))) { fail no_operator(op, l, r, pos) }
+    let t = ty(.Text)
+    bound(.Call { f: .Join, args: [convert(db, move x, t, -1, true, b.me)?, convert(db, move y, t, -1, true, b.me)?], types: [t, t] }, t)
+}
+/// The operators `~~` `!~~` `~~*` `!~~*` `~` `!~` `~*` `!~*`.
+fn likeness(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, l: Ty, r: Ty, bool_: Ty, pos: Pos) -> Bound fails { SqlError } {
+    let t = ty(.Text)
+    if op is "~~" | "!~~" && l.is(.Bytea) && turns_into(r, l) {
+        let p = b.turn(db, move y, l)?
+        // There `_` is one byte and not one character.
+        if !(p is .Param { .. }) && (if p is .Const(.Bytes(v)) { v.contains('_') } else { !(p is .Const(_)) }) { fail unsupported("this pattern for a bytea", pos.at) }
+        let node = Node.Call { f: .Like, args: [move x.node, move p], types: [l, l] }
+        return bound(if op == "!~~" { .Not(move node) } else { move node }, bool_)
+    }
+    if !turns_into(l, t) || !turns_into(r, t) { fail no_operator(op, l, r, pos) }
+    // Every match with a `citext` is one without case.
+    let any = l.is(.Citext) || r.is(.Citext)
+    let f: Fun = match op {
+        "~~" | "!~~" => if any { Fun.Ilike } else { .Like },
+        "~~*" | "!~~*" => .Ilike,
+        "~" | "!~" => if any { .MatchAnyCase } else { .Match },
+        _ => .MatchAnyCase
+    }
+    // Spaces at the end of a `character(n)` count here, and nowhere else.
+    let node = Node.Call { f, args: [b.turn(db, move x, if l.is(.Bpchar) { ty(.Unknown) } else { t })?, b.turn(db, move y, t)?], types: [t, t] }
+    bound(if op.starts_with("!") { .Not(move node) } else { move node }, bool_)
+}
+/// The operators `->` `->>`.
+fn json_part(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, l: Ty, r: Ty, pos: Pos) -> Bound fails { SqlError } {
+    if !l.is_json() { fail no_operator(op, l, r, pos) }
+    let as_text = op == "->>"
+    let gives = if as_text { ty(.Text) } else { l }
+    if r.is_int() { return bound(.Call { f: if as_text { .JsonAtText } else { .JsonAt }, args: [move x.node, move y.node], types: [l, r] }, gives) }
+    if !turns_into(r, ty(.Text)) { fail no_operator(op, l, r, pos) }
+    bound(.Call { f: if as_text { .JsonGetText } else { .JsonGet }, args: [move x.node, b.turn(db, move y, ty(.Text))?], types: [l, ty(.Text)] }, gives)
+}
+
+/// Operators that ranges have. The caller goes on when it is none of them.
+priv fn Binder.ranges(b: Binder, db: Db, op: str, x: Bound, y: Bound, pos: Pos) -> Option<Bound> fails { SqlError } {
+    let (l, r) = (x.ty, y.ty)
+    if op == "<@" { return b.ranges(db, "@>", y, x, pos)? }
+    if op == ">>" { return b.ranges(db, "<<", y, x, pos)? }
+    let t = if l.is(.Range) { l } else { r }
+    let f: Fun = match op {
+        "&<" => .RangeEndsIn, "&>" => .RangeStartsIn, "&&" => .RangeMeets, "@>" => .RangeHolds, "-|-" => .RangeTouches, "<<" => .RangeBefore, "*" => .RangeTimes,
+        "+" => .RangePlus, "-" => .RangeMinus, _ => return .None,
+    }
+    let of = db.range_of(t.id).base()
+    if op == "@>" && l == t && !r.is(.Range) && !r.is(.Unknown) && turns_into(r, of) {
+        return .Some(bound(.Call { f: .RangeHoldsItem, args: [x.node.clone(), b.turn(db, y.clone(), of)?], types: [t, of] }, ty(.Bool)))
+    }
+    if !turns_into(l, t) || !turns_into(r, t) {
+        fail SqlError { code: "42883", msg: "operator does not exist: ${l.name()} $op ${r.name()}", pos: pos.at,
+            hint: "No operator matches the given name and argument types. You might need to add explicit type casts." }
+    }
+    .Some(bound(.Call { f, args: [b.turn(db, x.clone(), t)?, b.turn(db, y.clone(), t)?], types: [t, t] }, if op is "*" | "+" | "-" { t } else { ty(.Bool) }))
+}
