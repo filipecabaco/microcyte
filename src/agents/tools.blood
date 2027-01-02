@@ -1,0 +1,240 @@
+namespace microcyte
+// What agents can do with databases through `mcp.blood`. Every call has a connection of its own, which ends with it: nothing that
+// one call sets, locks or leaves open is there for the next one.
+
+/// Where the databases are, and as whom and how they may be used.
+pub struct Site { port: u64 = 0, dir: str = "", who: Visitor, writes: bool = false }
+
+/// The tools as the protocol describes them, those that change something apart.
+priv const READING: str = """
+{"name":"list_databases","title":"List databases","description":"Names of the databases, each with its own TCP port if it has one. There can be very many: use `search`.","inputSchema":{"type":"object","properties":{"search":{"type":"string","description":"Only names with this in them"},"max_rows":{"type":"integer","minimum":1,"maximum":1000,"default":100}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"describe","title":"Describe a database","description":"Tables and views of a database with their columns, constraints, indexes, policies and triggers, and its enums and functions. Use it before you write SQL for a database you do not know.","inputSchema":{"type":"object","properties":{"database":{"type":"string"},"table":{"type":"string","description":"Only this one, as `name` or `schema.name`"}},"required":["database"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"query","title":"Read with SQL","description":"Runs one SQL statement in a read-only transaction and returns rows as JSON arrays. Nothing can be changed with it. EXPLAIN and EXPLAIN ANALYZE of a SELECT work too. Give values in `params` and write $$1, $$2 in the SQL. Ends after 60 seconds.","inputSchema":{"type":"object","properties":{"database":{"type":"string"},"sql":{"type":"string"},"params":{"type":"array","items":{"type":["string","number","boolean","null"]},"description":"Values for $$1, $$2 and so on"},"max_rows":{"type":"integer","minimum":1,"maximum":1000,"default":100}},"required":["database","sql"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
+"""
+priv const WRITING: str = """
+{"name":"execute","title":"Change with SQL","description":"Runs SQL that changes data or tables. Several statements separated by `;` run as one transaction: if one fails, none takes effect. With `params` it has to be a single statement. Before a risky change, copy the database with create_database, so that restore_database can undo it. Each statement ends after 60 seconds, unless the SQL begins with `set statement_timeout`.","inputSchema":{"type":"object","properties":{"database":{"type":"string"},"sql":{"type":"string"},"params":{"type":"array","items":{"type":["string","number","boolean","null"]},"description":"Values for $$1, $$2 and so on"},"max_rows":{"type":"integer","minimum":1,"maximum":1000,"default":100}},"required":["database","sql"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},
+{"name":"create_database","title":"Create or copy a database","description":"Makes an empty database, or with `from` a copy of another one with all its data. Copies are quick, also while the other one is in use: make one before a risky change.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"1 to 63 bytes"},"from":{"type":"string","description":"The database to copy"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
+{"name":"restore_database","title":"Go back to a copy","description":"Puts a copy of `from` in the place of a database. Everything in the database that is not in `from` is lost. `from` stays as it is. The database can get another port of its own. Fails while others are connected to it, unless `disconnect` is true.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"The database to replace"},"from":{"type":"string","description":"The copy to go back to"},"disconnect":{"type":"boolean","default":false,"description":"Ends the connections of others to the database first"}},"required":["name","from"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},
+{"name":"drop_database","title":"Delete a database","description":"Deletes a database with all its data. This cannot be undone. Fails while others are connected to it, unless `disconnect` is true.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"disconnect":{"type":"boolean","default":false,"description":"Ends the connections of others to the database first"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}}
+"""
+fn tool_list(writes: bool) -> str { "[${READING.replace("\n", "")}${if writes { ",${WRITING.replace("\n", "")}" } else { "" }}]" }
+fn is_tool(name: str, writes: bool) -> bool { name is "list_databases" | "describe" | "query" || writes && name is "execute" | "create_database" | "restore_database" | "drop_database" }
+
+/// Each row is one JSON object: first tables and the like, then enums, then functions.
+priv const DESCRIBE: str = """
+select x from (
+select 1 as part, n.nspname::text || '.' || c.relname as called, json_strip_nulls(json_build_object(
+  case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'f' then 'foreign table' else 'table' end, n.nspname || '.' || c.relname,
+  'comment', obj_description(c.oid, 'pg_class'),
+  'columns', (select json_agg(quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) || case when a.attnotnull then ' not null' else '' end
+      || case when a.attidentity = 'a' then ' generated always as identity' when a.attidentity = 'd' then ' generated by default as identity'
+              when a.attgenerated <> '' then ' generated always as (' || pg_get_expr(d.adbin, d.adrelid) || ')' when d.adbin is not null then ' default ' || pg_get_expr(d.adbin, d.adrelid) else '' end
+      || coalesce(' -- ' || col_description(c.oid, a.attnum), '') order by a.attnum)
+    from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped),
+  'constraints', (select json_agg(k.conname || ' ' || pg_get_constraintdef(k.oid) order by k.conname) from pg_constraint k where k.conrelid = c.oid and k.contype <> 'n'),
+  'indexes', (select json_agg(pg_get_indexdef(i.indexrelid) order by i.indexrelid) from pg_index i
+    where i.indrelid = c.oid and not exists (select 1 from pg_constraint k where k.conindid = i.indexrelid and k.conrelid = c.oid)),
+  'row_security', case when c.relrowsecurity then true end,
+  'policies', (select json_agg(p.polname order by p.polname) from pg_policy p where p.polrelid = c.oid),
+  'triggers', (select json_agg(pg_get_triggerdef(t.oid) order by t.tgname) from pg_trigger t where t.tgrelid = c.oid and not t.tgisinternal),
+  'definition', case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid) end)) as x
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast') and n.nspname not like 'pg\\_temp%'
+  and ($$1::text is null or c.relname = $$1 or n.nspname || '.' || c.relname = $$1)
+union all
+select 2, n.nspname::text || '.' || t.typname, json_build_object('enum', n.nspname || '.' || t.typname, 'values', (select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid))
+from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'e' and $$1::text is null
+union all
+select 3, n.nspname::text || '.' || p.proname, json_build_object('function', n.nspname || '.' || p.proname || '(' || pg_get_function_arguments(p.oid) || ')', 'returns', pg_get_function_result(p.oid))
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname not in ('pg_catalog', 'information_schema') and $$1::text is null and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')
+) all_of_them order by part, called
+"""
+priv const DATABASES: str = """
+select d.datname as name, p.port from pg_database d left join microcyte_ports p on p.datname = d.datname
+where d.datname not in ('template0', 'template1') and ($$1::text is null or position($$1 in d.datname) > 0) order by d.datname
+"""
+
+/// Does what a tool does. What it gives is for the agent to read: JSON in one line.
+fn Site.call(at: Site, tool: str, args: Json) -> str needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let most = match args.field("max_rows") { .Some(.Num(n)) => std.num.min(std.num.max(std.num.parse_u64(n) ?? fail wrong("max_rows", "a whole number from 1 to $MOST_ROWS"), 1), MOST_ROWS), .None | .Some(.Null) => 100, _ => fail wrong("max_rows", "a number") }
+    match tool {
+        "list_databases" => at.read("", DATABASES, [args.text_of("search")?], most)?.shown()?,
+        "describe" => {
+            let table = args.text_of("table")?
+            let r = at.read(args.needs_text("database")?, DESCRIBE, [table.clone()], MOST_ROWS)?
+            let g = r.only()?
+            if g.rows.len() == 0 && table is .Some(t) { fail SqlError { code: "42P01", msg: "there is no table or view \"$t\"", hint: "Without `table`, describe shows all there are." } }
+            // Each row has one column, which needs no brackets.
+            let all = std.text.join([x[1..x.len() - 1].clone() for x in g.rows], ",")
+            "{\"objects\":[$all]${if g.more { ",\"truncated\":\"there are more: ask for one with `table`\"" } else { "" }}}"
+        }
+        "query" => at.read(args.needs_text("database")?, args.needs_text("sql")?, args.values()?, most)?.shown()?,
+        "execute" => {
+            let (sql, values) = (args.needs_text("sql")?, args.values()?)
+            let l = at.connect(args.needs_text("database")?, false)?
+            defer l.end()
+            (if values.len() > 0 { l.line.ask("", sql, values, "", most)? } else { l.line.run(sql, most)? }).shown()?
+        }
+        "create_database" => {
+            let (name, from) = (args.needs_text("name")?, args.text_of("from")?)
+            at.manage("create database ${as_name(name)}${if from is .Some(f) { " template ${as_name(f)}" } else { "" }}")?
+            at.made("created", name)?
+        }
+        "restore_database" => {
+            let (name, from) = (args.needs_text("name")?, args.needs_text("from")?)
+            if name == from { fail bad("22023", "`name` and `from` are the same database") }
+            // Nothing is deleted before it is sure that there is something to put in its place.
+            if !at.has(from)? { fail bad("3D000", "database \"$from\" does not exist, and nothing was changed") }
+            at.drop(name, true, args.flag("disconnect")?)?
+            let again: Result<(), SqlError> = try at.manage("create database ${as_name(name)} template ${as_name(from)}")
+            if again is .Err(x) {
+                let e = x.clone()
+                e.msg = "\"$name\" was deleted, but could not be made again from \"$from\", which still has the data: ${e.msg}"
+                fail move e
+            }
+            at.made("restored", name)?
+        }
+        "drop_database" => { let name = args.needs_text("name")?; at.drop(name, false, args.flag("disconnect")?)?; "{\"dropped\":${json_quote(name)}}" }
+        _ => fail bad("42883", "there is no tool $tool"),
+    }
+}
+priv fn wrong(name: str, what: str) -> SqlError { bad("22023", "`$name` has to be $what") }
+priv fn as_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+priv fn Json.text_of(j: Json, name: str) -> Option<str> fails { SqlError } {
+    match j.field(name) { .None | .Some(.Null) => .None, .Some(.Str(s)) => if s.contains("\0") { fail wrong(name, "text without a zero byte") } else { .Some(s.clone()) }, _ => fail wrong(name, "text") }
+}
+priv fn Json.needs_text(j: Json, name: str) -> str fails { SqlError } { match j.text_of(name)? { .Some(s) => if s == "" { fail bad("22023", "`$name` is empty") } else { s.clone() }, .None => fail bad("22023", "`$name` is missing") } }
+priv fn Json.flag(j: Json, name: str) -> bool fails { SqlError } { match j.field(name) { .None | .Some(.Null) => false, .Some(.Bool(b)) => b, _ => fail wrong(name, "true or false") } }
+/// The values for `$$1` and so on, as text, which Postgres reads as whatever type is needed there.
+priv fn Json.values(j: Json) -> Vec<Option<str>> fails { SqlError } {
+    match j.field("params") {
+        .None | .Some(.Null) => [],
+        .Some(.List(xs)) => {
+            let out: Vec<Option<str>> = []
+            for x in xs { out.push(match x { .Null => .None, .Str(s) => .Some(s.clone()), _ => .Some(x.show()) }) }
+            out
+        }
+        _ => fail wrong("params", "a list"),
+    }
+}
+
+priv fn Reply.only(r: Reply) -> Given fails { SqlError } {
+    if r.error is .Some(e) { fail e.clone() }
+    if r.given.len() == 0 { Given {} } else { r.given[r.given.len() - 1].clone() }
+}
+/// One statement as an object, and several as a list of them.
+priv fn Reply.shown(r: Reply) -> str fails { SqlError } {
+    if r.error is .Some(e) { fail e.clone() }
+    let parts = [g.fields() for g in r.given]
+    let notices = if r.notices.len() > 0 { ",\"notices\":[${std.text.join([json_quote(n) for n in r.notices], ",")}]" } else { "" }
+    if parts.len() == 1 { return "{${parts[0]}$notices}" }
+    "{\"statements\":[${std.text.join(["{$p}" for p in parts], ",")}]$notices}"
+}
+priv fn Given.fields(g: Given) -> str {
+    let out = if g.tag == "" || g.tag.starts_with("SELECT ") { "" } else { "\"command\":${json_quote(g.tag)}" }
+    if g.has_rows {
+        if out != "" { out.push(",") }
+        out.push("\"columns\":[${std.text.join([json_quote(c) for c in g.columns], ",")}],\"rows\":[${std.text.join(g.rows, ",")}],\"row_count\":${g.rows.len()}")
+        if g.more { out.push(",\"truncated\":\"there are more rows than these: ask for fewer columns or add WHERE, LIMIT and OFFSET, or a larger max_rows (at most $MOST_ROWS)\"") }
+        if g.cut { out.push(",\"cut\":\"values of more than $MOST_VALUE bytes show only their beginning: use substring() or a narrower column to see the rest\"") }
+    } else if out == "" { out.push("\"command\":${json_quote(g.tag)}") }
+    out
+}
+/// An error with all that helps to get it right the next time.
+fn error_text(e: SqlError, sql: str, writes: bool) -> str {
+    let out = "ERROR ${e.code}: ${e.msg}"
+    if e.pos > 0 {
+        let (at, seen) = (0u64, 1u64)
+        while at < sql.len() && seen < e.pos { at += 1; while at < sql.len() && sql.byte(at) & 0xc0 == 0x80 { at += 1 }; seen += 1 }
+        let end = std.num.min(at + 40, sql.len())
+        while end < sql.len() && sql.byte(end) & 0xc0 == 0x80 { end += 1 }
+        if at < sql.len() { out.push("\nAT: character ${e.pos}, before: ${sql[at..end]}") }
+    }
+    if e.detail != "" { out.push("\nDETAIL: ${e.detail}") }
+    if e.context != "" { out.push("\nCONTEXT: ${e.context}") }
+    let hint = if e.hint != "" { e.hint.clone() } else if e.code == "25006" { if writes { "This tool only reads. Use `execute` to change something." } else { "Nothing can be changed here, because `microcyte mcp` was started without --write. Only the user can change that." } } else if e.code == "3D000" { "`list_databases` shows those that exist." } else if e.code == "55006" { "With `disconnect` set to true, connections of others are ended first. Ask the user if they may still be needed." } else { "" }
+    if hint != "" { out.push("\nHINT: $hint") }
+    out
+}
+
+/// A connection, and the lock of the directory when the server is in here.
+pub linear struct Open { line: Line, lock: Option<std.os.Fd> }
+priv fn Open.end(move o: Open) needs { Machine, std.sys.Net, std.sys.Fs } {
+    let Open { line, lock } = move o
+    line.hang_up()
+    match move lock { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
+}
+/// How long to wait for a directory that another one of these uses for a moment, in microseconds.
+priv const TURN_WAIT: i64 = 5_000_000
+/// Logs in, at the server that has the directory if there is one. `reads`: nothing can be changed.
+priv fn Site.connect(at: Site, database: str, reads: bool) -> Open needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let o = at.reach()?
+    let words: Vec<(str, str)> = [("statement_timeout", "$LINE_TIME")]
+    if reads { words.push(("default_transaction_read_only", "on")) }
+    let name = if database == "" { "postgres" } else { database.clone() }
+    let got: Result<(), SqlError> = try {
+        o.line.enter(at.who, name, words)?
+        // The port that belongs to a database leads there, whatever one asks for.
+        if o.line.fd >= 0 && database != "" {
+            let here = o.line.ask("", "select current_database()", [], "", 1)?.only()?
+            if here.rows.len() == 1 && here.rows[0] != "[${json_quote(name)}]" { fail bad("3D000", "this port belongs to the database ${here.rows[0]}, and reaches no other") }
+        }
+    }
+    if got is .Err(e) { o.end(); fail e.clone() }
+    move o
+}
+priv fn Site.reach(at: Site) -> Open needs { Machine, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    if at.dir == "" { return Open { line: Line.to_port(at.port)?, lock: .None } }
+    let until = Machine.now() + TURN_WAIT
+    while true {
+        match take_dir(at.dir)? { .None => {}, .Some(f) => {
+            let got: Result<Line, SqlError> = try Line.to_files(at.dir)
+            match move got { .Ok(l) => return Open { line: move l, lock: .Some(move f) }, .Err(e) => { std.sys.Fs.close_quiet(move f); fail move e } }
+        } }
+        let port = port_of_dir(at.dir)
+        if port > 0 { let l: Result<Line, SqlError> = try Line.to_port(port); match move l { .Ok(there) => return Open { line: move there, lock: .None }, .Err(_) => {} } }
+        if Machine.now() > until { fail SqlError { code: "55006", msg: "another program uses ${at.dir}", hint: "If it is a server of microcyte 0.0.6 or older, start `microcyte mcp` with its --port in the place of --dir." } }
+        std.time.sleep(std.time.nanos(20_000_000))
+    }
+    fail bad("XX000", "no connection")
+}
+
+priv fn Site.read(at: Site, database: str, sql: str, values: Vec<Option<str>>, most: u64) -> Reply needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let o = at.connect(database, true)?
+    defer o.end()
+    // In a transaction block that only reads, no statement can make the next one write, not even a DO with a COMMIT in it.
+    o.line.ask("begin transaction read only", sql, values, "rollback", most)?
+}
+/// A statement about databases. They are the same from everywhere but from the one that it is about.
+priv fn Site.manage(at: Site, sql: str) needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let o = at.connect("", false)?
+    defer o.end()
+    let _ = o.line.run(sql, 1)?.only()?
+}
+priv fn Site.has(at: Site, name: str) -> bool needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    at.read("", "select 1 from pg_database where datname = $$1", [.Some(name.clone())], 1)?.only()?.rows.len() > 0
+}
+priv fn Site.drop(at: Site, name: str, if_there: bool, disconnect: bool) needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let left: u64 = if disconnect { 5 } else { 1 }
+    while true {
+        left -= 1
+        if disconnect && at.has(name)? { at.empty(name)? }
+        let gone: Result<(), SqlError> = try at.manage("drop database ${if if_there { "if exists " } else { "" }}${as_name(name)}")
+        // Pools of connections come back at once.
+        if gone is .Err(e) { if e.code == "55006" && left > 0 { continue }; fail e.clone() }
+        return
+    }
+}
+/// Ends all other connections to a database. Only those who are in it see them.
+priv fn Site.empty(at: Site, name: str) needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let o = at.connect(name, false)?
+    defer o.end()
+    let _ = o.line.run("select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid()", MOST_ROWS)?.only()?
+}
+/// What was made, with its port if it has one.
+priv fn Site.made(at: Site, how: str, name: str) -> str needs { Machine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { SqlError } {
+    let g = at.read("", "select port from microcyte_ports where datname = $$1", [.Some(name.clone())], 1)?.only()?
+    let port = if g.rows.len() > 0 { g.rows[0][1..g.rows[0].len() - 1].clone() } else { "null" }
+    "{\"$how\":${json_quote(name)}${if port is "null" | "0" { "" } else { ",\"port\":$port" }}}"
+}

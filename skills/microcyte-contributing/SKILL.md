@@ -39,6 +39,7 @@ has to be imported, and a name can be used only once in all of them.
 | `catalogs` | `pg_catalog`, `information_schema`, and SQL as text again | `system`, `catalog_tables`, `show` |
 | `storage` | The log on disk, rows in memory, indexes, locks, replication slots | `store`, `log`, `heap`, `index` |
 | `extensions` | What `CREATE EXTENSION` brings | `extend` |
+| `agents` | `microcyte mcp`: the protocol, its tools, and a client for the server | `mcp`, `tools`, `line` |
 | `tests` | What `blood test` runs | |
 
 A query goes from `syntax` to `queries/bind` and `queries/select`, which make a `plan`. Conditions go down in `sink`, `seek` finds

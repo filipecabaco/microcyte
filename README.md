@@ -347,11 +347,45 @@ elixir compare/queue.exs 5433 USER           # workers that share a queue with S
 elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
 elixir compare/guessing.exs ./microcyte NEW_DIR 5460   # guesses passwords, and fills it with silent clients
 elixir compare/tls.exs ./microcyte NEW_DIR 5460        # encryption, with clients that keep to the rules and that do not
+elixir compare/mcp.exs ./microcyte 5460      # the tools for agents, and what they must not do
 
 # These need a Postgres with wal_level = logical.
 elixir compare/run.exs 5433 5432 USER compare/logical/slots.sql compare/logical/pgoutput.sql
 elixir compare/stream.exs 5433 5432 USER     # a replication connection, byte by byte
 ```
+
+## Tools for agents
+
+`microcyte mcp` gives an agent tools over the [Model Context Protocol](https://modelcontextprotocol.io), from 0.0.7 on. It is the
+same program, so there is nothing else to install. For Claude Code:
+
+```sh
+claude mcp add microcyte -- microcyte mcp --dir /path/to/data            # reads only
+claude mcp add microcyte -- microcyte mcp --dir /path/to/data --write    # changes things too
+```
+
+Other agents take the command in their settings: `{"command": "microcyte", "args": ["mcp", "--dir", "/path/to/data"]}`.
+
+| Tool | |
+|---|---|
+| `list_databases` | Names and ports, with a search |
+| `describe` | Tables, columns, constraints, indexes, policies, triggers, views, enums and functions |
+| `query` | One statement in a read-only transaction, with values in `params`; `EXPLAIN` too |
+| `execute` | With `--write`: statements that change something, all or none of them |
+| `create_database` | With `--write`: an empty one, or a copy of another to go back to |
+| `restore_database` | With `--write`: puts a copy in the place of a database |
+| `drop_database` | With `--write` |
+
+- With `--dir` no server has to run. When one has the directory open it is asked, and otherwise the directory is taken for the time
+  of a call, so several agents and a server that starts later do not get in each other's way. A server of 0.0.6 or older does not
+  say its port: name it with `--port PORT`, in the place of `--dir`.
+- With the `--port` of a single database, an agent reaches that database and no other.
+- Once there are users, give it one with `--user NAME --password-file FILE`. Its rights limit the agent too, also with
+  `--write`. It has no TLS, so a server with `--tls required` refuses it.
+- Without `--write` data cannot be changed. An agent can still end connections with `pg_terminate_backend`, as in Postgres, if its
+  user may, and use the processor for up to a minute with each call.
+- Every call has a connection of its own. Settings, temporary tables and open transactions end with it.
+- Answers have 100 rows, or up to 1,000 with `max_rows`, and about 100 KB at most, and say when something is left out.
 
 ## Skills for coding agents
 

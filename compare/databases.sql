@@ -37,3 +37,12 @@ select count(*) from cp where tableoid = 'cp1'::regclass;
 select count(*) from cp c1 join cp c2 using (a);
 explain (analyze, costs off, timing off, summary off, buffers off) select count(*) from c where a > 1000;
 alter role current_user in database none_such set work_mem = '4MB';
+-- What only reads makes and drops no databases.
+set default_transaction_read_only = on;
+create database never_made;
+drop database if exists never_made;
+alter database never_made owner to current_user;
+reset default_transaction_read_only;
+begin read only;
+create database never_made;
+rollback;

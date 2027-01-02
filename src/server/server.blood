@@ -321,3 +321,26 @@ fn Server.take(mut s: Server, id: i32, mut into: [u8]) -> u64 {
 }
 fn Server.quit(mut s: Server, id: i32) needs { Machine } { if s.conns.remove(id) is .Some(c) { s.part(mut c) } }
 
+/// Goes on with the only connection of a server without sockets until there is an answer to take, and adds it to `into`, however long
+/// its statement waits for the clock. False when the connection is over and nothing is left.
+fn Server.tend(mut s: Server, id: i32, mut into: std.bytes.Bytes) -> bool needs { Machine, std.sys.Clock } {
+    while true {
+        let .Some(c) = s.conns.remove(id) else { return false }
+        if c.outbox.len() > 0 {
+            into.push_bytes(c.outbox.view_of())
+            c.outbox = std.bytes.Bytes.new()
+            s.conns.insert(id, move c)
+            return true
+        }
+        let (over, waits) = (c.closing, c.parked)
+        s.arm(mut c)
+        s.conns.insert(id, move c)
+        if over { return false }
+        if waits { std.time.sleep(std.time.nanos(1_000_000)) }
+        s.later = []
+        if s.timers.len() > 0 { s.expire(Machine.now()) }
+        while s.next_freed().is_some() {}
+        let _ = s.feed(id, [])
+    }
+    false
+}

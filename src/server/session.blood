@@ -366,11 +366,11 @@ priv fn Session.own_step(mut s: Session, mut db: Db, mut g: Shared, st: Statemen
             return .Some((Answer { tag: "SHOW", columns: [OutColumn { name: s.settings[i].0.clone(), ty: ty(.Text), modifier: -1 }], rows: [[.Text(move shown)]], has_rows: true }, .None))
         }
         .CreateDatabase { name, template, owner } => {
-            s.alone("CREATE DATABASE")?
+            s.may_write("CREATE DATABASE")?; s.alone("CREATE DATABASE")?
             return .Some((done("CREATE DATABASE"), .Create { name: name.clone(), template: template.clone(), owner: owner.clone() }))
         }
-        .OwnDatabase { name, to } => { s.alone("ALTER DATABASE")?; return .Some((done("ALTER DATABASE"), .Own { name: name.clone(), to: to.clone() })) }
-        .DropDatabase { name, if_exists } => { s.alone("DROP DATABASE")?; return .Some((done("DROP DATABASE"), .Drop { name: name.clone(), if_exists })) }
+        .OwnDatabase { name, to } => { s.may_write("ALTER DATABASE")?; s.alone("ALTER DATABASE")?; return .Some((done("ALTER DATABASE"), .Own { name: name.clone(), to: to.clone() })) }
+        .DropDatabase { name, if_exists } => { s.may_write("DROP DATABASE")?; s.alone("DROP DATABASE")?; return .Some((done("DROP DATABASE"), .Drop { name: name.clone(), if_exists })) }
         .Vacuum(v) => { s.alone("VACUUM")?; return .Some((Answer { tag: "VACUUM", notices: db.upkeep(v, "vacuum", s.me)? }, .Shrink)) }
         .Say { tag, notice } => return .Some((Answer { tag: tag.clone(), notices: [notice.clone()] }, .None)),
         .AlterRole { deed: .System { .. }, .. } => s.alone("ALTER SYSTEM")?,
@@ -378,6 +378,7 @@ priv fn Session.own_step(mut s: Session, mut db: Db, mut g: Shared, st: Statemen
     }
     .None
 }
+priv fn Session.may_write(s: Session, what: str) fails { SqlError } { if s.read_only { fail bad("25006", "cannot execute $what in a read-only transaction") } }
 /// Runs the next statement.
 fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer, Errand) needs { Machine } fails { SqlError } {
     let st = s.waiting[0].clone()

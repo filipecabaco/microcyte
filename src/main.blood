@@ -7,6 +7,7 @@ microcyte: many small databases that speak Postgres
 
   microcyte [--dir DIR] [--port PORT] [--ports FIRST-LAST|none] [--sync stable|ordered] [--threads N] [--nap SECONDS]
             [--files DIR] [--password-file FILE [--user NAME]] [--tls-cert FILE --tls-key FILE [--tls optional|required]]
+  microcyte mcp [--dir DIR | --port PORT] [--user NAME --password-file FILE] [--write]
   microcyte --version | --help
 
   --dir   where the databases are kept (default: ./microcyte-data)
@@ -28,6 +29,12 @@ microcyte: many small databases that speak Postgres
           and its key, both as PEM. New files are taken in while the server runs
   --tls   required: nobody gets in without encryption (default: optional)
 
+  mcp     tools for agents, over the Model Context Protocol on standard input and output: to list and describe databases, and to
+          query them. With --write also to change, copy, restore and drop them
+          --dir: where the databases are (default: ./microcyte-data). A server that has them open is asked, and otherwise none is needed
+          --port: the port of a server, in the place of --dir
+          --user, --password-file: as whom to log in, once there are users
+
 Then: psql -h 127.0.0.1 -p 5433 postgres
 """
 
@@ -37,6 +44,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 1 && args[0] is "--version" | "-V" { return print("microcyte $VERSION\n") }
         if args.len() == 1 && args[0] is "--help" | "-h" { return print(USAGE) }
+        if args.len() > 0 && args[0] == "mcp" { return agents(args) }
         let dir = "microcyte-data"
         let port: u64 = 5433
         let sync: std.os.SyncMode = .Stable
@@ -88,15 +96,11 @@ pub fn main() -> u8 {
     }
 }
 priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode, threads: u64, nap: i64, files: str, user: str, secret: str, locks: Locks) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { SqlError, std.sys.IoError } {
-    if !std.sys.Fs.exists(dir)? {
-        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
-        // 0700, as Postgres wants it.
-        std.sys.Fs.create_dir_mode(dir, 448)?
-    }
+    make_dir(dir)?
     // Two servers on the same files would write over each other.
-    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    let lock = wait_for_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
-    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail bad("55006", "another server uses $dir") }
+    tell_port(lock, port)?
     if files != "" {
         if !(stat_of(files)?.kind is .Dir) { fail bad("42809", "$files is not a directory") }
         // Whoever could write there could take over all databases.
@@ -125,6 +129,62 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
         thread(hub, signs, 0, threads, dir, port, sync, nap, files, locks)
     } else {
         std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files, locks) })
+    }
+}
+priv fn make_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
+    // 0700, as Postgres wants it.
+    std.sys.Fs.create_dir_mode(dir, 448)?
+}
+/// Takes the lock of a directory. `microcyte mcp` has it only for the time of a call, so that is waited for.
+priv fn wait_for_dir(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    for _ in 0..100 {
+        match take_dir(dir)? { .Some(f) => return move f, .None => {} }
+        if port_of_dir(dir) > 0 { break }
+        std.time.sleep(std.time.nanos(20_000_000))
+    }
+    fail bad("55006", "another server uses $dir")
+}
+/// `microcyte mcp`.
+priv fn agents(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let at = Site { who: Visitor { user: "postgres" } }
+    let (secret, i) = ("", 1u64)
+    while i < args.len() {
+        if args[i] == "--write" { at.writes = true; i += 1; continue }
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let fine = value != "" && match args[i] {
+            "--dir" => { at.dir = value.clone(); true }
+            "--port" => { at.port = std.num.parse_u64(value) ?? 0; at.port > 0 && at.port < 65_536 }
+            "--user" => { at.who.user = value.clone(); true }
+            "--password-file" => { secret = value.clone(); true }
+            _ => false,
+        }
+        if !fine { std.sys.Stdio.eprintln(USAGE); return 2 }
+        i += 2
+    }
+    if at.dir != "" && at.port != 0 { std.sys.Stdio.eprintln("microcyte: --dir and --port do not go together"); return 2 }
+    if at.dir == "" && at.port == 0 { at.dir = "microcyte-data" }
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    try {
+        if secret != "" { at.who.password = first_password(secret)? }
+        provide { OnFiles(1, hub, signs, "", Locks {}) } {
+            if at.dir != "" && !has_database(at.dir, "postgres") {
+                if !at.writes { fail SqlError { code: "58P01", msg: "there are no databases in ${at.dir}", hint: "Name the directory with --dir, or start with --write to begin there." } }
+                make_dir(at.dir)?
+                let lock = wait_for_dir(at.dir)?
+                defer std.sys.Fs.close_quiet(move lock)
+                if !has_database(at.dir, "postgres") { create_database(at.dir, "postgres", .None)? }
+            }
+            answer_all(at, VERSION)?
+        }
+        0
+    } catch {
+        SqlError { msg, hint, .. } => { std.sys.Stdio.eprintln("microcyte: $msg${if hint == "" { "" } else { "\n$hint" }}"); 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("microcyte: $kind $path"); 1 }
     }
 }
 /// What a file says, without the end of its line.

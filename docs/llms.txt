@@ -4,6 +4,8 @@
 
 Install with `curl -fsSL https://filipecabaco.github.io/microcyte/install.sh | sh`, start with `microcyte --dir ./data --port 5433`, and connect with `psql -h 127.0.0.1 -p 5433 postgres`. It listens on 127.0.0.1 only, asks for no password until the first user is created (`--password-file FILE` makes one at the start), and encrypts connections, with TLS 1.3 only, when it is given `--tls-cert` and `--tls-key`. It is young: do not put data in it that cannot be lost.
 
+Agents get tools with `microcyte mcp --dir ./data`, an MCP server on standard input and output: `list_databases`, `describe` and `query`, and with `--write` also `execute`, `create_database`, `restore_database` and `drop_database`. In Claude Code: `claude mcp add microcyte -- microcyte mcp --dir /path/to/data`.
+
 Agents can install the skills below with `npx skills add filipecabaco/microcyte`, or read the one that fits the task.
 
 ## Skills

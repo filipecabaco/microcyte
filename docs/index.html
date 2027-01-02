@@ -168,6 +168,10 @@ microcyte --dir ./data --port 5433</code></pre>
 create database agent2 template agent1;
 select * from microcyte_ports;</code></pre>
 <p>The last line lists the port of each. Drivers and ORMs for Postgres connect to it as usual.</p></div>
+      <div class="step" id="mcp"><h3>Give your agent tools</h3>
+<pre tabindex="0"><code>claude mcp add microcyte -- \
+  microcyte mcp --dir /path/to/data</code></pre>
+<p>An MCP server in the same program. An agent can list, describe and query databases, and change nothing. With <code>--write</code> it can also change them, copy one before a risky step, and go back to the copy.</p></div>
       <div class="step" id="agents"><h3>Teach your coding agent</h3>
 <pre tabindex="0"><code>npx skills add filipecabaco/microcyte</code></pre>
 <p>Five skills: running it, a database for each tenant, the SQL that works, WebAssembly, and changing Microcyte itself. An agent can also read <a href="llms.txt">llms.txt</a> or the <a href=".well-known/agent-skills/index.json">index of the skills</a>.</p></div>

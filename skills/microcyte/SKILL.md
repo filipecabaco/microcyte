@@ -1,6 +1,6 @@
 ---
 name: microcyte
-description: Install, start and connect to microcyte, a single-binary server that holds many small databases and speaks the Postgres protocol. Use when the user mentions microcyte, wants a light local or per-test Postgres-compatible server, runs `microcyte --dir`, connects psql, Postgrex, Ecto, Phoenix or another driver or ORM to it, backs up or moves its data, or sees "another server uses DIR", "server does not support SSL" or a missing password. Routes to the sibling skills for tenants, SQL support, WebAssembly and work on microcyte itself.
+description: Install, start and connect to microcyte, a single-binary server that holds many small databases and speaks the Postgres protocol. Use when the user mentions microcyte, wants a light local or per-test Postgres-compatible server, runs `microcyte --dir`, connects psql, Postgrex, Ecto, Phoenix or another driver or ORM to it, gives an agent its tools with `microcyte mcp`, backs up or moves its data, or sees "another server uses DIR", "server does not support SSL" or a missing password. Routes to the sibling skills for tenants, SQL support, WebAssembly and work on microcyte itself.
 ---
 
 # microcyte
@@ -45,6 +45,19 @@ For tests or a throwaway server:
 ```sh
 microcyte --dir "$(mktemp -d)" --port 15433 --ports none --sync ordered --threads 1
 ```
+
+## Tools instead of psql
+
+`microcyte mcp --dir DIR` (from 0.0.7 on) is an MCP server with `list_databases`, `describe` and `query`, which only read. With
+`--write` it also has `execute`, `create_database`, `restore_database` and `drop_database`. It needs no running server, and asks the
+one that has `DIR` open if there is one.
+
+```sh
+claude mcp add microcyte -- microcyte mcp --dir /path/to/data
+```
+
+Leave `--write` out unless the user wants it. Before a risky change, `create_database` with `from` makes a copy, and
+`restore_database` goes back to it: everything that came after the copy is lost.
 
 ## What surprises people
 
