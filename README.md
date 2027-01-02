@@ -7,10 +7,15 @@ and the Postgres protocol. It is not Postgres: it answers a part of its SQL the 
 rest with an error.
 
 ```sh
-blood build microcyte.main -o microcyte
-./microcyte --dir ./data --port 5433
+curl -fsSL https://filipecabaco.github.io/microcyte/install.sh | sh
+microcyte --dir ./data --port 5433
 psql -h 127.0.0.1 -p 5433 postgres
 ```
+
+That installs the latest [release](https://github.com/filipecabaco/microcyte/releases) for macOS (14.4 or newer) or Linux, on
+ARM or x86-64, to `~/.local/bin`, after a check of its SHA-256. `MICROCYTE_INSTALL` names another folder and
+`MICROCYTE_VERSION` another release. To build it yourself with [Blood](https://blood-lang.org) 0.0.28:
+`blood build microcyte.main --release -o microcyte`.
 
 ```sql
 create database agent1;
@@ -99,6 +104,26 @@ levels take that turn too, so they hold up every other writer of the database un
 is `LOCK TABLE ... IN SHARE UPDATE EXCLUSIVE MODE`, which only holds up another lock of the same kind: Ecto
 takes it on one connection while a second one runs the migration.
 
+## Logical replication
+
+`wal_level` is always `logical`. Temporary slots with `pgoutput`, `test_decoding` and the JSON of `wal2json` (format 2), read by the
+functions (`pg_logical_slot_get_changes` and its relatives) or over a connection with `replication=database`. Publications with
+column lists, row filters, schemas and `publish_via_partition_root`, and `REPLICA IDENTITY`. `pg_stat_activity`,
+`pg_stat_replication`, `pg_terminate_backend`.
+
+- A slot ends with its connection, or with an error on it, as temporary ones do in Postgres. Permanent ones are refused.
+- What a slot has not read yet stays in memory, up to 64 MB for a database. Beyond that the slowest slot is lost, as with
+  `max_slot_wal_keep_size`.
+- There is no initial snapshot to import: read the tables after the slot is there.
+
+## With Supabase
+
+The migrations of Supabase's services run here and on Postgres 18 with the same result: 78 of Auth, 83 of Storage and 101 of Realtime.
+
+Of Realtime, its own modules for subscriptions, polling of changes, slots and decoding also run against microcyte: inserts, updates
+and deletes reach the subscribers that the policies let see them, and messages sent from the database arrive over a replication
+connection. The services as a whole have not been run yet.
+
 ## With Ecto and Phoenix
 
 A generated Phoenix app (`phx.gen.auth` and two more resources) migrates, and its 146 tests pass, on the
@@ -116,7 +141,7 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 
 | | |
 |---|---|
-| The program | one file of 7.3 MB |
+| The program | one file of 7.8 MB |
 | An empty server | 4.8 MB of memory with one thread, 6.3 MB with 8 |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
@@ -187,12 +212,13 @@ Something that is not supported is an error that says so, not another answer.
 
 - `MERGE` into a view. A `WITH` that changes data in a rule, a cursor, `CREATE TABLE AS` or `SELECT INTO`. `SEARCH` and `CYCLE`.
 - `TABLESAMPLE`. Large objects. `PREPARE TRANSACTION`.
-- Values of the types `xml`, `pg_lsn`, multiranges, and the geometric ones except `point`. Such a column can be made, and
+- Values of the types `xml`, multiranges, and the geometric ones except `point`. Such a column can be made, and
   holds only null.
 - The extensions `hstore`, `ltree`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
   not in the list above.
 - Collations that sort other than by bytes, and ICU. Time zones other than UTC.
-- Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect.
+- Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect. Permanent
+  replication slots, and physical replication.
 - Numbers with more than 28 digits.
 - MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
@@ -237,6 +263,10 @@ elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees wh
 elixir compare/ranges.exs 5433 5432 USER     # made-up questions, with and without indexes
 elixir compare/queue.exs 5433 USER           # workers that share a queue with SKIP LOCKED
 elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
+
+# These need a Postgres with wal_level = logical.
+elixir compare/run.exs 5433 5432 USER compare/logical/slots.sql compare/logical/pgoutput.sql
+elixir compare/stream.exs 5433 5432 USER     # a replication connection, byte by byte
 ```
 
 ## License

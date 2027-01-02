@@ -127,13 +127,12 @@
 <section id="run">
   <div class="wrap">
     <h2>Run it</h2>
-    <p class="lead">You need <a href="https://blood-lang.org">Blood</a> to build it. There is no ready-made download yet.</p>
+    <p class="lead">One file, for macOS and Linux, on ARM and x86-64. It needs nothing else.</p>
     <div class="steps">
-      <div class="step"><h3>Build and start</h3>
-<pre tabindex="0"><code>git clone https://github.com/filipecabaco/microcyte
-cd microcyte
-blood build microcyte.main -o microcyte
-./microcyte --dir ./data --port 5433</code></pre></div>
+      <div class="step"><h3>Install and start</h3>
+<pre tabindex="0"><code>curl -fsSL https://filipecabaco.github.io/microcyte/install.sh | sh
+microcyte --dir ./data --port 5433</code></pre>
+<p>It goes to <code>~/.local/bin</code>. You can <a href="install.sh">read the script</a> first, take a file from the <a href="https://github.com/filipecabaco/microcyte/releases">releases</a>, or <a href="https://github.com/filipecabaco/microcyte#readme">build it</a> with Blood.</p></div>
       <div class="step"><h3>Connect with psql</h3>
 <pre tabindex="0"><code>psql -h 127.0.0.1 -p 5433 postgres</code></pre></div>
       <div class="step"><h3>Make a database for each agent</h3>
@@ -160,6 +159,7 @@ select * from microcyte_ports;</code></pre>
           <li>Functions and procedures in SQL and PL/pgSQL</li>
           <li>Row level security, roles, rights down to columns</li>
           <li>Transactions, savepoints, prepared statements, cursors, <code>COPY</code>, <code>FOR UPDATE SKIP LOCKED</code>, <code>LISTEN</code> and <code>NOTIFY</code></li>
+          <li>Logical replication with <code>pgoutput</code>, through temporary slots and replication connections</li>
           <li>The extensions <code>citext</code>, <code>pgcrypto</code>, <code>uuid-ossp</code>, <code>pg_trgm</code>, <code>unaccent</code>, <code>fuzzystrmatch</code>, <code>btree_gin</code> and <code>btree_gist</code></li>
           <li><code>psql</code> and <code>pg_dump</code>. The tests of a generated Phoenix app pass.</li>
         </ul>
@@ -171,7 +171,7 @@ select * from microcyte_ports;</code></pre>
           <li>Other extensions, and functions in C</li>
           <li>Time zones other than UTC, and sorting other than by bytes</li>
           <li><code>xml</code>, multiranges, and shapes other than <code>point</code></li>
-          <li>Logical replication, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
+          <li>Permanent replication slots, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
           <li>Numbers with more than 28 digits</li>
           <li>Two writers at once in the same database: they take turns</li>
           <li>GIN and GiST indexes are accepted, but searches do not use them</li>
@@ -190,10 +190,10 @@ select * from microcyte_ports;</code></pre>
     <table class="facts">
       <tr><th scope="row">Auth, 78 migrations</th><td>same as Postgres 18</td></tr>
       <tr><th scope="row">Storage, 83 migrations</th><td>same as Postgres 18</td></tr>
-      <tr><th scope="row">Realtime, 101 migrations</th><td>94 run</td></tr>
+      <tr><th scope="row">Realtime, 101 migrations</th><td>same as Postgres 18</td></tr>
     </table>
     </div>
-    <p class="note">Checked on 1 January 2027. This is the schema of each service, not the service itself: those come next. Most of what Realtime still lacks is logical replication.</p>
+    <p class="note">Checked on 1 January 2027. This is the schema of each service, not the service itself. Of Realtime, its own code for subscriptions, changes and broadcasts also runs against Microcyte: changes reach those who may see them, and messages from the database arrive over a replication connection. Whole services come next.</p>
   </div>
 </section>
 </main>
