@@ -450,7 +450,8 @@ fn change_subscription(mut o: Object, how: str, names: Vec<str>, said: Vec<(str,
 // -- how it is shown ---------------------------------------------------------
 
 /// What reads and writes each type, by which drivers recognize types. They cannot be called.
-priv const TYPE_FUNCTIONS: [(i64, str); 388] = [
+priv const TYPE_FUNCTIONS: [(i64, str); 394] = [
+    (2597, "domain_in"), (2598, "domain_recv"), (3506, "enum_in"), (3507, "enum_out"), (3532, "enum_recv"), (3533, "enum_send"),
     (31, "byteaout"), (33, "charout"), (34, "namein"), (35, "nameout"), (38, "int2in"), (39, "int2out"), (40, "int2vectorin"), (41, "int2vectorout"),
     (42, "int4in"), (43, "int4out"), (44, "regprocin"), (45, "regprocout"), (46, "textin"), (47, "textout"), (48, "tidin"), (49, "tidout"), (50, "xidin"),
     (51, "xidout"), (52, "cidin"), (53, "cidout"), (54, "oidvectorin"), (55, "oidvectorout"), (86, "pg_ddl_command_in"), (87, "pg_ddl_command_out"),

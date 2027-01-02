@@ -55,7 +55,8 @@ pub struct Session {
 }
 priv struct SavePoint { name: str, mark: Mark, settings: Vec<(str, str)>, kept: Option<Vec<(str, str)>>, locks: Vec<Lock>, claims: u64, put_off: u64, staged: u64, opened: u64, signals: u64, hearings: u64 }
 /// What is shared by all sessions of a thread.
-pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode }
+pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode,
+    parsed: Parsed = Parsed.new() }
 
 /// The places of those in `SETTINGS` that clients are told of when they change, and that of the time zone.
 priv const TOLD: [u64; 6] = [5, 9, 10, 13, 14, 19]
@@ -210,7 +211,8 @@ priv fn Session.takes_turn(s: Session, db: Db, st: Statement) -> bool {
     if st is .Execute { name, into, .. } {
         if s.writes_all || into.is_some() || db.may_write(s.called, s.me) { return true }
         let .Some(p) = s.prepared.get_cloned(name) else { return false }
-        return p.writes_all || db.may_write(p.called, s.me) || (if p.statement is .Some(x) { s.takes_turn(db, x) } else { false })
+        let st = p.meaning() catch { _ => return true }
+        return p.writes_all || db.may_write(p.called, s.me) || (if st is .Some(x) { s.takes_turn(db, x) } else { false })
     }
     writes(st) || s.writes_all || (s.is_strict() && !s.looks_nowhere(db, st)) || (st is .Tend { what: "REINDEX", .. } && db.has_broken(s.me)) || st is .Do { .. } | .CallRoutine(_) | .Resume || db.may_write(s.called, s.me) || (st is .Tend { .. } && db.has_events(s.me)) || st is .Tend { what: "CLUSTER", .. }
 }

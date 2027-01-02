@@ -96,6 +96,7 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
     let .Some(c) = s.conns.remove(fd) else { return }
     let here = true
     c.yields = false
+    c.disturbed = false
     if readable && !c.writing {
         match c.receive() { .Gone => { here = false }, _ => {} }
         if s.overfull(c) { here = false }

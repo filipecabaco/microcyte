@@ -68,10 +68,43 @@ fn Ctx.learn_feed(mut c: Ctx, f: Feed) {
     }
 }
 
-/// A statement that a client prepared.
+/// A statement that a client prepared. `statement` is what its text means, which takes far more memory than the text. One that
+/// has a name and came as a message has only the text, and `Parsed` what it means. `empty` says that there is nothing in it.
 pub struct Prepared { sql: str, statement: Option<Statement>, types: Vec<Ty>, columns: Vec<OutColumn>, has_rows: bool, writes_all: bool, called: Vec<str> = [],
     /// It came as `PREPARE`. How often it ran, and when it came.
-    named: bool = false, uses: i64 = 0, since: i64 = 0 }
+    named: bool = false, uses: i64 = 0, since: i64 = 0, empty: bool = false }
+/// Keeps no more than the text, if that is enough to find out again what it means. That of `PREPARE` has more in it than the statement.
+fn Prepared.lean(mut p: Prepared) { if !p.named { p.statement = .None } }
+fn Prepared.meaning(p: Prepared) -> Option<Statement> fails { SqlError } {
+    if p.empty || p.statement.is_some() { return p.statement.clone() }
+    let (all, _) = parse_all(p.sql)?
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+/// What the texts of prepared statements mean, for all connections of a thread. Many databases have the same program in front of
+/// them, which prepares the same statements in each. What was not used for a while is forgotten, and found out again from the text.
+pub struct Parsed { priv fresh: Map<str, std.Box<Statement>>, priv old: Map<str, std.Box<Statement>>, priv size: u64 = 0 }
+/// So many statements, and bytes of their texts, are in `fresh` before it takes the place of `old`.
+priv const MOST_PARSED: u64 = 256
+priv const MOST_PARSED_TEXT: u64 = 65_536
+fn Parsed.new() -> Parsed { Parsed { fresh: Map.new(), old: Map.new() } }
+/// False when the text is too long to be kept here.
+fn Parsed.keep(mut all: Parsed, sql: str, move st: Statement) -> bool {
+    if sql.len() > MOST_PARSED_TEXT / 4 { return false }
+    if all.fresh.contains(sql.clone()) { return true }
+    if all.fresh.len() >= MOST_PARSED || all.size + sql.len() > MOST_PARSED_TEXT { all.old = std.mem.replace(mut all.fresh, Map.new()); all.size = 0 }
+    all.size += sql.len()
+    all.fresh.insert(sql.clone(), std.Box.new(move st))
+    true
+}
+fn Parsed.forget(mut all: Parsed) { if all.fresh.len() + all.old.len() > 0 { all.fresh = Map.new(); all.old = Map.new(); all.size = 0 } }
+fn Parsed.meaning(mut all: Parsed, p: Prepared) -> Option<Statement> fails { SqlError } {
+    if p.empty || p.statement.is_some() { return p.statement.clone() }
+    if all.fresh.get_view(p.sql) is .Some(held) { return .Some(std.Box.view(held).to_owned()) }
+    let found = if all.old.remove(p.sql) is .Some(b) { .Some(std.Box.into_inner(move b)) } else { p.meaning()? }
+    if found is .Some(st) { let _ = all.keep(p.sql, st.clone()) }
+    found
+}
 /// A prepared statement with its values. Rows that the client did not take yet wait in `answer`.
 pub struct Portal { name: str, of: Prepared, values: Vec<Value>, formats: Vec<bool>, answer: Option<Answer> = .None, at: u64 = 0 }
 
@@ -82,7 +115,7 @@ fn Session.prepare(mut s: Session, mut db: Db, mut g: Shared, sql: str, move typ
     if all.len() > 1 { fail bad("42601", "cannot insert multiple commands into a prepared statement") }
     let w = lower(sql)
     let out = Prepared { sql: sql.clone(), statement: .None, types: [], columns: [], has_rows: false, writes_all: takes_numbers(w), called: deeds_of(sql).1 }
-    if all.len() == 0 { return out }
+    if all.len() == 0 { out.empty = true; return out }
     s.plan_ahead(mut db, mut g, sql, all[0], move types, move out)?
 }
 /// Finds the types of the parameters of a statement, and what it answers with.

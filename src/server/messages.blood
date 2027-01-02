@@ -213,6 +213,7 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             let tried: Result<Prepared, SqlError> = try c.session.prepare(mut s.slots[c.slot].db[0], mut s.shared, c.sql, move types)
             if tried is .Err(e) { fail s.slots[c.slot].db[0].spoken(e, c.session.me) }
             let made = tried?
+            if name != "" && made.meaning()? is .Some(st) && s.shared.parsed.keep(c.sql, move st) { made.lean() }
             c.session.prepared.insert(move name, move made)
             say_plain(mut c.outbox, '1')
         }
@@ -221,7 +222,7 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             let name = p.name()?
             if portal != "" && c.portals.contains(portal.clone()) { fail bad("42P03", "cursor \"$portal\" already exists") }
             let .Some(of) = c.session.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
-            if c.session.state is .Failed && !(of.statement is .Some(st) && ends(st)) {
+            if c.session.state is .Failed && !(s.shared.parsed.meaning(of)? is .Some(st) && ends(st)) {
                 fail bad("25P02", "current transaction is aborted, commands ignored until end of transaction block")
             }
             c.sql = of.sql.clone()
@@ -275,9 +276,10 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             let .Some(portal) = c.portals.remove(name.clone()) else { fail bad("34000", "portal \"$name\" does not exist") }
             c.sql = portal.of.sql.clone()
             c.looks(c.sql.clone())
-            if portal.of.statement is .Some(st) {
+            if !portal.of.empty {
                 if portal.answer.is_none() {
-                    c.session.waiting = [st.clone()]
+                    let .Some(st) = s.shared.parsed.meaning(portal.of)? else { fail bad("26000", "prepared statement is empty") }
+                    c.session.waiting = [move st]
                     c.session.writes_all = portal.of.writes_all
                     c.session.called = portal.of.called.clone()
                     c.session.params = [(portal.of.types[i], portal.values[i].clone()) for i in 0..portal.values.len()]
@@ -516,7 +518,7 @@ fn Server.expire(mut s: Server, now: i64) needs { Machine } {
             } else if s.nap > 0 && c.can_rest() { rests = c.since_when + s.nap <= now; if !rests { s.arm(mut c) } }
         }
         s.conns.insert(fd, move c)
-        if rests { s.conns.rest(fd) }
+        if rests { s.conns.rest(fd); if s.conns.awake.len() == 0 { s.shared.parsed.forget() } }
     }
 }
 

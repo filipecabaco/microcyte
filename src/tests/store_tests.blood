@@ -20,6 +20,37 @@ priv fn rows(mut s: Session, mut db: Db, mut g: Shared, sql: str) -> str needs {
 }
 priv fn shared() -> Shared { Shared { secret: [1, 2, 3], sync: .Ordered, users: Users.none("") } }
 
+test "a connection that rests goes on resting when somebody looks at it" {
+    let hub = new_hub(1)
+    defer end_hub(move hub)
+    let signs = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move signs) }
+    provide { std.sys.Host, OnFiles(1, hub, signs, "", Locks {}) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let s = Server.new(temp.path(), 1, .Ordered)?
+        s.join(7, "")
+        let .Some(c) = s.conns.remove(7) else { assert false; return }
+        c.phase = .Ready
+        c.session = Session.new("me", "a", 1)
+        c.session.prepared.insert("q", Prepared { sql: "select $$1", statement: .None, types: [ty(.Int4)], columns: [OutColumn { name: "n", ty: array_of(.Text), modifier: -1 }], has_rows: true, writes_all: false })
+        s.conns.insert(7, move c)
+        assert s.conns.awake.len() == 1
+        s.conns.rest(7)
+        assert s.conns.awake.len() == 0 && s.conns.resting.len() == 1
+        // Looked at, and nothing else.
+        let .Some(d) = s.conns.remove(7) else { assert false; return }
+        assert d.session.prepared.get_cloned("q") is .Some(p) && p.sql == "select $$1" && p.types == [ty(.Int4)] && p.columns[0].modifier == -1 && p.columns[0].ty == array_of(.Text)
+        s.conns.insert(7, move d)
+        assert s.conns.awake.len() == 0 && s.conns.resting.len() == 1
+        // There is something to do for it.
+        let .Some(e) = s.conns.remove(7) else { assert false; return }
+        e.closing = true
+        s.conns.insert(7, move e)
+        assert s.conns.awake.len() == 1 && s.conns.resting.len() == 0
+    }
+}
+
 test "a crash at any byte keeps all confirmed transactions" {
     let hub = new_hub(1)
     defer end_hub(move hub)

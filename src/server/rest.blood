@@ -4,13 +4,13 @@ namespace microcyte
 // come back with the next message, and nobody can tell, except by how long that one takes.
 
 /// All connections of a thread.
-pub struct Conns { priv awake: Map<i32, std.Box<Conn>>, priv resting: Map<i32, std.Box<Rest>> }
+pub struct Conns { awake: Map<i32, std.Box<Conn>>, resting: Map<i32, std.Box<Rest>> }
 /// A connection that rests: what is not as it is with a new one. `settings` are those that are not as they always are, and
-/// `more` those that not every connection has.
+/// `more` those that not every connection has. Prepared statements are in `packed`, other than those that came as `PREPARE`.
 struct Rest {
     user: str, database: str, pid: i64, secret: i64, number: i64, since: i64, since_when: i64, slot: u64, opened: u64, unnamed: u64,
     began_as: str, settings: Vec<(u64, str)>, more: Vec<(str, str)>, start: Vec<(str, str)>, ears: Vec<str>,
-    confined: bool, proved: bool, read_only: bool, seal: u64,
+    confined: bool, proved: bool, read_only: bool, seal: u64, named: Vec<(str, Prepared)>, packed: Vec<u8>,
 }
 
 fn Conns.new() -> Conns { Conns { awake: Map.new(), resting: Map.new() } }
@@ -21,7 +21,10 @@ fn Conns.remove(mut all: Conns, id: i32) -> Option<Conn> {
     let .Some(r) = all.resting.remove(id) else { return .None }
     .Some(unpack(id, std.Box.into_inner(move r)))
 }
-fn Conns.insert(mut all: Conns, id: i32, move c: Conn) { all.awake.insert(id, std.Box.new(move c)) }
+/// One that rested and was only looked at goes on resting. Nothing else would let it, as long as its client is silent.
+fn Conns.insert(mut all: Conns, id: i32, move c: Conn) {
+    if c.disturbed && c.can_rest() { all.resting.insert(id, std.Box.new(pack(move c))) } else { all.awake.insert(id, std.Box.new(move c)) }
+}
 /// Lets one rest that can.
 fn Conns.rest(mut all: Conns, id: i32) {
     let .Some(b) = all.awake.remove(id) else { return }
@@ -54,7 +57,7 @@ fn Conn.can_rest(c: Conn) -> bool {
     if !(c.phase is .Ready) || c.writing || c.closing || c.parked || c.yields || c.inbox.len() + c.outbox.len() > 0 { return false }
     if c.portals.len() + c.mail.len() > 0 || c.executing.is_some() || c.login.is_some() || c.wal.len() > 0 { return false }
     let s = c.session
-    s.pid != 0 && s.state is .Idle && s.me == 0 && s.prepared.len() == 0 && s.cursors.len() + s.drawn_from.len() + s.waiting.len() + s.parked.len() + s.saves.len() + s.later.len() + s.put_off.len() + s.deferral.len() + s.hearings.len() + s.signals.len() + s.sent.len() + s.staged.len() == 0 && s.undone.is_none() && s.kept.is_none() && s.chained.is_none() && !s.founder
+    s.pid != 0 && s.state is .Idle && s.me == 0 && s.cursors.len() + s.drawn_from.len() + s.waiting.len() + s.parked.len() + s.saves.len() + s.later.len() + s.put_off.len() + s.deferral.len() + s.hearings.len() + s.signals.len() + s.sent.len() + s.staged.len() == 0 && s.undone.is_none() && s.kept.is_none() && s.chained.is_none() && !s.founder
 }
 /// A list without room for more.
 priv fn tight<T: std.Clone>(all: [T]) -> Vec<T> { if all.len() == 0 { return [] }; let out: Vec<T> = Vec.with_capacity<T>(all.len()); for x in all { out.push(x.clone()) }; out }
@@ -63,16 +66,71 @@ priv fn pack(move c: Conn) -> Rest {
     let s = c.session
     let other: Vec<(u64, str)> = []
     for i in 0..SETTINGS.len() { if s.settings[i].1 != usual(i, s.user) { other.push((i, s.settings[i].1.clone())) } }
+    let named: Vec<(str, Prepared)> = []
+    let packed: Vec<u8> = []
+    for (name, p) in s.prepared.entries() { if p.named { named.push((name.clone(), p.clone())) } else { push_text(mut packed, name); push_prepared(mut packed, p) } }
     Rest {
         user: s.user.clone(), database: s.database.clone(), pid: s.pid, secret: c.secret, number: c.number, since: c.since, since_when: c.since_when, slot: c.slot, opened: s.opened, unnamed: s.unnamed,
         began_as: s.began_as.clone(), settings: tight(other), more: tight(s.settings.slice(SETTINGS.len(), s.settings.len())), start: tight(s.start), ears: tight(s.ears),
-        confined: s.confined, proved: c.proved, read_only: s.read_only, seal: c.seal,
+        confined: s.confined, proved: c.proved, read_only: s.read_only, seal: c.seal, named: tight(named), packed: tight(packed),
     }
+}
+/// One that came as a message. Its columns take ten times as much when they are not packed.
+priv fn push_prepared(mut out: Vec<u8>, p: Prepared) {
+    push_text(mut out, p.sql)
+    out.push((if p.has_rows { 1u8 } else { 0 }) | (if p.writes_all { 2u8 } else { 0 }) | (if p.empty { 4u8 } else { 0 }))
+    push_number(mut out, p.types.len())
+    for t in p.types { push_type(mut out, t) }
+    push_number(mut out, p.columns.len())
+    for k in p.columns { push_text(mut out, k.name); push_type(mut out, k.ty); for n in [k.modifier, k.table, k.number, k.coll] { push_signed(mut out, n) } }
+    push_number(mut out, p.called.len())
+    for n in p.called { push_text(mut out, n) }
+    push_signed(mut out, p.uses)
+    push_signed(mut out, p.since)
+}
+priv fn Scan.prepared(mut s: Scan, b: [u8]) -> Prepared fails { std.Malformed } {
+    let sql = s.text(b)?
+    let flags = s.byte(b)?
+    let p = Prepared { sql: move sql, statement: .None, types: [], columns: [], has_rows: flags & 1 != 0, writes_all: flags & 2 != 0, empty: flags & 4 != 0 }
+    for _ in 0..s.count(b)? { p.types.push(s.type_(b)?) }
+    for _ in 0..s.count(b)? { p.columns.push(OutColumn { name: s.text(b)?, ty: s.type_(b)?, modifier: s.signed(b)?, table: s.signed(b)?, number: s.signed(b)?, coll: s.signed(b)? }) }
+    for _ in 0..s.count(b)? { p.called.push(s.text(b)?) }
+    p.uses = s.signed(b)?
+    p.since = s.signed(b)?
+    p
+}
+/// Small numbers on both sides of 0 in few bytes.
+priv fn push_signed(mut out: Vec<u8>, n: i64) { push_number(mut out, if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 }) }
+priv fn Scan.signed(mut s: Scan, b: [u8]) -> i64 fails { std.Malformed } { let n = s.number(b)?; if n % 2 == 1 { -(n / 2).to_i64() - 1 } else { (n / 2).to_i64() } }
+/// The kinds that are not in `KINDS`.
+priv const MORE_KINDS: [Kind; 5] = [.Enum, .Record, .Range, .Opaque, .Named]
+priv fn push_type(mut out: Vec<u8>, t: Ty) {
+    let k = KINDS.find_index({ k => k == t.kind }) ?? KINDS.len() + (MORE_KINDS.find_index({ k => k == t.kind }) ?? 0)
+    let more = t.id != 0 || t.domain != 0
+    out.push(k.to_u8())
+    out.push((if t.array { 1u8 } else { 0 }) | (if more { 2u8 } else { 0 }))
+    if more { push_signed(mut out, t.id); push_signed(mut out, t.domain) }
+}
+priv fn Scan.type_(mut s: Scan, b: [u8]) -> Ty fails { std.Malformed } {
+    let k = s.byte(b)?.to_u64()
+    let flags = s.byte(b)?
+    if k >= KINDS.len() + MORE_KINDS.len() { fail std.Malformed { at: s.at } }
+    let t = Ty { kind: if k < KINDS.len() { KINDS[k] } else { MORE_KINDS[k - KINDS.len()] }, array: flags & 1 != 0 }
+    if flags & 2 != 0 { t.id = s.signed(b)?; t.domain = s.signed(b)? }
+    t
 }
 priv fn unpack(id: i32, move r: Rest) -> Conn {
     let s = Session.new(r.user, r.database, r.pid)
     for (i, v) in r.settings { s.settings[i].1 = v.clone() }
     for x in r.more { s.settings.push(x.clone()) }
+    for (name, p) in r.named { s.prepared.insert(name.clone(), p.clone()) }
+    let at = Scan {}
+    // These bytes never left the memory.
+    while at.at < r.packed.len() {
+        let got: Result<(str, Prepared), std.Malformed> = try { (at.text(r.packed)?, at.prepared(r.packed)?) }
+        let .Ok((name, p)) = got else { break }
+        s.prepared.insert(move name, move p)
+    }
     s.began_as = r.began_as.clone()
     s.start = r.start.clone()
     s.ears = r.ears.clone()
@@ -82,7 +140,7 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
     s.unnamed = r.unnamed
     let _ = s.news()
     Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number,
-        since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, seal: r.seal, own: if r.confined { r.database.clone() } else { "" } }
+        since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, seal: r.seal, own: if r.confined { r.database.clone() } else { "" }, disturbed: true }
 }
 
 // -- databases ---------------------------------------------------------------

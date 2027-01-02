@@ -22,6 +22,8 @@ struct Conn {
     behind: i64 = 0,
     /// Since when it waits for that, or for its client. The time of its entry in `Server.timers`, or 0.
     since_when: i64 = 0, timer: i64 = 0,
+    /// It rested, and nothing was done for it since.
+    disturbed: bool = false,
     /// It lets others go first, and has more to do.
     yields: bool = false,
     portals: Map<str, Portal>,

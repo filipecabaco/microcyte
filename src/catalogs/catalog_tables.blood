@@ -318,11 +318,10 @@ priv fn made_types(db: Db, me: u64, mut out: Vec<Vec<Value>>) {
             let of = db.type_coded(o.numbers[1], o.numbers[2] != 0) ?? ty(.Text)
             // The domain that it is made of, if that is what it is.
             let row = type_row(o.oid, o.name, o.schema, of.size(), "d", if of.array { "A" } else { type_category(of) }, 0, 0, o.oid + 1, "domain_")
-            row[15] = t(if of.array {
-                "array_out"
-            } else {
-                "${short_name(of.base())}${if of.kind is .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Bit | .Varbit { "_" } else { "" }}out"
-            })
+            // It is read in its own way, and written as what it is made of.
+            let stem = if of.array { "array_" } else if of.kind is .Enum { "enum_" } else if of.kind is .Record { "record_" } else if of.base().name().ends_with("multirange") { "multirange_" } else if of.kind is .Range { "range_" } else { io_stem(short_name(of.base())) }
+            row[15] = t("${stem}out")
+            row[17] = t(wire_name("${stem}send"))
             row[18] = b(o.numbers[4] != 0)
             row[19] = n(of.oid())
             row[20] = n(o.numbers[3])

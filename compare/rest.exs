@@ -25,6 +25,7 @@ defmodule Rest do
       for d <- @dbs, do: q!(main, "create database #{d}")
       alone(main)
       rests()
+      prepared()
       threads(main)
       users(main)
       IO.puts("all as it should be")
@@ -80,6 +81,38 @@ defmodule Rest do
     for {a, b, c, _, _} <- all, x <- [a, b, c], do: close(x)
   end
   defp state(c), do: [rows(c, "select count(*), sum(id), min(v), max(v) from t"), rows(c, "show application_name"), rows(c, "show statement_timeout"), rows(c, "select current_setting('app.who'), current_user, pg_backend_pid()"), rows(c, "show search_path")]
+
+  # Prepared statements are the same after a rest: what they are described as, what they answer, and those made with PREPARE.
+  defp prepared do
+    {:ok, c} = Postgrex.start_link(hostname: "127.0.0.1", port: Process.get(:port), username: "me", database: hd(@dbs), pool_size: 1)
+    for sql <- ["create type mood as enum ('sad', 'glad')", "create type pair as (a int, b text)", "create domain small as int check (value < 100)",
+          "create table kinds(i2 int2, i8 int8, n numeric(10,2), f float8, r real, b bool, v varchar(7), c char(3), by bytea, d date, ts timestamp, tz timestamptz, u uuid, j jsonb, ip inet, iv interval, m mood, ms mood[], p pair, s small, ss small[], ia int[], rg int4range, o oid, nm name)",
+          "insert into kinds(i2, n, v, c, m, ms, p, s, ss, ia) values (-3, 1.50, 'abc', 'x', 'glad', '{sad,glad}', (1,'b'), 5, '{1,2}', '{7,null}')"], do: Postgrex.query!(c, sql, [])
+    made = for {sql, args} <- [{"select * from kinds where i2 = $1", nil}, {"select m, ms, s, ss, n, v from kinds where s < $1", [50]}, {"select $1::mood, $2::small, $3::text[]", ["sad", 7, ["a"]]},
+          {"insert into kinds(i2) values ($1)", [9]}, {"select count(*) filter (where i2 = $1) as \"a name that is longer than twenty-three bytes\" from kinds", [-3]}, {"", []}, {"select $1::int + 1 as long -- " <> String.duplicate("x", 20_000), [1]}] do
+      q = Postgrex.prepare!(c, "q#{:erlang.phash2(sql)}", sql)
+      {q, args}
+    end
+    Postgrex.query!(c, "prepare own(int) as select $1 + 1 as next", [])
+    look = fn ->
+      {Postgrex.query!(c, "select name, statement, parameter_types::text, result_types::text, from_sql from pg_prepared_statements where name !~ 'ecto' order by 1", []).rows |> Enum.filter(fn [n | _] -> n =~ ~r/^(q[0-9]+|own)$/ end),
+       for({q, args} <- made, args not in [nil, [9]], do: with({:ok, _, r} <- Postgrex.execute(c, q, args), do: {r.columns, r.rows})),
+       Postgrex.query!(c, "execute own(4)", []).rows}
+    end
+    before = look.()
+    same("they are all there", length(elem(before, 0)), length(made) + 1)
+    Process.sleep(2600)
+    same("prepared statements after a rest", look.(), before)
+    {q, args} = Enum.at(made, 3)
+    same("one that writes", Postgrex.execute!(c, q, args).num_rows, 1)
+    # Its table is another one now, and it must not answer as if it was not.
+    {q, args} = Enum.at(made, 1)
+    Postgrex.query!(c, "alter table kinds alter column n type text", [])
+    Process.sleep(2600)
+    {:error, %{postgres: %{pg_code: code}}} = Postgrex.execute(c, q, args)
+    same("a changed table", code, "0A000")
+    GenServer.stop(c)
+  end
 
   # What one thread says reaches the others.
   defp threads(main) do

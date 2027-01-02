@@ -100,7 +100,7 @@ fn Session.prepare_named(mut s: Session, mut db: Db, mut g: Shared, name: str, o
 /// What `EXECUTE` stands for, with its values as parameters.
 fn Session.unfold(mut s: Session, mut db: Db, mut g: Shared, name: str, args: Vec<Expr>, into: Option<Statement>) -> (Statement, Prepared) needs { Machine } fails { SqlError } {
     let .Some(of) = s.prepared.get_cloned(name) else { fail bad("26000", "prepared statement \"$name\" does not exist") }
-    let st = of.statement.clone() ?? fail bad("26000", "prepared statement \"$name\" is empty")
+    let st = of.meaning()? ?? fail bad("26000", "prepared statement \"$name\" is empty")
     if into is .Some(t) {
         let .Select(q) = st else { fail bad("42809", "prepared statement is not a SELECT") }
         let .CreateTableAs { name: to, names, if_missing, empty, life, tag, .. } = t else { fail unsupported("this EXECUTE", 0) }
@@ -167,7 +167,7 @@ fn Ctx.unfold_within(mut c: Ctx, mut db: Db, name: str, args: Vec<Expr>, into: O
     if args.len() != of.types.len() {
         fail SqlError { code: "42601", msg: "wrong number of parameters for prepared statement \"$name\"", detail: "Expected ${of.types.len()} parameters but got ${args.len()}." }
     }
-    (of.statement.clone() ?? fail bad("26000", "prepared statement \"$name\" is empty"), c.values_of(mut db, args, of.types)?)
+    (of.meaning()? ?? fail bad("26000", "prepared statement \"$name\" is empty"), c.values_of(mut db, args, of.types)?)
 }
 /// `DEALLOCATE` in a routine.
 fn Ctx.forget_within(mut c: Ctx, name: Option<str>) fails { SqlError } {
