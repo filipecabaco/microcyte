@@ -275,7 +275,7 @@ Something that is not supported is an error that says so, not another answer.
   `'2026-01-02 00:00+00'`.
 - Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect. Permanent
   replication slots, and physical replication.
-- Numbers with more than 28 digits.
+- Numbers with more than 28 digits, and `numeric` that is infinite or `NaN`. `float8` has both.
 - MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS 1.2, and client certificates.
 - Operators of `money` and `inet` that compute, and the networks that hold an address (`<<`, `>>`, `&&`).
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
@@ -383,7 +383,7 @@ Other agents take the command in their settings: `{"command": "microcyte", "args
 - Once there are users, give it one with `--user NAME --password-file FILE`. Its rights limit the agent too, also with
   `--write`. It has no TLS, so a server with `--tls required` refuses it.
 - Without `--write` data cannot be changed. An agent can still end connections with `pg_terminate_backend`, as in Postgres, if its
-  user may, and use the processor for up to a minute with each call.
+  user may, and use the processor for as long as `microcyte.max_statement_time` lets it.
 - Every call has a connection of its own. Settings, temporary tables and open transactions end with it.
 - Answers have 100 rows, or up to 1,000 with `max_rows`, and about 100 KB at most, and say when something is left out.
 

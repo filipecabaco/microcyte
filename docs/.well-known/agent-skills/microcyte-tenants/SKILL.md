@@ -18,7 +18,12 @@ select port from microcyte_ports where datname = 'agent1';
 
 - A new template changes nothing in databases that were already made from it. Migrate those one by one.
 - `ALTER DATABASE ... RENAME` is not supported. Make a copy with `TEMPLATE` and drop the old one.
-- **`DROP DATABASE` works while clients are connected**, where Postgres would refuse. Check the name first.
+- A database can be copied while others use it. Postgres would refuse.
+- `DROP DATABASE` waits 5 seconds for clients to leave and then fails with `55006`, also `WITH (FORCE)`. To end their connections, run
+  `select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid()` **in that database**: from another one they
+  are not seen. Ask first if they are not yours.
+- To undo a risky change, copy the database before it, and then drop it and make it again from the copy. It may get another port.
+- As MCP tools (`microcyte mcp --write`, from 0.0.7 on) these are `create_database` with `from`, `restore_database` and `drop_database`.
 
 ## Reach them
 
@@ -31,6 +36,8 @@ select port from microcyte_ports where datname = 'agent1';
 Give tenants or untrusted agents their own port, and keep the shared one for administration. A database keeps its
 port when the server starts again, and a router only has to pass bytes to it. `DIR/ports` has a line `PORT NAME`
 for each, for programs that cannot ask in SQL; only read it.
+
+For an agent that has MCP, `microcyte mcp --port PORT_OF_THE_DATABASE` gives it that database and no other.
 
 One address has about 64,000 ports. For more databases than that, use `--ports none` and connect by name;
 `microcyte_ports` then lists them without a port.

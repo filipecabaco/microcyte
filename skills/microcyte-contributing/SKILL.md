@@ -105,6 +105,7 @@ Use Postgres 18, and `--locale=C`, since microcyte sorts by bytes. Then run what
 | The catalog, `RETURNING`, errors | `orms.exs`: an application of each ORM. Needs node, uv and ruby |
 | Login and accepting connections | `passwords.exs`, and `guessing.exs PROGRAM NEW_DIR PORT`, which attacks a server of its own |
 | Encryption | `tls.exs PROGRAM NEW_DIR PORT`. Needs `openssl` |
+| `microcyte mcp` | `mcp.exs PROGRAM PORT`, which starts its own servers. It also tries to write where only reading is allowed |
 | Replication | `run.exs` with `compare/logical/*.sql`, `stream.exs` |
 
 `run.exs` prints `N lines, M differ` and then the lines. Some differences are expected, such as the version number and the

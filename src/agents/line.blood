@@ -4,6 +4,7 @@ namespace microcyte
 
 /// How long a server may say nothing, in microseconds. Statements have `LINE_TIME`, which ends well before.
 priv const SILENCE: i64 = 90_000_000
+/// How long a statement may wait for locks and the like, in milliseconds. What it computes has a limit in the server.
 const LINE_TIME: i64 = 60_000
 /// The number of the only connection of a server in here.
 priv const ONLY: i32 = 1

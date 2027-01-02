@@ -1,6 +1,6 @@
 ---
 name: microcyte-sql
-description: Write schemas, migrations and queries that work on microcyte, and find out why one fails or is slow. Use when SQL made for Postgres is run on microcyte, when porting an app or a dump to it, on errors such as "is not supported by microcyte", "extension is not available", 0A000, 57014 or 53200, when choosing indexes or reading EXPLAIN there, or when asked whether microcyte has a Postgres feature, type or extension (pgvector, hstore, xml, GIN, collations, logical replication, LISTEN/NOTIFY, RLS). For starting the server see microcyte.
+description: Write schemas, migrations and queries that work on microcyte, and find out why one fails or is slow. Use when SQL made for Postgres is run on microcyte, when porting an app or a dump to it, on errors such as "is not supported by microcyte", "extension is not available", 0A000, 57014 or 53200, when choosing indexes or reading EXPLAIN there, or when asked whether microcyte has a Postgres feature, type or extension (pgvector, hstore, ltree, xml, GIN, collations, logical replication, LISTEN/NOTIFY, RLS). For starting the server see microcyte.
 ---
 
 # SQL on microcyte
@@ -13,17 +13,20 @@ microcyte --dir "$(mktemp -d)" --port 15433 --ports none &
 psql -h 127.0.0.1 -p 15433 postgres -v ON_ERROR_STOP=1 -f schema.sql
 ```
 
+With the MCP tools of `microcyte mcp`, `describe` shows the tables of a database before you write SQL for it, and `query` runs a
+statement, `EXPLAIN` too, that cannot change anything.
+
 It supports much more than one would guess: every kind of constraint, partitions, views, triggers, PL/pgSQL, `MERGE`,
-window functions, `WITH RECURSIVE`, `ON CONFLICT`, `COPY`, `LISTEN`/`NOTIFY`, full text search, `jsonb`, row level
+window functions, `WITH RECURSIVE`, `ON CONFLICT`, `COPY`, `LISTEN`/`NOTIFY`, full text search, `jsonb`, `xml`, row level
 security, `FOR UPDATE SKIP LOCKED` and logical decoding. So do not rewrite a statement before it has failed.
 
 ## Refused: what to do instead
 
 | Not there | Instead |
 |---|---|
-| Extensions other than `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin`, `btree_gist` | `jsonb` for `hstore`. There is no `vector` and no PostGIS |
-| `xml`, multiranges, geometric types except `point` | `text` or `jsonb`. **Such a column can be made and holds only null**, so a schema that loads proves nothing |
-| `numeric` with more than 28 digits | `text`, or a smaller scale |
+| Extensions other than `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin`, `btree_gist`, `ltree`, `isn`, `file_fdw` | `jsonb` for `hstore`. There is no `vector` and no PostGIS |
+| Multiranges, geometric types except `point` | `text` or `jsonb`. **Such a column can be made and holds only null**, so a schema that loads proves nothing |
+| `numeric` with more than 28 digits, infinite or `NaN` | `text`, or a smaller scale; `null` or `float8` for infinity and `NaN` |
 | `TABLESAMPLE` | `order by random() limit n` |
 | Large objects | `bytea` |
 | `SEARCH` and `CYCLE` of a recursive query | Keep the path in an array, and test it with `= any(path)` |
@@ -73,6 +76,7 @@ runs the statement:
 | Code | Meaning | Do |
 |---|---|---|
 | `0A000` | Not supported | See the table above |
+| `25006` | The transaction only reads, as with the MCP tool `query` | Use `execute`, or a connection that may write |
 | `42883`, no such function | Misspelled, or microcyte does not have it | Look in the Postgres docs which of the two it is |
 | `57014`, "runs for too long" | `microcyte.max_statement_time`, 5 s at first | Index it, or work in batches |
 | `57014`, "due to statement timeout" | The connection's own `statement_timeout` | Change that setting |

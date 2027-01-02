@@ -112,7 +112,11 @@ fn int_fits(n: i64, k: Kind) -> bool {
 }
 fn parse_numeric(s: str) -> decimal.Decimal fails { SqlError } {
     try { decimal.Decimal.parse_exact(s.trim())? } catch {
-        std.Malformed { .. } => fail malformed(ty(.Numeric), s),
+        std.Malformed { .. } => {
+            let w = lower(s.trim())
+            if w is "nan" | "infinity" | "+infinity" | "-infinity" | "inf" | "+inf" | "-inf" { fail unsupported("the numeric \"$w\"", 0) }
+            fail malformed(ty(.Numeric), s)
+        }
         _ => fail too_precise(),
     }
 }
