@@ -7,15 +7,37 @@ fn format_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails {
     let out = std.bytes.Bytes.new()
     let next: u64 = 1
     let at: u64 = 0
+    let cut = SqlError { code: "22023", msg: "unterminated format() type specifier", hint: "For a single \"%\" use \"%%\"." }
     while at < f.len() {
         let c = f.byte(at)
         at += 1
         if c != '%' { out.push_byte(c); continue }
-        if at >= f.len() { fail SqlError { code: "22023", msg: "unterminated format() type specifier", hint: "For a single \"%\" use \"%%\"." } }
+        if at >= f.len() { fail cut.clone() }
+        if f.byte(at) == '%' { at += 1; out.push_byte('%'); continue }
+        // `%2$-10s`: which one it is, on which side it stands, and how wide it is, which `*` and `*3$` take from the others.
+        let here = at
+        let which = digits_at(f, mut at)?
+        if which.is_some() && !(at < f.len() && f.byte(at) == '$') {
+            // It was the width.
+            at = here
+            which = .None
+        } else if which is .Some(n) { at += 1; if n == 0 { fail bad("22023", "format specifies argument 0, but arguments are numbered from 1") } }
+        let (left, wide): (bool, i64) = (false, 0)
+        while at < f.len() && f.byte(at) == '-' { left = true; at += 1 }
+        if at < f.len() && f.byte(at) == '*' {
+            at += 1
+            let from = digits_at(f, mut at)?
+            if from is .Some(n) { if !(at < f.len() && f.byte(at) == '$') { fail if at >= f.len() { cut.clone() } else { bad("22023", "width argument position must be ended by \"$\"") } }; at += 1; if n == 0 { fail bad("22023", "format specifies argument 0, but arguments are numbered from 1") }; next = n }
+            if next >= vs.len() { fail bad("22023", "too few arguments for format()") }
+            wide = match vs[next] { .Null => 0, .Int(n) => n, x => { let said = show_typed(db, x, types[next], me); if parse_value(said, ty(.Int4))? is .Int(n) { n } else { 0 } } }
+            next += 1
+            if wide < 0 { left = true; wide = -wide }
+        } else if digits_at(f, mut at)? is .Some(n) { wide = n.to_i64() }
+        if at >= f.len() { fail cut.clone() }
         let what = f.byte(at)
         at += 1
-        if what == '%' { out.push_byte('%'); continue }
-        if (what >= '0' && what <= '9') || what == '-' || what == '*' { fail unsupported("a width or position in format()", 0) }
+        if which is .Some(n) { next = n }
+        let start = out.len()
         if what != 's' && what != 'I' && what != 'L' { fail SqlError { code: "22023", msg: "unrecognized format() type specifier \"${f[at - 1..at]}\"", hint: "For a single \"%\" use \"%%\"." } }
         if next >= vs.len() { fail bad("22023", "too few arguments for format()") }
         let v = vs[next]
@@ -25,11 +47,24 @@ fn format_text(db: Db, vs: Vec<Value>, types: Vec<Ty>, me: u64) -> Value fails {
             if v.is_null() { fail bad("22004", "null values cannot be formatted as an SQL identifier") }
             out.push_str(quote_name(shown))
         } else if v.is_null() { out.push_str("NULL") } else { out.push_str("'${shown.replace("'", "''")}'") }
+        if wide > 0 {
+            let word = std.text.from_utf8_lossy(out.view_of()[start..out.len()])
+            let gap = wide - std.text.char_count(word).to_i64()
+            if gap > MAX_TEXT.to_i64() { fail bad("54000", "requested length too large") }
+            if gap > 0 { out.truncate(start); if left { out.push_str(word) }; for _ in 0..gap { out.push_byte(' ') }; if !left { out.push_str(word) } }
+        }
         if out.len() > MAX_TEXT { fail bad("54000", "requested length too large") }
     }
     .Text(std.text.from_utf8_lossy(out.view_of()))
 }
 
+/// The number that stands here, if there is one.
+priv fn digits_at(f: str, mut at: u64) -> Option<u64> fails { SqlError } {
+    let n: u64 = 0
+    let from = at
+    while at < f.len() && f.byte(at) >= '0' && f.byte(at) <= '9' { n = n * 10 + (f.byte(at) - '0').to_u64(); at += 1; if n > 2_147_483_647 { fail bad("22003", "number is out of range") } }
+    if at == from { .None } else { .Some(n) }
+}
 /// What `to_json` writes: no spaces, and `json` stays as it was written.
 fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
     match v {

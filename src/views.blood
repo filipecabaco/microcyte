@@ -165,7 +165,6 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
             t.columns[k] = was.clone()
         }
         let oid = old.oid
-        if b.uses.any({ u => u.0 == oid }) || c.dependents(db, [oid], 0, false).any({ d => b.uses.any({ u => u.0 == d.oid }) }) { fail bad("42P17", "infinite recursion detected in rules for relation \"${name.name}\"") }
         let next = db.tables[i].version(c.me)
         next.columns = t.columns.clone()
         next.view = t.view.clone()
@@ -251,11 +250,14 @@ fn Aim.tests(a: Aim) -> Vec<Node> { let out: Vec<Node> = []; for (_, tests) in a
 /// `verb` is `insert into`, `update` or `delete from`.
 fn Ctx.aim(mut c: Ctx, db: Db, at: u64, alias: str, verb: str) -> Aim fails { SqlError } {
     let who = if c.planning { Who {} } else { c.who.clone() }
-    c.aim_as(db, at, alias, verb, who)?
+    c.aim_as(db, at, alias, verb, who, [])?
 }
 /// `who` reads the table or view: a view reads what is under it with the rights of its owner, unless it says otherwise.
-priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who) -> Aim fails { SqlError } {
+priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who, above: Vec<i64>) -> Aim fails { SqlError } {
     let t = db.tables[at]
+    if above.contains(t.oid) { fail endless(t.name) }
+    let above = above.clone()
+    above.push(t.oid)
     if t.is_far() && !c.planning { fail db.no_handler(t.oid, c.me) }
     if t.kind == "" { return Aim { at, scope: table_scope(t, alias) } }
     if t.kind == "v" && c.watch(db, at, match verb { "insert into" => ON_INSERT, "update" => ON_UPDATE, _ => ON_DELETE }, []).has(2, true) { return Aim { at, scope: table_scope(t, alias), instead: true, alias: alias.clone() } }
@@ -270,7 +272,7 @@ priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who)
     let under = db.table_of(marked(name) ?? 0, c.me) ?? fail move wrong
     let own = called ?? ""
     let reader = if c.planning || !db.guarded || t.as_caller() { who.clone() } else { c.someone(db.owner_of(t.oid, c.me)) }
-    let inner = c.aim_as(db, under, own, verb, reader)?
+    let inner = c.aim_as(db, under, own, verb, reader, above)?
     let below = db.tables[under]
     let slots: Vec<u64> = if inner.view == 0 { [i for i in 0..below.columns.len()] } else { inner.slots.clone() }
     let width = inner.width()

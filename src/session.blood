@@ -25,6 +25,11 @@ pub struct Session {
     /// The transaction holds the turn to write from its first statement, so that nothing changes under it.
     strict: bool = false, read_only: bool = false, ran: bool = false,
     saves: Vec<SavePoint> = [], wants: Option<(i64, i64)> = .None,
+    /// What it waits for others can have at the same time. Its statement is done but for something that has to wait.
+    shares: bool = false, owes: bool = false,
+    /// The `lock_timeout` that the statement which waits has set itself.
+    patience: Option<i64> = .None,
+    naps: Vec<i64> = [], looks: Vec<i64> = [],
     /// As in `Ctx`.
     drawn_from: Vec<(i64, i64, bool)> = [], later: Vec<Later> = [], put_off: Vec<Waiting> = [], deferral: Vec<(i64, bool)> = [],
     /// The settings to go back to when the transaction is undone, and those to go on with when it is confirmed.
@@ -77,6 +82,10 @@ fn writes(st: Statement) -> bool {
 fn skips(st: Statement) -> bool {
     match st { .Dynamic { st: inner, .. } => skips(inner), .With { parts, st: inner, .. } => !parts.any({ x => x.st.is_some() }) && skips(inner), .Declare(d) => skips(d.st), .Explain(x) => skips(x.st), .Locking { skips: yes, .. } => yes, _ => false }
 }
+/// Whether all that a statement can do is to change rows. Without `FOR UPDATE`, which has to keep what it read.
+priv fn only_changes(st: Statement) -> bool {
+    match st { .Insert { .. } | .Update { .. } | .Delete { .. } => true, .Dynamic { st: inner, .. } => only_changes(inner), .With { parts, st: inner, .. } => !parts.any({ x => if x.st is .Some(y) { !only_changes(y) } else { false } }) && (only_changes(inner) || !writes(inner)), _ => false }
+}
 priv fn first_table(st: Statement) -> str {
     if st is .Locking { query, .. } && query.body is .Core(k) { for f in k.from_ { if f is .Table { name, how, .. } && how & KEEPS != 0 { return " in relation \"${name[name.len() - 1]}\"" } } }
     ""
@@ -89,7 +98,7 @@ priv fn aside(st: Statement) -> bool {
 }
 fn command(st: Statement) -> str {
     match st {
-        .Explain(x) => command(x.st),
+        .Explain(x) => command(x.st), .Set { .. } => "SET",
         .With { st: inner, .. } => if inner is .Select(_) | .Locking { .. } { "SELECT" } else { command(inner) },
         .Dynamic { st: inner, .. } => command(inner), .CreateRoutine(r) => if r.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, .AlterRoutine { what, .. } => "ALTER ${upper(what)}", .DropRoutine { what, .. } => "DROP ${upper(what)}", .CommentRoutine { .. } => "COMMENT",
         .Account { deed, .. } => match deed { .Create => "CREATE ROLE", .Alter => "ALTER ROLE", .Drop => "DROP ROLE" }, .AlterRole { .. } => "ALTER ROLE", .GrantRole(g) => if g.group { "ALTER ROLE" } else if g.give { "GRANT ROLE" } else { "REVOKE ROLE" }, .Grant(g) => if g.give { "GRANT" } else { "REVOKE" }, .GrantLater(_) => "ALTER DEFAULT PRIVILEGES",
@@ -118,10 +127,14 @@ fn Session.take(mut s: Session, sql: str) fails { SqlError } {
 }
 /// Whether the next statement has to wait until another connection ends its transaction.
 fn Session.must_wait(s: Session, db: Db) -> bool { s.waits_for(db) != 0 }
-/// The connection that it waits for, or 0.
+/// Until when it sleeps, if it does.
+fn Session.sleeps(s: Session) -> Option<i64> { if s.wants is .Some((space, key)) && space == NAP { .Some(key) } else { .None } }
+/// The connection that it waits for, or 0. One that sleeps waits for the clock, which is -1.
 fn Session.waits_for(s: Session, db: Db) -> i64 {
+    if s.owes && s.sleeps().is_some() { return -1 }
     if s.waiting.len() == 0 || s.state is .Failed { return 0 }
-    if s.wants is .Some((space, key)) { let p = db.blocker(space, key, s.pid); if p != 0 { return p } }
+    if s.sleeps().is_some() { return -1 }
+    if s.wants is .Some((space, key)) { let p = db.blocker(space, key, s.pid, s.shares); if p != 0 { return p } }
     if s.takes_turn(db, s.waiting[0]) && db.writer != 0 && db.writer != s.me && !s.gives_up() { db.writer_pid } else { 0 }
 }
 priv fn Session.takes_turn(s: Session, db: Db, st: Statement) -> bool {
@@ -286,7 +299,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if asked is .Some(x) { let whole = x.clone(); whole.st = move st; whole.kept = s.settings.any({ y => y.0 == "plan_cache_mode" && y.1 == "force_generic_plan" }); st = .Explain(move whole); of = .None }
     if st is .Copy(x) { if x.reads && s.read_only { fail bad("25006", "cannot execute COPY FROM in a read-only transaction") } }
     if st is .Declare(d) { if !d.hold && s.implicit { fail bad("25P01", "DECLARE CURSOR can only be used in transaction blocks") } }
-    if s.read_only && (writes(st) || s.writes_all) { fail bad("25006", "cannot execute ${command(st)} in a read-only transaction") }
+    if s.read_only && (writes(st) || s.writes_all) { fail bad("25006", "cannot execute ${if !writes(st) && lower(s.text).contains("setval") && !lower(s.text).contains("nextval") { "setval()" } else { command(st) }} in a read-only transaction") }
     if s.takes_turn(db, st) {
         if db.writer != 0 && db.writer != s.me { fail SqlError { code: "55P03", msg: if st is .LockTable { names, .. } { "could not obtain lock on relation \"${names[0].name}\"" } else { "could not obtain lock on row${first_table(st)}" }, detail: "Another transaction writes to this database." } }
         if s.me == 0 { s.me = db.begin() }
@@ -297,9 +310,12 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if st is .LockTable { .. } && s.implicit { fail bad("25P01", "LOCK TABLE can only be used in transaction blocks") }
     s.ran = true
     s.wants = .None
+    s.patience = .None
     let mark = db.mark(s.me)
     let c = s.context(mut db, mut g)
     c.params = std.mem.take(mut s.params)
+    c.naps = std.mem.take(mut s.naps)
+    c.looks = std.mem.take(mut s.looks)
     c.text = s.text.clone()
     c.copied = std.mem.take(mut s.copied)
     c.cursors = std.mem.take(mut s.cursors)
@@ -359,9 +375,16 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if result is .Err(_) { c.waiting.truncate(waited) }
     s.put_off = std.mem.take(mut c.waiting)
     if result is .Err(e) && e.code == WAIT {
-        // Whoever has what this waits for may have to write first.
-        if s.me != 0 && !wrote { db.rollback(s.me); s.me = 0 } else if s.me != 0 { db.undo(mark) }
+        // Whoever has what this waits for may have to write first. Who sleeps keeps what it changed from others.
+        let keeps_turn = c.wants is .Some((space, _)) && space == NAP && db.writer == s.me && !db.idle_turn()
+        s.naps = std.mem.take(mut c.naps)
+        s.looks = std.mem.take(mut c.looks)
+        if s.me != 0 && !wrote && !keeps_turn { db.rollback(s.me); s.me = 0 } else if s.me != 0 { db.undo(mark) }
         s.wants = c.wants
+        // What it set is undone, and counts for this wait.
+        s.patience = .None
+        for (name, value, _) in c.assigned { if name == "lock_timeout" { s.patience = .Some((std.num.parse_f64(bare_setting(name, value).0) ?? 0.0).to_i64()) } }
+        s.shares = c.shares
         s.copied = std.mem.take(mut c.copied)
         s.params = c.params.clone()
         let again: Vec<Statement> = [move st]
@@ -384,6 +407,8 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if s.me != 0 {
         // Numbers that were taken are gone, also when the statement failed.
         for q in c.sequences { if db.sequences.find_index({ o => o.oid == q.oid }) is .Some(i) { db.sequences[i] = q.clone() } }
+        // One that found nothing to change does not hold up who wants to change something next.
+        if result is .Ok(_) && !wrote && !s.implicit && !s.strict && !s.writes_all && db.writer == s.me && db.idle_turn() && s.put_off.len() == 0 && only_changes(st) && !db.may_write(s.called, s.me) { db.rollback(s.me); s.me = 0 }
     }
     match move result {
         .Err(e) => { s.said = c.heard(db, c.said); fail db.spoken(e, c.me) }
@@ -413,10 +438,11 @@ fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine
     db.search = s.path(db)
     db.temp = -s.pid
     db.now = s.began
-    let c = Ctx { me: s.me, now: s.began, database: s.database.clone(), settings: s.settings.clone(), pid: s.pid,
+    let c = Ctx { kept: std.Map.new(), me: s.me, now: s.began, database: s.database.clone(), settings: s.settings.clone(), pid: s.pid,
         found: std.Map.new<u64, Found>(), with_plans: std.Map.new(), with_rows: std.Map.new(), sequences: if db.writer != 0 && db.writer != s.me { db.was.clone() } else { db.sequences.clone() }, secret: g.secret.clone(), drawn: g.drawn,
         user: s.acting(), login: s.login(), entered: s.user.clone(), confined: s.confined }
     c.from = Machine.now()
+    c.asked = if s.asked != 0 { s.asked } else { c.from }
     let (wait, run) = (s.limit("statement_timeout", 0), s.limit("microcyte.max_statement_time", STATEMENT_TIME))
     if wait > 0 { c.until = (if s.asked != 0 { s.asked } else { c.from }) + wait * 1000 }
     if run > 0 { c.longest = c.from - s.used + run * 1000 }
@@ -480,12 +506,12 @@ fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machin
                 let .Some(at) = db.table(n, c.me) else { fail bad("42P01", "relation \"${n.shown()}\" does not exist") }
                 if light { continue }
                 let oid = db.tables[at].oid
-                if holder(c.locks, TABLES, oid, c.pid) != 0 {
+                if holder(c.locks, TABLES, oid, c.pid, false) != 0 {
                     if nowait { fail bad("55P03", "could not obtain lock on relation \"${n.name}\"") }
                     c.wants = .Some((TABLES, oid))
                     fail bad(WAIT, "")
                 }
-                if holder(c.locks, TABLES, oid, 0) == 0 { c.locks.push(Lock { space: TABLES, key: oid, pid: c.pid, count: 1, xact: true }) }
+                if holder(c.locks, TABLES, oid, 0, false) == 0 { c.locks.push(Lock { space: TABLES, key: oid, pid: c.pid, count: 1, xact: true }) }
             }
             done("LOCK TABLE")
         }
@@ -713,6 +739,7 @@ priv fn Session.over(mut s: Session, mut db: Db, back: Option<Vec<(str, str)>>, 
     s.strict = false
     s.read_only = s.value("default_transaction_read_only") == "on"
     s.wants = .None
+    s.patience = .None
     s.later = []
     s.put_off = []
     s.deferral = []
@@ -770,6 +797,7 @@ fn Session.failed(mut s: Session, mut db: Db) {
     s.chained = .None
     s.copied = []
     s.wants = .None
+    s.patience = .None
     db.drop_slots(s.pid)
     if s.implicit || s.state is .Idle { s.rollback(mut db); return }
     s.state = .Failed

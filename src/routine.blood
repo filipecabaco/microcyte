@@ -123,7 +123,6 @@ priv fn Parser.look(mut p: Parser) -> Option<Look> fails { SqlError } {
 fn Parser.create_routine(mut p: Parser, replace: bool, procedure: bool) -> Statement fails { SqlError } {
     let pos = p.pos().at
     let out = RoutineSpec { name: p.table_name()?, pos, replace, procedure, args: p.args()? }
-    if out.name.name.contains(".") { fail unsupported("a function with a point in its name", pos) }
     if p.sees("returns") && !p.sees_at(1, "null") {
         p.i += 1
         if p.take("table") {
@@ -350,8 +349,10 @@ fn Db.has_routine(db: Db, n: Name, me: u64) -> bool {
 }
 fn Db.routines_named(db: Db, n: Name, me: u64) -> Vec<Routine> {
     let out: Vec<Routine> = []
-    for s in db.spaces(n, me) { for o in db.objects { if o.class is .Function && o.schema == s && o.name == n.name && seen(o.made, o.gone, me) {
-        let r = o.routine(db)
+    let all = [i for i in 0..db.objects.len() if db.objects[i].class is .Function && db.objects[i].name == n.name && seen(db.objects[i].made, db.objects[i].gone, me)]
+    if all.len() == 0 { return out }
+    for s in db.spaces(n, me) { for i in all { if db.objects[i].schema == s {
+        let r = db.objects[i].routine(db)
         // One further on is hidden by one with the same arguments.
         let types = [a.ty for a in r.takes()]
         if !out.any({ x => [a.ty for a in x.takes()] == types }) { out.push(move r) }
@@ -408,18 +409,23 @@ fn suits_call(r: Routine, given: Vec<Ty>, names: Vec<str>, easy: Vec<(Ty, Ty)>) 
     let takes = r.takes()
     let many = takes.len() > 0 && takes[takes.len() - 1].mode == "v"
     // With `VARIADIC` the last one is all of them at once.
-    let whole = names.len() == 1 && names[0] == "VARIADIC"
-    let names: Vec<str> = if whole { [] } else { names.clone() }
+    let called: Option<str> = if names.len() > 0 { spread_name(names[names.len() - 1]) } else { .None }
+    let whole = called.is_some() || (names.len() == 1 && names[0] == "VARIADIC")
+    let names: Vec<str> = if called is .Some(n) { let all = names.clone(); all[all.len() - 1] = n.clone(); move all } else if whole { [] } else { names.clone() }
     let bare = given.len() - names.len()
+    // A domain counts as what it is over, and only comes first where it is taken itself.
+    let exact = given
+    let given: Vec<Ty> = [if g.domain != 0 { g.base() } else { g } for g in exact]
     // Once as it says, and once with the last one for any number.
     for spread in [false, true] {
         if spread && (!many || names.len() > 0 || given.len() < takes.len()) { continue }
-        if !spread && (given.len() > takes.len() || (whole && !(many && given.len() == takes.len())) || (many && !whole && names.len() == 0 && given.len() == takes.len())) { continue }
+        if !spread && (given.len() > takes.len() || (whole && !(many && (called.is_some() || given.len() == takes.len()))) || (many && !whole && names.len() == 0 && given.len() == takes.len())) { continue }
         let places: Vec<Option<u64>> = [if i < bare { .Some(i) } else { .None } for i in 0..takes.len()]
         let good = true
         for k in 0..names.len() {
             let .Some(at) = takes.find_index({ a => a.name == names[k] }) else { good = false; break }
-            if places[at].is_some() { good = false; break }
+            // One that takes any number of them is only meant by its name with `VARIADIC`.
+            if places[at].is_some() || (takes[at].mode == "v" && called.is_none()) { good = false; break }
             places[at] = .Some(bare + k)
         }
         if !good { continue }
@@ -441,7 +447,7 @@ fn suits_call(r: Routine, given: Vec<Ty>, names: Vec<str>, easy: Vec<(Ty, Ty)>) 
         for i in 0..wanted.len() {
             wanted[i] = stands_for(wanted[i], any)
             let .Some(k) = places[i] else { continue }
-            if wanted[i].is(.Record) && wanted[i].id == 0 && given[k].is(.Record) && given[k].id != 0 { wanted[i] = given[k].base(); same += 1 } else if given[k].base() == wanted[i].base() { same += 4 } else if given[k].is(.Unknown) { same += if wanted[i].is_text() { 2 } else { 0 } } else if turns_into(given[k], wanted[i]) || easy.contains((given[k].base(), wanted[i].base())) || given[k].is(.Record) && given[k].id == 0 && wanted[i].is(.Record) { same += 1 } else { good = false }
+            if wanted[i].is(.Record) && wanted[i].id == 0 && given[k].is(.Record) && given[k].id != 0 { wanted[i] = given[k].base(); same += 1 } else if given[k].base() == wanted[i].base() { same += if exact[k].domain != 0 && exact[k].domain == wanted[i].domain { 5 } else { 4 } } else if given[k].is(.Unknown) { same += if wanted[i].is_text() { 2 } else { 0 } } else if turns_into(given[k], wanted[i]) || (wanted[i].item().is(.Bpchar) && given[k].item().is_text() && given[k].array == wanted[i].array) || easy.contains((given[k].base(), wanted[i].base())) || given[k].is(.Record) && given[k].id == 0 && wanted[i].is(.Record) { same += 1 } else { good = false }
         }
         if !good { continue }
         // One that takes just as many comes before one with defaults or for any number.
@@ -496,7 +502,7 @@ fn Ctx.create_routine(mut c: Ctx, mut db: Db, s: RoutineSpec) -> Answer needs { 
         let a = s.args[i]
         let t = db.arg_meant(a, c.me)?
         if t.is(.Void) || t.id == 2279 || t.id == 3838 { fail bad_at("42P13", if t.is(.Void) { "functions cannot accept arguments of type void" } else { "functions cannot accept arguments of type ${t.name()}" }, a.pos) }
-        if a.name != "" { for k in 0..i { let b = s.args[k]; if b.name == a.name && !((a.mode == "i" || a.mode == "v") && b.mode is "o" | "t" || (b.mode == "i" || b.mode == "v") && a.mode is "o") { fail bad_at("42P13", "parameter name \"${a.name}\" used more than once", a.pos) } } }
+        if a.name != "" { for k in 0..i { let b = s.args[k]; if b.name == a.name && !((a.mode == "i" || a.mode == "v") && b.mode is "o" | "t" || (b.mode == "i" || b.mode == "v") && a.mode is "o" | "t") { fail bad_at("42P13", "parameter name \"${a.name}\" used more than once", a.pos) } } }
         if a.mode == "v" { if !t.array && t.id != 2277 && t.id != 5078 { fail bad_at("42P13", "VARIADIC parameter must be an array", a.pos) }; if s.args.view_of()[i + 1..s.args.len()].any({ b => b.mode is "i" | "b" | "v" }) { fail bad_at("42P13", "VARIADIC parameter must be the last input parameter", a.pos) } }
         let text = ""
         if a.mode is "i" | "b" | "v" {
@@ -535,9 +541,9 @@ fn Ctx.create_routine(mut c: Ctx, mut db: Db, s: RoutineSpec) -> Answer needs { 
     r.touches = touches
     r.calls = move calls
     // The one that it takes the place of has to give the same.
-    let types = [a.ty.base() for a in r.takes()]
+    let types = [a.ty for a in r.takes()]
     for o in db.routines(c.me) {
-        if o.schema != schema || o.name != r.name || [a.ty.base() for a in o.takes()] != types { continue }
+        if o.schema != schema || o.name != r.name || [a.ty for a in o.takes()] != types { continue }
         if !s.replace { fail bad("42723", "function \"${r.name}\" already exists with same argument types") }
         if o.procedure != r.procedure || o.sums() { fail SqlError { code: "42809", msg: "cannot change routine kind", detail: "\"${r.name}\" is ${if o.sums() { "an aggregate function" } else if o.procedure { "a procedure" } else { "a function" }}." } }
         if o.gives != r.gives || o.many != r.many || [a.ty for a in o.outs()] != [a.ty for a in r.outs()] {
@@ -566,9 +572,9 @@ fn Ctx.need_routine(c: Ctx, db: Db, what: str, ref_: RoutineRef) -> Routine fail
     if ref_.args is .Some(given) {
         let types: Vec<Ty> = []
         let whole: Vec<Ty> = []
-        for a in given { let t = db.arg_meant(a, c.me)?.base(); whole.push(t); if a.mode is "i" | "b" | "v" { types.push(t) } }
+        for a in given { let t = db.arg_meant(a, c.me)?; whole.push(t); if a.mode is "i" | "b" | "v" { types.push(t) } }
         for r in all {
-            if [a.ty.base() for a in r.takes()] != types && !(r.procedure && [a.ty.base() for a in r.args] == whole) { continue }
+            if [a.ty for a in r.takes()] != types && !(r.procedure && [a.ty for a in r.args] == whole) { continue }
             if what is "function" | "any function" && r.procedure { fail bad("42809", "${r.signature()} is not a function") }
             if what == "aggregate" && !r.sums() { fail bad("42809", "function ${r.signature()} is not an aggregate") }
             if what == "function" && r.sums() { fail bad("42809", "\"${r.name}\" is an aggregate function") }
@@ -584,18 +590,18 @@ fn Ctx.need_routine(c: Ctx, db: Db, what: str, ref_: RoutineRef) -> Routine fail
 }
 fn Ctx.alter_routine(mut c: Ctx, mut db: Db, what: str, target: RoutineRef, deed: RoutineDeed) -> Answer fails { SqlError } {
     let r = c.need_routine(db, what, target)?
-    let types = [a.ty.base() for a in r.takes()]
+    let types = [a.ty for a in r.takes()]
     match deed {
         .Owner(name) => { c.hand_over(mut db, "f", r.oid, name, false)?; return done("ALTER ${upper(what)}") }
         .Rename(to) => {
-            if db.routines(c.me).any({ o => o.schema == r.schema && o.name == to && [a.ty.base() for a in o.takes()] == types }) { fail bad("42723", "function ${Routine.named(r, to)} already exists in schema \"${db.schema_name(r.schema)}\"") }
+            if db.routines(c.me).any({ o => o.schema == r.schema && o.name == to && [a.ty for a in o.takes()] == types }) { fail bad("42723", "function ${Routine.named(r, to)} already exists in schema \"${db.schema_name(r.schema)}\"") }
             c.stays_known(db, r)?
             r.name = to.clone()
         }
         .Schema(to) => {
             let there = db.need_schema(to, c.me)?
             if there == CATALOG || there == INFORMATION { fail bad("42501", "permission denied for schema $to") }
-            if there != r.schema && db.routines(c.me).any({ o => o.schema == there && o.name == r.name && [a.ty.base() for a in o.takes()] == types }) { fail bad("42723", "function ${r.signature()} already exists in schema \"$to\"") }
+            if there != r.schema && db.routines(c.me).any({ o => o.schema == there && o.name == r.name && [a.ty for a in o.takes()] == types }) { fail bad("42723", "function ${r.signature()} already exists in schema \"$to\"") }
             if there != r.schema { c.stays_known(db, r)? }
             r.schema = there
         }

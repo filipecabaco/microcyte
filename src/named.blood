@@ -352,4 +352,7 @@ fn ranges_touch(a: Vec<Value>, b: Vec<Value>) -> bool {
     comes_next(a, b) || comes_next(b, a)
 }
 priv fn comes_next(x: Vec<Value>, y: Vec<Value>) -> bool { !flag_of(x, 4) && flag_of(y, 1) && compare(x[5], y[2]) == .Equal && flag_of(x, 6) == flag_of(y, 3) }
+/// Whether `a` ends no later than `b`, and whether it starts no earlier.
+fn range_ends_in(a: Vec<Value>, b: Vec<Value>) -> bool { flag_of(a, 0) && flag_of(b, 0) && edges(a, b, 4) != .Greater }
+fn range_starts_in(a: Vec<Value>, b: Vec<Value>) -> bool { flag_of(a, 0) && flag_of(b, 0) && edges(a, b, 1) != .Less }
 fn range_before(a: Vec<Value>, b: Vec<Value>) -> bool { flag_of(a, 0) && flag_of(b, 0) && !reaches(b, a) }

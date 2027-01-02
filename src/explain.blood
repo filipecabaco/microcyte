@@ -426,7 +426,7 @@ priv fn sign_of(f: Fun) -> Option<str> {
     let s = match f {
         .Join | .JoinBytes | .ArrayJoin | .ArrayAppend | .ArrayPrepend | .JsonJoin | .VectorJoin | .QueryEither => "||",
         .JsonGet | .JsonAt => "->", .JsonGetText | .JsonAtText => "->>", .JsonPath => "#>", .JsonPathText => "#>>", .JsonHasKey => "?", .JsonHasAny => "?|", .JsonHasAll => "?&", .JsonCut => "#-", .JsonRemove => "-",
-        .JsonContains | .ArrayContains | .RangeHolds | .RangeHoldsItem | .QueryHolds => "@>", .ArrayOverlap | .RangeMeets | .QueryBoth => "&&", .RangeTouches => "-|-", .RangeBefore => "<<", .RangeTimes => "*", .RangePlus => "+", .RangeMinus => "-",
+        .JsonContains | .ArrayContains | .RangeHolds | .RangeHoldsItem | .QueryHolds => "@>", .ArrayOverlap | .RangeMeets | .QueryBoth => "&&", .RangeTouches => "-|-", .RangeBefore => "<<", .RangeEndsIn => "&<", .RangeStartsIn => "&>", .RangeTimes => "*", .RangePlus => "+", .RangeMinus => "-",
         .Like => "~~", .Ilike => "~~*", .Match => "~", .MatchAnyCase => "~*", .WordsMatch => "@@", .QueryNext => "<->", .Similar => "%", .Dissimilarity => "<->",
         .BitAnd => "&", .BitOr => "|", .BitXor => "#", .BitLeft => "<<", .BitRight => ">>",
         _ => "",

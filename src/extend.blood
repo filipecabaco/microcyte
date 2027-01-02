@@ -29,10 +29,10 @@ fn language_extension() -> Object { Object { class: .Extension, oid: 13900, sche
 fn Db.extension(db: Db, name: str, me: u64) -> Option<Object> { db.thing(.Extension, plain(name), 0, me) }
 /// A function that an extension brought, if its schema is one that is named or looked through.
 fn Db.extra_function(db: Db, n: Name, given: Vec<Ty>, me: u64) -> Option<(Fun, Vec<Ty>, Ty)> {
+    let all = [i for i in 0..EXTRAS.len() if EXTRAS[i].1 == n.name]
     for round in 0..3 {
-        for i in 0..EXTRAS.len() {
-            let (from, name, takes, gives, f) = EXTRAS[i]
-            if name != n.name { continue }
+        for i in all {
+            let (from, _, takes, gives, f) = EXTRAS[i]
             let o = db.extension(from, me) ?? continue
             if !(if n.schema == "" { db.search.contains(o.schema) } else { db.schema_name(o.schema) == n.schema }) { continue }
             if fits(takes, given, round) is .Some(types) { return .Some((f, move types, if gives == "g" { ty(.Float4) } else { type_for(gives.byte(0), ty(.Text), ty(.Text)) })) }

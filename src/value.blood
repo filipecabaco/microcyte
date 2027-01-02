@@ -35,7 +35,8 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
     if t.is_vector() { let out: Vec<Value> = []; for w in s.split(" ") { if w != "" { out.push(parse_value(w, t.item())?) } }; return .Array(move out) }
     if t.array { return parse_array(s, t)? }
     match t.kind {
-        .Unknown | .Text | .Varchar | .Name | .Char => text(s),
+        .Name => .Text(cut_name(s)),
+        .Unknown | .Text | .Varchar | .Char => text(s),
         .Bool => {
             let w = lower(s.trim())
             match w {

@@ -21,6 +21,8 @@ pub service Machine {
     fn unlisten(listener: i32)
     /// Microseconds since 1970.
     fn now() -> i64
+    /// Whether the server looks at the clock by itself.
+    fn wakes() -> bool
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno }
 
     // What threads have in common, as `hub.blood` has it.
@@ -98,6 +100,7 @@ pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.A
     }
     fn unlisten(listener: i32) { std.sys.Net.close_quiet(std.os.from_raw(listener)) }
     fn now() -> i64 { std.sys.Clock.wall().ns / 1000 }
+    fn wakes() -> bool { true }
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno } { std.sys.Random.bytes(n)? }
 }
 

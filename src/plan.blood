@@ -61,7 +61,9 @@ pub struct CorePlan {
 /// Those of a higher `level` are called once for each row that the lower ones gave. `deep`: something is made of what it gives.
 pub struct SetTarget { f: SetFun, args: Vec<Node>, ty: Ty, level: u64 = 0, deep: bool = false }
 pub struct GroupPlan { keys: Vec<Node>, sums: Vec<Aggregate> }
-pub struct Aggregate { f: Sum, args: Vec<Node>, ty: Ty, distinct: bool, order: Vec<(Node, bool, bool)>, filter: Option<Node>, own: Option<OwnSum> = .None }
+pub struct Aggregate { f: Sum, args: Vec<Node>, ty: Ty, distinct: bool, order: Vec<(Node, bool, bool)>, filter: Option<Node>, own: Option<OwnSum> = .None,
+    /// `json_agg` of rows, which puts each on a line of its own.
+    lines: bool = false }
 
 /// Where rows come from. Each part of a join fills the columns from `base` on, `width` of them.
 pub enum Feed {

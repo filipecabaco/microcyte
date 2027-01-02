@@ -33,6 +33,7 @@ pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
     fn listen(port: u64) -> i32 fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotPermitted, path: "$port" } }
     fn unlisten(_listener: i32) {}
     fn now() -> i64 { m.with { mut x => x.now } }
+    fn wakes() -> bool { false }
     fn threads() -> u64 { 1 }
     fn post(_to: u64, move _what: Post) {}
     fn letters(_me: u64) -> Vec<Post> { [] }

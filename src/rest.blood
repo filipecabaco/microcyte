@@ -29,9 +29,9 @@ fn Conns.rest(mut all: Conns, id: i32) {
 }
 
 /// Who is connected to a database, other than connections that are taken out.
-fn Conns.busy(all: Conns, slot: u64) -> Vec<Busy> {
+fn Conns.busy(all: Conns, slot: u64, db: Db) -> Vec<Busy> {
     let out: Vec<Busy> = []
-    for (_, held) in all.awake.entries() { let c = std.Box.view(held); if c.session.pid != 0 && c.slot == slot && !c.closing { out.push(c.busy()) } }
+    for (_, held) in all.awake.entries() { let c = std.Box.view(held); if c.session.pid != 0 && c.slot == slot && !c.closing { let b = c.busy(); if c.parked { b.behind = c.session.waits_for(db); b.wants = c.session.wants; b.shares = c.session.shares; if b.behind < 0 { b.mood = 'z'; b.behind = 0 } }; out.push(move b) } }
     for (_, held) in all.resting.entries() {
         let r = std.Box.view(held)
         if r.slot != slot { continue }

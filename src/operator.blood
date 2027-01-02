@@ -389,7 +389,8 @@ fn Ctx.typed_by(c: Ctx, db: Db, oid: i64) -> Vec<(str, i64, Class)> {
 
 fn Binder.operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
     let (schema, name) = parted_op(op)
-    if !db.opers && !db.casts && schema == "" { return b.built_operator(db, op, move x, move y, pos)? }
+    let whole = (x.whole(), y.whole())
+    if !db.opers && !db.casts && schema == "" { return b.built_operator(db, op, move x, move y, pos) catch { e => fail of_domains(e, op, whole.0, whole.1) } }
     let all: Vec<Bound> = [x.clone(), y.clone()]
     if db.opers { if b.own_operator(db, op, all, pos, false)? is .Some(found) { return found } }
     // A type that turns into text could be meant as itself, or as that.
@@ -401,9 +402,15 @@ fn Binder.operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound,
         .Err(e) => {
             if db.opers && e.code is "42883" | "0A000" | "42725" { if b.own_operator(db, op, all, pos, true)? is .Some(found) { return found } }
             if e.code is "42883" | "0A000" && schema == "" { if b.by_cast(db, op, all, pos)? is .Some(found) { return found } }
-            fail e
+            fail of_domains(e, op, whole.0, whole.1)
         }
     }
+}
+/// Says that there is no such operator with the domains that were given, not what they are over.
+priv fn of_domains(e: SqlError, op: str, l: Ty, r: Ty) -> SqlError {
+    let out = e.clone()
+    if e.code == "42883" && (l.domain != 0 || r.domain != 0) && e.msg == "operator does not exist: ${l.base().name()} $op ${r.base().name()}" { out.msg = "operator does not exist: ${l.name()} $op ${r.name()}" }
+    out
 }
 priv fn no_such_oper(op: str, all: Vec<Bound>, pos: Pos) -> Bound fails { SqlError } {
     let one = all.len() == 1

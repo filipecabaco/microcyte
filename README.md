@@ -99,7 +99,8 @@ Prepared statements in the extended protocol, with text and binary values. Savep
 Advisory locks. `SELECT ... FOR UPDATE`, also with `SKIP LOCKED` and `NOWAIT`, and `LOCK TABLE`. READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 READ ONLY transactions. Connections that wait for each other end with error 40P01.
 
-One transaction at a time writes to a database. `FOR UPDATE` without `SKIP LOCKED`, `LOCK TABLE` and the two stricter isolation
+One transaction at a time writes to a database: from its first statement that changes something until it ends, every other writer of
+that database waits, also for other rows and tables. A statement that found nothing to change gives the turn back. `FOR UPDATE` without `SKIP LOCKED`, `LOCK TABLE` and the two stricter isolation
 levels take that turn too, so they hold up every other writer of the database until they end. The exception
 is `LOCK TABLE ... IN SHARE UPDATE EXCLUSIVE MODE`, which only holds up another lock of the same kind: Ecto
 takes it on one connection while a second one runs the migration.
@@ -133,7 +134,7 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 
 | | |
 |---|---|
-| The program | one file of 7.8 MB |
+| The program | one file of 8.0 MB |
 | An empty server | 4.8 MB of memory with one thread, 6.3 MB with 8 |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
@@ -160,7 +161,7 @@ The million were links to one file, to spare the disk of the test. As files of t
 blood build microcyte.main --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 8388608 -o microcyte.wasm
 ```
 
-This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 7 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
+This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 9 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
 around it passes in the bytes of each client, takes the answers out, and stores what the module asks it to
 save. What it saves without a name are the users, and it has to give them back at the next start: without them,
 nobody is asked for a password. An answer is held back until that is stored. `src/web.blood` describes the functions, and
@@ -213,7 +214,8 @@ Something that is not supported is an error that says so, not another answer.
   replication slots, and physical replication.
 - Numbers with more than 28 digits.
 - MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
-- A PL/pgSQL function that gives back a `record` and has no `OUT` parameters. `RETURNS TABLE` works.
+- A PL/pgSQL function that gives back a `record` and has no `OUT` parameters, and JSON of what one in SQL gives. `RETURNS TABLE`
+  works.
 - Operators of `money` and `inet` that compute, and the networks that hold an address (`<<`, `>>`, `&&`).
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
 
@@ -226,6 +228,9 @@ Something that is not supported is an error that says so, not another answer.
   joins or parallel workers, and the costs are its own guesses. `ANALYZE` counts the rows and loops of every step, but only
   has a time for the whole. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY`, `SETTINGS` and `SERIALIZE` are accepted and show nothing.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
+- `pg_locks` shows only locks that somebody asked for: advisory ones, and those who wait. `pg_stat_user_tables` has the rows of each
+  table, and does not count scans and changes.
+- `max_connections` says 10000. There is no such limit.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
   during a statement: it ends after 20 million steps.
 - The last digit of `sin`, `gamma` and their like can differ.

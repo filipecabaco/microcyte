@@ -550,12 +550,18 @@ fn call(name: str, move args: Vec<Expr>, pos: Pos) -> Expr {
     .Call { name: name.clone(), args: move args, star: false, distinct: false, order: [], filter: .None, pos }
 }
 
+/// Stands before the name of an argument that is given as `VARIADIC name => x`.
+const ALL_OF: str = "VARIADIC\u{1}"
+fn spread_name(name: str) -> Option<str> { if name.starts_with(ALL_OF) { .Some(name[ALL_OF.len()..name.len()].clone()) } else { .None } }
 /// Arguments, of which the last ones can have names.
 priv fn Parser.call_args(mut p: Parser) -> Vec<Expr> fails { SqlError } {
     let out: Vec<Expr> = []
     while true {
         let pos = p.pos()
-        if p.sees("variadic") && !p.sees_at(1, ",") && !p.sees_at(1, ")") { p.i += 1; out.push(.Named { name: "VARIADIC", x: p.expr()?, pos }) } else if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
+        if p.sees("variadic") && !p.sees_at(1, ",") && !p.sees_at(1, ")") {
+            p.i += 1
+            if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) { let name = p.label()?; p.i += 1; out.push(.Named { name: "$ALL_OF$name", x: p.expr()?, pos }) } else { out.push(.Named { name: "VARIADIC", x: p.expr()?, pos }) }
+        } else if p.words[p.i].token is .Word(_) | .Name(_) && (p.sees_at(1, "=>") || p.sees_at(1, ":=")) {
             let name = p.label()?
             p.i += 1
             if out.any({ o => if o is .Named { name: n, .. } { n == name } else { false } }) { fail bad_at("42601", "argument name \"$name\" used more than once", pos.at) }
@@ -579,6 +585,7 @@ priv fn Parser.column_or_call(mut p: Parser) -> Expr fails { SqlError } {
     }
     if !p.take("(") { return .Column { parts: move parts, pos } }
     if parts.len() > 2 { fail bad_at("42601", "improper qualified name (too many dotted names): ${std.text.join(parts, ".")}", pos.at) }
+    for i in 0..parts.len() { if parts[i].contains(".") { parts[i] = parts[i].replace(".", DOT) } }
     let name = if parts.len() == 2 && parts[0] != "pg_catalog" { "${parts[0]}.${parts[1]}" } else { parts[parts.len() - 1].clone() }
     let star = p.take("*")
     let distinct = p.take("distinct")

@@ -564,7 +564,8 @@ fn event_tag(st: Statement) -> str {
 fn Db.has_events(db: Db, me: u64) -> bool { db.objects.any({ o => o.class is .Event && seen(o.made, o.gone, me) }) }
 /// Runs the event triggers of one moment, by name.
 fn Ctx.event(mut c: Ctx, mut db: Db, moment: str, tag: str) needs { Machine } fails { SqlError } {
-    let all = [o.clone() for o in db.objects if o.class is .Event && o.texts[0] == moment && !(o.numbers[2] == 68 || o.numbers[2] == 82) && (o.texts.len() == 1 || o.texts.contains(tag)) && seen(o.made, o.gone, c.me)]
+    let silent = c.silent()
+    let all = [o.clone() for o in db.objects if o.class is .Event && o.texts[0] == moment && !(o.numbers[2] == 68 || o.numbers[2] == silent) && (o.texts.len() == 1 || o.texts.contains(tag)) && seen(o.made, o.gone, c.me)]
     all.sort_by({ (a: Object, b: Object) -> std.Ordering => a.name.cmp(b.name) })
     for o in all {
         let r = db.routine(o.numbers[1], c.me) ?? continue

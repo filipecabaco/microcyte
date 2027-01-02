@@ -1,0 +1,27 @@
+-- Widths of format(), pauses, clocks, rows compared by their bytes, and triggers of a replica.
+select format('%1$s %1$I %2$L %s', 'a b', 'c'), format('%2$s-%s', 'x', 'y', 'z'), format('|%10s|%-10s|%3s|', 'ab', 'cd', 'longer');
+select format('|%*s|%-*s|%*s|', 5, 'ab', 6, 'cd', -7, 'x'), format('|%*2$s|', 'a', 4), format('|%3$*2$s|', 'a', 4, 'q'), format('|%1$-5s|', 'a');
+select format('%0$s', 'a'); select format('%3$s', 'a', 'b'); select format('%1$', 'a'); select format('%1$d', 'a'); select format('%-', 'a'); select format('%10', 'a'); select format('%*s', 'x', 'y'); select format('%5%|%%'); select format('|%5I|%-8L|', 'a b', null); select format('%*s', null, 'y'); select format('|%5s|', null); select format('%1$s %2$s', variadic array['a','b']); select format('%99999999999s', 'a'); select format('%$s', 'a'); select format('|%4s|', 'é');
+create temp table r1 (a int, b numeric, c text); create temp table r2 (a int, b numeric, c varchar); create temp table r3 (a int);
+insert into r1 values (1, 1.0, 'x'), (2, null, null); insert into r2 values (1, 1.00, 'x');
+select x *= y, x *<> y, x = y from r1 x, r1 y; select r1 *= r1, r1 *<> r1, r1 *= null from r1; select r1 *= row(1, 1.0, 'x'::text), r1 *= row(1, 1.00, 'x'::text) from r1;
+select r1 *= r3 from r1, r3; select r1 *= r2 from r1, r2; insert into r3 values (1); select r1 *= r3 from r1, r3; select row(1) *= row(1::bigint); select row(interval '30 days') *= row(interval '1 month'), row(interval '30 days') = row(interval '1 month'), row(null) *= row(null), row() *= row();
+select 1 *= 1;
+select pg_sleep(0.05); select pg_sleep(0) is null, pg_sleep(-1)::text = ''; select pg_sleep_for('50 milliseconds'); select pg_sleep_until(clock_timestamp() + interval '0.05 s'); select pg_sleep(1);
+do $$ declare t timestamptz := clock_timestamp(); begin for i in 1..3 loop perform pg_sleep(0.05); end loop; if clock_timestamp() - t >= interval '0.15 s' then raise notice 'slept'; end if; end $$;
+set statement_timeout = 50; select pg_sleep(5); reset statement_timeout;
+begin; create temp table k(a int); insert into k values (1); select pg_sleep(0.02); select * from k; rollback;
+select n, pg_sleep(0.01) from generate_series(1,3) n;
+select pg_blocking_pids(pg_backend_pid()), pg_blocking_pids(0);
+create temp table p(id int primary key); create temp table q(id int references p on delete cascade, n int);
+create function pg_temp.up() returns trigger language plpgsql as $$ begin new.n = 7; return new; end $$;
+create trigger t before insert on q for each row execute function pg_temp.up();
+insert into p values (1); insert into q values (1, 1); select * from q;
+set session_replication_role = replica; show session_replication_role; insert into q values (9, 1); delete from p; select * from q; alter table q enable replica trigger t; insert into q values (8, 1); select * from q; alter table q enable always trigger t; insert into q values (6, 1); set session_replication_role = origin; insert into q values (5, 1); select * from q;
+alter table q disable trigger t; begin; set local session_replication_role = replica; insert into q values (4, 4); commit; select * from q; insert into q values (3,3);
+select * from pg_nothing_here; select * from nope.x;
+begin; select pg_sleep(0.1); select clock_timestamp() - now() >= interval '0.1 s' as later, statement_timestamp() > now() as st, clock_timestamp() >= statement_timestamp() c, statement_timestamp() = statement_timestamp() s; 
+do $$ declare deadline timestamptz := clock_timestamp() + interval '0.2 s'; n int := 0; begin loop exit when clock_timestamp() >= deadline; n := n + 1; perform pg_sleep(greatest(0, least(2, extract(epoch from deadline - clock_timestamp())))); end loop; raise notice '%', n < 4; end $$; commit;
+create temp table w(a int, at timestamptz default clock_timestamp()); insert into w select g from generate_series(1,3000) g; select count(distinct at) > 1 from w;
+select row(1,2) is distinct from row(1,3), row(1,2) is not distinct from row(1,3), row(1,null) is not distinct from row(1,null), row(1,2) is distinct from row(1,2);
+select row(1,null) is distinct from null, row(null,null) is not distinct from null;

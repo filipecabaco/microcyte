@@ -48,6 +48,34 @@ const TURN: str = "TURN"
 fn no_turn() -> SqlError { bad("2D000", "invalid transaction termination") }
 /// How far routines can call each other.
 const MAX_CALLS: u64 = 60
+/// Parameters from here on are the variables of a routine.
+const SLOTS: u64 = 1 << 40
+/// An expression of a routine as it was understood with these variables, for this role and search path. Without a node it cannot be kept.
+pub struct Kept { text: str, node: Option<Node>, ty: Ty, to: Ty, modifier: i64, used: Vec<(u64, Ty)>, who: i64, limited: bool, search: Vec<i64> }
+/// What an expression is made of, turned into `to` unless that is unknown, when that is as it was before.
+priv fn Ctx.settled(mut c: Ctx, db: Db, f: Frame, x: Phrase, e: Expr, to: Ty, modifier: i64) -> Option<(Node, Ty)> {
+    let key = (f.r.oid, x.at)
+    if c.kept.get_view(key) is .Some(k) && k.text == x.text && k.to == to && k.modifier == modifier && k.who == c.who.number && k.limited == c.who.limited && k.search == db.search && k.used.all({ u => u.0 < c.vars.len() && c.vars[u.0].ty == u.1 }) {
+        return if k.node is .Some(n) { .Some((n.clone(), k.ty)) } else { .None }
+    }
+    let b = c.binder()
+    b.scopes.push(Scope {})
+    b.slots = true
+    let from = b.ids
+    let made: Result<(Node, Ty), SqlError> = try {
+        let v = b.expr(db, e)?
+        let t = v.whole()
+        if b.unfit || b.ids != from || node_writes(v.node) || b.scopes[0].sets.len() > 0 || (v.ty.is(.Record) && (v.ty.id == 0 || !to.is(.Unknown))) { fail bad("XX000", "") }
+        if to.is(.Unknown) { (move v.node, if t.is(.Unknown) { ty(.Text) } else { t }) } else {
+            if !db.stores(v.ty, to, c.me) { fail bad("XX000", "") }
+            (convert(db, move v, to, modifier, false, c.me)?, t)
+        }
+    }
+    let k = Kept { text: x.text.clone(), node: .None, ty: to, to, modifier, used: b.used.clone(), who: c.who.number, limited: c.who.limited, search: db.search.clone() }
+    if made is .Ok((n, t)) { k.node = .Some(n.clone()); k.ty = t }
+    c.kept.insert(key, move k)
+    if made is .Ok((n, t)) { .Some((n.clone(), t)) } else { .None }
+}
 
 fn has_name(vars: Vec<Var>, name: str) -> Option<u64> {
     let i = vars.len()
@@ -201,7 +229,15 @@ priv fn Ctx.go_reading(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails
         let ran: Result<(), SqlError> = try c.play(db, mut f)
         let .Err(e) = ran else { return }
         if e.code == PAUSE && f.wants is .Some(.Turn { .. }) { let _ = c.rescue(mut f, no_turn())?; continue }
-        if e.code == PAUSE && f.wants is .Some(st) && writes(st) && f.r.volatile < 2 && !f.r.procedure { fail c.told(mut f, bad("0A000", "${command(st)} is not allowed in a non-volatile function")) }
+        if e.code == PAUSE && f.wants is .Some(st) && (writes(st) || st is .Set { .. }) && f.r.volatile < 2 && !f.r.procedure { fail c.told(mut f, bad("0A000", "${command(st)} is not allowed in a non-volatile function")) }
+        // A setting is not part of the database, apart from where names are looked for.
+        if e.code == PAUSE && f.wants is .Some(.Set { name, value, local }) && lower(name) != "search_path" {
+            let did: Result<(), SqlError> = try c.set_within(name, value, local)
+            if did is .Err(x) { let _ = c.rescue(mut f, x)?; continue }
+            f.wants = .None
+            f.got.push(done("SET"))
+            continue
+        }
         if e.code == PAUSE { fail unsupported("a change by ${f.r.signature()}, which is called where nothing can change,", 0) }
         let _ = c.rescue(mut f, e)?
     }
@@ -262,15 +298,20 @@ priv fn Ctx.go_writing(mut c: Ctx, mut db: Db, mut f: Frame) needs { Machine } f
         if problem is .Some(x) { let mark = c.rescue(mut f, x)?; if mark.me != 0 { db.undo(mark) } }
     }
 }
+/// What `SET` does in a routine.
+priv fn Ctx.set_within(mut c: Ctx, name: str, value: str, local: bool) fails { SqlError } {
+    if lower(name) is "role" | "session_authorization" { c.assume(lower(name), value)? }
+    may_limit(name, value, !c.confined && !c.who.limited)?
+    c.assigned.push((name.clone(), value.clone(), local))
+    if c.settings.find_index({ x => lower(x.0) == lower(name) }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((lower(name), value.clone())) }
+}
 /// Runs a statement of a routine.
 priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer needs { Machine } fails { SqlError } {
     match st {
         .Reset("role" | "session_authorization") => return c.nested(mut db, r, .Set { name: if st is .Reset(w) { w.clone() } else { "" }, value: "", local: false })?,
         .Set { name, value, local } => {
-            if lower(name) is "role" | "session_authorization" { c.assume(lower(name), value)? }
-            may_limit(name, value, !c.confined && !c.who.limited)?
-            c.assigned.push((name.clone(), value.clone(), local))
-            if c.settings.find_index({ x => lower(x.0) == lower(name) }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((lower(name), value.clone())) }
+            if r.volatile < 2 && !r.procedure { fail bad("0A000", "SET is not allowed in a non-volatile function") }
+            c.set_within(name, value, local)?
             if lower(name) == "search_path" { db.search = db.path_of(value, c.user, c.me) }
             return done("SET")
         }
@@ -300,6 +341,7 @@ priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer 
         _ => {}
     }
     c.first = false
+    if !(st is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) { c.kept = std.Map.new() }
     if writes(st) {
         if c.read_only { fail bad("25006", "cannot execute ${command(st)} in a read-only transaction") }
         if r.volatile < 2 && !r.procedure { fail bad("0A000", "${command(st)} is not allowed in a non-volatile function") }
@@ -312,6 +354,7 @@ priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer 
 /// An error ends a routine, unless there is a handler. Then what was done since is undone up to the mark.
 priv fn Ctx.rescue(mut c: Ctx, mut f: Frame, e: SqlError) -> Mark fails { SqlError } {
     let told = c.told(mut f, e)
+    c.kept = std.Map.new()
     f.got = []
     f.got_at = []
     f.taken = 0
@@ -464,6 +507,7 @@ priv fn Ctx.value(mut c: Ctx, db: Db, mut f: Frame, x: Phrase) -> (Value, Ty) ne
         f.doing = x.text.clone()
         f.from_ = x.at
         f.whole = false
+        if c.settled(db, f, x, e, ty(.Unknown), -1) is .Some((node, t)) { f.asked += 1; c.base = 0; return (c.eval(db, node, [])?, t) }
         let b = c.binder()
         b.scopes.push(Scope {})
         let v = b.expr(db, e)?
@@ -483,6 +527,7 @@ priv fn Ctx.value_as(mut c: Ctx, db: Db, mut f: Frame, x: Phrase, to: Ty, modifi
         f.doing = x.text.clone()
         f.from_ = x.at
         f.whole = false
+        if !to.is(.Unknown) { if c.settled(db, f, x, e, to, modifier) is .Some((node, _)) { f.asked += 1; c.base = 0; return c.eval(db, node, [])? } }
         let b = c.binder()
         b.scopes.push(Scope {})
         let v = b.expr(db, e)?
@@ -648,7 +693,7 @@ priv fn Ctx.rows_of_source(mut c: Ctx, db: Db, mut f: Frame, s: Source2) -> Answ
 priv fn Ctx.as_result(mut c: Ctx, db: Db, f: Frame, columns: Vec<OutColumn>, row: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
     if !f.gives.is(.Record) { return c.becomes(db, row[0], columns[0].ty, f.gives, -1)? }
     if columns.len() == 1 && f.gives.id != 0 && db.stores_by_cast(columns[0].ty, f.gives, c.me) { return c.becomes(db, row[0], columns[0].ty, f.gives, -1)? }
-    if columns.len() == 1 && columns[0].ty.is(.Record) && columns[0].ty.id == f.gives.id && f.gives.id != 0 && !(f.shape.len() == 1 && f.shape[0].1 == columns[0].ty) { return row[0].clone() }
+    if columns.len() == 1 && columns[0].ty.is(.Record) && columns[0].ty.id == f.gives.id && f.gives.id != 0 { return row[0].clone() }
     if f.shape.len() == 0 { return .Array(row.clone()) }
     let out: Vec<Value> = []
     for k in 0..row.len() { out.push(c.becomes(db, row[k], columns[k].ty, f.shape[k].1, f.shape[k].2)?) }
@@ -676,6 +721,20 @@ priv fn Ctx.from_outs(c: Ctx, f: Frame) -> Value {
     if all.len() == 1 && !f.gives.is(.Record) { all[0].clone() } else { .Array(move all) }
 }
 /// Text literals at the end of a function in SQL are of the type that it gives.
+/// A lone `ROW(...)` without a type is the row itself: what is in it, when that is as much as the routine gives.
+priv fn bare_row(st: Statement, f: Frame) -> Option<Statement> {
+    if !f.gives.is(.Record) || f.gives.id != 0 || f.shape.len() == 0 { return .None }
+    let .Select(q) = st else { return .None }
+    let .Core(core) = q.body else { return .None }
+    if core.items.len() != 1 || core.distinct || q.order.len() > 0 { return .None }
+    let .Row { items, .. } = core.items[0].x else { return .None }
+    if items.len() != f.shape.len() { return .None }
+    let out = core.clone()
+    out.items = [Item { x: x.clone(), name: .Some("?column?") } for x in items]
+    let all = q.clone()
+    all.body = .Core(move out)
+    .Some(.Select(move all))
+}
 priv fn typed_last(st: Statement, f: Frame) -> Statement {
     let .Select(q) = st else { return st.clone() }
     let .Core(core) = q.body else { return st.clone() }
@@ -905,8 +964,15 @@ priv fn Ctx.act(mut c: Ctx, db: Db, mut f: Frame, s: Step) needs { Machine } fai
             c.set_found(a.rows.len() > 0)
         }
         .Last { st, .. } => {
-            let a = c.ask(db, mut f, typed_last(st, f))?
+            let bare = bare_row(st, f)
+            let a = c.ask(db, mut f, if bare is .Some(s) { s.clone() } else { typed_last(st, f) })?
             f.over = true
+            if bare.is_some() {
+                for k in 0..a.columns.len() { if a.columns[k].ty.base() != f.shape[k].1.base() && !a.columns[k].ty.is(.Unknown) { fail SqlError { code: "42804", msg: "function return row and query-specified return row do not match", detail: "Returned type ${a.columns[k].ty.name()} at ordinal position ${k + 1}, but query expects ${f.shape[k].1.name()}." } } }
+            } else if a.columns.len() == 1 && a.columns[0].ty.is(.Record) && !a.columns[0].ty.array && a.columns[0].ty.id == 0 && f.gives.is(.Record) && f.gives.id == 0 && f.shape.len() > 0 && !f.shape[0].1.is(.Record) && a.rows.len() > 0 {
+                if a.rows[0][0] is .Array(xs) { if xs.len() != f.shape.len() { fail SqlError { code: "42804", msg: "function return row and query-specified return row do not match", detail: "Returned row contains ${xs.len()} attribute${if xs.len() == 1 { "" } else { "s" }}, but query expects ${f.shape.len()}." } } }
+                fail unsupported("a row without a type as all that a function gives, other than SELECT ROW(...),", 0)
+            }
             if f.gives.is(.Void) { return }
             if !a.has_rows { fail SqlError { code: "42P13", msg: "return type mismatch in function declared to return ${f.gives.name()}", detail: "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING." } }
             let why = fits_result(db, f, a.columns, c.me)
@@ -1176,11 +1242,14 @@ fn Ctx.call_routine(mut c: Ctx, mut db: Db, x: Expr) -> Answer needs { Machine }
     f.outs = move outs
     c.carry(mut db, move f)?
 }
+/// What stands for a point inside one of the names of a call.
+const DOT: str = "\u{2}"
+fn dotted_name(name: str) -> str { if name.contains(DOT) { name.replace(DOT, ".") } else { name.clone() } }
 /// A name in a call, which has its schema before a point.
 fn called_name(name: str) -> Name {
-    let cut = name.split_once(".") catch { _ => return plain(name) }
-    if cut.before == "" || cut.after == "" { return plain(name) }
-    Name { schema: cut.before.clone(), name: cut.after.clone() }
+    let cut = name.split_once(".") catch { _ => return plain(dotted_name(name)) }
+    if cut.before == "" || cut.after == "" { return plain(dotted_name(name)) }
+    Name { schema: dotted_name(cut.before), name: dotted_name(cut.after) }
 }
 
 // -- what changes something ---------------------------------------------------

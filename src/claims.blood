@@ -42,10 +42,10 @@ fn claimer(all: Option<Claims>, oid: i64, id: i64, force: u64, pid: i64) -> i64 
     0
 }
 /// The connection that has what `pid` waits for, or 0.
-fn Db.blocker(db: Db, space: i64, key: i64, pid: i64) -> i64 {
+fn Db.blocker(db: Db, space: i64, key: i64, pid: i64, shares: bool) -> i64 {
     if space == WRITER { return if db.writer_pid != pid && db.writer != 0 { db.writer_pid } else { 0 } }
     if space >= ROWS && space < std.i64.MIN / 2 { let n = space - ROWS; return claimer(db.claims, n / 8, key, (n % 8).to_u64(), pid) }
-    holder(db.locks, space, key, pid)
+    holder(db.locks, space, key, pid, shares)
 }
 /// Without what a connection kept since its `from`th.
 fn without_claims(move all: Option<Claims>, pid: i64, from: u64) -> Option<Claims> {

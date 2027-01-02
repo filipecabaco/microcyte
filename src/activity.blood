@@ -3,11 +3,13 @@ namespace microcyte
 // connections after the statement. Only those of its own database are seen: others can be on another thread.
 
 /// A connection as others see it. `mood` is what it does: `i` idle, `o` in a transaction, `f` in one that failed, `w` waits for a lock,
-/// `a` is at work, or `s` is sent changes, and then `sent`, `kept` and `heard` say how far.
-pub struct Busy { pid: i64, user: str, number: i64 = 10, all: bool = false, app: str, mood: u8, since: i64, changed: i64, began: i64 = 0, asked: i64 = 0, sql: str = "", sent: i64 = 0, kept: i64 = 0, heard: i64 = 0 }
+/// `a` is at work, `z` sleeps, or `s` is sent changes, and then `sent`, `kept` and `heard` say how far.
+pub struct Busy { pid: i64, user: str, number: i64 = 10, all: bool = false, app: str, mood: u8, since: i64, changed: i64, began: i64 = 0, asked: i64 = 0, sql: str = "", sent: i64 = 0, kept: i64 = 0, heard: i64 = 0,
+    /// Whom it waits for, and for which lock.
+    behind: i64 = 0, wants: Option<(i64, i64)> = .None, shares: bool = false }
 
 /// Whether a text may ask who is connected.
-fn asks_busy(sql: str) -> bool { let w = lower(sql); ["pg_stat_activity", "pg_stat_replication", "pg_stat_ssl", "pg_terminate_backend", "pg_cancel_backend"].any({ x => w.contains(x) }) }
+fn asks_busy(sql: str) -> bool { let w = lower(sql); ["pg_stat_activity", "pg_stat_replication", "pg_stat_ssl", "pg_terminate_backend", "pg_cancel_backend", "pg_blocking_pids", "pg_locks"].any({ x => w.contains(x) }) }
 
 fn Conn.busy(c: Conn) -> Busy {
     let s = c.session
@@ -22,7 +24,7 @@ fn Server.busy(s: Server, c: Conn) -> Vec<Busy> needs { Machine } {
     me.mood = 'a'
     me.changed = Machine.now()
     me.asked = me.changed
-    let all = s.conns.busy(c.slot)
+    let all = s.conns.busy(c.slot, s.slots[c.slot].db[0])
     all.push(move me)
     for i in 0..all.len() {
         all[i].number = s.shared.users.number_of(all[i].user) ?? 10
@@ -92,7 +94,7 @@ fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
         row.push(time_or_none(if b.pid == c.pid { c.now } else { b.began }))
         row.push(time_or_none(b.asked))
         row.push(time_or_none(b.changed))
-        let (kind, event, state): (str, str, str) = match b.mood { 'i' => ("Client", "ClientRead", "idle"), 'o' => ("Client", "ClientRead", "idle in transaction"), 'f' => ("Client", "ClientRead", "idle in transaction (aborted)"), 'w' => ("Lock", "transactionid", "active"), 's' => ("Activity", "WalSenderMain", "active"), _ => ("", "", "active") }
+        let (kind, event, state): (str, str, str) = match b.mood { 'i' => ("Client", "ClientRead", "idle"), 'o' => ("Client", "ClientRead", "idle in transaction"), 'f' => ("Client", "ClientRead", "idle in transaction (aborted)"), 'w' => ("Lock", "transactionid", "active"), 'z' => ("Timeout", "PgSleep", "active"), 's' => ("Activity", "WalSenderMain", "active"), _ => ("", "", "active") }
         row.push(if kind == "" { .Null } else { text(kind) })
         row.push(if event == "" { .Null } else { text(event) })
         row.push(text(state))
@@ -102,6 +104,35 @@ fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
         out.push(move row)
     }
     out
+}
+/// `pg_locks`: those that programs ask for, tables that were locked by name, and who waits for the transaction that writes, as it is with a row in Postgres.
+/// Nobody locks a table by using it here.
+fn Ctx.lock_rows(c: Ctx, writer: i64) -> Vec<Vec<Value>> fails { SqlError } {
+    let .Some(all) = c.busy else { fail unsupported("pg_locks inside of a function", 0) }
+    let home: Value = .Int(5 + (c.databases.find_index({ d => d.0 == c.database }) ?? 0).to_i64())
+    let out: Vec<Vec<Value>> = []
+    for l in c.locks { if lock_row(home, l, .Null) is .Some(r) { out.push(move r) } }
+    let led: Vec<i64> = []
+    for b in all {
+        if b.behind <= 0 { continue }
+        if b.wants is .Some((space, key)) && lock_row(home, Lock { space, key, pid: b.pid, count: 0, xact: false, shared: b.shares }, .Int(b.changed)) is .Some(r) { out.push(move r); continue }
+        for (pid, given) in [(b.behind, true), (b.pid, false)] {
+            if given && led.contains(pid) { continue }
+            if given { led.push(pid) }
+            out.push([text("transactionid"), .Null, .Null, .Null, .Null, .Null, if writer == 0 { .Null } else { .Int(writer) }, .Null, .Null, .Null, text("$pid/0"), .Int(pid), text(if given { "ExclusiveLock" } else { "ShareLock" }), .Bool(given), .Bool(false), if given { .Null } else { .Int(b.changed) }])
+        }
+    }
+    out
+}
+/// One that nobody has yet has a `count` of 0.
+priv fn lock_row(home: Value, l: Lock, since: Value) -> Option<Vec<Value>> {
+    let (kind, table, class, key, sub): (str, Value, Value, Value, Value) = if l.space == TABLES { ("relation", .Int(l.key), .Null, .Null, .Null) } else if l.space == ONE { ("advisory", .Null, .Int((l.key >> 32) & 0xffffffff), .Int(l.key & 0xffffffff), .Int(1)) } else if l.space < -2147483648 || l.space > 2147483647 { return .None } else { ("advisory", .Null, .Int(l.space & 0xffffffff), .Int(l.key & 0xffffffff), .Int(2)) }
+    .Some([text(kind), home.clone(), move table, .Null, .Null, .Null, .Null, move class, move key, move sub, text("${l.pid}/0"), .Int(l.pid), text(if l.shared { "ShareLock" } else if l.space == TABLES { "AccessExclusiveLock" } else { "ExclusiveLock" }), .Bool(l.count > 0), .Bool(false), since.clone()])
+}
+/// `pg_blocking_pids`: one waits for one other at most.
+fn Ctx.blockers(c: Ctx, pid: i64) -> Value fails { SqlError } {
+    let .Some(all) = c.busy else { fail unsupported("pg_blocking_pids inside of a function", 0) }
+    .Array([Value.Int(b.behind) for b in all if b.pid == pid && b.behind > 0])
 }
 /// `pg_terminate_backend` and `pg_cancel_backend`.
 fn Ctx.kill(mut c: Ctx, whole: bool, vs: Vec<Value>) -> Value fails { SqlError } {

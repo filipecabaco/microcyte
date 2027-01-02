@@ -47,7 +47,7 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
             if known { return upper(name) }
             if name == "extract" && args.len() == 2 && args[0] is .Text(field) { return "EXTRACT(${if s is .Stored { as_literal(field) } else { field.clone() }} FROM ${show_expr(args[1], 0, s)})" }
             if name is "coalesce" | "greatest" | "least" | "nullif" { return "${upper(name)}(${show_exprs(args, s)})" }
-            let called = if name is "position" | "substring" | "trim" | "row" | "interval" | "extract" { "\"$name\"" } else { std.text.join([quote_name(p) for p in name.split(".")], ".") }
+            let called = if name is "position" | "substring" | "trim" | "row" | "interval" | "extract" { "\"$name\"" } else { std.text.join([quote_name(dotted_name(p)) for p in name.split(".")], ".") }
             let sorted = if order.len() == 0 { "" } else { " ORDER BY ${show_order(order, s)}" }
             "$called(${if distinct { "DISTINCT " } else { "" }}${if star { "*" } else { show_exprs(args, s) }}$sorted)${if filter is .Some(f) { " FILTER (WHERE ${show_expr(f, 0, s)})" } else { "" }}"
         }
@@ -79,7 +79,7 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
         .IsDistinct { l, r, negated, .. } => boxed("${show_expr(l, 4, s)} IS ${if negated { "" } else { "NOT " }}DISTINCT FROM ${show_expr(r, 4, s)}", 4, least, s),
         .Item { x, i, .. } => "${show_base(x, s)}[${show_expr(i, 0, s)}]",
         .Slice { x, from_, to, .. } => "${show_base(x, s)}[${if from_ is .Some(y) { show_expr(y, 0, s) } else { "" }}:${if to is .Some(y) { show_expr(y, 0, s) } else { "" }}]",
-        .Named { name, x, .. } => if name == "VARIADIC" { "VARIADIC ${show_expr(x, 0, s)}" } else { "${quote_name(name)} => ${show_expr(x, 0, s)}" },
+        .Named { name, x, .. } => if name == "VARIADIC" { "VARIADIC ${show_expr(x, 0, s)}" } else if spread_name(name) is .Some(n) { "VARIADIC ${quote_name(n)} => ${show_expr(x, 0, s)}" } else { "${quote_name(name)} => ${show_expr(x, 0, s)}" },
     }
 }
 /// What a query is sorted or grouped by. Postgres puts brackets around all but columns.
@@ -247,6 +247,8 @@ fn Walker.expr(mut w: Walker, db: Db, e: Expr) -> Expr fails { SqlError } {
             }
             if w.job is .Settle {
                 if parts.len() == 1 && w.wholes.find_index({ r => r.0 == pos.at }) is .Some(i) { return .Star { table: .Some(w.wholes[i].1.clone()), pos } }
+                // `t.f` is a function of the row.
+                if parts.len() == 2 && w.wholes.any({ r => r.0 == pos.at && r.1 == parts[0] }) { return .Call { name: parts[1].replace(".", DOT), args: [.Star { table: .Some(parts[0].clone()), pos }], star: false, distinct: false, order: [], filter: .None, pos } }
                 if parts.len() == 1 && w.refs.find_index({ r => r.0 == pos.at }) is .Some(i) { return .Column { parts: [w.refs[i].1.clone(), parts[0].clone()], pos } }
                 if parts.len() == 3 { return .Column { parts: [parts[1].clone(), parts[2].clone()], pos } }
             }

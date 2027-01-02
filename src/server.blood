@@ -23,6 +23,8 @@ struct Conn {
     portals: Map<str, Portal>,
     /// The portal that is being run, and how many rows were asked for. Its answer ends without `ReadyForQuery`.
     executing: Option<(str, u64)> = .None,
+    /// What is left to do of its statement, once nobody uses the database that it drops, and until when it waits for that.
+    owed: Option<(Answer, Errand, i64)> = .None,
     /// Whether the last message was one for prepared statements.
     extended: bool = false,
     /// What its statement asks of the databases around.
@@ -543,11 +545,23 @@ priv fn Server.query(mut s: Server, mut c: Conn, body: Vec<u8>) needs { Machine 
         .Ok(_) => if c.session.waiting.len() == 0 { say_empty(mut c.outbox); s.done(mut c) },
     }
 }
+/// How long `DROP DATABASE` waits for others to leave.
+const PATIENCE: i64 = 5_000_000
 /// The next step of what a connection waits for.
 priv fn Server.step(mut s: Server, mut c: Conn) -> (Answer, Errand) needs { Machine } fails { SqlError } {
     defer { s.shared.databases = []; s.shared.busy = .None }
     let from = Machine.now()
-    let got: Result<(Answer, Errand), SqlError> = try c.session.step(mut s.slots[c.slot].db[0], mut s.shared, from)
+    let until: i64 = from + PATIENCE
+    let got: Result<(Answer, Errand), SqlError> = if c.owed.take() is .Some((a, e, t)) { until = t; c.session.owes = false; .Ok((a.clone(), e.clone())) } else { try c.session.step(mut s.slots[c.slot].db[0], mut s.shared, from) }
+    // Connections that have just been closed are gone in a moment.
+    if got is .Ok((a, .Drop { name, if_exists })) && from < until && Machine.wakes() && name != s.slots[c.slot].name && has_database(s.dir, name) {
+        if Machine.hold(name) { Machine.let_go(name) } else {
+            c.owed = .Some((a.clone(), .Drop { name: name.clone(), if_exists }, until))
+            c.session.owes = true
+            c.session.wants = .Some((NAP, from + 50_000))
+            return (done(""), .Wait)
+        }
+    }
     c.session.used += std.num.max(Machine.now() - from, 1)
     // The next one has its own time.
     if !(got is .Ok((_, e)) && e is .Wait | .Again) { c.session.asked = 0; c.session.used = 0 }
@@ -603,6 +617,10 @@ fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {
     s.parked.retain({ p => p != fd })
     c.session.asked = 0
     c.session.used = 0
+    c.session.naps = []
+    c.session.looks = []
+    c.session.owes = false
+    c.owed = .None
     s.failed(mut c, e)
     s.woken.push(fd)
 }
@@ -619,7 +637,7 @@ priv fn Conn.due(c: Conn) -> Option<(i64, SqlError)> {
     if s.pid == 0 { return .None }
     if c.phase is .Streaming { return c.quiet() }
     if c.parked {
-        let (whole, lock) = (s.limit("statement_timeout", 0), s.limit("lock_timeout", 0))
+        let (whole, lock) = (s.limit("statement_timeout", 0), if s.sleeps().is_some() { 0 } else { s.patience ?? s.limit("lock_timeout", 0) })
         let (a, b) = (s.asked + whole * 1000, c.since_when + lock * 1000)
         if lock > 0 && (whole == 0 || b <= a) { return .Some((b, bad("55P03", "canceling statement due to lock timeout"))) }
         return if whole > 0 { .Some((a, bad("57014", "canceling statement due to statement timeout"))) } else { .None }
@@ -632,7 +650,8 @@ priv fn Conn.due(c: Conn) -> Option<(i64, SqlError)> {
 }
 /// Remembers when to look at a connection again. An entry that comes too early is put back then, so that each has about one.
 fn Server.arm(mut s: Server, mut c: Conn) {
-    let at = if c.due() is .Some((when, _)) { when } else if s.nap > 0 && c.timer == 0 && c.can_rest() { c.since_when + s.nap } else { return }
+    let at = if c.due() is .Some((when, _)) { when } else if c.parked && c.session.sleeps() is .Some(w) { w } else if s.nap > 0 && c.timer == 0 && c.can_rest() { c.since_when + s.nap } else { return }
+    if c.parked && c.session.sleeps() is .Some(w) { at = std.num.min(at, w) }
     if c.timer != 0 && c.timer <= at { return }
     c.timer = at
     s.timers.push((-at, c.fd))
@@ -648,7 +667,12 @@ fn Server.expire(mut s: Server, now: i64) needs { Machine } {
         // The number may have gone to a later connection.
         if c.timer == -at {
             c.timer = 0
-            if c.due() is .Some((when, e)) {
+            if c.parked && c.session.sleeps() is .Some(w) && w <= now {
+                c.parked = false
+                c.session.wants = .None
+                s.parked.retain({ p => p != fd })
+                s.woken.push(fd)
+            } else if c.parked && c.session.sleeps().is_some() && !(c.due() is .Some((when, _)) && when <= now) { s.arm(mut c) } else if c.due() is .Some((when, e)) {
                 if when > now { s.arm(mut c) } else if c.phase is .Streaming && !c.wal[0].asked { s.poke(mut c); s.arm(mut c) } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
             } else if s.nap > 0 && c.can_rest() { rests = c.since_when + s.nap <= now; if !rests { s.arm(mut c) } }
         }

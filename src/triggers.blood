@@ -218,16 +218,21 @@ pub struct Waiting { table: i64, trigger: i64, constraint: i64, state: str, op: 
 fn Watch.has(w: Watch, timing: i64, each: bool) -> bool { w.all.any({ t => t.timing == timing && t.each == each }) }
 /// Whether it can wait, as constraints say it.
 fn Trigger.state(t: Trigger) -> str { if t.late == 0 { "" } else if t.late == 1 { "d" } else { "dD" } }
+/// Whether changes are taken as they come from another server: what is only for changes made here stays out of it.
+fn Ctx.copies(c: Ctx) -> bool { c.settings.any({ x => x.0 == "session_replication_role" && x.1 == "replica" }) }
+/// The triggers and rules that say nothing now.
+fn Ctx.silent(c: Ctx) -> i64 { if c.copies() { FIRES } else { FOR_REPLICAS } }
 /// `changed` are the columns that an UPDATE names.
 fn Ctx.watch(c: Ctx, db: Db, at: u64, op: i64, changed: Vec<str>) -> Watch {
     let out = Watch { op }
     let table = db.tables[at].oid
     // What a table with partitions does for each row, it does for those of its partitions.
     let wholes = db.wholes(table, c.me)
+    let silent = c.silent()
     if !db.objects.any({ o => o.class is .Trigger && wholes.contains(o.on) }) { return out }
     for whole in wholes {
         for t in db.triggers(whole, c.me) {
-            if t.events & op == 0 || t.code == STOPPED || t.code == FOR_REPLICAS || (whole != table && !t.each) { continue }
+            if t.events & op == 0 || t.code == STOPPED || t.code == silent || (whole != table && !t.each) { continue }
             if op == ON_UPDATE && t.columns.len() > 0 && !t.columns.any({ k => changed.contains(k) }) { continue }
             let mine = t.clone()
             if op == ON_UPDATE && given_trigger_name(t.function) != "" { mine.touched = changed.clone() }

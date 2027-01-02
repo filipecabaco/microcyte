@@ -6,7 +6,7 @@ fn Ctx.truth(mut c: Ctx, db: Db, n: Node, row: Vec<Value>) -> bool needs { Machi
 fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
     match node {
         .Const(v) => v.clone(),
-        .Param { n, .. } => if c.generic && n <= c.params.len() { c.params[n - 1].1.clone() } else { fail bad("42P02", "there is no parameter $$$n") },
+        .Param { n, .. } => if n >= SLOTS { c.vars[n - SLOTS].value.clone() } else if c.generic && n <= c.params.len() { c.params[n - 1].1.clone() } else { fail bad("42P02", "there is no parameter $$$n") },
         .Col(i) => row[i - c.base].clone(),
         .Outer { up, i } => c.outer[c.outer.len() - up][i].clone(),
         .And(a, b) => {
@@ -488,6 +488,8 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
     c.base = base
     let out: Vec<Vec<Value>> = []
     for r in move rows { if c.passes(db, tests, mine, r)? { out.push(move r) } }
+    // Those that did not pass are gone. A system table is made anew each time it is read.
+    if f is .System { .. } { c.held = std.num.min(c.held, before + out.len() * (width + ROW_COST)) }
     out
 }
 fn Ctx.passes(mut c: Ctx, db: Db, tests: Vec<Node>, which: Vec<u64>, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
@@ -880,7 +882,7 @@ fn Tally.add(mut t: Tally, f: Sum, args: Vec<Value>) fails { SqlError } {
     }
 }
 /// `json_agg` puts rows and arrays on lines of their own.
-priv fn on_lines(s: Aggregate) -> bool { if s.ty.is(.Json) && s.args[0] is .Call { args, types, .. } { types[0].array || (if args[0] is .Call { f, .. } { f is .RowJson } else { false }) } else { false } }
+priv fn on_lines(s: Aggregate) -> bool { if s.ty.is(.Json) && s.args[0] is .Call { args, types, .. } { types[0].array || types[0].is(.Record) || s.lines } else { false } }
 /// What was put aside, in the order that is asked for.
 fn Tally.sorted(t: Tally, s: Aggregate) -> Vec<Vec<Value>> {
     let items = t.items.clone()

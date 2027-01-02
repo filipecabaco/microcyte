@@ -52,7 +52,13 @@ const TUNING: [(str, str, str, str, str, str); 138] = [
     ("wal_sender_timeout", "i", "ms", "0", "2147483647", "60000"), ("wal_skip_threshold", "i", "kB", "0", "2147483647", "2048"), ("work_mem", "i", "kB", "64", "2147483647", "4096"),
 ]
 /// Those that have only one value here, because another one would have to change something.
-const FIXED: [(str, str); 18] = [
+const FIXED: [(str, str); 36] = [
+    // What is left of changed rows goes away without a process of its own, and not by these numbers.
+    ("autovacuum", "on"), ("autovacuum_analyze_scale_factor", "0.1"), ("autovacuum_analyze_threshold", "50"), ("autovacuum_freeze_max_age", "200000000"), ("autovacuum_max_workers", "3"),
+    ("autovacuum_multixact_freeze_max_age", "400000000"), ("autovacuum_naptime", "1min"), ("autovacuum_vacuum_cost_delay", "2ms"), ("autovacuum_vacuum_cost_limit", "-1"), ("autovacuum_vacuum_insert_scale_factor", "0.2"),
+    ("autovacuum_vacuum_insert_threshold", "1000"), ("autovacuum_vacuum_max_threshold", "100000000"), ("autovacuum_vacuum_scale_factor", "0.2"), ("autovacuum_vacuum_threshold", "50"), ("autovacuum_work_mem", "-1"),
+    ("autovacuum_worker_slots", "16"), ("log_autovacuum_min_duration", "10min"),
+    ("default_with_oids", "off"),
     ("max_connections", "10000"),
     ("wal_level", "logical"), ("max_slot_wal_keep_size", "64MB"), ("max_replication_slots", "10"), ("max_wal_senders", "10"), ("synchronous_standby_names", ""),
     ("bytea_output", "hex"), ("array_nulls", "on"), ("lc_messages", "C"), ("lc_monetary", "C"), ("lc_numeric", "C"), ("lc_time", "C"), ("xmloption", "content"), ("quote_all_identifiers", "off"),
@@ -106,11 +112,11 @@ fn fitted(name: str, value: str) -> str fails { SqlError } {
         let v = lower(value)
         if v == "" { return "" }
         if !(v is "origin" | "local" | "replica") { fail wrong_setting(n, value, "Available values: origin, replica, local.") }
-        if v == "replica" { fail unsupported("session_replication_role \"replica\"", 0) }
         return v
     }
     if fixed_setting(n) is .Some(only) {
         if value == "" || lower(value) == lower(only) || (n == "lc_messages" && value != "") || (n.starts_with("lc_") && value is "C" | "POSIX" | "C.UTF-8" | "en_US.UTF-8" | "en_US.utf8") || (n.contains("tablespace") && value == "pg_default") { return value.clone() }
+        if n == "default_with_oids" && switch_of(value) == .Some(true) { fail bad("0A000", "tables declared WITH OIDS are not supported") }
         if n == "default_tablespace" { fail SqlError { code: "22023", msg: "invalid value for parameter \"$n\": \"$value\"", detail: "Tablespace \"$value\" does not exist." } }
         if switch_of(value) is .Some(on) && switch_of(only) is .Some(fine) && on == fine { return only }
         fail unsupported("setting $name to \"$value\"", 0)
@@ -168,8 +174,8 @@ fn tuning_names() -> Vec<str> { let out = [TUNING[i].0.clone() for i in 0..TUNIN
 /// Who may change them in Postgres, where that is not everyone.
 const SET_BY: [(str, str); 4] = [
     ("internal", " in_hot_standby integer_datetimes max_identifier_length server_encoding server_version server_version_num "),
-    ("postmaster", " max_connections max_replication_slots max_wal_senders port wal_level "),
-    ("sighup", " max_slot_wal_keep_size synchronous_standby_names "),
+    ("postmaster", " autovacuum_freeze_max_age autovacuum_multixact_freeze_max_age autovacuum_worker_slots max_connections max_replication_slots max_wal_senders port wal_level "),
+    ("sighup", " autovacuum autovacuum_analyze_scale_factor autovacuum_analyze_threshold autovacuum_max_workers autovacuum_naptime autovacuum_vacuum_cost_delay autovacuum_vacuum_cost_limit autovacuum_vacuum_insert_scale_factor autovacuum_vacuum_insert_threshold autovacuum_vacuum_max_threshold autovacuum_vacuum_scale_factor autovacuum_vacuum_threshold autovacuum_work_mem log_autovacuum_min_duration max_slot_wal_keep_size synchronous_standby_names "),
     ("superuser", " deadlock_timeout lc_messages log_duration log_error_verbosity log_executor_stats log_lock_waits log_min_duration_statement log_min_error_statement log_min_messages log_parser_stats log_planner_stats log_statement log_statement_stats log_temp_files session_preload_libraries session_replication_role temp_file_limit track_activities track_counts track_functions track_io_timing "),
 ]
 /// Those that do not say above what they can be, where it is not any text.

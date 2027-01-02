@@ -17,6 +17,9 @@ defmodule Together do
       a: "begin", a: "savepoint x", a: "create table sv2(id serial primary key, t text)", a: "insert into sv2(t) values ('a')", a: "alter table sv add column extra text default 'e'", a: "select * from sv order by n",
       a: "savepoint y", a: "drop table sv2", a: "alter table sv drop column extra", a: "truncate sv", a: "select count(*) from sv", a: "rollback to y", a: "select * from sv2", a: "select * from sv order by n",
       a: "rollback to x", a: "select * from sv2", a: "rollback to x", a: "select * from sv order by n", a: "create unique index svi on sv(n)", a: "insert into sv values (1)", a: "rollback to x", a: "insert into sv values (1)", a: "commit", a: "select n from sv order by n", b: "select * from sv2"]},
+    {"a lock timeout set by the statement that waits", [
+      a: "begin", a: "select pg_advisory_xact_lock(77)", b: "begin",
+      b: "with s as materialized (select set_config('lock_timeout', '20ms', true) v), l as materialized (select pg_advisory_xact_lock(77), v from s) select true from l", b: "rollback", b: "show lock_timeout", a: "commit"]},
     {"savepoint before the first write", [
       a: "begin", a: "savepoint x", a: "insert into sv values (70)", a: "rollback to x", b: "insert into sv values (71)", a: "insert into sv values (72)", a: "commit", a: "select n from sv where n >= 70 order by n"]},
     {"outside of a transaction", [a: "savepoint x", a: "rollback to x", a: "release x", a: "set local application_name = 'z'", a: "show application_name", a: "lock table sv"]},

@@ -141,6 +141,7 @@ fn Ctx.merge(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } f
     mine.columns[spot].merged = true
     let (from_, others) = b.source(db, source, 0)?
     let many = others.columns.len()
+    for i in 0..many { others.columns[i].sure = false }
     if others.columns.any({ k => k.table == shown }) || others.also.any({ k => k.0 == shown }) { fail SqlError { code: "42712", msg: "name \"$shown\" specified more than once", detail: "The name is used both as MERGE target table and data source.", pos } }
     others.columns.push(ScopeColumn { table: "", name: "\u{1}there", ty: ty(.Bool), modifier: -1, merged: true })
     let titles: Vec<Called> = if b.drawing { called_columns(others) } else { [] }

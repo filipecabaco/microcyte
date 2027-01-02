@@ -641,9 +641,10 @@ priv fn Binder.beside(mut b: Binder, db: Db, aim: Aim, sources: Vec<Source>, whe
     let feed: Option<Feed> = .None
     if aim.instead {
         let (f, all) = b.relation(db, aim.at, 0, aim.alias, [], Pos {}, 0)?
+        let first = all.columns.len()
         for x in sources {
-            let (r, more) = b.source(db, x, all.columns.len())?
             let before = all.columns.len()
+            let (r, more) = if before == first { b.source(db, x, before)? } else { b.source_next_to(db, x, Scope { columns: [all.columns[j].clone() for j in first..before] }, first, before)? }
             all = joined(all, more, Pos {})?
             f = .Join { kind: .Inner, l: move f, r: move r, on: [], base: 0, width: before + more.columns.len() }
         }
@@ -959,6 +960,7 @@ priv fn Ctx.time_lost(mut c: Ctx, db: Db, m: Shift, at: u64, f: Foreign) -> Opti
 /// Every foreign key of these rows has to have its row. With `was`, only those that changed since are looked at.
 fn Ctx.points_somewhere(mut c: Ctx, db: Db, at: u64, rows: Vec<Vec<Value>>, was: Vec<Vec<Value>>) needs { Machine } fails { SqlError } {
     let t = db.tables[at]
+    if c.copies() { return }
     for f in t.foreign {
         if f.state.contains("e") { continue }
         let .Some(there) = db.table_of(f.target, c.me) else { continue }
@@ -1140,7 +1142,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
         for i in 0..db.tables.len() {
             if !seen(db.tables[i].made, db.tables[i].gone, c.me) { continue }
             for j in 0..db.tables[i].foreign.len() {
-                if !oids.contains(db.tables[i].foreign[j].target) || db.tables[i].foreign[j].state.contains("e") { continue }
+                if c.copies() || !oids.contains(db.tables[i].foreign[j].target) || db.tables[i].foreign[j].state.contains("e") { continue }
                 let f = db.tables[i].foreign[j].clone()
                 if f.state.contains("P") { if c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }) } else { asked.push((n, i, j)) }; continue }
                 let deleted = work[n].new.is_none()

@@ -18,7 +18,7 @@ pub struct Ctx {
     /// Which statements on which tables are running the rules for them.
     firing: Vec<(i64, str)> = [],
     /// Locks by number, and the one that has to be waited for. Settings that the statement made.
-    locks: Vec<Lock> = [], claims: Option<Claims> = .None, wants: Option<(i64, i64)> = .None, assigned: Vec<(str, str, bool)> = [],
+    locks: Vec<Lock> = [], claims: Option<Claims> = .None, wants: Option<(i64, i64)> = .None, shares: bool = false, assigned: Vec<(str, str, bool)> = [],
     /// The numbers that this connection took from sequences, the latest last.
     /// The last part says that it was taken with `nextval`.
     drawn_from: Vec<(i64, i64, bool)> = [],
@@ -26,6 +26,9 @@ pub struct Ctx {
     later: Vec<Later> = [], deferral: Vec<(i64, bool)> = [],
     /// Constraint triggers that wait for the end of the transaction.
     waiting: Vec<Waiting> = [],
+    /// Until when each `pg_sleep` of the statement sleeps, and how many of them were met since it started over.
+    /// The same for when it looked at the clock: it goes the same way again. `asked` is when the statement arrived.
+    naps: Vec<i64> = [], napped: u64 = 0, looks: Vec<i64> = [], looked: u64 = 0, asked: i64 = 0,
     /// What domains ask of values, once it was needed.
     guards: Vec<Guarding> = [],
     /// What the client sent with COPY, its rows while they are stored, and which of them is the turn of.
@@ -40,6 +43,8 @@ pub struct Ctx {
     fences: Vec<(u64, Vec<Fence>)> = [], whence: i64 = 0,
     /// What names mean in the routine that runs: its variables, and what becomes of a name that is a column too. Rows that it can read by name.
     vars: Vec<Var> = [], conflict: u64 = 0, named: Vec<Named> = [],
+    /// What the expressions of routines mean, by the number of the routine and the place in it, until something else changes what names mean.
+    kept: std.Map<(i64, u64), Kept>,
     /// What the rows of the next call look like. The routines and types that indexes need, while the table itself is being changed.
     /// How many routines are inside of each other, and triggers among them. What they said, and their code while they do not run.
     /// No event triggers run now.
@@ -85,7 +90,7 @@ fn Ctx.binder(mut c: Ctx) -> Binder {
     // The numbers of subqueries are different for each part of a statement.
     c.numbers += 1 << 32
     Binder { me: c.me, params: c.params.clone(), planning: c.planning, drawing: c.sketch.is_some(), generic: c.generic, ids: c.numbers, vars: c.vars.clone(), conflict: c.conflict, named: c.named.clone(),
-        who: if c.planning { Who {} } else { c.who.clone() }, crew: c.crew.clone(), secure: c.secure() }
+        who: if c.planning { Who {} } else { c.who.clone() }, crew: c.crew.clone(), secure: c.secure(), runs: true }
 }
 /// Whether policies may leave rows out without saying so.
 fn Ctx.secure(c: Ctx) -> bool { for (name, value) in c.settings { if name == "row_security" { return !(lower(value) is "off" | "false" | "0" | "no") } }; true }
@@ -298,7 +303,8 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             best
         }
 
-        .Now | .Clock => .Int(c.now),
+        .Now => .Int(c.now),
+        .Clock => .Int(c.clock()),
         .Today => .Int(floor_div(c.now, DAY_US)),
         .DateTrunc => .Int(truncate_time(lower(s), int_of(vs[1]))?),
         .Extract | .DatePart => {
@@ -377,7 +383,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .PgTypeof => .Int(t.oid()),
 
         .JsonGet | .JsonGetText | .JsonAt | .JsonAtText => {
-            let found: Option<str> = match json_parts(s)? { .Object(fs) => if f is .JsonGet | .JsonGetText { part_called(fs, str_of(vs[1])) } else { .None }, .List(xs) => if f is .JsonAt | .JsonAtText { part_at(xs, n) } else { .None }, _ => .None }
+            let found: Option<str> = if f is .JsonGet | .JsonGetText { json_field(s, str_of(vs[1]), t.is(.Json))? } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") { .Some(s.clone()) } else { json_item(s, n) }
             if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
         }
         .JsonPath | .JsonPathText => {
@@ -386,16 +392,16 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             for k in keys {
                 let .Some(here) = j else { break }
                 let w = str_of(k)
-                j = match json_parts(here)? { .List(xs) => part_at(xs, std.num.parse_i64(w) ?? std.i64.MAX / 2), .Object(fs) => part_called(fs, w), _ => .None }
+                j = json_step(here, w, t.is(.Json))?
             }
             if j is .Some(x) { if f is .JsonPath { .Text(x.trim().clone()) } else { json_part_text(x)? } } else { .Null }
         }
         .JsonContains => .Bool(Json.parse(s)?.contains(Json.parse(str_of(vs[1]))?)),
-        .JsonHasKey => .Bool(has_key(Json.parse(s)?, str_of(vs[1]))),
+        .JsonHasKey => .Bool(json_has(s, str_of(vs[1]))?),
         .JsonHasAny | .JsonHasAll => {
-            let j = Json.parse(s)?
-            let asked = [k.clone() for k in cells(vs[1]) if !k.is_null()]
-            .Bool(if f is .JsonHasAny { asked.any({ k => has_key(j, words_of(k)) }) } else { asked.all({ k => has_key(j, words_of(k)) }) })
+            let any = f is .JsonHasAny
+            for k in cells(vs[1]) { if !k.is_null() && json_has(s, words_of(k))? == any { return .Bool(any) } }
+            .Bool(!any)
         }
         .JsonCut => .Text(json_cut(Json.parse(s)?, cells(vs[1]), 0)?.show()),
         .JsonRank => json_rank(Json.parse(s)?, true)?,
@@ -411,8 +417,8 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .JsonBuildArray => { let xs: Vec<Json> = []; for i in 0..vs.len() { xs.push(json_of(db, vs[i], types[i], c.me)?) }; .Text(Json.List(move xs).show()) }
         .ToJson => if vs[0].is_null() { .Null } else { .Text(json_of(db, vs[0], t, c.me)?.show()) },
-        .JsonTypeof => text(match Json.parse(s)? { .Null => "null", .Bool(_) => "boolean", .Num(_) => "number", .Str(_) => "string", .List(_) => "array", .Object(_) => "object" }),
-        .JsonArrayLength => if Json.parse(s)? is .List(xs) { .Int(xs.len().to_i64()) } else { fail bad("22023", "cannot get array length of a non-array") },
+        .JsonTypeof => text(json_kind(s)),
+        .JsonArrayLength => match json_kind(s) { "array" => .Int(json_count(s).to_i64()), "object" => fail bad("22023", "cannot get array length of a non-array"), _ => fail bad("22023", "cannot get array length of a scalar") },
         .JsonSet => {
             let .Array(path) = vs[1] else { return .Null }
             .Text(json_set(Json.parse(s)?, path, 0, Json.parse(str_of(vs[2]))?, vs.len() < 4 || vs[3] is .Bool(true))?.show())
@@ -427,6 +433,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             let .Some(i) = c.sequences.find_index({ q => q.oid == oid }) else { fail SqlError { code: "42809", msg: "cannot open relation \"${relation_name(db, oid, c.me)}\"", detail: "This operation is not supported for tables." } }
             let needs: u64 = match f { .Nextval => A_USAGE | A_UPDATE, .Currval => A_USAGE | A_SELECT, _ => A_UPDATE }
             if c.who.limited && !(f is .Nextval && vs.len() > 1) && c.who.has(db, "S", oid, c.me) & needs == 0 { fail no_right("sequence ${c.sequences[i].name}") }
+            if c.read_only && !(f is .Currval) { fail bad("25006", "cannot execute ${if f is .Nextval { "nextval" } else { "setval" }}() in a read-only transaction") }
             if f is .Currval { for (q, last, _) in c.drawn_from { if q == oid { return .Int(last) } }; fail bad("55000", "currval of sequence \"${c.sequences[i].name}\" is not yet defined in this session") }
             let counts = !(vs.len() > 2 && vs[2] is .Bool(false))
             let next = if f is .Nextval { c.sequences[i].next()? } else { c.sequences[i].jump(n, counts)?; n }
@@ -489,9 +496,9 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             let (.Array(a), .Array(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
             if f is .RangePlus { range_sum(a, b)? } else { range_rest(a, b)? }
         }
-        .RangeMeets | .RangeHolds | .RangeTouches | .RangeBefore | .RangeTimes => {
+        .RangeMeets | .RangeHolds | .RangeTouches | .RangeBefore | .RangeEndsIn | .RangeStartsIn | .RangeTimes => {
             let (.Array(a), .Array(b)) = (vs[0].clone(), vs[1].clone()) else { return .Null }
-            match f { .RangeMeets => .Bool(ranges_meet(a, b)), .RangeHolds => .Bool(range_within(b, a)), .RangeTouches => .Bool(ranges_touch(a, b)), .RangeBefore => .Bool(range_before(a, b)), _ => range_common(a, b) }
+            match f { .RangeMeets => .Bool(ranges_meet(a, b)), .RangeHolds => .Bool(range_within(b, a)), .RangeTouches => .Bool(ranges_touch(a, b)), .RangeBefore => .Bool(range_before(a, b)), .RangeEndsIn => .Bool(range_ends_in(a, b)), .RangeStartsIn => .Bool(range_starts_in(a, b)), _ => range_common(a, b) }
         }
         .RangeHoldsItem => { let .Array(a) = vs[0] else { return .Null }; let .Array(b) = range_from(vs[1], vs[1], true, true, ty(.Numeric))? else { return .Null }; let whole = types[1]; if whole.is(.Int4) || whole.is(.Int8) || whole.is(.Date) { let .Array(d) = range_from(vs[1], vs[1], true, true, whole)? else { return .Null }; return .Bool(range_within(d, a)) }; .Bool(range_within(b, a)) }
 
@@ -525,7 +532,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Notify => { c.notify(s, str_of(vs[1]))?; .Text("") }
         .SignalRoom => .Float(0.0),
         .AclDefault => { let what = if vs[0] is .Text(w) { w.clone() } else { "" }; .Array([.Text(x.clone()) for x in c.acl_texts(usual_acl(what, int_of(vs[1]))?)]) }
-        .Lock | .TryLock | .LockXact | .TryLockXact | .Unlock | .UnlockAll => c.lock(f, vs)?,
+        .Lock | .TryLock | .LockXact | .TryLockXact | .Unlock | .UnlockAll | .LockShared | .TryLockShared | .LockXactShared | .TryLockXactShared | .UnlockShared => c.lock(f, vs)?,
         .SetSetting => {
             let name = lower(s)
             let value = if quiet_setting(name) { fitted(name, str_of(vs[1]))? } else { str_of(vs[1]) }
@@ -619,7 +626,6 @@ fn Ctx.pattern(mut c: Ctx, p: str, any_case: bool) -> u64 fails { SqlError } {
     c.patterns.len() - 1
 }
 
-priv fn has_key(j: Json, k: str) -> bool { match j { .Object(fs) => fs.any({ f => f.key == k }), .List(xs) => xs.any({ x => if x is .Str(w) { w == k } else { false } }), .Str(w) => w == k, _ => false } }
 priv fn json_join(a: Json, b: Json) -> Json fails { SqlError } {
     match (a, b) {
         (.Object(xs), .Object(ys)) => { let all = xs.clone(); for y in ys { all.push(y.clone()) }; .Object(ordered(move all)) }

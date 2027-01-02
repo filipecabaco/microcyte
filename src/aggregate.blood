@@ -114,9 +114,9 @@ fn Ctx.create_sum(mut c: Ctx, mut db: Db, s: SumSpec) -> Answer fails { SqlError
     if s.first is .Some(f) { if !is_any(state) { let _ = parse_value(f, state)? }; r.settings.push(("first", f.clone())) }
     r.gives = state
     if s.last is .Some(n) { let (how, gives, _) = c.step_of(db, n, [state])?; r.gives = gives; r.settings.push(("last", move how)) }
-    let types = [a.ty.base() for a in r.takes()]
+    let types = [a.ty for a in r.takes()]
     for o in db.routines(c.me) {
-        if o.schema != schema || o.name != r.name || [a.ty.base() for a in o.takes()] != types { continue }
+        if o.schema != schema || o.name != r.name || [a.ty for a in o.takes()] != types { continue }
         if !s.replace { fail bad("42723", "function \"${r.name}\" already exists with same argument types") }
         if !o.sums() { fail SqlError { code: "42809", msg: "cannot change routine kind", detail: "\"${r.name}\" is a ${if o.procedure { "procedure" } else { "function" }}." } }
         if o.gives != r.gives { fail SqlError { code: "42P13", msg: "cannot change return type of existing function", hint: "Use DROP AGGREGATE ${o.signature()} first." } }

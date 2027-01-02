@@ -1,6 +1,6 @@
 namespace microcyte
 
-const VERSION: str = "0.0.1"
+const VERSION: str = "0.0.2"
 const USAGE: str = """
 microcyte: many small databases that speak Postgres
 

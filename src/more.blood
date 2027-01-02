@@ -13,7 +13,7 @@ namespace microcyte
     Age, AgeNow, MakeDate, MakeTime, MakeMoment, MakeSpan, JustifyHours, JustifyDays, JustifySpan, DateBin, DateAdd, DateTake, IsFinite, TruncSpan, TimeOfDay, Overlaps,
     UuidNew, UuidVersion, UuidTime,
     // JSON.
-    ArrayJson, JsonPairs, JsonbPairs, JsonPretty, JsonStrip, JsonInsert, JsonSetLax,
+    ArrayJson, JsonPairs, JsonbPairs, JsonPretty, JsonStrip, JsonStripText, JsonInsert, JsonSetLax,
     // Addresses.
     Abbrev, Host, HostMask, NetMask, Network, Broadcast, MaskLength, SetMask, AddressFamily, NetMerge, SameFamily,
     // The server.
@@ -22,13 +22,16 @@ namespace microcyte
     NumberText, RealText, SpanText, NumberFrom, DayFrom, MomentFrom,
     PathExists, PathMatch, PathArray, PathFirst, Reload, Hashed(u8),
     // Replication.
-    LsnNow, LsnDiff, LsnPlus, LsnMinus, SlotDrop, Emit, XidNow, XidHad, SnapNow, SnapMin, SnapMax, SnapSees, XidAge, EndBackend, CancelBackend,
+    LsnNow, LsnDiff, LsnPlus, LsnMinus, SlotDrop, Emit, XidNow, XidHad, SnapNow, SnapMin, SnapMax, SnapSees, XidAge, Asked, EndBackend, CancelBackend, Sleep, SleepUntil, Blockers,
+    /// Whether two rows are the same in every detail.
+    SameImage,
     /// A value as it goes over the wire in binary.
     Sent,
 }
 
-priv const MORE: [(str, str, str, Fun); 313] = [
+priv const MORE: [(str, str, str, Fun); 319] = [
     ("boolsend", "b", "y", .Plus(.Sent)), ("int2send", "6", "y", .Plus(.Sent)), ("int4send", "i", "y", .Plus(.Sent)), ("int8send", "I", "y", .Plus(.Sent)), ("textsend", "t", "y", .Plus(.Sent)), ("varcharsend", "t", "y", .Plus(.Sent)), ("byteasend", "y", "y", .Plus(.Sent)), ("float4send", "g", "y", .Plus(.Sent)), ("float8send", "f", "y", .Plus(.Sent)), ("numeric_send", "n", "y", .Plus(.Sent)), ("uuid_send", "u", "y", .Plus(.Sent)), ("date_send", "d", "y", .Plus(.Sent)), ("time_send", "m", "y", .Plus(.Sent)), ("timestamp_send", "p", "y", .Plus(.Sent)), ("timestamptz_send", "z", "y", .Plus(.Sent)), ("interval_send", "S", "y", .Plus(.Sent)), ("oidsend", "o", "y", .Plus(.Sent)), ("json_send", "J", "y", .Plus(.Sent)), ("jsonb_send", "j", "y", .Plus(.Sent)), ("array_send", "a", "y", .Plus(.Sent)), ("record_send", "a", "y", .Plus(.Sent)),
+    ("pg_sleep", "f", "v", .Plus(.Sleep)), ("pg_sleep_for", "S", "v", .Plus(.Sleep)), ("pg_sleep_until", "z", "v", .Plus(.SleepUntil)), ("pg_blocking_pids", "i", "q", .Plus(.Blockers)),
     ("pg_terminate_backend", "i", "b", .Plus(.EndBackend)),
     ("pg_terminate_backend", "iI", "b", .Plus(.EndBackend)),
     ("pg_cancel_backend", "i", "b", .Plus(.CancelBackend)),
@@ -133,7 +136,7 @@ priv const MORE: [(str, str, str, Fun); 313] = [
     ("uuidv4", "", "u", .NewUuid), ("uuidv7", "", "u", .Plus(.UuidNew)), ("uuidv7", "S", "u", .Plus(.UuidNew)), ("uuid_extract_version", "u", "i", .Plus(.UuidVersion)), ("uuid_extract_timestamp", "u", "z", .Plus(.UuidTime)),
 
     ("array_to_json", "r", "J", .AsJson), ("array_to_json", "rb", "J", .Plus(.ArrayJson)), ("json_object", "T", "J", .Plus(.JsonPairs)), ("json_object", "TT", "J", .Plus(.JsonPairs)), ("jsonb_object", "T", "j", .Plus(.JsonbPairs)), ("jsonb_object", "TT", "j", .Plus(.JsonbPairs)),
-    ("jsonb_pretty", "j", "t", .Plus(.JsonPretty)), ("jsonb_strip_nulls", "j", "j", .Plus(.JsonStrip)), ("jsonb_strip_nulls", "jb", "j", .Plus(.JsonStrip)), ("jsonb_insert", "jTj", "j", .Plus(.JsonInsert)), ("jsonb_insert", "jTjb", "j", .Plus(.JsonInsert)),
+    ("jsonb_pretty", "j", "t", .Plus(.JsonPretty)), ("jsonb_strip_nulls", "j", "j", .Plus(.JsonStrip)), ("jsonb_strip_nulls", "jb", "j", .Plus(.JsonStrip)), ("json_strip_nulls", "J", "J", .Plus(.JsonStripText)), ("json_strip_nulls", "Jb", "J", .Plus(.JsonStripText)), ("jsonb_insert", "jTj", "j", .Plus(.JsonInsert)), ("jsonb_insert", "jTjb", "j", .Plus(.JsonInsert)),
     ("jsonb_set_lax", "jTj", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjb", "j", .Plus(.JsonSetLax)), ("jsonb_set_lax", "jTjbt", "j", .Plus(.JsonSetLax)),
 
     ("abbrev", "5", "t", .Plus(.Abbrev)), ("abbrev", "4", "t", .Plus(.Abbrev)), ("host", "4", "t", .Plus(.Host)), ("hostmask", "4", "4", .Plus(.HostMask)), ("netmask", "4", "4", .Plus(.NetMask)), ("network", "4", "5", .Plus(.Network)),
@@ -146,10 +149,27 @@ priv const MORE: [(str, str, str, Fun); 313] = [
 
 /// Every function by its place, those of `SIGS` first.
 fn known_functions() -> u64 { SIGS.len() + MORE.len() }
+fn is_called(i: u64, name: str) -> bool { if i < SIGS.len() { SIGS[i].0 == name } else { MORE[i - SIGS.len()].0 == name } }
 fn known_function(i: u64) -> (str, str, str, Fun) { if i < SIGS.len() { SIGS[i] } else { MORE[i - SIGS.len()] } }
 
 /// Whether it gives something else each time, or depends on the time or the settings.
-fn More.wavers(f: More) -> bool { f is .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
+/// Whether two values are written the same, and not only equal: 1.0 and 1.00 are not.
+fn same_image(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) | (_, .Null) => false,
+        (.Num(x), .Num(y)) => x.to_str() == y.to_str(),
+        (.Float(x), .Float(y)) => x.to_bits() == y.to_bits(),
+        (.Cased(x), .Cased(y)) | (.Padded(x), .Padded(y)) | (.Text(x), .Text(y)) => x == y,
+        (.Span(x), .Span(y)) => x.us == y.us && x.days == y.days && x.months == y.months,
+        (.Grid { sides: s, items: x }, .Grid { sides: t, items: y }) => s == t && x.len() == y.len() && ![i for i in 0..x.len()].any({ i => !same_image(x[i], y[i]) }),
+        (.Grid { .. }, _) | (_, .Grid { .. }) => false,
+        (.Array(_) | .Loose(_), .Array(_) | .Loose(_)) => { let (x, y) = (parts_of(a), parts_of(b)); x.len() == y.len() && ![i for i in 0..x.len()].any({ i => !same_image(x[i], y[i]) }) }
+        _ => compare(a, b) == .Equal,
+    }
+}
+priv fn parts_of(v: Value) -> Vec<Value> { if v is .Loose(xs) { [x.1.clone() for x in xs] } else { cells(v) } }
+fn More.wavers(f: More) -> bool { f is .Asked | .Sleep | .SleepUntil | .Blockers | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
 
 // -- numbers -----------------------------------------------------------------
 
@@ -805,6 +825,27 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .Pi => .Float(PI),
         .Reload => .Bool(true),
         .Sent => { let o = std.bytes.Bytes.new(); push_binary(mut o, db, vs[0], types[0].base(), c.me)?; .Bytes(o.view_of().to_vec()) }
+        .Sleep => {
+            let most = 9_000_000_000_000_000.0
+            let us = match vs[0] { .Span(s) => s.us + s.days * 86_400_000_000 + s.months * 2_592_000_000_000, .Float(x) => if x > 0.0 { std.num.min(std.f64.trunc(x * 1_000_000.0), most).to_i64() } else { 0 }, _ => 0 }
+            c.nap(us)?
+            .Text("")
+        }
+        .Asked => .Int(c.asked),
+        .SleepUntil => { if vs[0] is .Int(t) { let now = c.clock(); if c.napped < c.naps.len() { c.nap(1)? } else { c.nap(t - now)? } }; .Text("") }
+        .Blockers => c.blockers(whole_of(vs[0]))?,
+        .SameImage => {
+            let (x, y) = (parts_of(vs[0]), parts_of(vs[1]))
+            for i in 0..std.num.min(x.len(), y.len()) {
+                if x.len() + y.len() == types.len() {
+                    let (l, r) = (types[i], types[x.len() + i])
+                    if l != r && !l.is(.Unknown) && !r.is(.Unknown) { fail bad("42804", "cannot compare dissimilar column types ${l.name()} and ${r.name()} at record column ${i + 1}") }
+                }
+                if !same_image(x[i], y[i]) { return .Bool(false) }
+            }
+            if x.len() != y.len() { fail bad("42804", "cannot compare record types with different numbers of columns") }
+            .Bool(true)
+        }
         .EndBackend => c.kill(true, vs)?, .CancelBackend => c.kill(false, vs)?,
         .LsnNow | .LsnDiff | .LsnPlus | .LsnMinus | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .SnapMin | .SnapMax | .SnapSees | .XidAge => c.slot_value(db, f, vs, types)?,
         .Hashed(_) => { let n = hash_value(db, vs[0], types[0].base(), if vs.len() > 1 { bits_of(whole_of(vs[1])) } else { 0 }, c.me)?; .Int(if vs.len() > 1 { signed(n) } else { signed_word(n) }) }
@@ -978,7 +1019,7 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .DateAdd | .DateTake => { if vs.len() > 2 { only_utc(words_of(vs[2]))? }; if vs[1] is .Span(s) { .Int(later(whole_of(vs[0]), if f is .DateAdd { s } else { s.neg()? })?) } else { .Null } }
         .IsFinite => .Bool(!(vs[0] is .Int(n) && is_endless(n))),
         .TruncSpan => if vs[1] is .Span(s) { .Span(truncated(s, lower(words_of(vs[0])))?) } else { .Null },
-        .TimeOfDay => { let now = Machine.now(); .Text("${time_text(now, "Dy Mon DD HH24:MI:SS.US YYYY")?} UTC") }
+        .TimeOfDay => { let now = c.clock(); .Text("${time_text(now, "Dy Mon DD HH24:MI:SS.US YYYY")?} UTC") }
         .Overlaps => overlap(vs)?,
         .UuidNew => {
             let drawn = c.random()
@@ -1014,6 +1055,7 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .JsonbPairs => { let ps = pairs(vs)?; .Text(Json.Object(ordered([Field { key: p.0.clone(), value: if p.1.is_null() { .Null } else { .Str(words_of(p.1)) } } for p in ps])).show()) }
         .JsonPretty => { let out = std.bytes.Bytes.new(); Json.parse(words_of(vs[0]))?.pretty(mut out, 0); .Text(std.text.from_utf8_lossy(out.view_of())) }
         .JsonStrip => .Text(Json.parse(words_of(vs[0]))?.stripped(vs.len() > 1 && vs[1] is .Bool(true)).show()),
+        .JsonStripText => .Text(json_without_nulls(words_of(vs[0]), vs.len() > 1 && vs[1] is .Bool(true))?),
         .JsonInsert => .Text(json_insert(Json.parse(words_of(vs[0]))?, cells(vs[1]), 0, Json.parse(words_of(vs[2]))?, vs.len() > 3 && vs[3] is .Bool(true))?.show()),
         .JsonSetLax => {
             if vs[0].is_null() || vs[1].is_null() || (vs.len() > 3 && vs[3].is_null()) { return .Null }

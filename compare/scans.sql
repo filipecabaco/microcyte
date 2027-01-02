@@ -1,0 +1,23 @@
+-- What is read from JSON without reading all of it, and the functions behind its operators.
+select '{"b":1,"a":2,"b":3,"cc":4,"a":9}'::jsonb, '{"b":1,"a":2,"b":3}'::json->'b', '{"a\"b":1}'::jsonb->'a"b', '{"\u0061":5}'::json->'a', '{"\u0061":5}'::json->>'a';
+select '[1, "x", {"a":[1,2,"]"]}, null]'::jsonb->2, '[1, "x", {"a":[1,2,"]"]}, null]'::jsonb->-1, '[1,2]'::jsonb->-3, '[1,2]'::jsonb->5, '[]'::jsonb->0, '{}'::jsonb->'a', '[1,2]'::jsonb->'a', '{"a":1}'::jsonb->0, '"x"'::jsonb->0, '3'::jsonb->-1;
+select '{"a":{"b":[10,20,{"c":"d"}]}}'::jsonb #> '{a,b,2,c}', '{"a":{"b":[10,20,{"c":"d"}]}}'::jsonb #>> '{a,b,-1,c}', '{"a":{"b":[10,20]}}'::jsonb #> '{a,b,x}', '{"a": {"b" : [10, 20 ]} }'::json #> '{a}', ' {"a": 1}'::json #>> '{}';
+select j ? 'a', j ? 'x' , j ?| '{x,y}', j ?| '{q,z}', j ?& '{a,x}', j ?& '{}', j ?| '{}', jsonb_typeof(j) from (values ('{"a":1,"x":{"q":1}}'::jsonb), ('["a","b",["x"]]'), ('"a"'), ('1'), ('null'), ('[]'), ('{}'), ('["\u0061\n", "a"]')) v(j);
+select jsonb_array_length('[1,[2,3],{"a":[4,5]}," , "]'), jsonb_array_length('[]'), json_array_length(' [ 1 , 2 ] ');
+select jsonb_array_length('{}'); 
+select jsonb_array_length('1');
+select json_typeof(' -1.5e3 '), json_typeof(' true'), json_typeof('null');
+select * from json_each('{"a": [1, 2], "b" : "x\ny", "c":null}'); select * from json_each_text('{"a": [1, 2], "b" : "x\ny", "c":null}'); select * from json_array_elements('[1, {"a" : 2}, [3 , 4], "x,]"]');
+select '{"a": "\u0000"}'::json -> 'a'; select '{"a": "\u0000"}'::json ->> 'a';
+select '{"a":1}'::jsonb -> null, '{"a":"b\\\"c"}'::jsonb ->> 'a', '{"a\\":1, "b":2}'::jsonb -> 'b', '{"é":1,"日本":"ü"}'::jsonb ->> '日本';
+select '{"aaa":1,"a":2,"bb":3,"":4}'::jsonb, '{"a":1, "a":2, "a":3}'::jsonb, '{}'::jsonb || '{"z":1,"a":2}' || '{"z":5}';
+create sequence sq83; begin read only; select nextval('sq83'); rollback; begin read only; select setval('sq83', 3); rollback; begin read only; select lastval(); rollback; drop sequence sq83;
+create function st83() returns void language sql as $$ set local "my.x" = '42'; $$;
+create function st84(v text) returns text language plpgsql as $$ begin set local "my.y" = 'k'; perform set_config('my.z', v, true); return current_setting('my.y') || v; end $$;
+create function st85() returns text language plpgsql stable as $$ begin set local "my.y" = 'k'; return 'a'; end $$;
+begin; select s from (select st83()) as x(s); select current_setting('my.x', true); select (select st84('q')), current_setting('my.y', true) is not null; select current_setting('my.y'), current_setting('my.z'); rollback; select st85(); select current_setting('my.y', true);
+drop function st83, st84, st85;
+create table em83(); insert into em83 default values; insert into em83 default values; select e.* from em83 e; select count(*) from (select e.* from em83 e) x; select em83.*, 1 as a from em83;
+create table ct83(a int); insert into ct83 values (1),(null),(3); select public.ct83.count from public.ct83; select ct83.count from ct83; drop table em83, ct83;
+select jsonb_object_field('{"a":{"b":1}}','a'), json_object_field('{"a":{"b": 1}, "a":2}','a'), jsonb_object_field_text('{"a":"x"}','a'), json_object_field_text('{"a":"x"}','z'), jsonb_array_element('[1,[2],3]',1), json_array_element('[1, [2],3]',-1), jsonb_array_element_text('["q"]',0), json_array_element_text('["q"]',3);
+select jsonb_contains('{"a":1,"b":2}','{"a":1}'), jsonb_exists('{"a":1}','a'), jsonb_exists_any('{"a":1}','{a,z}'), jsonb_exists_all('{"a":1}','{a,z}'), jsonb_concat('{"a":1}','{"b":2}'), jsonb_delete_path('{"a":{"b":1,"c":2}}','{a,b}'), jsonb_object_field(null,'a');

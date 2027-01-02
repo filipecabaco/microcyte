@@ -141,8 +141,11 @@ fn Ctx.change_as(mut c: Ctx, db: Db, at: u64, columns: Vec<str>, bit: u64, inste
     if c.planning { return Who {} }
     let names = columns.clone()
     let i = at
+    let been: Vec<i64> = []
     while true {
         let t = db.tables[i]
+        if been.contains(t.oid) { fail endless(t.name) }
+        been.push(t.oid)
         if who.limited && !(if bit == A_DELETE { who.may(db, "r", t.oid, bit, c.me) } else { who.may_with(db, t, names, bit, c.me) }) { fail no_right(t.titled()) }
         if t.kind != "v" || instead { c.given = t.oid; c.given_to = names.clone(); return who }
         let (q, _) = read_query(t.view)?

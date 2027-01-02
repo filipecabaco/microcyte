@@ -7,7 +7,7 @@ namespace microcyte
     Neg, Abs, Round, RoundTo, Ceil, Floor, Trunc, Sqrt, Power, Sign, Ln, Exp, Random, Greatest, Least,
     Now, Clock, Today, DateTrunc, Extract, ToTimestamp, AtZone, DatePart,
     /// Looks whether a value may be in a domain, and gives it back. Then what can be done with ranges.
-    CountNulls, CountValues, Notify, SignalRoom, Guard, RangeMake, RangePart, RangeMeets, RangeHolds, RangeHoldsItem, RangeTouches, RangeBefore, RangeTimes, RangePlus, RangeMinus, RowText, TypeVisible, ArrayOverlap,
+    CountNulls, CountValues, Notify, SignalRoom, Guard, RangeMake, RangePart, RangeMeets, RangeHolds, RangeHoldsItem, RangeTouches, RangeBefore, RangeEndsIn, RangeStartsIn, RangeTimes, RangePlus, RangeMinus, RowText, TypeVisible, ArrayOverlap,
     Digest, Hmac, RandomBytes, TimeUuid, Md5Uuid, Sha1Uuid, Unaccent, Levenshtein, LevenshteinUpTo, Soundex, SoundexAlike, KnownUuid0, KnownUuid1, KnownUuid2, KnownUuid3, KnownUuid4, Similarity, WordSimilarity, Trigrams, Similar, Dissimilarity,
     FloatAccum, FloatMean, OwnEncoding, EncodingNumber, RuleDef, StatisticsDef, StatisticsList, ThingVisible, Publishable,
     NewUuid, Version, CurrentDatabase, CurrentUser, CurrentSchema, CurrentSchemas, PgTypeof,
@@ -20,7 +20,7 @@ namespace microcyte
     SimilarTo, LikeEscape, InputValid, BaseType, RegexpSubstr,
     TruncTo, Format, TimeText, JsonRemove, AsJson, RowJson, TextObject, TextArray, BitAnd, BitOr, BitXor, BitLeft, BitRight, BitNot,
     FunctionDef, SqlBody, TriggerDef, ArgumentsOf, IdentityOf, ResultOf, FunctionVisible, TriggerDepth, ToReg, RewriteTable, RewriteReason,
-    PartKey, PartRoot, PartRule, Visible, UserName, FormatType, Yes, No, Nothing, Encoding, IndexDef, ConstraintDef, ViewDef, Expression, TableSize, DatabaseSize, SizePretty, Backend, AclDefault, Setting, SetSetting, Lock, TryLock, LockXact, TryLockXact, Unlock, UnlockAll,
+    PartKey, PartRoot, PartRule, Visible, UserName, FormatType, Yes, No, Nothing, Encoding, IndexDef, ConstraintDef, ViewDef, Expression, TableSize, DatabaseSize, SizePretty, Backend, AclDefault, Setting, SetSetting, Lock, TryLock, LockXact, TryLockXact, Unlock, UnlockAll, LockShared, TryLockShared, LockXactShared, TryLockXactShared, UnlockShared,
     /// Words of texts, and looking for them.
     VectorOf, VectorJoin, VectorWeigh, VectorStrip, VectorLength, VectorWords, VectorMake, VectorDrop, VectorKeep, QueryOf, QueryPlain, QueryPhrase, QueryWeb, QueryBoth, QueryEither, QueryNext, QueryNot, QueryHolds, QuerySize, QueryTree,
     Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
@@ -41,7 +41,10 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 326] = [
+const SIGS: [(str, str, str, Fun); 351] = [
+    ("jsonb_object_field", "jt", "j", .JsonGet), ("json_object_field", "Jt", "J", .JsonGet), ("jsonb_object_field_text", "jt", "t", .JsonGetText), ("json_object_field_text", "Jt", "t", .JsonGetText),
+    ("jsonb_array_element", "ji", "j", .JsonAt), ("json_array_element", "Ji", "J", .JsonAt), ("jsonb_array_element_text", "ji", "t", .JsonAtText), ("json_array_element_text", "Ji", "t", .JsonAtText),
+    ("jsonb_contains", "jj", "b", .JsonContains), ("jsonb_exists", "jt", "b", .JsonHasKey), ("jsonb_exists_any", "jT", "b", .JsonHasAny), ("jsonb_exists_all", "jT", "b", .JsonHasAll), ("jsonb_concat", "jj", "j", .JsonJoin), ("jsonb_delete_path", "jT", "j", .JsonCut),
     ("information_schema._pg_char_max_length", "oi", "i", .TypeFact(0)),
     ("information_schema._pg_char_octet_length", "oi", "i", .TypeFact(1)),
     ("information_schema._pg_numeric_precision", "oi", "i", .TypeFact(2)),
@@ -77,9 +80,11 @@ const SIGS: [(str, str, str, Fun); 326] = [
     ("current_setting", "tb", "t", .Setting), ("set_config", "ttb", "t", .SetSetting), ("pg_advisory_lock", "I", "v", .Lock), ("pg_advisory_lock", "ii", "v", .Lock),
     ("pg_try_advisory_lock", "I", "b", .TryLock), ("pg_try_advisory_lock", "ii", "b", .TryLock), ("pg_advisory_xact_lock", "I", "v", .LockXact), ("pg_advisory_xact_lock", "ii", "v", .LockXact),
     ("pg_try_advisory_xact_lock", "I", "b", .TryLockXact), ("pg_try_advisory_xact_lock", "ii", "b", .TryLockXact), ("pg_advisory_unlock", "I", "b", .Unlock), ("pg_advisory_unlock", "ii", "b", .Unlock),
-    ("pg_advisory_unlock_all", "", "v", .UnlockAll),
+    ("pg_advisory_unlock_all", "", "v", .UnlockAll), ("pg_advisory_lock_shared", "I", "v", .LockShared), ("pg_advisory_lock_shared", "ii", "v", .LockShared),
+    ("pg_try_advisory_lock_shared", "I", "b", .TryLockShared), ("pg_try_advisory_lock_shared", "ii", "b", .TryLockShared), ("pg_advisory_xact_lock_shared", "I", "v", .LockXactShared), ("pg_advisory_xact_lock_shared", "ii", "v", .LockXactShared),
+    ("pg_try_advisory_xact_lock_shared", "I", "b", .TryLockXactShared), ("pg_try_advisory_xact_lock_shared", "ii", "b", .TryLockXactShared), ("pg_advisory_unlock_shared", "I", "b", .UnlockShared), ("pg_advisory_unlock_shared", "ii", "b", .UnlockShared),
     ("pg_get_triggerdef", "ob", "t", .TriggerDef), ("pg_get_function_result", "o", "t", .ResultOf), ("pg_get_function_arguments", "o", "t", .ArgumentsOf), ("pg_get_ruledef", "o", "t", .RuleDef), ("pg_get_ruledef", "ob", "t", .RuleDef), ("pg_get_viewdef", "c", "t", .ViewDef), ("pg_get_viewdef", "cb", "t", .ViewDef), ("pg_get_viewdef", "ci", "t", .ViewDef),
-    ("trunc", "ni", "n", .TruncTo), ("format", "t", "t", .Format), ("format", "ta*", "t", .Format), ("to_char", "pt", "t", .TimeText), ("to_char", "zt", "t", .TimeText), ("row_json", "a*", "J", .RowJson),
+    ("trunc", "ni", "n", .TruncTo), ("format", "t", "t", .Format), ("format", "ta*", "t", .Format), ("to_char", "pt", "t", .TimeText), ("to_char", "zt", "t", .TimeText), ("row_json", "", "J", .RowJson), ("row_json", "a*", "J", .RowJson),
     ("json_build_object", "", "J", .TextObject), ("json_build_array", "", "J", .TextArray), ("jsonb_build_array", "", "j", .JsonBuildArray), ("regexp_like", "tt", "b", .Match),
     ("lower", "t", "t", .Lower), ("upper", "t", "t", .Upper), ("length", "t", "i", .Length), ("char_length", "t", "i", .Length), ("btrim", "t", "t", .Btrim), ("btrim", "tt", "t", .Btrim),
     ("ltrim", "t", "t", .Ltrim), ("ltrim", "tt", "t", .Ltrim), ("rtrim", "t", "t", .Rtrim), ("rtrim", "tt", "t", .Rtrim), ("substring", "ti", "t", .Substr), ("substring", "tii", "t", .Substr),
@@ -91,7 +96,7 @@ const SIGS: [(str, str, str, Fun); 326] = [
     ("abs", "6", "6", .Abs), ("abs", "g", "g", .Abs), ("json_extract_path", "Jt*", "J", .JsonPath), ("json_extract_path_text", "Jt*", "t", .JsonPathText), ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round), ("round", "ni", "n", .RoundTo),
     ("ceil", "n", "n", .Ceil), ("ceil", "f", "f", .Ceil), ("ceiling", "n", "n", .Ceil), ("ceiling", "f", "f", .Ceil), ("floor", "n", "n", .Floor), ("floor", "f", "f", .Floor), ("trunc", "n", "n", .Trunc), ("trunc", "f", "f", .Trunc),
     ("sqrt", "f", "f", .Sqrt), ("sqrt", "n", "n", .Sqrt), ("power", "ff", "f", .Power), ("power", "nn", "n", .Power), ("pow", "ff", "f", .Power), ("pow", "nn", "n", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("ln", "n", "n", .Ln), ("exp", "n", "n", .Exp), ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
-    ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Now), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
+    ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Plus(.Asked)), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
     ("date_trunc", "tz", "z", .DateTrunc), ("date_trunc", "tp", "p", .DateTrunc), ("extract", "tz", "n", .Extract), ("extract", "tp", "n", .Extract), ("extract", "td", "n", .Extract), ("date_part", "tz", "f", .DatePart),
     ("date_part", "tp", "f", .DatePart), ("to_timestamp", "f", "z", .ToTimestamp), ("timezone", "tz", "p", .AtZone), ("timezone", "tp", "z", .AtZone),
     ("gen_random_uuid", "", "u", .NewUuid), ("version", "", "t", .Version), ("current_database", "", "N", .CurrentDatabase), ("current_catalog", "", "N", .CurrentDatabase), ("current_user", "", "N", .CurrentUser),
@@ -148,14 +153,15 @@ fn find_function(name: str, given: Vec<Ty>) -> Option<(Fun, Vec<Ty>, Ty)> {
     if given.any({ t => t.is(.Numeric) }) && given.any({ t => t.is_int() }) && !given.any({ t => t.is(.Float8) || t.is(.Float4) }) {
         let alike = [if t.is_int() { ty(.Numeric) } else { t } for t in given]
         for i in 0..known_functions() {
-            let (n, takes, gives, f) = known_function(i)
-            if n == name && !takes.contains("a") { if fits(takes, alike, 0) is .Some(types) { return .Some((f, move types, type_for(gives.byte(0), ty(.Text), types[0]))) } }
+            if !is_called(i, name) { continue }
+            let (_, takes, gives, f) = known_function(i)
+            if !takes.contains("a") { if fits(takes, alike, 0) is .Some(types) { return .Some((f, move types, type_for(gives.byte(0), ty(.Text), types[0]))) } }
         }
     }
+    let all = [i for i in 0..known_functions() if is_called(i, name)]
     for round in 0..3 {
-        for i in 0..known_functions() {
-            let (n, takes, gives, f) = known_function(i)
-            if n != name { continue }
+        for i in all {
+            let (_, takes, gives, f) = known_function(i)
             if fits(takes, given, round) is .Some(types) {
                 let first = if types.len() > 0 { types[0] } else { ty(.Text) }
                 // An array that stands behind one of its items.
@@ -178,7 +184,7 @@ fn function_title(f: Fun, many: u64) -> str {
     if near != "" { return near }
     match f { .Extract => "EXTRACT", .ToJson => "to_jsonb", .AsJson => "to_json", .AtZone => "timezone", .RangePart => "range_part", .RangeMake => "range", .Slice => "slice", .Concat => "concat", .JsonBuildObject => "jsonb_build_object", .JsonBuildArray => "jsonb_build_array", .CurrentUser => "CURRENT_USER", .ToReg => "to_reg", _ => "function" }
 }
-fn has_function(name: str) -> bool { for i in 0..known_functions() { if known_function(i).0 == name { return true } }; false }
+fn has_function(name: str) -> bool { for i in 0..known_functions() { if is_called(i, name) { return true } }; false }
 fn fits(takes: str, given: Vec<Ty>, round: u64) -> Option<Vec<Ty>> {
     let l: [u8] = takes
     let repeats = l.len() > 0 && l[l.len() - 1] == '*'
@@ -206,6 +212,7 @@ fn turns_into(from: Ty, to: Ty) -> bool {
     let (a, b) = (from.base(), to.base())
     if a == b || a.is(.Unknown) { return true }
     if a.is_vector() && b == a.item().list() { return true }
+    if a.array && b.array { return turns_into(a.item(), b.item()) }
     if a.array || b.array { return false }
     if a.is_text() && b.is_text() { return true }
     if (a.is_int() || a.is_oid()) && b.is_oid() { return true }

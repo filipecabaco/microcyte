@@ -176,6 +176,7 @@ fn cast(db: Db, v: Value, from: Ty, to: Ty, modifier: i64, explicit: bool, me: u
         return .Text(move out)
     }
     let out = if from == to || (from.is_text() && to.is_text()) { v.clone() } else { recast(db, v, from, to, me)? }
+    if to.is(.Name) && out is .Text(s) && s.len() > 63 { return .Text(cut_name(s)) }
     if modifier < 0 { out } else { fit(out, to, modifier, explicit)? }
 }
 priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { SqlError } {
@@ -327,6 +328,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
     if !t.array && !v.is_null() {
         if t.is(.Record) && v is .Array(vs) {
             let fields = db.fields(t.id, me)
+            if fields.len() == 0 && vs.len() > 0 { fail unsupported("JSON of a record whose columns are not known", 0) }
             let out: Vec<Field> = []
             for i in 0..std.num.min(vs.len(), fields.len()) { out.push(Field { key: fields[i].0.clone(), value: json_of(db, vs[i], fields[i].1.base(), me)? }) }
             return .Object(ordered(move out))

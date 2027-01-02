@@ -248,6 +248,8 @@ fn Table.version(t: Table, me: u64) -> Table {
     next
 }
 
+/// Whether the one who has the turn to write has changed nothing so far.
+fn Db.idle_turn(db: Db) -> bool { db.touched.len() == 0 && db.pending.len() == 0 && db.cut.len() == 0 && !db.sequences.any({ q => q.changed }) }
 fn Db.rollback(mut db: Db, me: u64) {
     if db.writer != me { return }
     for i in 0..db.touched.len() {
