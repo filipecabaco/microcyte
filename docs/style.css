@@ -120,7 +120,7 @@ textarea:focus-visible { outline-offset: -3px; }
 #opened h3 { font-size: 22px; margin-bottom: 14px; }
 #opened .halves { height: 320px; }
 
-#how, #run, #works, #supabase { padding: 88px 0 0; }
+#how, #run, #works { padding: 88px 0 0; }
 .life { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; margin: 40px 0 56px; position: relative; }
 .life::before { content: ""; position: absolute; top: 36px; left: 36px; right: calc((100% - 64px) / 3 - 36px); border-top: 1px solid var(--edge); }
 .life svg { width: 72px; display: block; position: relative; }
@@ -152,7 +152,7 @@ footer p + p { margin-top: 6px; color: var(--soft); }
   .wrap, .top { width: calc(100% - 32px); }
   .hero { padding: 20px 0 64px; }
   .scope { padding: 64px 0; }
-  #how, #run, #works, #supabase { padding-top: 64px; }
+  #how, #run, #works { padding-top: 64px; }
   .intro { margin-top: 36px; }
   .smear { display: none; }
   .halves, #opened .halves { grid-template-columns: minmax(0, 1fr); height: auto; }

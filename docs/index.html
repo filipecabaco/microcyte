@@ -32,7 +32,6 @@
     <a href="#how">How it works</a>
     <a href="#run">Run it</a>
     <a href="#works">What works</a>
-    <a href="#supabase">Supabase</a>
     <a class="code" href="https://github.com/filipecabaco/microcyte">GitHub</a>
   </nav>
 </header>
@@ -182,20 +181,6 @@ select * from microcyte_ports;</code></pre>
   </div>
 </section>
 
-<section id="supabase">
-  <div class="wrap">
-    <h2>On the way to Supabase</h2>
-    <p class="lead">The goal is that the services of Supabase run on Microcyte as they do on Postgres. We start with their own SQL, run on both, and compare what each one answers.</p>
-    <div class="scroll" tabindex="0" role="region" aria-label="Migrations of Supabase">
-    <table class="facts">
-      <tr><th scope="row">Auth, 78 migrations</th><td>same as Postgres 18</td></tr>
-      <tr><th scope="row">Storage, 83 migrations</th><td>same as Postgres 18</td></tr>
-      <tr><th scope="row">Realtime, 101 migrations</th><td>same as Postgres 18</td></tr>
-    </table>
-    </div>
-    <p class="note">Checked on 1 January 2027. This is the schema of each service, not the service itself. Of Realtime, its own code for subscriptions, changes and broadcasts also runs against Microcyte: changes reach those who may see them, and messages from the database arrive over a replication connection. Whole services come next.</p>
-  </div>
-</section>
 </main>
 
 <footer>
