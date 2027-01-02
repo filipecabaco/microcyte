@@ -10,7 +10,7 @@ pub struct Conns { priv awake: Map<i32, std.Box<Conn>>, priv resting: Map<i32, s
 struct Rest {
     user: str, database: str, pid: i64, secret: i64, number: i64, since: i64, since_when: i64, slot: u64, opened: u64, unnamed: u64,
     began_as: str, settings: Vec<(u64, str)>, more: Vec<(str, str)>, start: Vec<(str, str)>, ears: Vec<str>,
-    confined: bool, proved: bool, read_only: bool,
+    confined: bool, proved: bool, read_only: bool, seal: u64,
 }
 
 fn Conns.new() -> Conns { Conns { awake: Map.new(), resting: Map.new() } }
@@ -44,7 +44,7 @@ fn Conns.busy(all: Conns, slot: u64, db: Db) -> Vec<Busy> {
         if r.slot != slot { continue }
         let app = ""
         for (i, v) in r.settings { if SETTINGS[i].0 == "application_name" { app = v.clone() } }
-        out.push(Busy { pid: r.pid, user: r.user.clone(), app: move app, mood: 'i', since: r.since, changed: r.since_when, asked: r.since_when })
+        out.push(Busy { pid: r.pid, user: r.user.clone(), app: move app, mood: 'i', since: r.since, changed: r.since_when, asked: r.since_when, suite: seal_suite(r.seal) })
     }
     out
 }
@@ -66,7 +66,7 @@ priv fn pack(move c: Conn) -> Rest {
     Rest {
         user: s.user.clone(), database: s.database.clone(), pid: s.pid, secret: c.secret, number: c.number, since: c.since, since_when: c.since_when, slot: c.slot, opened: s.opened, unnamed: s.unnamed,
         began_as: s.began_as.clone(), settings: tight(other), more: tight(s.settings.slice(SETTINGS.len(), s.settings.len())), start: tight(s.start), ears: tight(s.ears),
-        confined: s.confined, proved: c.proved, read_only: s.read_only,
+        confined: s.confined, proved: c.proved, read_only: s.read_only, seal: c.seal,
     }
 }
 priv fn unpack(id: i32, move r: Rest) -> Conn {
@@ -82,7 +82,7 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
     s.unnamed = r.unnamed
     let _ = s.news()
     Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number,
-        since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, own: if r.confined { r.database.clone() } else { "" } }
+        since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, seal: r.seal, own: if r.confined { r.database.clone() } else { "" } }
 }
 
 // -- databases ---------------------------------------------------------------

@@ -30,6 +30,9 @@ pub service Machine {
     /// Whether the server looks at the clock by itself.
     fn wakes() -> bool
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno }
+    /// How connections may be encrypted, as in `seals.blood`, and a new seal for one, or 0.
+    fn sealing() -> Sealing
+    fn seal(direct: bool) -> u64
 
     // What threads have in common, as `hub.blood` has it.
     fn threads() -> u64
@@ -50,6 +53,8 @@ pub service Machine {
     fn put_ports(move p: Ports)
 }
 
+@derive(Copy, Eq) pub enum Sealing { Never, Sometimes, Always }
+
 /// Fails where a part of the path is a link, or not there.
 priv fn no_links(base: str, inner: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = base.clone()
@@ -58,7 +63,7 @@ priv fn no_links(base: str, inner: str) needs { std.sys.Fs } fails { std.sys.IoE
         if std.sys.Fs.lstat(path)?.kind is .Symlink { fail std.sys.IoError { kind: .Denied, path } }
     }
 }
-pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.Atomic<u64>, open_dir: str): Machine needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.Atomic<u64>, open_dir: str, locks: Locks): Machine needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn threads() -> u64 { width }
     fn post(to: u64, move what: Post) { post(h, s, to, move what) }
     fn letters(me: u64) -> Vec<Post> { letters(h, s, me) }
@@ -128,6 +133,12 @@ pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.A
     fn now() -> i64 { std.sys.Clock.wall().ns / 1000 }
     fn wakes() -> bool { true }
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno } { std.sys.Random.bytes(n)? }
+    fn sealing() -> Sealing { if locks.cert == "" { .Never } else if locks.must { .Always } else { .Sometimes } }
+    fn seal(direct: bool) -> u64 {
+        if locks.cert == "" { return 0 }
+        renew_keys(h, locks, std.sys.Clock.wall().ns / 1000)
+        new_seal(h, direct, tls.array32(std.sys.Random.bytes(32) catch { _ => return 0 }))
+    }
 }
 
 /// How long to wait before looking again whether something is free. What others do meanwhile ends with a write to the disk.

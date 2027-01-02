@@ -42,6 +42,8 @@ pub struct Login {
     hopeless: bool,
     /// What was said so far, which the proof covers. Empty until the client has begun.
     nonce: str = "", header: str = "", said: str = "",
+    /// What the encryption gives to tie it to, and whether the client does.
+    bound: Vec<u8> = [], ties: bool = false,
 }
 fn Users.login(u: Users, user: str, database: str, words: Vec<(str, str)>, now: i64) -> Login {
     if u.of.get_cloned(user) is .Some(x) && x.secret is .Some(v) {
@@ -55,14 +57,20 @@ priv fn malformed_scram(detail: str) -> SqlError { SqlError { code: "08P01", msg
 fn Login.refusal(l: Login) -> SqlError { bad("28P01", "password authentication failed for user \"${l.user}\"") }
 /// The first message of the client. What it returns is the answer to it.
 fn Login.begin(mut l: Login, message: str) -> str needs { Machine } fails { SqlError } {
-    if message.starts_with("p=") {
-        fail SqlError { code: "08P01", msg: "malformed SCRAM message",
-            detail: "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data." }
-    }
-    if !message.starts_with("n,") && !message.starts_with("y,") { fail malformed_scram("Unexpected channel-binding flag.") }
-    if message.len() < 3 || message.byte(2) != ',' { fail unsupported("an authorization identity", 0) }
-    l.header = message[0..3].clone()
-    let bare = message[3..message.len()].clone()
+    let flag = message.split_once(",") catch { _ => fail malformed_scram("Unexpected channel-binding flag.") }
+    if flag.before.starts_with("p=") {
+        if !l.ties { fail malformed_scram("The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.") }
+        if flag.before != "p=tls-server-end-point" { fail bad("08P01", "unsupported SCRAM channel-binding type \"${flag.before[2..flag.before.len()]}\"") }
+    } else if flag.before is "n" | "y" {
+        if l.ties { fail malformed_scram("The client selected SCRAM-SHA-256-PLUS, but the SCRAM message does not include channel binding data.") }
+        // Somebody in between may have taken it out of what the server offered.
+        if flag.before == "y" && l.bound.len() > 0 {
+            fail SqlError { code: "28000", msg: "SCRAM channel binding negotiation error", detail: "The client supports SCRAM channel binding but thinks the server does not.  However, this server does support channel binding." }
+        }
+    } else { fail malformed_scram("Unexpected channel-binding flag.") }
+    if !flag.after.starts_with(",") { fail unsupported("an authorization identity", 0) }
+    l.header = "${flag.before},,"
+    let bare = message[l.header.len()..message.len()].clone()
     let parts: Vec<str> = [x.clone() for x in bare.split(",")]
     if parts[0].starts_with("m=") { fail unsupported("an extension of SCRAM", 0) }
     // The user is the one of the startup packet, as in Postgres.
@@ -80,8 +88,14 @@ fn Login.finish(l: Login, message: str) -> str fails { SqlError } {
     for i in 0..message.len() { if message[i..message.len()].starts_with(",p=") { at = i } }
     if at == message.len() { fail malformed_scram("The final message has no proof.") }
     let plain = message[0..at].clone()
-    let open = "c=${std.enc.base64_str(l.header, .Standard)},r=${l.nonce}"
-    if !(plain == open || plain.starts_with("$open,")) { fail malformed_scram("The final message does not go with the first one.") }
+    let tie = Vec.new<u8>()
+    tie.push_bytes(l.header)
+    if l.ties { tie.push_bytes(l.bound) }
+    let open = "c=${std.enc.base64_str(tie, .Standard)},r=${l.nonce}"
+    if !(plain == open || plain.starts_with("$open,")) {
+        if l.ties && !plain.starts_with("c=${std.enc.base64_str(tie, .Standard)},") { fail bad("28000", "SCRAM channel binding check failed") }
+        fail malformed_scram("The final message does not go with the first one.")
+    }
     let proof = unpacked(message[at + 3..message.len()]) ?? fail malformed_scram("Malformed proof in client-final-message.")
     if proof.len() != 32 { fail malformed_scram("Malformed proof in client-final-message.") }
     let all = "${l.said},$plain"
@@ -150,7 +164,8 @@ fn Server.prove(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         if l.said == "" {
             let p = Parts { data: move body }
             let how = p.name()?
-            if how != "SCRAM-SHA-256" { fail bad("08P01", "client selected an invalid SASL authentication mechanism") }
+            l.ties = how == "SCRAM-SHA-256-PLUS" && l.bound.len() > 0
+            if how != "SCRAM-SHA-256" && !l.ties { fail bad("08P01", "client selected an invalid SASL authentication mechanism") }
             let .Some((from, to)) = p.sized()? else { fail malformed_scram("The first message is empty.") }
             let answer = l.begin(readable(p.data[from..to])?)?
             say_auth(mut c.outbox, 11, answer)
@@ -203,6 +218,7 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     c.session = Session.new(user, database, s.next_pid)
     c.session.confined = c.own != ""
     if c.session.setting("port") is .Some(i) { c.session.settings[i].1 = "${if c.own == "" { s.port } else { Machine.port_of(c.own) }}" }
+    if Machine.sealing() != .Never && c.session.setting("ssl") is .Some(i) { c.session.settings[i].1 = "on" }
     if c.session.setting("is_superuser") is .Some(i) { c.session.settings[i].1 = if s.shared.users.is_super(user) { "on" } else { "off" } }
     c.session.begin_with(s.shared.users.begins_with(user, database))
     s.next_pid += s.width.to_i64()

@@ -50,7 +50,8 @@ microcyte --dir "$(mktemp -d)" --port 15433 --ports none --sync ordered --thread
 
 - **No password until the first user exists.** It listens on 127.0.0.1 only, and until then every program on the
   machine gets in as a superuser. See `microcyte-tenants` before you create a user: it ends all other connections.
-- **No TLS.** Set `sslmode=disable` or `prefer`, and `ssl: false` in Ecto. `sslmode=require` fails.
+- **No TLS unless it is given a certificate** (`--tls-cert`, `--tls-key`, newer than 0.0.4). Without one, set `sslmode=disable` or
+  `prefer`, and `ssl: false` in Ecto: `sslmode=require` fails. With one, it speaks TLS 1.3 only, and that code is not audited.
 - **No pooler is needed in front of it.** A connection is a small record in memory, not a process. Use direct or
   session mode, since transaction pooling breaks prepared statements and session settings for no gain.
 - **A connection on a database's own port always gets that database**, whatever name it asks for, and cannot run

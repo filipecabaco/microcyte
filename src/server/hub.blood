@@ -6,7 +6,7 @@ namespace microcyte
 /// What one thread leaves to another.
 pub enum Post {
     /// A client that wants a database of that thread, with all that it said so far.
-    Guest { fd: i32, own: str, said: Vec<u8>, since: i64 },
+    Guest { fd: i32, own: str, said: Vec<u8>, since: i64, seal: u64 },
     /// The port of a database, which is listened to already, and one that no longer is.
     Door { name: str, fd: i32 },
     Shut(str),
@@ -15,7 +15,9 @@ pub enum Post {
     Crowded,
 }
 /// `taken` says that somebody has the ports, and `locked` that somebody has what only one may use at a time.
-pub linear struct Common { ports: Option<Ports> = .None, taken: bool = false, held: Map<str, bool>, counts: Map<str, i64>, boxes: Vec<Vec<Post>>, locked: bool = false, bells: Vec<Bell> }
+pub linear struct Common { ports: Option<Ports> = .None, taken: bool = false, held: Map<str, bool>, counts: Map<str, i64>, boxes: Vec<Vec<Post>>, locked: bool = false, bells: Vec<Bell>,
+    /// One, or none without encryption.
+    keys: Vec<Keys> }
 /// Wakes a thread that waits for its sockets.
 pub linear struct Bell { thread: u64, waker: std.sys.Waker }
 /// What is looked at for every message, without a lock: how often the users were changed, and a bit for each thread with letters.
@@ -23,11 +25,12 @@ const MOST_THREADS: u64 = 48
 priv const CHANGE: u64 = 1u64 << MOST_THREADS
 
 fn new_hub(width: u64) -> std.sync.Mutex<Common> {
-    std.sync.Mutex.new(Common { held: Map.new(), counts: Map.new(), boxes: [Vec.new<Post>() for _ in 0..width], bells: Vec.new_linear<Bell>() })
+    std.sync.Mutex.new(Common { held: Map.new(), counts: Map.new(), boxes: [Vec.new<Post>() for _ in 0..width], bells: Vec.new_linear<Bell>(), keys: Vec.new_linear<Keys>() })
 }
 fn end_hub(move h: std.sync.Mutex<Common>) {
-    let Common { ports: _, taken: _, held: _, counts: _, boxes: _, locked: _, bells } = std.sync.Mutex.into_inner(move h)
+    let Common { ports: _, taken: _, held: _, counts: _, boxes: _, locked: _, bells, keys } = std.sync.Mutex.into_inner(move h)
     std.Vec.drain_with(move bells) { move b => let Bell { thread: _, waker } = move b; waker.release() }
+    std.Vec.drain_with(move keys) { move k => close_keys(move k) }
 }
 /// The thread that a database belongs to.
 fn home_of(name: str, width: u64) -> u64 { if width == 1 { 0 } else { (std.hash.crc32c(name).to_u64() >> 8) % width } }

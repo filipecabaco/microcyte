@@ -9,20 +9,58 @@ priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net
     let _ = std.os.into_raw(move f)
     got
 }
-/// Sends what there is. False when the other side is gone.
-priv fn Conn.flush(mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let f = std.os.from_raw(c.fd)
+/// Sends as much as the socket takes. What is left stays. False when the other side is gone.
+priv fn send(fd: i32, mut from: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
     let at: u64 = 0
     let gone = false
-    while at < c.outbox.len() && !gone {
-        let step: Moved = try { at += std.sys.Net.send_from(f, c.outbox, at)?; .Some } catch { e => moved(e) }
+    while at < from.len() && !gone {
+        let step: Moved = try { at += std.sys.Net.send_from(f, from, at)?; .Some } catch { e => moved(e) }
         match step { .Some => {}, .Nothing => break, .Gone => { gone = true } }
     }
     let _ = std.os.into_raw(move f)
-    if gone { return false }
-    if at == c.outbox.len() { c.outbox = std.bytes.Bytes.new() } else { c.outbox.consume(at) }
+    if at == from.len() { from = std.bytes.Bytes.new() } else { from.consume(at) }
+    !gone
+}
+/// Takes in what the client sent, whether it is encrypted or not.
+priv fn Conn.receive(mut c: Conn) -> Moved needs { std.sys.Net, Machine } {
+    if c.seal == 0 {
+        let got = receive(c.fd, mut c.inbox)
+        // The first byte of TLS, which no other beginning has.
+        if got is .Some && c.phase is .Hello && c.inbox.len() > 0 && c.inbox.byte(0) == 0x16 && Machine.sealing() != .Never {
+            c.seal = Machine.seal(true)
+            if c.seal != 0 { let came = std.mem.replace(mut c.inbox, std.bytes.Bytes.new()); c.unseal(came) }
+        }
+        return got
+    }
+    let came = std.bytes.Bytes.new()
+    let got = receive(c.fd, mut came)
+    if got is .Some { c.unseal(came) }
+    got
+}
+priv fn Conn.unseal(mut c: Conn, came: std.bytes.Bytes) { if !seal_in(c.seal, came, mut c.inbox) { c.inbox = std.bytes.Bytes.new(); c.closing = true } }
+/// Ends the encryption of a connection, and closes its socket.
+priv fn hang_up(fd: i32, seal: u64) needs { std.sys.Net } {
+    let last = close_seal(seal)
+    if last.len() > 0 { let _ = send(fd, mut last) }
+    close_socket(fd)
+}
+/// Sends what there is. False when the other side is gone.
+priv fn Conn.flush(mut c: Conn, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let writing = false
+    if c.seal == 0 {
+        if !send(c.fd, mut c.outbox) { return false }
+        writing = c.outbox.len() > 0
+    } else {
+        while !writing {
+            let out = seal_out(c.seal, mut c.outbox)
+            if out.len() == 0 { break }
+            if !send(c.fd, mut out) { return false }
+            if out.len() > 0 { writing = true; seal_back(c.seal, move out) }
+        }
+        if c.outbox.len() == 0 { c.outbox = std.bytes.Bytes.new() }
+    }
     if c.inbox.len() == 0 { c.inbox = std.bytes.Bytes.new() }
-    let writing = c.outbox.len() > 0
     if writing == c.writing { return true }
     c.writing = writing
     let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -59,7 +97,7 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
     let here = true
     c.yields = false
     if readable && !c.writing {
-        match receive(fd, mut c.inbox) { .Gone => { here = false }, _ => {} }
+        match c.receive() { .Gone => { here = false }, _ => {} }
         if s.overfull(c) { here = false }
     }
     while here {
@@ -67,21 +105,21 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
         let before = c.outbox.len()
         here = c.flush(mut poll)
         // What was held back because the client did not read goes on now.
-        if before < FULL || c.outbox.len() > 0 { break }
+        if before < FULL || c.writing { break }
     }
-    if here && c.outbox.len() == 0 && c.moves.take() is .Some((home, said)) {
+    if here && !c.writing && c.moves.take() is .Some((home, said)) {
         std.sys.Poll.deregister(mut poll, fd) ?? ()
-        Machine.post(home, .Guest { fd, own: c.own.clone(), said: said.clone(), since: c.since })
+        Machine.post(home, .Guest { fd, own: c.own.clone(), said: said.clone(), since: c.since, seal: c.seal })
         return
     }
-    if here && !(c.closing && c.outbox.len() == 0) {
+    if here && (c.writing || !c.closing) {
         if !c.parked { c.since_when = Machine.now() }
         s.arm(mut c)
         s.conns.insert(fd, move c)
         return
     }
     std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_socket(fd)
+    hang_up(fd, c.seal)
     s.part(mut c)
 }
 
@@ -89,11 +127,11 @@ priv fn Server.serve_one(mut s: Server, mut poll: std.sys.Poller, fd: i32, reada
 priv fn Server.open_letters(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
     for p in Machine.letters(s.me) {
         match p {
-            .Guest { fd, own, said, since } => {
+            .Guest { fd, own, said, since, seal } => {
                 let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
-                if !watched { close_socket(fd); continue }
+                if !watched { hang_up(fd, seal); continue }
                 s.join(fd, own)
-                if s.conns.remove(fd) is .Some(c) { c.since = since; c.inbox.push_bytes(said); s.conns.insert(fd, move c) }
+                if s.conns.remove(fd) is .Some(c) { c.since = since; c.seal = seal; c.inbox.push_bytes(said); s.conns.insert(fd, move c) }
                 s.strangers.push((fd, since))
                 s.serve_one(mut poll, fd, false)
             }
@@ -128,9 +166,9 @@ priv fn Server.is_strange(mut s: Server, fd: i32, since: i64) -> bool {
 /// Closes a connection that did not say yet who it is. False when it did, or is gone.
 priv fn Server.send_away(mut s: Server, mut poll: std.sys.Poller, fd: i32, since: i64) -> bool needs { std.sys.Net, std.sys.Poll } {
     if !s.is_strange(fd, since) { return false }
-    let _ = s.conns.remove(fd)
+    let seal = if s.conns.remove(fd) is .Some(c) { c.seal } else { 0 }
     std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_socket(fd)
+    hang_up(fd, seal)
     true
 }
 /// For how long nobody gets in when it is full.

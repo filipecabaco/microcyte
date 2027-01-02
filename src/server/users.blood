@@ -424,6 +424,13 @@ fn Users.changed(u: Users, by: Who, name: str, create: bool, c: AccountChange, s
     for m in c.leaves { let y = u.of.get_cloned(m) ?? fail no_role(m); out.push("out ${x.number} ${y.number} $giver\n") }
     out
 }
+/// Makes the first user who can log in, a superuser. From then on nobody gets in without a password.
+fn Users.found(mut u: Users, name: str, password: str) needs { Machine } fails { SqlError } {
+    let salt = Machine.random(16) catch { e => fail bad("58000", "no random numbers: $e") }
+    let c = AccountChange { all: .Some(true), enters: .Some(true), password: .Some(.Some(password.clone())) }
+    let lines = u.changed(Who { name: name.clone() }, name, !u.of.contains(name.clone()), c, salt)?
+    u.write(lines)?
+}
 fn free_role_name(name: str) fails { SqlError } {
     if name is "public" | "none" || name == "" { fail bad("42939", "role name \"$name\" is reserved") }
     if name.starts_with("pg_") { fail SqlError { code: "42939", msg: "role name \"$name\" is reserved", detail: "Role names starting with \"pg_\" are reserved." } }

@@ -13,6 +13,8 @@ const TURN_TIME: i64 = 20_000
 enum Phase { Hello, Proving, Ready, Running, Skipping, Copying, Streaming }
 struct Conn {
     fd: i32, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, phase: Phase = .Hello, writing: bool = false, closing: bool = false,
+    /// The number of its encryption, as in `seals.blood`, or 0.
+    seal: u64 = 0,
     session: Session, secret: i64 = 0, slot: u64 = 0, sql: str = "",
     /// It waits for the transaction of another connection to end.
     parked: bool = false,

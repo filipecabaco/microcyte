@@ -98,7 +98,17 @@ priv fn Server.greet(mut s: Server, mut c: Conn) -> bool needs { Machine } {
     let said: Vec<u8> = if s.width > 1 { c.inbox.view_of().to_vec() } else { [] }
     match read_hello(mut c.inbox) {
         .Wait => return false,
-        .Encrypt => c.outbox.push_byte('N'),
+        .Encrypt { tls } => {
+            if c.seal != 0 { say_error(mut c.outbox, "FATAL", bad("08P01", "the connection is encrypted already"), ""); c.closing = true; return true }
+            c.seal = if tls { Machine.seal(false) } else { 0 }
+            if c.seal == 0 {
+                c.outbox.push_byte('N')
+            } else if c.inbox.len() > 0 {
+                // Whoever is in between could have put it there, and it would count as if it had come encrypted.
+                c.inbox = std.bytes.Bytes.new()
+                c.closing = true
+            }
+        }
         .Cancel { pid, secret } => {
             let home = if pid > 0 { pid.to_u64() % s.width } else { s.me }
             if home == s.me { s.cancel(pid, secret) } else { Machine.post(home, .Cancel { pid, secret }) }
@@ -113,12 +123,19 @@ priv fn Server.greet(mut s: Server, mut c: Conn) -> bool needs { Machine } {
             // The port decides. What is in front of it passes on whatever name the client has given.
             if c.own != "" { database = c.own.clone() }
             if user == "" { say_error(mut c.outbox, "FATAL", bad("28000", "no PostgreSQL user name specified in startup packet"), ""); c.closing = true; return true }
+            if c.seal == 0 && Machine.sealing() == .Always {
+                say_error(mut c.outbox, "FATAL", SqlError { code: "28000", msg: "this server lets nobody in without encryption", hint: "sslmode=require, or better verify-full, asks for it." }, "")
+                c.closing = true
+                return true
+            }
             let home = home_of(database, s.width)
             if home != s.me { c.moves = .Some((home, move said)); return false }
             if !s.shared.users.open() {
-                c.login = .Some(std.Box.new(s.shared.users.login(user, database, words, Machine.now())))
+                let l = s.shared.users.login(user, database, words, Machine.now())
+                l.bound = seal_bound(c.seal)
+                say_auth(mut c.outbox, 10, if l.bound.len() == 0 { "SCRAM-SHA-256\0\0" } else { "SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0" })
+                c.login = .Some(std.Box.new(move l))
                 c.phase = .Proving
-                say_auth(mut c.outbox, 10, "SCRAM-SHA-256\0\0")
                 return true
             }
             let entered: Result<(), SqlError> = try s.welcome(mut c, user, database, words)

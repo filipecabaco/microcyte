@@ -75,12 +75,12 @@ fn Session.news(mut s: Session) -> Vec<(str, str)> {
     }
     out
 }
-const SETTINGS: [(str, str); 22] = [
+const SETTINGS: [(str, str); 23] = [
     ("server_version", "18.0"), ("server_version_num", "180000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC"), ("IntervalStyle", "postgres"),
     ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("application_name", ""), ("search_path", "\"$$user\", public"),
     ("transaction_isolation", "read committed"), ("default_transaction_isolation", "read committed"),
     ("default_transaction_read_only", "off"), ("is_superuser", "on"), ("in_hot_standby", "off"), ("port", ""), ("max_identifier_length", "63"), ("password_encryption", "scram-sha-256"),
-    ("session_authorization", ""), ("role", "none"), ("default_text_search_config", "pg_catalog.english"),
+    ("session_authorization", ""), ("role", "none"), ("default_text_search_config", "pg_catalog.english"), ("ssl", "off"),
 ]
 fn Session.new(user: str, database: str, pid: i64) -> Session {
     Session { user: user.clone(), database: database.clone(), pid, prepared: Map.new(),

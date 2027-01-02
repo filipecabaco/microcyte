@@ -48,6 +48,8 @@ pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
     fn let_go(name: str) { m.with { mut x => let _ = x.held.remove(name) } }
     fn count(what: str, by: i64) -> i64 { m.with { mut x => let n = (x.counts.get(what) ?? 0) + by; x.counts.insert(what.clone(), n); n } }
     fn port_of(_name: str) -> u64 { 0 }
+    fn sealing() -> Sealing { .Never }
+    fn seal(_direct: bool) -> u64 { 0 }
     fn take_ports() -> Option<Ports> { .None }
     fn put_ports(move _p: Ports) {}
     fn random(n: u64) -> Vec<u8> fails { std.os.Errno } {

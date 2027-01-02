@@ -25,7 +25,8 @@ select * from microcyte_ports;              -- the port of each database
 
 A database is one file. One that nobody is connected to costs almost no memory, and one whose connections have been
 quiet for 10 seconds (`--nap SECONDS`) is put aside too, until the next statement wakes it. The server listens on
-127.0.0.1 only. Until you create a user it asks for no password, so every program on the machine can use it.
+127.0.0.1 only. Until there is a user it asks for no password, so every program on the machine can use it.
+To have one from the start, give it a file with the password: `--password-file FILE`.
 
 ## Users and passwords
 
@@ -36,14 +37,15 @@ create database ann_db owner ann;
 ```
 
 - The first user has to be a superuser with a password. The connection that creates it goes on as that user, and
-  all other open connections end.
+  all other open connections end. `--password-file FILE` makes it before anyone can connect, by the name `postgres` or
+  that of `--user NAME`. When somebody can log in already it changes nothing, so it can stay in the command.
 - A superuser reaches every database. Any other user reaches only the databases that belong to them, by name or
   by port, and sees only those in `pg_database` and `microcyte_ports`. In Postgres everyone may connect to every
   database unless that is taken away.
 - Inside a database, rights and row level security work as in Postgres: see below.
-- Login is SCRAM-SHA-256, as in Postgres, so a password is never sent. But connections are not encrypted: all
-  else, such as a new password in `CREATE USER`, can be read by whoever can read the traffic. `\password` of
-  `psql` sends only a hash.
+- Login is SCRAM-SHA-256, as in Postgres, so a password is never sent. All else, such as a new password in
+  `CREATE USER`, can be read by whoever can read the traffic, unless it is encrypted: see below. `\password` of `psql`
+  sends only a hash.
 - Ten wrong passwords for a user are free. From then on logins as that user are looked at ten times a second in each
   thread, the right ones too, and when 50 wait already the next are refused with 53300. Connections that are open
   do not notice. So choose long passwords: whoever can reach the port can still make a user wait.
@@ -52,6 +54,29 @@ create database ann_db owner ann;
   way back when the password of the last superuser is lost. New files can be read only by the user who runs the
   server, and so can `DIR` itself when microcyte makes it.
 - `DROP USER` ends the connections of that user at their next statement. A changed password does not.
+
+## Encryption
+
+```sh
+microcyte --dir ./data --password-file ./password --tls-cert ./server.pem --tls-key ./server.key --tls required
+psql "host=db.example.com port=5433 user=postgres sslmode=verify-full sslrootcert=system channel_binding=require"
+```
+
+**This is the `tls` of Blood, which nobody has audited, and whose authors say not to use it in production.** Where it
+matters, put something in front that you trust, and let only that reach microcyte.
+
+- TLS 1.3 and nothing older. The certificate, followed by those that vouch for it, and the key are PEM files. Keys are
+  P-256, P-384, Ed25519 or RSA. Others may not be able to read the key, or microcyte does not start.
+- Clients choose, as in Postgres: `sslmode=require` only encrypts, and `verify-full` also makes sure who answers. With
+  `--tls required` nobody gets in without encryption.
+- Logins are tied to the certificate (`SCRAM-SHA-256-PLUS`) when the client can do that, as `psql` does. Then nobody in
+  between can use them, even if the client did not check the certificate. Not with a certificate that Ed25519 signed.
+- A new certificate is taken in within 10 seconds, at the next connection. When it cannot be used, the old one stays, and
+  the server says why.
+- Postgrex sends an address as if it were a name, which is refused. Connect to a name, or add
+  `server_name_indication: :disable` to `ssl`. On macOS the migrations of Prisma cannot speak TLS 1.3; on Linux they can.
+- It still listens on 127.0.0.1 only: for other machines, something has to pass connections on. No client certificates.
+- It takes about 0.1 ms for a new connection and 2 KB for an open one. 100 MB arrive about as fast as without.
 
 ## Limits for each database
 
@@ -252,7 +277,7 @@ Something that is not supported is an error that says so, not another answer.
 - Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect. Permanent
   replication slots, and physical replication.
 - Numbers with more than 28 digits.
-- MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
+- MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS 1.2, and client certificates.
 - Operators of `money` and `inet` that compute, and the networks that hold an address (`<<`, `>>`, `&&`).
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
 - Statements nested more than 100 levels deep, and those that hold more than `microcyte.max_statement_memory`: with a
@@ -318,6 +343,8 @@ elixir compare/markup.exs 5433 5432 USER     # made-up XML, most of it broken, a
 elixir compare/stems.exs 5433 5432 USER      # made-up words, and their stems in each language
 elixir compare/queue.exs 5433 USER           # workers that share a queue with SKIP LOCKED
 elixir compare/rest.exs ./microcyte 5460     # databases that are put aside and come back
+elixir compare/guessing.exs ./microcyte NEW_DIR 5460   # guesses passwords, and fills it with silent clients
+elixir compare/tls.exs ./microcyte NEW_DIR 5460        # encryption, with clients that keep to the rules and that do not
 
 # These need a Postgres with wal_level = logical.
 elixir compare/run.exs 5433 5432 USER compare/logical/slots.sql compare/logical/pgoutput.sql

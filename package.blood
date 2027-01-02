@@ -2,6 +2,6 @@ Package {
     name: "microcyte"
     src: "src"
     entry: "microcyte.main"
-    deps: [Dep { name: "decimal", source: .Blood }, Dep { name: "regex", source: .Blood }]
+    deps: [Dep { name: "decimal", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
     ffi: Ffi { symbols: ["microcyte_*"] }
 }

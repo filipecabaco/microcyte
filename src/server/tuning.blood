@@ -230,7 +230,7 @@ const SET_BY: [(str, str); 4] = [
     ("internal", " in_hot_standby integer_datetimes max_identifier_length server_encoding server_version server_version_num "),
     ("postmaster", " autovacuum_freeze_max_age autovacuum_multixact_freeze_max_age autovacuum_worker_slots max_connections max_replication_slots max_wal_senders port wal_level "),
     ("sighup",
-        " autovacuum autovacuum_analyze_scale_factor autovacuum_analyze_threshold autovacuum_max_workers autovacuum_naptime autovacuum_vacuum_cost_delay autovacuum_vacuum_cost_limit autovacuum_vacuum_insert_scale_factor autovacuum_vacuum_insert_threshold autovacuum_vacuum_max_threshold autovacuum_vacuum_scale_factor autovacuum_vacuum_threshold autovacuum_work_mem log_autovacuum_min_duration max_slot_wal_keep_size synchronous_standby_names "),
+        " autovacuum autovacuum_analyze_scale_factor autovacuum_analyze_threshold autovacuum_max_workers autovacuum_naptime autovacuum_vacuum_cost_delay autovacuum_vacuum_cost_limit autovacuum_vacuum_insert_scale_factor autovacuum_vacuum_insert_threshold autovacuum_vacuum_max_threshold autovacuum_vacuum_scale_factor autovacuum_vacuum_threshold autovacuum_work_mem log_autovacuum_min_duration max_slot_wal_keep_size ssl synchronous_standby_names "),
     ("superuser",
         " deadlock_timeout lc_messages log_duration log_error_verbosity log_executor_stats log_lock_waits log_min_duration_statement log_min_error_statement log_min_messages log_parser_stats log_planner_stats log_statement log_statement_stats log_temp_files session_preload_libraries session_replication_role temp_file_limit track_activities track_counts track_functions track_io_timing "),
 ]

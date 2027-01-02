@@ -34,7 +34,7 @@ priv fn merged(before: Vec<(str, str)>, now: Vec<(str, str)>) -> Vec<(str, str)>
 }
 fn Session.reset_all(mut s: Session) {
     if !(s.state is .Idle) && s.undone.is_none() { s.undone = .Some(s.settings.clone()) }
-    for i in 0..s.settings.len() { if !(s.settings[i].0 is "port" | "transaction_isolation" | "is_superuser" | "role" | "session_authorization") { s.settings[i].1 = s.first(i) } }
+    for i in 0..s.settings.len() { if !(s.settings[i].0 is "port" | "transaction_isolation" | "is_superuser" | "role" | "session_authorization" | "ssl") { s.settings[i].1 = s.first(i) } }
     if s.kept.is_some() { s.kept = .Some(s.settings.clone()) }
 }
 /// What a setting goes back to.
@@ -84,6 +84,7 @@ fn Session.assign(mut s: Session, name: str, value: str) fails { SqlError } {
 
         fail bad("42704", "unrecognized configuration parameter \"$name\"")
     }
+    if lower(name) == "ssl" { fail bad("55P02", "parameter \"ssl\" cannot be changed now") }
     if lower(name) == "is_superuser" { fail bad("55P02", "parameter \"is_superuser\" cannot be changed") }
     let word = lower(name)
     if word == "role" { s.settings[i].1 = if value == "" { "none" } else { value.clone() }; return }

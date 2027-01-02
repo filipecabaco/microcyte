@@ -241,8 +241,8 @@ fn say_notices(mut out: std.bytes.Bytes, a: Answer) {
 pub enum Hello {
     /// Not all of it is here yet.
     Wait,
-    /// The client asks for encryption, which there is none of.
-    Encrypt, Cancel { pid: i64, secret: i64 }, Start(Vec<(str, str)>), Refuse(SqlError),
+    /// The client asks for encryption: TLS, or what comes with Kerberos.
+    Encrypt { tls: bool }, Cancel { pid: i64, secret: i64 }, Start(Vec<(str, str)>), Refuse(SqlError),
 }
 /// Reads the first message of a connection, and removes it from `data`.
 fn read_hello(mut data: std.bytes.Bytes) -> Hello {
@@ -253,7 +253,7 @@ fn read_hello(mut data: std.bytes.Bytes) -> Hello {
     if len < 8 || len > 10_000 { return .Refuse(bad("08P01", "invalid length of startup packet")) }
     if data.len() < len { return .Wait }
     let answer: Hello = match code {
-        80877103 | 80877104 => .Encrypt,
+        80877103 | 80877104 => .Encrypt { tls: code == 80877103 },
         80877102 => .Cancel { pid: (r.u32_be() ?? 0).to_i64(), secret: (r.u32_be() ?? 0).to_i64() },
         _ => if code >> 16 != 3 { .Refuse(bad("0A000", "unsupported frontend protocol ${code >> 16}.${code & 0xffff}: server supports 3.0")) } else {
             let words: Vec<str> = []

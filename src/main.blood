@@ -6,7 +6,7 @@ const USAGE: str = """
 microcyte: many small databases that speak Postgres
 
   microcyte [--dir DIR] [--port PORT] [--ports FIRST-LAST|none] [--sync stable|ordered] [--threads N] [--nap SECONDS]
-            [--files DIR]
+            [--files DIR] [--password-file FILE [--user NAME]] [--tls-cert FILE --tls-key FILE [--tls optional|required]]
   microcyte --version | --help
 
   --dir   where the databases are kept (default: ./microcyte-data)
@@ -21,6 +21,12 @@ microcyte: many small databases that speak Postgres
           connected. It comes back with the next message (default: 10, and 0 is never)
   --files the directory whose files COPY and file_fdw may read and write, named by their whole path. Without it there
           is none. Not for those who connect to the port of a database
+  --password-file  the file with the password of the first user, a superuser, who is made before anyone can connect.
+          When somebody can log in already, nothing changes. Without users everyone on this computer gets in
+  --user  the name of that user (default: postgres)
+  --tls-cert, --tls-key  encrypts connections that ask for it, with TLS 1.3: the certificate and those that vouch for it,
+          and its key, both as PEM. New files are taken in while the server runs
+  --tls   required: nobody gets in without encryption (default: optional)
 
 Then: psql -h 127.0.0.1 -p 5433 postgres
 """
@@ -38,6 +44,8 @@ pub fn main() -> u8 {
         let threads: u64 = 0
         let nap: i64 = 10
         let files = ""
+        let (user, secret, tls) = ("", "", "")
+        let locks = Locks {}
         let at: u64 = 0
         while at < args.len() {
             let value = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
@@ -58,20 +66,28 @@ pub fn main() -> u8 {
                     while files.len() > 1 && files.ends_with("/") { files = files[0..files.len() - 1].clone() }
                     files.starts_with("/") && files.len() > 1
                 }
+                "--password-file" => { secret = value.clone(); value != "" }
+                "--user" => { user = value.clone(); value != "" }
+                "--tls-cert" => { locks.cert = value.clone(); value != "" }
+                "--tls-key" => { locks.key = value.clone(); value != "" }
+                "--tls" => { tls = value.clone(); locks.must = value == "required"; value is "optional" | "required" }
                 "--sync" => { if value == "ordered" { sync = .Ordered }; value is "ordered" | "stable" }
                 _ => false,
             }
             if !fine { std.sys.Stdio.eprintln(USAGE); return 2 }
             at += 2
         }
+        if user != "" && secret == "" { std.sys.Stdio.eprintln("microcyte: --user needs --password-file"); return 2 }
+        if user == "" { user = "postgres" }
+        if (locks.cert == "") != (locks.key == "") || tls != "" && locks.cert == "" { std.sys.Stdio.eprintln("microcyte: --tls-cert and --tls-key go together, and --tls needs them"); return 2 }
         if threads == 0 { for _ in 0..std.num.min(std.os.cpu_count(), 8) { threads += 1 } }
-        try { serve(dir, port, ports, sync, threads, nap * 1_000_000, files)?; 0 } catch {
-            SqlError { msg, .. } => { std.sys.Stdio.eprintln("microcyte: $msg"); 1 }
+        try { serve(dir, port, ports, sync, threads, nap * 1_000_000, files, user, secret, locks)?; 0 } catch {
+            SqlError { msg, hint, .. } => { std.sys.Stdio.eprintln("microcyte: $msg${if hint == "" { "" } else { "\n$hint" }}"); 1 }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("microcyte: $kind $path"); 1 }
         }
     }
 }
-priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode, threads: u64, nap: i64, files: str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { SqlError, std.sys.IoError } {
+priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode, threads: u64, nap: i64, files: str, user: str, secret: str, locks: Locks) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { SqlError, std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? {
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
         // 0700, as Postgres wants it.
@@ -91,7 +107,8 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { OnFiles(threads, hub, signs, files) } {
+    if locks.cert != "" { let k = load_keys(locks, std.sys.Clock.wall().ns / 1000)?; hub.with { mut c => c.keys.push_linear(move k) } }
+    provide { OnFiles(threads, hub, signs, files, locks) } {
         if !has_database(dir, "postgres") { create_database(dir, "postgres", .None)? }
         if ports is .Some((first, last)) {
             let (p, without) = Ports.load(dir, first, last, all_databases(dir)?)?
@@ -101,18 +118,28 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
             Machine.put_ports(move p)
         }
         // Makes the file of users shorter when it is time, before the threads read it.
-        let _ = Users.load(dir)?
+        let users = Users.load(dir)?
+        if secret != "" && users.open() { users.found(user, first_password(secret)?)? }
     }
     if threads == 1 {
-        thread(hub, signs, 0, threads, dir, port, sync, nap, files)
+        thread(hub, signs, 0, threads, dir, port, sync, nap, files, locks)
     } else {
-        std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files) })
+        std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files, locks) })
     }
 }
+/// What a file says, without the end of its line.
+priv fn first_password(path: str) -> str needs { std.sys.Fs } fails { SqlError, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let word = std.bytes.to_str(data) catch { std.Malformed { .. } => fail bad("22021", "$path is no text") }
+    while word.ends_with("\n") || word.ends_with("\r") { word = word[0..word.len() - 1].clone() }
+    if word == "" { fail bad("22023", "there is no password in $path") }
+    if word.contains("\n") || word.contains("\0") { fail bad("22023", "$path has more than a password in it") }
+    word
+}
 /// All that one thread does. It ends only with the program.
-priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64, threads: u64, dir: str, port: u64, sync: std.os.SyncMode, nap: i64, files: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64, threads: u64, dir: str, port: u64, sync: std.os.SyncMode, nap: i64, files: str, locks: Locks) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     let why = ""
-    provide { OnFiles(threads, hub, signs, files) } {
+    provide { OnFiles(threads, hub, signs, files, locks) } {
         try {
             let s = Server.new(dir, port, sync)?
             s.on_thread(n, threads, nap)

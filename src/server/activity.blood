@@ -6,7 +6,9 @@ namespace microcyte
 /// `a` is at work, `z` sleeps, or `s` is sent changes, and then `sent`, `kept` and `heard` say how far.
 pub struct Busy { pid: i64, user: str, number: i64 = 10, all: bool = false, app: str, mood: u8, since: i64, changed: i64, began: i64 = 0, asked: i64 = 0, sql: str = "", sent: i64 = 0, kept: i64 = 0, heard: i64 = 0,
     /// Whom it waits for, and for which lock.
-    behind: i64 = 0, wants: Option<(i64, i64)> = .None, shares: bool = false }
+    behind: i64 = 0, wants: Option<(i64, i64)> = .None, shares: bool = false,
+    /// What it is encrypted with, or nothing.
+    suite: str = "" }
 
 /// Whether a text may ask who is connected.
 fn asks_busy(sql: str) -> bool {
@@ -26,7 +28,7 @@ fn Conn.busy(c: Conn) -> Busy {
         match s.state { .Idle => 'i', .Open => 'o', .Failed => 'f' }
     }
     let b = Busy { pid: s.pid, user: s.login(), app: if s.setting("application_name") is .Some(i) { s.settings[i].1.clone() } else { "" }, mood, since: c.since,
-        changed: c.since_when, began: if s.state is .Open { s.began } else { 0 }, asked: if s.asked != 0 { s.asked } else { c.since_when }, sql: c.sql.clone() }
+        changed: c.since_when, began: if s.state is .Open { s.began } else { 0 }, asked: if s.asked != 0 { s.asked } else { c.since_when }, sql: c.sql.clone(), suite: seal_suite(c.seal) }
     if mood == 's' { b.sent = c.wal[0].sent; b.kept = c.wal[0].kept; b.heard = c.wal[0].heard; b.sql = "START_REPLICATION" }
     b
 }
@@ -73,8 +75,9 @@ fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
         // 3375 is pg_read_all_stats.
         let open = c.reads(b, 3375)
         if name == "pg_stat_ssl" {
-            let row: Vec<Value> = [.Int(b.pid), if open { .Bool(false) } else { .Null }]
-            for _ in 2..8 { row.push(.Null) }
+            let row: Vec<Value> = [.Int(b.pid), if open { .Bool(b.suite != "") } else { .Null }]
+            if open && b.suite != "" { for v in [text("TLSv1.3"), text(b.suite), .Int(if b.suite.contains("_128_") { 128 } else { 256 })] { row.push(v.clone()) } }
+            while row.len() < 8 { row.push(.Null) }
             out.push(move row)
             continue
         }

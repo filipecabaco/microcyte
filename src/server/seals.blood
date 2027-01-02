@@ -1,0 +1,193 @@
+namespace microcyte
+// Encryption: TLS 1.3, by Blood's own `tls`. It lies between a socket and its connection, which reads and writes the same as
+// without it, and knows only the number of its seal. So a connection can rest, or move to another thread, and keeps it.
+
+/// The files of `--tls-cert` and `--tls-key`, and whether nobody gets in without encryption.
+pub struct Locks { cert: str = "", key: str = "", must: bool = false }
+/// What those files had in them. `stamp` says which version of them that was, and `looked` when that was looked at last.
+pub linear struct Keys { server: tls.TlsServer, bound: Vec<u8>, stamp: str, looked: i64 }
+/// `raw` came from the client and is not read yet, and `out` is on its way to it.
+pub linear struct Seal { stage: Stage, raw: std.bytes.Bytes, out: std.bytes.Bytes,
+    /// It began without asking first. The client has to say that it speaks the protocol of Postgres.
+    direct: bool,
+    /// What a login is tied to, as in `seal_bound`.
+    bound: Vec<u8>, suite: Option<tls.CipherSuite> = .None,
+    /// How much of what the connection has to send was encrypted already.
+    done: u64 = 0 }
+pub linear enum Stage { Greeting { hs: tls.ServerHandshake }, Open { session: tls.Session }, Ended }
+
+priv const SPOKEN: str = "postgresql"
+/// How many microseconds pass before the files are looked at again, as certificates are renewed.
+priv const LOOK_AGAIN: i64 = 10_000_000
+/// How much is encrypted before some of it was sent.
+priv const SEALED_AHEAD: u64 = 65_536
+/// Most of what one record may hold.
+priv const RECORD: u64 = 16_384
+
+// -- certificates --------------------------------------------------------------
+
+priv fn stamp_of(l: Locks) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for path in [l.cert.clone(), l.key.clone()] { let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; out.push("${x.inode} ${x.len} ${x.modified.ns} ") }
+    out
+}
+fn load_keys(l: Locks, now: i64) -> Keys needs { std.sys.Fs } fails { SqlError, std.sys.IoError } {
+    let stamp = stamp_of(l)?
+    // 027: others may not read it, and the group may not change it.
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(l.key))?.mode & 23 != 0 {
+        fail SqlError { code: "F0000", msg: "others can read or change ${l.key}", hint: "`chmod 600` makes it yours alone. The group may read it too (640)." }
+    }
+    let chain = std.sys.Fs.read(l.cert)?
+    let key = std.sys.Fs.read(l.key)?
+    let made: Result<(tls.TlsServer, Vec<u8>), tls.ServerConfigError> = try {
+        let id = tls.ServerIdentity.from_pem(chain, key, [])?
+        let bound = binding_of(id.chain[0])
+        (tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], fallback: .Some(0), alpn: [SPOKEN.clone()] })?, move bound)
+    }
+    std.mem.volatile_zero(mut key)
+    match move made {
+        .Ok((server, bound)) => Keys { server: move server, bound: move bound, stamp, looked: now }
+        .Err(e) => fail bad("F0000", match e {
+            .KeyMismatch => "the key in ${l.key} is not that of the certificate in ${l.cert}",
+            .EncryptedKey => "the key in ${l.key} has a password, which microcyte cannot ask for",
+            .UnsupportedKey => "the key in ${l.key} is of a kind that is not supported: P-256, P-384, Ed25519, and RSA of 2048 to 4096 bits are",
+            .EmptyChain => "there is no certificate in ${l.cert}",
+            _ => "the certificate in ${l.cert} or its key in ${l.key} cannot be used: $e",
+        })
+    }
+}
+/// What both sides know of a certificate (RFC 5929, `tls-server-end-point`): its hash, by what it was signed with, but not by
+/// anything weaker than SHA-256. Nothing where that is not defined.
+priv fn binding_of(der: Vec<u8>) -> Vec<u8> {
+    let c = tls.Cert.parse(der) catch { _ => return [] }
+    match c.sig_alg {
+        .Ed25519 => [],
+        .RsaPkcs1Sha1 | .EcdsaSha1 => std.crypto.sha256(der).to_vec(),
+        .RsaPkcs1 { hash } | .RsaPss { hash } | .Ecdsa { hash } => match hash { .Sha256 => std.crypto.sha256(der).to_vec(), .Sha384 => std.crypto.sha384(der).to_vec(), .Sha512 => std.crypto.sha512(der).to_vec() },
+    }
+}
+fn close_keys(move k: Keys) { let Keys { server, bound: _, stamp: _, looked: _ } = move k; server.close() }
+/// Takes in new files. When they cannot be used, which may be because only one of them was replaced yet, the old ones stay.
+fn renew_keys(h: std.sync.Mutex<Common>, l: Locks, now: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let had: Option<str> = h.with { mut c =>
+        if c.keys.len_linear() == 0 || c.keys[0].looked + LOOK_AGAIN > now { .None } else { c.keys[0].looked = now; .Some(c.keys[0].stamp.clone()) }
+    }
+    let .Some(old) = had else { return }
+    let stamp = stamp_of(l) catch { _ => return }
+    if stamp == old { return }
+    let next: Result<Keys, str> = try { Result.Ok(load_keys(l, now)?) } catch { SqlError { msg, .. } => .Err(msg.clone()), e => .Err("$e") }
+    match move next {
+        .Ok(k) => {
+            let gone = h.with { mut c => std.mem.replace(mut c.keys[0], move k) }
+            close_keys(move gone)
+            std.sys.Stdio.eprintln("microcyte: the certificate in ${l.cert} is a new one")
+        }
+        .Err(why) => {
+            h.with { mut c => c.keys[0].stamp = stamp.clone() }
+            std.sys.Stdio.eprintln("microcyte: $why. The one from before stays in use.")
+        }
+    }
+}
+
+// -- connections ---------------------------------------------------------------
+
+/// A new one, and its number. 0 when there are no keys. `seed` is random and for this one alone.
+fn new_seal(h: std.sync.Mutex<Common>, direct: bool, seed: [u8; 32]) -> u64 {
+    h.with { mut c =>
+        if c.keys.len_linear() == 0 { return 0 }
+        let out = std.bytes.Bytes.new()
+        // The last byte that is not encrypted says that from now on all are.
+        if !direct { out.push_byte('S') }
+        let s = Seal { stage: .Greeting { hs: c.keys[0].server.handshake(seed) }, raw: std.bytes.Bytes.new(), out: move out, direct, bound: c.keys[0].bound.clone() }
+        match std.hot.try_box_new_shared<Seal>(move s) { .Ok(n) => n, .Err(back) => { end_seal(move back); 0 } }
+    }
+}
+priv fn end_stage(move s: Stage) { match move s { .Greeting { hs } => { let _ = hs.abort() }, .Open { session } => session.abort(), .Ended => {} } }
+priv fn end_seal(move s: Seal) { let Seal { stage, raw: _, out: _, direct: _, bound: _, suite: _, done: _ } = move s; end_stage(move stage) }
+/// Lets go of one. What it returns is the last that the client should hear.
+fn close_seal(n: u64) -> std.bytes.Bytes {
+    let last = std.bytes.Bytes.new()
+    if n == 0 { return last }
+    let .Some(s) = std.hot.try_box_into_inner<Seal>(n) else { return last }
+    let Seal { stage, raw: _, out, direct: _, bound: _, suite: _, done: _ } = move s
+    // What is encrypted after something that was not sent could not be read.
+    match move stage { .Open { session } => if out.len() == 0 { session.close_notify(mut last) } else { session.abort() }, other => end_stage(move other) }
+    last
+}
+/// What came from a client, decrypted. False when it did not keep to the rules: that is the end of it.
+fn seal_in(n: u64, came: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bool {
+    std.hot.try_with_box_mut<Seal, bool>(n, { mut s =>
+        s.raw.push_bytes(came.view_of())
+        let fine = s.read(mut plain)
+        if s.raw.len() == 0 { s.raw = std.bytes.Bytes.new() }
+        fine
+    }) ?? false
+}
+priv fn Seal.becomes(mut s: Seal, move next: Stage) { end_stage(std.mem.replace(mut s.stage, move next)) }
+priv fn Seal.read(mut s: Seal, mut plain: std.bytes.Bytes) -> bool {
+    while true {
+        match std.mem.replace(mut s.stage, .Ended) {
+            .Greeting { hs } => {
+                let next = try hs.step(mut s.raw, mut s.out)
+                match move next {
+                    .Ok(.NeedMore { hs: more }) => { s.becomes(.Greeting { hs: move more }); return true }
+                    .Ok(.Established { session, peer }) => {
+                        s.becomes(.Open { session: move session })
+                        s.suite = .Some(peer.suite)
+                        if s.direct && peer.alpn.is_none() { return false }
+                    }
+                    .Err(_) => return false,
+                }
+            }
+            .Open { session } => {
+                let got = try session.open(mut s.raw, mut plain, mut s.out)
+                s.becomes(.Open { session: move session })
+                match got {
+                    .Ok(.NeedMore) => return true,
+                    .Ok(.Data) | .Ok(.Handled) => {}
+                    // The socket is closed next. Nothing after this is from the client.
+                    .Ok(.PeerClosed) => { s.raw = std.bytes.Bytes.new(); return true }
+                    .Err(_) => return false,
+                }
+            }
+            .Ended => return false,
+        }
+    }
+    false
+}
+/// What to send next: encrypts some of `plain`. What was encrypted is taken out of there not each time, as the rest has to be
+/// moved for that, but once it is half of it.
+fn seal_out(n: u64, mut plain: std.bytes.Bytes) -> std.bytes.Bytes {
+    std.hot.try_with_box_mut<Seal, std.bytes.Bytes>(n, { mut s =>
+        if plain.len() > 0 && s.suite.is_some() {
+            match std.mem.replace(mut s.stage, .Ended) {
+                .Open { session } => {
+                    while s.done < plain.len() && s.out.len() < SEALED_AHEAD {
+                        let next = std.num.min(s.done + RECORD, plain.len())
+                        s.out.reserve(tls.sealed_len(next - s.done))
+                        if session.seal(plain.view_range(s.done, next), mut s.out) is .Err(_) { s.done = plain.len(); break }
+                        s.done = next
+                    }
+                    if s.done * 2 >= plain.len() { plain.consume(s.done); s.done = 0 }
+                    s.becomes(.Open { session: move session })
+                }
+                other => s.becomes(move other),
+            }
+        }
+        std.mem.take(mut s.out)
+    }) ?? std.bytes.Bytes.new()
+}
+/// Keeps what could not be sent yet.
+fn seal_back(n: u64, move rest: std.bytes.Bytes) { let _ = std.hot.try_with_box_mut<Seal, ()>(n, { mut s => s.out = move rest }) }
+/// What a login can be tied to, so that it is worth nothing to whoever stands in between with another certificate.
+fn seal_bound(n: u64) -> Vec<u8> { if n == 0 { [] } else { std.hot.try_with_box<Seal, Vec<u8>>(n, { s => s.bound.clone() }) ?? [] } }
+/// The name of what it is encrypted with, as in `pg_stat_ssl`.
+fn seal_suite(n: u64) -> str {
+    let suite: Option<tls.CipherSuite> = if n == 0 { .None } else { std.hot.try_with_box<Seal, Option<tls.CipherSuite>>(n, { s => s.suite }) ?? .None }
+    match suite {
+        .None => "",
+        .Some(.Aes128GcmSha256) => "TLS_AES_128_GCM_SHA256",
+        .Some(.Aes256GcmSha384) => "TLS_AES_256_GCM_SHA384",
+        .Some(.ChaCha20Poly1305Sha256) => "TLS_CHACHA20_POLY1305_SHA256",
+    }
+}
