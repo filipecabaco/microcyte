@@ -10,7 +10,7 @@ namespace microcyte
     GetByte, SetByte, GetBit, SetBit, TextFrom, BytesFrom, Recode, IntBytes, BytesInt,
     RegexpMatch, RegexpCount, RegexpInstr, RegexpLike, RegexpSplit, RegexpPart,
     // Times.
-    Age, AgeNow, MakeDate, MakeTime, MakeMoment, MakeSpan, JustifyHours, JustifyDays, JustifySpan, DateBin, DateAdd, DateTake, IsFinite, TruncSpan, TimeOfDay, Overlaps,
+    LocalNow, LocalTime, TimeNow, Age, AgeNow, MakeDate, MakeTime, MakeMoment, MakeZoned, MakeSpan, JustifyHours, JustifyDays, JustifySpan, DateBin, DateAdd, DateTake, IsFinite, TruncSpan, TimeOfDay, Overlaps,
     UuidNew, UuidVersion, UuidTime,
     // JSON.
     ArrayJson, JsonPairs, JsonbPairs, JsonPretty, JsonStrip, JsonStripText, JsonInsert, JsonSetLax,
@@ -127,7 +127,7 @@ priv const MORE: [(str, str, str, Fun); 319] = [
     ("regexp_replace", "ttti", "t", .RegexpReplace), ("regexp_replace", "tttii", "t", .RegexpReplace), ("regexp_replace", "tttiit", "t", .RegexpReplace),
 
     ("age", "pp", "S", .Plus(.Age)), ("age", "zz", "S", .Plus(.Age)), ("age", "p", "S", .Plus(.AgeNow)), ("age", "z", "S", .Plus(.AgeNow)), ("make_date", "iii", "d", .Plus(.MakeDate)), ("make_time", "iif", "m", .Plus(.MakeTime)),
-    ("make_timestamp", "iiiiif", "p", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiif", "z", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiift", "z", .Plus(.MakeMoment)), ("make_interval", "iiiiiif", "S", .Plus(.MakeSpan)),
+    ("make_timestamp", "iiiiif", "p", .Plus(.MakeMoment)), ("make_timestamptz", "iiiiif", "z", .Plus(.MakeZoned)), ("make_timestamptz", "iiiiift", "z", .Plus(.MakeZoned)), ("make_interval", "iiiiiif", "S", .Plus(.MakeSpan)),
     ("justify_hours", "S", "S", .Plus(.JustifyHours)), ("justify_days", "S", "S", .Plus(.JustifyDays)), ("justify_interval", "S", "S", .Plus(.JustifySpan)), ("date_bin", "Spp", "p", .Plus(.DateBin)), ("date_bin", "Szz", "z", .Plus(.DateBin)),
     ("date_add", "zS", "z", .Plus(.DateAdd)), ("date_add", "zSt", "z", .Plus(.DateAdd)), ("date_subtract", "zS", "z", .Plus(.DateTake)), ("date_subtract", "zSt", "z", .Plus(.DateTake)),
     ("isfinite", "d", "b", .Plus(.IsFinite)), ("isfinite", "z", "b", .Plus(.IsFinite)), ("isfinite", "p", "b", .Plus(.IsFinite)), ("isfinite", "S", "b", .Plus(.IsFinite)), ("date_trunc", "tS", "S", .Plus(.TruncSpan)), ("timeofday", "", "t", .Plus(.TimeOfDay)),
@@ -169,7 +169,7 @@ fn same_image(a: Value, b: Value) -> bool {
     }
 }
 priv fn parts_of(v: Value) -> Vec<Value> { if v is .Loose(xs) { [x.1.clone() for x in xs] } else { cells(v) } }
-fn More.wavers(f: More) -> bool { f is .Asked | .Sleep | .SleepUntil | .Blockers | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
+fn More.wavers(f: More) -> bool { f is .Asked | .Sleep | .SleepUntil | .Blockers | .EndBackend | .CancelBackend | .LsnNow | .SlotDrop | .Emit | .XidNow | .XidHad | .SnapNow | .XidAge | .RandomIn | .RandomNormal | .AgeNow | .LocalNow | .LocalTime | .TimeNow | .MakeZoned | .MomentFrom | .TimeOfDay | .ClientEncoding | .JsonPairs | .JsonbPairs | .ArrayJson | .UuidNew }
 
 // -- numbers -----------------------------------------------------------------
 
@@ -659,20 +659,19 @@ priv fn truncated(s: Span, unit: str) -> Span fails { SqlError } {
     if step == 0 { fail bad("22023", "unit \"$unit\" not recognized for type interval") }
     Span { months: s.months, days: s.days, us: if unit == "day" { 0 } else { s.us / step * step } }
 }
-priv fn only_utc(s: str) fails { SqlError } { if !(lower(s) is "utc" | "gmt" | "z" | "etc/utc") { fail unsupported("the time zone \"$s\"", 0) } }
 /// The two ends, the earlier one first. One that is null comes last.
-priv fn two_ends(a: Value, b: Value) -> Option<(i64, Value)> fails { SqlError } {
+priv fn two_ends(a: Value, b: Value, z: Zone) -> Option<(i64, Value)> fails { SqlError } {
     let .Int(from) = a else { return if b is .Int(to) { .Some((to, .Null)) } else { .None } }
     match b {
         .Int(to) => .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }),
-        .Span(s) => { let to = later(from, s)?; .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }) }
+        .Span(s) => { let to = z.later(from, s)?; .Some(if to < from { (to, .Int(from)) } else { (from, .Int(to)) }) }
         _ => .Some((from, .Null)),
     }
 }
 /// `OVERLAPS` of SQL, where what is not known can leave the answer open.
-priv fn overlap(vs: Vec<Value>) -> Value fails { SqlError } {
-    let .Some((a, b)) = two_ends(vs[0], vs[1])? else { return .Null }
-    let .Some((x, y)) = two_ends(vs[2], vs[3])? else { return .Null }
+priv fn overlap(vs: Vec<Value>, z: Zone) -> Value fails { SqlError } {
+    let .Some((a, b)) = two_ends(vs[0], vs[1], z)? else { return .Null }
+    let .Some((x, y)) = two_ends(vs[2], vs[3], z)? else { return .Null }
     if a == x { return if b.is_null() || y.is_null() { .Null } else { .Bool(true) } }
     let (from, to, other) = if a > x { (a, b, y) } else { (x, y, b) }
     let .Int(end) = other else { return .Null }
@@ -994,11 +993,22 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         .IntBytes | .BytesInt => .Null,
         .RegexpMatch | .RegexpCount | .RegexpInstr | .RegexpLike | .RegexpSplit | .RegexpPart => c.regexp_call(f, vs)?,
 
-        .Age => .Span(age(whole_of(vs[0]), whole_of(vs[1]))?),
-        .AgeNow => .Span(age(floor_div(c.now, DAY_US) * DAY_US, whole_of(vs[0]))?),
+        .LocalNow => .Int(db.zone.get().local(c.now)),
+        .LocalTime => .Int(floor_mod(db.zone.get().local(c.now), DAY_US)),
+        .TimeNow => db.zone.get().time_of_day(c.now),
+        .Age | .AgeNow => {
+            let home = db.zone.get()
+            let z = if types[0].is(.Timestamptz) { home } else { Zone {} }
+            .Span(if f is .Age { age(z.local(whole_of(vs[0])), z.local(whole_of(vs[1])))? } else { age(floor_div(home.local(c.now), DAY_US) * DAY_US, z.local(whole_of(vs[0])))? })
+        }
         .MakeDate => .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))?),
         .MakeTime => .Int(make_us(whole_of(vs[0]), whole_of(vs[1]), float_of(vs[2]))?),
-        .MakeMoment => { if vs.len() > 6 { only_utc(words_of(vs[6]))? }; .Int(make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))? * DAY_US + make_us(whole_of(vs[3]), whole_of(vs[4]), float_of(vs[5]))?) }
+        .MakeMoment | .MakeZoned => {
+            let local = make_days(whole_of(vs[0]), whole_of(vs[1]), whole_of(vs[2]))? * DAY_US + make_us(whole_of(vs[3]), whole_of(vs[4]), float_of(vs[5]))?
+            if f is .MakeMoment { return .Int(local) }
+            let home = db.zone.get()
+            .Int((if vs.len() > 6 { zone_made(words_of(vs[6]), home, local)? } else { home }).moment(local))
+        }
         .MakeSpan => {
             let n = [whole_of(vs[i]) for i in 0..6]
             let s = float_of(vs[6])
@@ -1016,11 +1026,11 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
             if is_endless(from) { fail bad("22008", "origin out of range") }
             .Int(from + floor_div(at - from, step) * step)
         }
-        .DateAdd | .DateTake => { if vs.len() > 2 { only_utc(words_of(vs[2]))? }; if vs[1] is .Span(s) { .Int(later(whole_of(vs[0]), if f is .DateAdd { s } else { s.neg()? })?) } else { .Null } }
+        .DateAdd | .DateTake => { let at = whole_of(vs[0]); let z = if vs.len() > 2 { zone_asked(vs[2], db.zone.get(), at)? } else { db.zone.get() }; if vs[1] is .Span(s) { .Int(z.later(at, if f is .DateAdd { s } else { s.neg()? })?) } else { .Null } }
         .IsFinite => .Bool(!(vs[0] is .Int(n) && is_endless(n))),
         .TruncSpan => if vs[1] is .Span(s) { .Span(truncated(s, lower(words_of(vs[0])))?) } else { .Null },
-        .TimeOfDay => { let now = c.clock(); .Text("${time_text(now, "Dy Mon DD HH24:MI:SS.US YYYY")?} UTC") }
-        .Overlaps => overlap(vs)?,
+        .TimeOfDay => { let now = c.clock(); .Text(c.time_text(db, now, true, "Dy Mon DD HH24:MI:SS.US YYYY TZ")?) }
+        .Overlaps => overlap(vs, if types[0].is(.Timestamptz) { db.zone.get() } else { Zone {} })?,
         .UuidNew => {
             let drawn = c.random()
             // The clock itself, and its microseconds where they keep those of one connection in order.
@@ -1074,9 +1084,9 @@ fn Ctx.more_call(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) ->
         }
         .Abbrev | .Host | .HostMask | .NetMask | .Network | .Broadcast | .MaskLength | .SetMask | .AddressFamily | .NetMerge | .SameFamily => address_call(f, vs, types)?,
         .NumberText => .Text(number_text(vs[0], words_of(vs[1]), 15)?), .RealText => .Text(number_text(vs[0], words_of(vs[1]), 6)?),
-        .SpanText => if vs[0] is .Span(s) { .Text(moment_text(0, .Some(s), words_of(vs[1]))?) } else { .Null },
+        .SpanText => if vs[0] is .Span(s) { .Text(moment_text(0, .Some(s), words_of(vs[1]), 0, "")?) } else { .Null },
         .NumberFrom => .Num(number_from(words_of(vs[0]), words_of(vs[1]))?),
-        .DayFrom | .MomentFrom => .Int(moment_from(words_of(vs[0]), words_of(vs[1]), f is .DayFrom)?),
+        .DayFrom | .MomentFrom => .Int(moment_from(words_of(vs[0]), words_of(vs[1]), f is .DayFrom, db.zone.get())?),
         .ClientEncoding => text("UTF8"),
         .SizeBytes => .Int(size_bytes(words_of(vs[0]))?),
     }

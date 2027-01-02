@@ -328,10 +328,21 @@ fn Parser.set(mut p: Parser) -> Statement fails { SqlError } {
         if m.read_only.is_some() || m.level == "" { fail unsupported("this SET SESSION CHARACTERISTICS", pos) }
         return .Set { name: "default_transaction_isolation", value: m.level.clone(), local: false }
     }
-    let name = if p.take_all(["time", "zone"]) { "timezone" } else {
+    let short = p.take_all(["time", "zone"])
+    let name = if short { "timezone" } else {
         let n = p.setting_name()?
         if !p.take("to") { p.need("=")? }
         n
+    }
+    if lower(name) == "timezone" {
+        if short && p.take("local") { return .Set { name: move name, value: "", local } }
+        if short && p.take("interval") {
+            let said = p.literal()?
+            if p.take("hour") { p.need("to")?; p.need("minute")? }
+            return .Set { name: move name, value: "INTERVAL '$said'", local }
+        }
+        if p.words[p.i].token is .Text("") { fail bad("22023", "invalid value for parameter \"TimeZone\": \"\"") }
+        if p.sees_at(1, ",") { fail bad("22023", "SET $name takes only one argument") }
     }
     let value = ""
     while true {
@@ -474,10 +485,7 @@ priv fn Parser.alter(mut p: Parser) -> Statement fails { SqlError } {
         if p.take_all(["owner", "to"]) { return .OwnDatabase { name: move name, to: p.user_name()? } }
         if p.take_all(["set", "tablespace"]) { p.tablespace()?; return .Nothing("ALTER DATABASE") }
         if p.sees("set") || p.sees("reset") {
-            let deed = p.kept_setting(name)?
-            // Ecto does this to every database that it creates, and it is so already.
-            if deed is .Setting { name: setting, value, .. } && setting == "timezone" && lower(value) is "utc" | "etc/utc" | "gmt" { return .Nothing("ALTER DATABASE") }
-            return .AlterRole { name: "*", deed: move deed }
+            return .AlterRole { name: "*", deed: p.kept_setting(name)? }
         }
         if p.take_all(["refresh", "collation", "version"]) { return .Say { tag: "ALTER DATABASE", notice: "version has not changed" } }
         return p.database_look(name)?

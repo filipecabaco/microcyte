@@ -59,8 +59,20 @@ fn show_money(n: i64) -> str {
     "${if n < 0 { "-" } else { "" }}$$$out.${pad((size % 100).to_i64(), 2)}"
 }
 
-/// `10:00:00+02`: the pair of the moment, as if of one day in UTC, and the seconds that the zone is west of it.
-fn parse_timetz(s: str) -> Value fails { SqlError } {
+/// `10:00:00+02`: the pair of the moment, as if of one day in UTC, and the seconds that the zone is west of it. Without a zone
+/// it is the one at home, as it is today or on the day that is there too.
+fn read_timetz(s: str, now: i64, home: Zone) -> Value fails { SqlError } {
+    let got = parse_timetz(s) catch { e => {
+        if e.code != "22007" { fail move e }
+        let m = read_moment(s, ty(.Timetz), now, home)?
+        if m.endless != 0 || !m.timed || (!m.dated && m.placed) { fail move e }
+        if m.exact is .Some(at) { return home.time_of_day(at) }
+        let .Some(z) = m.zone else { return if m.dated { home.time_of_day(home.moment(m.days * DAY_US + m.us)) } else { home.today_at(now, m.us) } }
+        return z.time_of_day(z.moment(m.days * DAY_US + m.us))
+    } }
+    if got.1 is .Some(west) { .Array([.Int(got.0 + west * 1_000_000), .Int(west)]) } else { home.today_at(now, got.0) }
+}
+priv fn parse_timetz(s: str) -> (i64, Option<i64>) fails { SqlError } {
     let wrong = bad("22007", "invalid input syntax for type time with time zone: \"$s\"")
     let w = s.trim()
     let at: u64 = 0
@@ -68,7 +80,8 @@ fn parse_timetz(s: str) -> Value fails { SqlError } {
     let us = parse_time(w[0..at]) catch { e => fail if e.code == "22007" { move wrong } else { move e } }
     let zone = w[at..w.len()].trim().clone()
     let west: i64 = 0
-    if !(lower(zone) is "" | "z" | "utc" | "gmt") {
+    if zone == "" { return (us, .None) }
+    if !(lower(zone) is "z" | "utc" | "gmt") {
         let sign: i64 = if zone.starts_with("+") { -1 } else if zone.starts_with("-") { 1 } else { fail move wrong }
         let digits = zone[1..zone.len()].clone()
         let parts: Vec<str> = [p.clone() for p in digits.split(":")]
@@ -79,16 +92,12 @@ fn parse_timetz(s: str) -> Value fails { SqlError } {
         if west > 57_540 { fail bad("22009", "time zone displacement out of range: \"$s\"") }
         west = west * sign
     }
-    .Array([.Int(us + west * 1_000_000), .Int(west)])
+    (us, .Some(west))
 }
 fn show_timetz(vs: Vec<Value>) -> str {
     let us = if vs[0] is .Int(n) { n } else { 0 }
     let west = if vs[1] is .Int(n) { n } else { 0 }
-    "${show_time(us - west * 1_000_000)}${show_zone(west)}"
-}
-priv fn show_zone(west: i64) -> str {
-    let n = if west < 0 { -west } else { west }
-    "${if west > 0 { "-" } else { "+" }}${pad(n / 3600, 2)}${if n % 3600 == 0 { "" } else { ":${pad(n / 60 % 60, 2)}" }}${if n % 60 == 0 { "" } else { ":${pad(n % 60, 2)}" }}"
+    "${show_time(us - west * 1_000_000)}${ahead_text(-west, false)}"
 }
 
 fn parse_point(s: str) -> Value fails { SqlError } {

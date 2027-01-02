@@ -106,15 +106,36 @@ fn Ctx.drawn(mut c: Ctx, mut db: Db, x: ExplainSpec, runs: bool) -> Vec<PlanStep
         c.generic = true
     }
     if x.kept { c.generic = true }
-    c.sketch = .Some(Sketch { runs, verbose: x.verbose })
-    if runs { c.trace = .Some(Trace { ran: std.Map.new() }) }
+    c.begin_drawing(x, runs)
     let inner = match x.st { .CreateTableAs { query, .. } if !runs => Statement.Select(query.clone()), .CreateView { query, .. } if !runs => Statement.Select(query.clone()), .Declare(d) => d.st.clone(), other => other.clone() }
     let a = c.run(mut db, inner)?
+    for n in a.notices { c.said.push(n.clone()) }
+    c.finish_drawing(runs, a.rows.len())
+}
+priv fn Ctx.begin_drawing(mut c: Ctx, x: ExplainSpec, runs: bool) {
+    c.sketch = .Some(Sketch { runs, verbose: x.verbose })
+    if runs { c.trace = .Some(Trace { ran: std.Map.new() }) }
+}
+/// The steps, the last of which gave so many rows.
+priv fn Ctx.finish_drawing(mut c: Ctx, runs: bool, gave: u64) -> Vec<PlanStep> {
     let .Some(s) = c.sketch.take() else { return [] }
     let steps = s.steps.clone()
-    if runs && steps.len() > 0 && steps[steps.len() - 1].operation != "" { let last = steps.len() - 1; steps[last].gave = .Some(a.rows.len()) }
-    for n in a.notices { c.said.push(n.clone()) }
+    if runs && steps.len() > 0 && steps[steps.len() - 1].operation != "" { let last = steps.len() - 1; steps[last].gave = .Some(gave) }
     steps
+}
+/// `EXPLAIN` of a query in a function, if that changes nothing.
+fn Ctx.explained(mut c: Ctx, db: Db, x: ExplainSpec, q: Select) -> Option<Answer> needs { Machine } fails { SqlError } {
+    c.begin_drawing(x, x.analyze)
+    let b = c.binder()
+    let plan = b.select(db, q)?
+    known(db, mut plan, c.me)?
+    if x.analyze && query_writes(plan) { return .None }
+    c.base = 0
+    c.draw_query(db, plan, false)
+    let gave = if x.analyze { c.query(db, plan)?.len() } else { 0u64 }
+    let steps = c.finish_drawing(x.analyze, gave)
+    let ran: Option<std.Map<str, Ran>> = if c.trace.take() is .Some(t) { .Some(t.ran.clone()) } else { .None }
+    .Some(return_rows(c, db, x, ran, -1, -1, steps))
 }
 /// The places that are counted from now on are those of one more statement.
 priv fn Ctx.next_drawing(mut c: Ctx) -> str {

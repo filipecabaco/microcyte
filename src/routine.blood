@@ -488,7 +488,7 @@ priv fn Routine.look(mut r: Routine, c: Ctx, l: Look) fails { SqlError } {
             r.settings.retain({ s => s.0 != name })
             if value is .Some(v) {
                 if !(c.settings.any({ s => lower(s.0) == name }) || name.contains(".") || quiet_setting(name)) { fail bad("42704", "unrecognized configuration parameter \"$name\"") }
-                r.settings.push((name.clone(), if quiet_setting(name) { fitted(name, v)? } else { v.clone() }))
+                r.settings.push((name.clone(), if has_form(name) { fitted(name, v)? } else { v.clone() }))
             }
         }
     }

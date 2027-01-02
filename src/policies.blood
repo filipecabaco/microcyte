@@ -90,6 +90,7 @@ fn bar_nodes(bars: Vec<Bar>, mut into: Vec<Node>) { for x in bars { conjuncts(x.
 fn Ctx.bars(mut c: Ctx, db: Db, who: Who, at: u64, cmd: str, check: bool) -> Vec<Bar> fails { SqlError } {
     if c.planning || !db.tables[at].state.contains("r") { return [] }
     let b = c.binder()
+    b.fixed = true
     b.who = who.clone()
     b.bars(db, db.tables[at], cmd, check)?
 }

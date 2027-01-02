@@ -129,8 +129,8 @@ fn Server.command(mut s: Server, mut c: Conn, sql: str) -> str needs { Machine }
         "READ_REPLICATION_SLOT" => {
             let name = o.name()?
             o.ends()?
-            let db = s.slots[c.slot].db[0]
-            if db.news.len() > 0 && db.news[0].slots.any({ x => x.name == name }) { fail bad("0A000", "cannot use READ_REPLICATION_SLOT with a logical replication slot") }
+            let news = s.slots[c.slot].db[0].news
+            if news.len() > 0 && news[0].slots.any({ x => x.name == name }) { fail bad("0A000", "cannot use READ_REPLICATION_SLOT with a logical replication slot") }
             "select null::text as slot_type, null::text as restart_lsn, null::int8 as restart_tli"
         }
         "TIMELINE_HISTORY" => fail bad("58P01", "could not open file \"pg_wal/${if o.i < o.all.len() { lpad_zero(o.all[o.i].text, 8) } else { "" }}.history\": No such file or directory"),
@@ -245,7 +245,7 @@ fn Server.hears(mut s: Server, mut c: Conn, tag: u8, body: Vec<u8>) needs { Mach
             say_tag(mut c.outbox, "COPY 0")
             say_tag(mut c.outbox, "START_REPLICATION")
             c.phase = .Ready
-            say_ready(mut c.outbox, c.session)
+            say_ready(mut c.outbox, mut c.session)
         }
         'X' => { c.closing = true }
         _ => { say_error(mut c.outbox, "FATAL", bad("08P01", "invalid standby message type \"${std.text.from_utf8_lossy([tag])}\""), ""); c.closing = true }

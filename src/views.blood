@@ -123,7 +123,7 @@ fn Ctx.create_view(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machi
         if !is_view { fail bad("42809", "\"${name.name}\" is not a view") }
     }
     if there.is_none() { db.free_of_types(schema, name.name, c.me)? }
-    let b = Binder { me: c.me, noting: true }
+    let b = Binder { me: c.me, noting: true, fixed: true }
     // One that keeps rows gets those that whoever makes it can see.
     if materialized && !empty { let own = c.binder(); b.who = own.who.clone(); b.crew = own.crew.clone(); b.secure = own.secure }
     let plan = b.select(db, query)?

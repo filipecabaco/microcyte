@@ -96,6 +96,8 @@ pub struct Db {
     casts: bool = false,
     /// Whether there may be rules.
     ruled: bool = false,
+    /// The time zone of whoever it works for at the moment, and the text of a statement in another one than UTC that stores expressions.
+    zone: std.cell.Cell<Zone> = std.cell.Cell.new(Zone {}), making: Option<str> = .None,
     /// Where the statement at hand looks for names without a schema. Set before each, from its connection.
     search: Vec<i64> = [PUBLIC],
     /// The schema of the temporary tables of that connection.

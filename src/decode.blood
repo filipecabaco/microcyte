@@ -11,7 +11,7 @@ pub struct Asks {
     books: Vec<str> = [], binary: bool = false, messages: bool = false,
 }
 /// `told` are the shapes that the other side knows by now.
-pub struct Teller { asks: Asks, told: Vec<u64> = [], routes: std.Map<u64, Route> = std.Map.new() }
+pub struct Teller { home: Zone = Zone {}, asks: Asks, told: Vec<u64> = [], routes: std.Map<u64, Route> = std.Map.new() }
 /// How a publication shows a table: the table that stands for it, with the places of its columns in a row, and the rows that it has.
 pub struct Route { as_: Shape, places: Vec<u64>, test_: Vec<Node>, actions: u8, home: bool }
 
@@ -111,6 +111,8 @@ fn read_asks(plugin: str, all: Vec<(str, Option<str>)>) -> Asks fails { SqlError
 /// What is said about a transaction, each with its place in the log.
 fn Teller.tell(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage) -> Vec<(i64, Vec<u8>)> needs { Machine } fails { SqlError } {
     let out: Vec<(i64, Vec<u8>)> = []
+    c.zoned(db)
+    t.home = db.zone.get()
     let least = if d.loose { 0u64 } else { 1u64 }
     if least == 1 { out.push((d.from_, t.opens(d))) }
     let i: i64 = 0
@@ -125,7 +127,6 @@ fn Teller.tell(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage) -> Vec<(i
     out
 }
 priv fn bytes_of(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(s); out }
-priv fn stamp(us: i64) -> str { show_value(.Int(us), ty(.Timestamptz)) }
 priv fn Teller.opens(t: Teller, d: Passage) -> Vec<u8> {
     match t.asks.plugin {
         "pgoutput" => { let o = std.bytes.Bytes.new(); o.push_byte('B'); push_i64(mut o, d.to); push_i64(mut o, d.when - EPOCH_US); push_i32(mut o, d.number & 0xffff_ffff); o.view_of().to_vec() }
@@ -136,12 +137,12 @@ priv fn Teller.opens(t: Teller, d: Passage) -> Vec<u8> {
 priv fn Teller.closes(t: Teller, d: Passage) -> Vec<u8> {
     match t.asks.plugin {
         "pgoutput" => { let o = std.bytes.Bytes.new(); o.push_byte('C'); o.push_byte(0); push_i64(mut o, d.to); push_i64(mut o, d.to); push_i64(mut o, d.when - EPOCH_US); o.view_of().to_vec() }
-        "test_decoding" => bytes_of("COMMIT${if t.asks.xids { " ${d.number}" } else { "" }}${if t.asks.stamps { " (at ${stamp(d.when)})" } else { "" }}"),
+        "test_decoding" => bytes_of("COMMIT${if t.asks.xids { " ${d.number}" } else { "" }}${if t.asks.stamps { " (at ${t.home.show(d.when, false)})" } else { "" }}"),
         _ => bytes_of("{\"action\":\"C\"${t.about(d)}}"),
     }
 }
 /// What wal2json says of the transaction with each change.
-priv fn Teller.about(t: Teller, d: Passage) -> str { "${if t.asks.xids { ",\"xid\":${d.number & 0xffff_ffff}" } else { "" }}${if t.asks.stamps { ",\"timestamp\":\"${stamp(d.when)}\"" } else { "" }}" }
+priv fn Teller.about(t: Teller, d: Passage) -> str { "${if t.asks.xids { ",\"xid\":${d.number & 0xffff_ffff}" } else { "" }}${if t.asks.stamps { ",\"timestamp\":\"${t.home.show(d.when, false)}\"" } else { "" }}" }
 
 priv fn Teller.change(mut t: Teller, mut c: Ctx, db: Db, n: News, d: Passage, x: Happening, at: i64, mut out: Vec<(i64, Vec<u8>)>) needs { Machine } fails { SqlError } {
     if t.asks.plugin == "pgoutput" { t.binary_change(mut c, db, n, d, x, at, mut out)?; return }

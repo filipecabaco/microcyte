@@ -15,7 +15,7 @@ priv fn calm(n: Node) -> bool {
         .Cast { x, .. } => calm(x),
         .Math { l, r, .. } => calm(l) && calm(r),
         .Coalesce(xs) | .List(xs) => xs.all({ x => calm(x) }),
-        .Call { f, args, types } => args.all({ x => calm(x) }) && (f is .Now | .Today || steady(f, types)),
+        .Call { f, args, types } => args.all({ x => calm(x) }) && (f is .Now | .Today | .Plus(.LocalNow) || steady(f, types)),
         _ => false,
     }
 }

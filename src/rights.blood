@@ -240,6 +240,9 @@ fn Ctx.account(mut c: Ctx, mut db: Db, deed: AccountDeed, names: Vec<str>, chang
     let own = deed is .Alter && name == c.entered && change.all.is_none() && change.creates.is_none() && change.enters.is_none() && change.makes.is_none()
     if !own { c.far("${match deed { .Create => "CREATE ROLE", _ => "ALTER ROLE" }}", change.password.is_none())? }
     let salt = c.random()
+    // It is kept as a moment of UTC.
+    let change = change.clone()
+    if change.until is .Some(s) && s != "infinity" { let at = ty(.Timestamptz); let when = show_value(read_when(s, at, c.now, db.zone.get())?, at); change.until = .Some(move when) }
     let lines = if c.users is .Some(v) { v.changed(by, name, deed is .Create, change, salt[0..16].to_vec())? } else { "" }
     c.stage(lines)
     if change.password is .Some(.None) { out.notices.push("role \"$name\" has no password and cannot log in") }

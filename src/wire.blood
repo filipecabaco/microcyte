@@ -19,7 +19,7 @@ fn say_signal(mut out: std.bytes.Bytes, s: Signal) {
 fn open_message(mut out: std.bytes.Bytes, tag: u8) -> u64 { out.push_byte(tag); let at = out.len(); out.push_u32_be(0); at }
 fn close_message(mut out: std.bytes.Bytes, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
 
-fn say_welcome(mut out: std.bytes.Bytes, s: Session, secret: i64) {
+fn say_welcome(mut out: std.bytes.Bytes, mut s: Session, secret: i64) {
     let m = open_message(mut out, 'R')
     push_i32(mut out, 0)
     close_message(mut out, m)
@@ -27,11 +27,12 @@ fn say_welcome(mut out: std.bytes.Bytes, s: Session, secret: i64) {
         if s.setting(name) is .Some(i) { say_setting(mut out, name, s.settings[i].1) }
     }
     say_setting(mut out, "session_authorization", s.login())
+    let _ = s.news()
     let k = open_message(mut out, 'K')
     push_i32(mut out, s.pid)
     push_i32(mut out, secret)
     close_message(mut out, k)
-    say_ready(mut out, s)
+    say_ready(mut out, mut s)
 }
 fn say_setting(mut out: std.bytes.Bytes, name: str, value: str) {
     let m = open_message(mut out, 'S')
@@ -39,7 +40,8 @@ fn say_setting(mut out: std.bytes.Bytes, name: str, value: str) {
     push_cstr(mut out, value)
     close_message(mut out, m)
 }
-fn say_ready(mut out: std.bytes.Bytes, s: Session) {
+fn say_ready(mut out: std.bytes.Bytes, mut s: Session) {
+    for (name, value) in s.news() { say_setting(mut out, name, value) }
     let m = open_message(mut out, 'Z')
     out.push_byte(match s.state { .Idle => 'I', .Open => 'T', .Failed => 'E' })
     close_message(mut out, m)

@@ -822,6 +822,8 @@ fn Binder.set_args(mut b: Binder, db: Db, call: Expr, f: SetFun, shown: str, own
                 let t = ty(if apart.any({ t => t.is(.Timestamp) }) && !apart.any({ t => t.is(.Timestamptz) }) { .Timestamp } else { .Timestamptz })
                 if all.len() < 3 || !(types[2].is(.Interval) || types[2].is(.Unknown)) || (all.len() > 3 && !t.is(.Timestamptz)) { fail move wrong }
                 for i in 0..all.len() { let to = if i < 2 { t } else if i == 2 { ty(.Interval) } else { ty(.Text) }; if !turns_into(types[i], to) { fail move wrong }; nodes.push(convert(db, all[i].clone(), to, -1, false, b.me)?) }
+                // The zone of whoever asks counts the days.
+                if all.len() == 3 && t.is(.Timestamptz) { nodes.push(.Const(.Bool(true))) }
                 gives.push(one(shown, t))
                 return (move nodes, move gives)
             }

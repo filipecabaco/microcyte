@@ -95,7 +95,7 @@ priv fn add_column(mut db: Db, mut t: Table, spec: ColumnSpec, me: u64) fails { 
     }
     if spec.default is .Some(e) {
         if col.default != "" || spec.identity != "" { fail bad("42601", "multiple default values specified for column \"${spec.name}\" of table \"${t.name}\"") }
-        col.default = numbered(db, e, me)? ?? db.fixed_text(default_text(e, spec.default_text, col.ty), me)?
+        col.default = numbered(db, e, me)? ?? db.fixed_text(default_text(db, e, spec.default_text, col.ty), me)?
         // One that cannot be stored in the column is refused now.
         let _ = default_node(db, 0, col, me)?
     }
@@ -149,9 +149,14 @@ fn Ctx.make_columns(mut c: Ctx, db: Db, made: Vec<(u64, Node)>, mut row: Vec<Val
     for i in 0..made.len() { row[made[i].0] = c.eval(db, made[i].1, row)? }
     c.base = base
 }
-priv fn default_text(e: Expr, written: str, t: Ty) -> str { if e is .Text(s) {
+priv fn default_text(db: Db, e: Expr, written: str, t: Ty) -> str { if e is .Text(s) {
     // As it was understood: `10 MONTH` is `10 mons`.
     let t = t.base()
+    // One without a time zone gets it, and `today` is the day on which this was said.
+    if t.is_time() {
+        let read: Result<Value, SqlError> = try read_when(s, t, db.now, db.zone.get())
+        if read is .Ok(v) { return "'${show_value(v, t)}'::${format_type(t, -1)}" }
+    }
     if t.is(.Interval) || t.is(.Time) || t.is(.Timetz) || t.is(.Money) || t.is(.Inet) || t.is(.Cidr) || t.is(.Macaddr) || t.is(.Point) { let read: Option<Value> = try { .Some(parse_value(s, t)?) } catch { _ => .None }; if read is .Some(v) { return "'${show_value(v, t)}'::${format_type(t, -1)}" } }
     "$written::${format_type(t, -1)}"
 } else { written.clone() } }
@@ -851,7 +856,7 @@ priv fn Ctx.set_type(mut c: Ctx, mut db: Db, mut t: Table, name: str, to: Ty, mo
     if was.default != "" {
         let e = parse_expr(was.default)?
         // A literal is written with its type, which is another one now.
-        if e is .Cast { x: .Text(s), .. } { t.columns[k].default = default_text(.Text(s.clone()), "'${s.replace("'", "''")}'", to) }
+        if e is .Cast { x: .Text(s), .. } { t.columns[k].default = default_text(db, .Text(s.clone()), "'${s.replace("'", "''")}'", to) }
         if !db.stores(was.ty, to, c.me) { fail bad("42804", "default for column \"$name\" cannot be cast automatically to type ${to.name()}") }
         let _ = default_node(db, t.oid, t.columns[k], c.me) catch { _ => fail bad("42804", "default for column \"$name\" cannot be cast automatically to type ${to.name()}") }
     }
@@ -1050,7 +1055,7 @@ fn Ctx.alter_one(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine
                 let .Some(k) = t.column(column) else { fail bad("42703", "column \"$column\" of relation \"$name\" does not exist") }
                 if t.columns[k].made_of != "" { fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is a generated column", hint: if value.is_none() { "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead." } else { "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead." } } }
                 if t.columns[k].identity != "" { fail SqlError { code: "42601", msg: "column \"$column\" of relation \"$name\" is an identity column", hint: if value.is_none() { "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead." } else { "" } } }
-                t.columns[k].default = if value is .Some(e) { numbered(db, e, c.me)? ?? db.fixed_text(default_text(e, text, t.columns[k].ty), c.me)? } else { "" }
+                t.columns[k].default = if value is .Some(e) { numbered(db, e, c.me)? ?? db.fixed_text(default_text(db, e, text, t.columns[k].ty), c.me)? } else { "" }
                 let _ = default_node(db, oid, t.columns[k], c.me)?
             }
             .SetNotNull { name: column, on } => {

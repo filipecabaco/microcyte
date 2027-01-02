@@ -73,6 +73,7 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
     s.read_only = r.read_only
     s.opened = r.opened
     s.unnamed = r.unnamed
+    let _ = s.news()
     Conn { fd: id, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), phase: .Ready, session: move s, portals: Map.new(), secret: r.secret, number: r.number, since: r.since, since_when: r.since_when, slot: r.slot, proved: r.proved, own: if r.confined { r.database.clone() } else { "" } }
 }
 

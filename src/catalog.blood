@@ -41,7 +41,7 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 351] = [
+const SIGS: [(str, str, str, Fun); 364] = [
     ("jsonb_object_field", "jt", "j", .JsonGet), ("json_object_field", "Jt", "J", .JsonGet), ("jsonb_object_field_text", "jt", "t", .JsonGetText), ("json_object_field_text", "Jt", "t", .JsonGetText),
     ("jsonb_array_element", "ji", "j", .JsonAt), ("json_array_element", "Ji", "J", .JsonAt), ("jsonb_array_element_text", "ji", "t", .JsonAtText), ("json_array_element_text", "Ji", "t", .JsonAtText),
     ("jsonb_contains", "jj", "b", .JsonContains), ("jsonb_exists", "jt", "b", .JsonHasKey), ("jsonb_exists_any", "jT", "b", .JsonHasAny), ("jsonb_exists_all", "jT", "b", .JsonHasAll), ("jsonb_concat", "jj", "j", .JsonJoin), ("jsonb_delete_path", "jT", "j", .JsonCut),
@@ -76,8 +76,8 @@ const SIGS: [(str, str, str, Fun); 351] = [
     ("lastval", "", "I", .Lastval),
     ("current_schemas", "b", "T", .CurrentSchemas),
     ("length", "y", "i", .ByteLength), ("octet_length", "y", "i", .ByteLength), ("octet_length", "t", "i", .ByteLength), ("encode", "yt", "t", .Encode), ("decode", "tt", "y", .Decode), ("sha256", "y", "y", .Sha256),
-    ("extract", "tS", "n", .Extract), ("extract", "tm", "n", .Extract), ("date_part", "tS", "f", .DatePart), ("date_part", "tm", "f", .DatePart),
-    ("current_setting", "tb", "t", .Setting), ("set_config", "ttb", "t", .SetSetting), ("pg_advisory_lock", "I", "v", .Lock), ("pg_advisory_lock", "ii", "v", .Lock),
+    ("extract", "tS", "n", .Extract), ("extract", "tm", "n", .Extract), ("extract", "tZ", "n", .Extract), ("date_part", "tS", "f", .DatePart), ("date_part", "tm", "f", .DatePart), ("date_part", "tZ", "f", .DatePart),
+    ("date_trunc", "tzt", "z", .DateTrunc),     ("current_setting", "tb", "t", .Setting), ("set_config", "ttb", "t", .SetSetting), ("pg_advisory_lock", "I", "v", .Lock), ("pg_advisory_lock", "ii", "v", .Lock),
     ("pg_try_advisory_lock", "I", "b", .TryLock), ("pg_try_advisory_lock", "ii", "b", .TryLock), ("pg_advisory_xact_lock", "I", "v", .LockXact), ("pg_advisory_xact_lock", "ii", "v", .LockXact),
     ("pg_try_advisory_xact_lock", "I", "b", .TryLockXact), ("pg_try_advisory_xact_lock", "ii", "b", .TryLockXact), ("pg_advisory_unlock", "I", "b", .Unlock), ("pg_advisory_unlock", "ii", "b", .Unlock),
     ("pg_advisory_unlock_all", "", "v", .UnlockAll), ("pg_advisory_lock_shared", "I", "v", .LockShared), ("pg_advisory_lock_shared", "ii", "v", .LockShared),
@@ -96,9 +96,9 @@ const SIGS: [(str, str, str, Fun); 351] = [
     ("abs", "6", "6", .Abs), ("abs", "g", "g", .Abs), ("json_extract_path", "Jt*", "J", .JsonPath), ("json_extract_path_text", "Jt*", "t", .JsonPathText), ("abs", "i", "i", .Abs), ("abs", "I", "I", .Abs), ("abs", "n", "n", .Abs), ("abs", "f", "f", .Abs), ("round", "n", "n", .Round), ("round", "f", "f", .Round), ("round", "ni", "n", .RoundTo),
     ("ceil", "n", "n", .Ceil), ("ceil", "f", "f", .Ceil), ("ceiling", "n", "n", .Ceil), ("ceiling", "f", "f", .Ceil), ("floor", "n", "n", .Floor), ("floor", "f", "f", .Floor), ("trunc", "n", "n", .Trunc), ("trunc", "f", "f", .Trunc),
     ("sqrt", "f", "f", .Sqrt), ("sqrt", "n", "n", .Sqrt), ("power", "ff", "f", .Power), ("power", "nn", "n", .Power), ("pow", "ff", "f", .Power), ("pow", "nn", "n", .Power), ("sign", "n", "n", .Sign), ("sign", "f", "f", .Sign), ("ln", "f", "f", .Ln), ("ln", "n", "n", .Ln), ("exp", "n", "n", .Exp), ("exp", "f", "f", .Exp), ("random", "", "f", .Random),
-    ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Plus(.Asked)), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
+    ("now", "", "z", .Now), ("current_timestamp", "", "z", .Now), ("localtimestamp", "", "p", .Plus(.LocalNow)), ("localtime", "", "m", .Plus(.LocalTime)), ("current_time", "", "Z", .Plus(.TimeNow)), ("transaction_timestamp", "", "z", .Now), ("statement_timestamp", "", "z", .Plus(.Asked)), ("clock_timestamp", "", "z", .Clock), ("current_date", "", "d", .Today),
     ("date_trunc", "tz", "z", .DateTrunc), ("date_trunc", "tp", "p", .DateTrunc), ("extract", "tz", "n", .Extract), ("extract", "tp", "n", .Extract), ("extract", "td", "n", .Extract), ("date_part", "tz", "f", .DatePart),
-    ("date_part", "tp", "f", .DatePart), ("to_timestamp", "f", "z", .ToTimestamp), ("timezone", "tz", "p", .AtZone), ("timezone", "tp", "z", .AtZone),
+    ("date_part", "tp", "f", .DatePart), ("to_timestamp", "f", "z", .ToTimestamp), ("timezone", "tz", "p", .AtZone), ("timezone", "tp", "z", .AtZone), ("timezone", "tZ", "Z", .AtZone), ("timezone", "Sz", "p", .AtZone), ("timezone", "Sp", "z", .AtZone), ("timezone", "SZ", "Z", .AtZone), ("timezone", "z", "p", .AtZone), ("timezone", "p", "z", .AtZone), ("timezone", "Z", "Z", .AtZone),
     ("gen_random_uuid", "", "u", .NewUuid), ("version", "", "t", .Version), ("current_database", "", "N", .CurrentDatabase), ("current_catalog", "", "N", .CurrentDatabase), ("current_user", "", "N", .CurrentUser),
     ("session_user", "", "N", .SessionUser), ("current_schema", "", "N", .CurrentSchema), ("pg_typeof", "a", "R", .PgTypeof),
     ("jsonb_build_object", "a*", "j", .JsonBuildObject), ("jsonb_build_object", "", "j", .JsonBuildObject), ("json_build_object", "a*", "J", .TextObject), ("jsonb_build_array", "a*", "j", .JsonBuildArray),
@@ -120,7 +120,7 @@ const SIGS: [(str, str, str, Fun); 351] = [
 fn letter(t: Ty) -> str {
     if t.array { return "r" }
     match t.kind {
-        .Text | .Varchar => "t", .Name => "N", .Char => "t", .Int2 | .Int4 => "i", .Int8 => "I", .Numeric => "n", .Float8 => "f", .Bool => "b", .Jsonb => "j", .Json => "J", .Date => "d", .Timestamp => "p", .Timestamptz => "z",
+        .Text | .Varchar => "t", .Name => "N", .Char => "t", .Int2 | .Int4 => "i", .Int8 => "I", .Numeric => "n", .Float8 => "f", .Bool => "b", .Jsonb => "j", .Json => "J", .Date => "d", .Timestamp => "p", .Timestamptz => "z", .Timetz => "Z",
         .Bpchar => "t", .Float4 => "f",
         .Oid => "o", .Regclass => "c", .Regtype => "R", .Uuid => "u", .Bytea => "y", .Time => "m", .Interval => "S", .Citext => "C", _ => "?",
     }
@@ -129,7 +129,7 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
     match l {
         't' => ty(.Text), 'N' => ty(.Name), 'i' => ty(.Int4), 'I' => ty(.Int8), 'n' => ty(.Numeric), 'f' => ty(.Float8), 'b' => ty(.Bool), 'j' => ty(.Jsonb), 'J' => ty(.Json), 'd' => ty(.Date),
         'z' => ty(.Timestamptz), 'p' => ty(.Timestamp), 'o' => ty(.Oid), 'c' => ty(.Regclass), 'R' => ty(.Regtype), 'u' => ty(.Uuid), 'v' => ty(.Void), 'T' => array_of(.Text),
-        'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
+        'Z' => ty(.Timetz), 'B' => ty(.Char), 'U' => array_of(.Char), 'W' => vector_type(), 'Q' => sought_type(), 'K' => ty(.Regconfig), 'D' => ty(.Regdictionary), 'g' => ty(.Float4), 'w' => array_of(.Float4),
         'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
         'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet), '5' => ty(.Cidr), '8' => path_type(), '0' => ty(.Lsn), '6' => ty(.Int2), '1' => ty(.Xid), '2' => ty(.Xid8), '3' => ty(.Snapshot), '7' => ty(.Varbit), 'L' => first.base().list(), _ => given,
     }

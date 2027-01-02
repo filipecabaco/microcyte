@@ -20,7 +20,8 @@ fn assignable(db: Db, move x: Bound, col: Column, pos: Pos, me: u64) -> Node fai
     }
     convert(db, move x, col.ty, col.modifier, false, me) catch { e => fail placed(move e, pos) }
 }
-fn binder(me: u64) -> Binder { Binder { me } }
+/// A binder for an expression that is stored.
+fn binder(me: u64) -> Binder { Binder { me, fixed: true } }
 /// The default of a column, which is kept as text.
 fn default_node(db: Db, oid: i64, col: Column, me: u64) -> Node fails { SqlError } {
     if col.identity != "" {

@@ -168,11 +168,11 @@ select * from microcyte_ports;</code></pre>
         <ul class="no">
           <li>Encrypted connections (TLS)</li>
           <li>Other extensions, and functions in C</li>
-          <li>Time zones other than UTC, and sorting other than by bytes</li>
+          <li>Sorting other than by bytes, and ICU</li>
           <li><code>xml</code>, multiranges, and shapes other than <code>point</code></li>
           <li>Permanent replication slots, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
           <li>Numbers with more than 28 digits</li>
-          <li>Two writers at once in the same database: they take turns</li>
+          <li>Two transactions at once that change what tables are: they take turns</li>
           <li>GIN and GiST indexes are accepted, but searches do not use them</li>
         </ul>
       </div>

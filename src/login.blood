@@ -177,7 +177,7 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     for b in drawn { c.secret = c.secret * 256 + b.to_i64() }
     s.by_pid.insert(c.session.pid, c.fd)
     c.phase = .Ready
-    say_welcome(mut c.outbox, c.session, c.secret)
+    say_welcome(mut c.outbox, mut c.session, c.secret)
 }
 /// The settings in the `options` of a client: `-c name=value` or `--name=value`, where `\` takes the next character as it is.
 priv fn read_options(s: str) -> Vec<(str, str)> fails { SqlError } {

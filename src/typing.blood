@@ -251,7 +251,7 @@ priv fn Ctx.add_field(c: Ctx, db: Db, mut o: Object, f: FieldSpec) fails { SqlEr
 }
 /// The default of a domain as it is kept.
 priv fn Ctx.domain_default(c: Ctx, db: Db, e: Expr, text: str, t: Ty, modifier: i64) -> str fails { SqlError } {
-    let out = numbered(db, e, c.me)? ?? db.fixed_text(default_text(e, text, t.base()), c.me)?
+    let out = numbered(db, e, c.me)? ?? db.fixed_text(default_text(db, e, text, t.base()), c.me)?
     let _ = default_node(db, 0, Column { name: "", ty: t.base(), modifier, not_null: false, default: out.clone(), identity: "" }, c.me)?
     out
 }

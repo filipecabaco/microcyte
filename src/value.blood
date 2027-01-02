@@ -69,15 +69,7 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
         .Xid8 => { let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => fail malformed(t, s), _ => fail unsupported("an xid8 above 9223372036854775807", 0) }; if n < 0 { fail unsupported("an xid8 above 9223372036854775807", 0) }; .Int(n) }
         .Lsn => .Int(read_lsn(s) ?? fail malformed(t, s)),
         .Snapshot => .Text(read_snapshot(s) ?? fail malformed(t, s)),
-        .Date => {
-            if parse_moment(s) is .Some((us, _)) { return .Int(floor_div(us, DAY_US)) }
-            let m = read_moment(s, t, 0)?
-            m.as_value(s, t)?
-        }
-        .Timestamp | .Timestamptz => {
-            if parse_moment(s) is .Some((us, offset)) { return .Int(if t.kind is .Timestamptz { us - offset } else { us }) }
-            read_moment(s, t, 0)?.as_value(s, t)?
-        }
+        .Date | .Timestamp | .Timestamptz => read_when(s, t, 0, Zone {})?,
         .Bytea => .Bytes(parse_bytes(s)?),
         .Time => .Int(parse_time(s)?),
         .Interval => .Span(parse_span(s) catch { e => fail if e.code == "22008" { bad("22015", "interval field value out of range: \"$s\"") } else { move e } }),
@@ -90,7 +82,7 @@ fn parse_value(s: str, t: Ty) -> Value fails { SqlError } {
         .Float4 => .Float(parse_real(s)?),
         .Bpchar => .Padded(s.clone()),
         .Bit | .Varbit => .Text(parse_bits(s, t)?),
-        .Timetz => parse_timetz(s)?,
+        .Timetz => read_timetz(s, 0, Zone {})?,
         .Money => .Int(parse_money(s)?),
         .Inet | .Cidr => parse_address(s, t)?,
         .Macaddr => parse_mac(s)?,
@@ -254,8 +246,8 @@ fn show_date(days: i64) -> str {
     "${pad(if y > 0 { y } else { 1 - y }, 4)}-${pad(m, 2)}-${pad(d, 2)}${if y > 0 { "" } else { " BC" }}"
 }
 /// Reads `2026-01-02`, with ` 03:04:05.6` or `T03:04`, and `Z` or `+01:30`, which is how programs write it. Answers
-/// microseconds, and those of the offset. Everything else is for `read_moment`.
-priv fn parse_moment(w: str) -> Option<(i64, i64)> {
+/// microseconds, and those of the offset if there is one. Everything else is for `read_moment`.
+fn parse_moment(w: str) -> Option<(i64, Option<i64>)> {
     let b: [u8] = w
     let n = b.len()
     if n < 10 || b[4] != '-' || b[7] != '-' { return .None }
@@ -263,7 +255,7 @@ priv fn parse_moment(w: str) -> Option<(i64, i64)> {
     let (y, m, d) = civil_of(day)
     if y < 1 || m != two_digits(b, 5)? || d != two_digits(b, 8)? { return .None }
     let us = day * DAY_US
-    if n == 10 { return .Some((us, 0)) }
+    if n == 10 { return .Some((us, .None)) }
     if n < 16 || !(b[10] is ' ' | 'T') || b[13] != ':' { return .None }
     let (hour, minute, second) = (two_digits(b, 11)?, two_digits(b, 14)?, 0i64)
     let at: u64 = 16
@@ -278,12 +270,13 @@ priv fn parse_moment(w: str) -> Option<(i64, i64)> {
     }
     if hour > 23 || minute > 59 || second > 59 { return .None }
     us += ((hour * 60 + minute) * 60 + second) * 1_000_000
-    if at == n || (b[at] == 'Z' && at + 1 == n) { return .Some((us, 0)) }
+    if at == n { return .Some((us, .None)) }
+    if b[at] == 'Z' && at + 1 == n { return .Some((us, .Some(0))) }
     if !(b[at] is '+' | '-') || !(n - at is 3 | 6) { return .None }
     let ahead = two_digits(b, at + 1)? * 60
     if n - at == 6 { if b[at + 3] != ':' { return .None }; ahead += two_digits(b, at + 4)? }
     if ahead > 900 { return .None }
-    .Some((us, ahead * 60_000_000 * (if b[at] == '-' { -1 } else { 1 })))
+    .Some((us, .Some(ahead * 60_000_000 * (if b[at] == '-' { -1 } else { 1 }))))
 }
 priv fn two_digits(b: [u8], at: u64) -> Option<i64> {
     if at + 1 >= b.len() || !is_digit(b[at]) || !is_digit(b[at + 1]) { return .None }

@@ -48,12 +48,32 @@ pub struct Session {
     text: str = "", clock: i64 = 0,
     /// What came with COPY so far.
     copied: Vec<u8> = [],
+    /// What the client knows of its settings.
+    told: [u32; 6] = [0, 0, 0, 0, 0, 0],
     prepared: Map<str, Prepared>, cursors: Vec<Cursor> = [], opened: u64 = 0, unnamed: u64 = 0,
 }
 priv struct SavePoint { name: str, mark: Mark, settings: Vec<(str, str)>, kept: Option<Vec<(str, str)>>, locks: Vec<Lock>, claims: u64, put_off: u64, staged: u64, opened: u64, signals: u64, hearings: u64 }
 /// What is shared by all sessions of a thread.
 pub struct Shared { secret: Vec<u8>, drawn: u64 = 0, databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], users: Users, roles: Vec<(i64, str)> = [], sync: std.os.SyncMode }
 
+/// The places of those in `SETTINGS` that clients are told of when they change, and that of the time zone.
+priv const TOLD: [u64; 6] = [5, 9, 10, 13, 14, 19]
+const ZONE_SETTING: u64 = 5
+/// Notes whether whoever acts now is a superuser.
+fn Session.weigh(mut s: Session, g: Shared) {
+    if s.settings[TOLD[4]].1 == "on" && s.value("role") == "none" && s.login() == s.user { return }
+    s.settings[TOLD[4]].1 = if if s.staged == "" { g.users.is_super(s.acting()) } else { s.sees(g).is_super(s.acting()) } { "on" } else { "off" }
+}
+/// The settings that changed since this was asked last.
+fn Session.news(mut s: Session) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in 0..TOLD.len() {
+        let (name, value) = (SETTINGS[TOLD[k]].0.clone(), s.settings[TOLD[k]].1.clone())
+        let mark = std.hash.crc32c(value)
+        if s.told[k] != mark { s.told[k] = mark; out.push((move name, move value)) }
+    }
+    out
+}
 const SETTINGS: [(str, str); 22] = [
     ("server_version", "18.0"), ("server_version_num", "180000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC"), ("IntervalStyle", "postgres"),
     ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("application_name", ""), ("search_path", "\"$$user\", public"), ("transaction_isolation", "read committed"), ("default_transaction_isolation", "read committed"),
@@ -453,9 +473,11 @@ fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine
     db.search = s.path(db)
     db.temp = -s.pid
     db.now = s.began
+    db.zone.set(zone_in(s.settings))
     let c = Ctx { kept: std.Map.new(), me: s.me, now: s.began, database: s.database.clone(), settings: s.settings.clone(), pid: s.pid,
         found: std.Map.new<u64, Found>(), with_plans: std.Map.new(), with_rows: std.Map.new(), sequences: db.sequences_for(s.me), secret: g.secret.clone(), drawn: g.drawn,
         user: s.acting(), login: s.login(), entered: s.user.clone(), confined: s.confined }
+    if s.start.len() > 0 { c.zone_at_first = s.first(ZONE_SETTING) }
     c.from = Machine.now()
     c.asked = if s.asked != 0 { s.asked } else { c.from }
     let (wait, run) = (s.limit("statement_timeout", 0), s.limit("microcyte.max_statement_time", STATEMENT_TIME))
@@ -506,7 +528,12 @@ fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fa
     let watch: Option<Survey> = if tag != "" { .Some(c.survey(db, st)) } else { .None }
     if !writes(st) { let out = c.carry_out(mut db, st)?; if watch is .Some(w) { for n in std.mem.take(mut out.notices) { c.said.push(n.clone()) }; c.report(mut db, st, tag, w)? }; return out }
     let from = db.next_oid
-    let out = c.carry_out(mut db, st)?
+    // What it stores has to mean the same in every time zone.
+    let was = db.making.take()
+    if shapes && !db.zone.get().is_utc() { db.making = .Some(if c.inside > 0 { "" } else { c.text.clone() }) }
+    let ran: Result<Answer, SqlError> = try c.carry_out(mut db, st)
+    db.making = move was
+    let out = ran?
     // What the statement says comes before what its triggers say.
     if watch is .Some(w) { for n in std.mem.take(mut out.notices) { c.said.push(n.clone()) }; c.report(mut db, st, tag, w)? }
     if shapes { c.had_alone(db, if st is .CreateIndex { .. } { SHARE_LOCK } else { ACCESS_EXCLUSIVE })? }
@@ -663,7 +690,7 @@ priv fn Session.first(s: Session, i: u64) -> str {
     let name = lower(s.settings[i].0)
     if name == "application_name" { return s.began_as.clone() }
     if name == "session_authorization" { return s.user.clone() }
-    for (k, v) in s.start { if k == name { return v.clone() } }
+    for (k, v) in s.start { if k == name { return if k == "timezone" { zone_setting(v) ?? "UTC" } else { v.clone() } } }
     if i < SETTINGS.len() { SETTINGS[i].1.clone() } else { "" }
 }
 /// What roles say about the settings of those who connect. One that cannot be is left out, as in Postgres.
@@ -702,6 +729,7 @@ fn Session.assign(mut s: Session, name: str, value: str) fails { SqlError } {
     if word == "role" { s.settings[i].1 = if value == "" { "none" } else { value.clone() }; return }
     if word == "session_authorization" { s.settings[i].1 = if value == "" { s.user.clone() } else { value.clone() }; if s.setting("role") is .Some(r) { s.settings[r].1 = "none" }; return }
     if value == "" && s.start.len() > 0 { let first = s.first(i); if first != "" { s.assign(name, first)?; return } }
+    if word == "timezone" { s.settings[i].1 = if value == "" { "UTC" } else { zone_setting(value)? }; return }
     let given = lower(value)
     let same = value == "" || given == lower(SETTINGS[std.num.min(i, SETTINGS.len() - 1)].1)
     let free = i >= SETTINGS.len() || s.settings[i].0 == "application_name"
@@ -731,7 +759,7 @@ fn Session.assign(mut s: Session, name: str, value: str) fails { SqlError } {
         return
     }
     if word == "application_name" && value == "" { s.settings[i].1 = s.began_as.clone(); return }
-    if !free && !same && !(word == "timezone" && given is "utc" | "gmt" | "etc/utc") && !(word == "client_encoding" && given is "utf8" | "utf-8" | "unicode") && !(word == "datestyle" && given.starts_with("iso")) {
+    if !free && !same && !(word == "client_encoding" && given is "utf8" | "utf-8" | "unicode") && !(word == "datestyle" && given.starts_with("iso")) {
         fail unsupported("setting $name to \"$value\"", 0)
     }
     if free { s.settings[i].1 = value.clone() }

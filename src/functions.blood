@@ -3,7 +3,9 @@ namespace microcyte
 
 /// All that running a statement needs besides the database.
 pub struct Ctx {
-    me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [], settings: Vec<(str, str)> = [], pid: i64 = 0,
+    me: u64, now: i64 = 0, user: str = "", database: str = "", databases: Vec<(str, u64, i64)> = [], busy: Option<Vec<Busy>> = .None, kills: Vec<(i64, bool)> = [],
+    /// Whether what runs is stored in a way that its moments are the same in every time zone.
+    lasting: bool = false, settings: Vec<(str, str)> = [], zone_at_first: str = "UTC", pid: i64 = 0,
     with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, patterns: Vec<Pattern> = [], sequences: Vec<Sequence> = [],
     /// What the functions that give rows gave for the row at hand.
     spreads: Vec<Value> = [],
@@ -88,11 +90,13 @@ const ROW_COST: u64 = 2
 /// The longest text that a function makes.
 const MAX_TEXT: u64 = 50_000_000
 
+/// Takes the time zone out of the settings. Needed wherever these change.
+fn Ctx.zoned(c: Ctx, db: Db) { db.zone.set(zone_in(c.settings)) }
 /// A binder that knows the parameters of the statement.
 fn Ctx.binder(mut c: Ctx) -> Binder {
     // The numbers of subqueries are different for each part of a statement.
     c.numbers += 1 << 32
-    Binder { me: c.me, params: c.params.clone(), planning: c.planning, drawing: c.sketch.is_some(), generic: c.generic, ids: c.numbers, vars: c.vars.clone(), conflict: c.conflict, named: c.named.clone(),
+    Binder { me: c.me, params: c.params.clone(), fixed: c.lasting, planning: c.planning, drawing: c.sketch.is_some(), generic: c.generic, ids: c.numbers, vars: c.vars.clone(), conflict: c.conflict, named: c.named.clone(),
         who: if c.planning { Who {} } else { c.who.clone() }, crew: c.crew.clone(), secure: c.secure(), runs: true }
 }
 /// Whether policies may leave rows out without saying so.
@@ -274,7 +278,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             if n >= decimal.Decimal.scale(d).to_i64() { .Num(d) } else if n < 0 { fail unsupported("trunc() to tens or hundreds", 0) } else { .Num(decimal.Decimal.rescale(d, n.to_u8(), .TowardZero) ?? fail too_precise()) }
         } else { .Null },
         .Format => format_text(db, vs, types, c.me)?,
-        .TimeText => .Text(time_text(int_of(vs[0]), str_of(vs[1]))?),
+        .TimeText => .Text(c.time_text(db, int_of(vs[0]), types[0].is(.Timestamptz), str_of(vs[1]))?),
         .JsonRemove => .Text(json_without(Json.parse(s)?, vs[1])?.show()),
         .AsJson => if vs[0].is_null() { .Null } else { .Text(json_text_of(db, vs[0], t, c.me)?) },
         .RowJson | .TextObject => .Text(json_object_text(db, vs, types, f is .RowJson, c.me)?),
@@ -308,18 +312,43 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
 
         .Now => .Int(c.now),
         .Clock => .Int(c.clock()),
-        .Today => .Int(floor_div(c.now, DAY_US)),
-        .DateTrunc => .Int(truncate_time(lower(s), int_of(vs[1]))?),
+        .Today => .Int(floor_div(db.zone.get().local(c.now), DAY_US)),
+        .DateTrunc => {
+            let (unit, at, home) = (lower(s), int_of(vs[1]), db.zone.get())
+            if !types[1].is(.Timestamptz) || is_endless(at) { return .Int(truncate_time(unit, at, types[1])?) }
+            let z = if vs.len() > 2 { zone_asked(vs[2], home, at)? } else { home }
+            let ahead = z.ahead_at(at)
+            let cut = truncate_time(unit, z.local(at), types[1])?
+            // Hours and what is smaller end before the clocks can be changed.
+            .Int(if unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" { cut - ahead } else { z.moment(cut) })
+        }
         .Extract | .DatePart => {
-            let us = int_of(vs[1])
-            if types[1].is(.Date) { us = day_start(us)? }
-            if is_endless(us) && !(vs[1] is .Span(_)) { return endless_part(lower(s), us > 0, types[1], f is .DatePart)? }
-            if types[1].is(.Time) && !(lower(s) is "hour" | "minute" | "second" | "epoch") { fail SqlError { code: "0A000", msg: "unit \"$s\" not supported for type time without time zone" } }
-            let d = if vs[1] is .Span(x) { span_field(lower(s), x)? } else { extract(lower(s), us, types[1])? }
+            let (unit, t) = (lower(s), types[1])
+            let d: Value = match vs[1] {
+                .Span(x) => span_field(unit, x)?,
+                .Array(vs) => { let west = int_of(vs[1]); time_part(unit, int_of(vs[0]) - west * 1_000_000, t, -west)? }
+                .Int(us) if t.is(.Time) => time_part(unit, us, t, 0)?,
+                .Int(n) => {
+                    let us = if t.is(.Date) { day_start(n)? } else { n }
+                    if is_endless(us) { return endless_part(unit, us > 0, t, f is .DatePart)? }
+                    let z = if t.is(.Timestamptz) { db.zone.get() } else { Zone {} }
+                    extract(unit, z.local(us), t, z.ahead_at(us) / 1_000_000)?
+                }
+                _ => .Null,
+            }
             if f is .DatePart && d is .Num(x) { .Float(x.to_f64()) } else { d }
         }
         .ToTimestamp => if vs[0] is .Float(x) { if std.f64.is_infinite(x) { return .Int(if x > 0.0 { NEVER } else { ALWAYS }) }; if std.f64.is_nan(x) { fail bad("22008", "timestamp cannot be NaN") }; if !(std.f64.abs(x) < 9.0e12) { fail bad("22008", "timestamp out of range: \"${show_float(x)}\"") }; .Int(std.f64.round_ties_even(x * 1000000.0).to_i64()) } else { .Null },
-        .AtZone => { if !(lower(s) is "utc" | "gmt" | "z" | "etc/utc") { fail unsupported("the time zone \"$s\"", 0) }; vs[1].clone() }
+        .AtZone => {
+            let (home, last) = (db.zone.get(), vs.len() - 1)
+            let z = if last == 0 { home } else { zone_asked(vs[0], home, if vs[last] is .Int(n) { n } else { c.now })? }
+            match vs[last] {
+                .Int(n) => .Int(if types[last].is(.Timestamptz) { z.local(n) } else { z.moment(n) }),
+                // How far it is ahead now, whatever the day is.
+                .Array(pair) => { let ahead = z.ahead_at(c.now); .Array([.Int(floor_mod(int_of(pair[0]) + ahead, DAY_US) - ahead), .Int(-ahead / 1_000_000)]) }
+                _ => .Null,
+            }
+        }
 
         .Digest => .Bytes(digest(bytes_in(vs[0]), str_of(vs[1]))?),
         .Hmac => .Bytes(hmac(bytes_in(vs[0]), bytes_in(vs[1]), str_of(vs[2]))?),
@@ -539,11 +568,12 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Lock | .TryLock | .LockXact | .TryLockXact | .Unlock | .UnlockAll | .LockShared | .TryLockShared | .LockXactShared | .TryLockXactShared | .UnlockShared => c.lock(f, vs)?,
         .SetSetting => {
             let name = lower(s)
-            let value = if quiet_setting(name) { fitted(name, str_of(vs[1]))? } else { str_of(vs[1]) }
+            let value = if name == "timezone" && str_of(vs[1]) == "" { fail bad("22023", "invalid value for parameter \"TimeZone\": \"\"") } else if has_form(name) { fitted(name, str_of(vs[1]))? } else { str_of(vs[1]) }
             if name is "role" | "session_authorization" { c.assume(name, value)? }
             may_limit(name, value, !c.confined && !c.who.limited)?
             c.assigned.push((name.clone(), value.clone(), vs[2] is .Bool(true)))
             if c.settings.find_index({ x => lower(x.0) == name }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((move name, value.clone())) }
+            c.zoned(db)
             .Text(move value)
         }
         .Setting => { if setting_default(s) is .Some(first) { for (k, v) in c.settings { if lower(k) == lower(s) && v != "" { return text(v) } }; return text(first) }; for i in 0..c.settings.len() { if lower(c.settings[i].0) == lower(s) { return text(c.settings[i].1) } }; if vs.len() > 1 && vs[1] is .Bool(true) { return .Null }; fail bad("42704", "unrecognized configuration parameter \"$s\"") }
@@ -660,7 +690,12 @@ priv fn json_set(j: Json, path: Vec<Value>, at: u64, new: Json, create: bool) ->
     }
 }
 
-priv fn truncate_time(unit: str, us: i64) -> i64 fails { SqlError } {
+/// A part of a time that a type does not have, or that there is not.
+fn no_unit(unit: str, t: Ty) -> SqlError {
+    let known = unit is "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year" | "decade" | "century" | "millennium" | "julian" | "isoyear" | "dow" | "isodow" | "doy" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute"
+    if known { bad("0A000", "unit \"$unit\" not supported for type ${t.name()}") } else { bad("22023", "unit \"$unit\" not recognized for type ${t.name()}") }
+}
+priv fn truncate_time(unit: str, us: i64, t: Ty) -> i64 fails { SqlError } {
     let step: i64 = match unit { "microseconds" => 1, "milliseconds" => 1000, "second" => 1_000_000, "minute" => 60_000_000, "hour" => 3_600_000_000, "day" => DAY_US, _ => 0 }
     if is_endless(us) && (step > 0 || unit is "week" | "month" | "quarter" | "year" | "decade" | "century" | "millennium") { return us }
     if step > 0 { return us - floor_mod(us, step) }
@@ -674,28 +709,44 @@ priv fn truncate_time(unit: str, us: i64) -> i64 fails { SqlError } {
         "decade" => days_of(floor_div(y, 10) * 10, 1, 1),
         "century" => days_of(floor_div(y - 1, 100) * 100 + 1, 1, 1),
         "millennium" => days_of(floor_div(y - 1, 1000) * 1000 + 1, 1, 1),
-        _ => fail bad("22023", "unit \"$unit\" not recognized for type timestamp with time zone"),
+        _ => fail no_unit(unit, t),
     }
     start * DAY_US
 }
 /// A part of a moment before or after all others: those that only grow have no end either, and the others are unknown.
 priv fn endless_part(unit: str, after: bool, t: Ty, real: bool) -> Value fails { SqlError } {
-    let _ = extract(unit, 0, t)?
+    let _ = extract(unit, 0, t, 0)?
     if !(unit is "year" | "decade" | "century" | "millennium" | "epoch" | "julian" | "isoyear") { return .Null }
     if !real { fail unsupported("infinity as a numeric", 0) }
     .Float(if after { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY })
 }
-priv fn extract(unit: str, us: i64, t: Ty) -> Value fails { SqlError } {
+/// What both moments and times of day have. `us` is what the clocks show, which are `ahead` seconds ahead.
+priv fn time_part(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError } {
+    let rest = floor_mod(us, DAY_US)
+    let zoned = t.kind is .Timetz | .Timestamptz
+    let (n, scale): (i64, u8) = match unit {
+        "hour" => (us / 3_600_000_000, 0), "minute" => (rest / 60_000_000 % 60, 0), "second" => (rest % 60_000_000, 6), "milliseconds" => (rest % 60_000_000, 3), "microseconds" => (rest % 60_000_000, 0),
+        "epoch" => (us - ahead * 1_000_000, 6),
+        "timezone" if zoned => (ahead, 0), "timezone_hour" if zoned => (ahead / 3600, 0), "timezone_minute" if zoned => (ahead / 60 % 60, 0),
+        _ => fail no_unit(unit, t),
+    }
+    .Num(decimal.Decimal.from_i64_scale(n, scale) ?? fail too_precise())
+}
+priv fn extract(unit: str, us: i64, t: Ty, ahead: i64) -> Value fails { SqlError } {
+    if !t.is(.Date) && unit is "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "epoch" | "timezone" | "timezone_hour" | "timezone_minute" { return time_part(unit, if unit == "hour" { floor_mod(us, DAY_US) } else { us }, t, ahead)? }
     let days = floor_div(us, DAY_US)
     let (y, m, d) = civil_of(days)
     let rest = floor_mod(us, DAY_US)
     let n: i64 = match unit {
-        "year" => if y > 0 { y } else { y - 1 }, "month" => m, "day" => d, "hour" => rest / 3_600_000_000, "minute" => rest / 60_000_000 % 60,
+        "year" => if y > 0 { y } else { y - 1 }, "month" => m, "day" => d,
         "dow" => floor_mod(days + 4, 7), "isodow" => floor_mod(days + 3, 7) + 1, "doy" => days - days_of(y, 1, 1) + 1, "quarter" => (m - 1) / 3 + 1,
         "week" => { let thursday = days - floor_mod(days + 3, 7) + 3; let (ty_, _, _) = civil_of(thursday); (thursday - days_of(ty_, 1, 1)) / 7 + 1 }
-        "decade" => floor_div(y, 10), "century" => floor_div(y + 99, 100),
-        "epoch" | "second" => { let part = if unit == "epoch" { us } else { rest % 60_000_000 }; if t.is(.Date) { return .Num(decimal.Decimal.from_i64(part / 1_000_000)) }; return .Num(decimal.Decimal.from_i64_scale(part, 6) ?? decimal.Decimal.ZERO) }
-        _ => fail bad("22023", "unit \"$unit\" not recognized for type ${t.name()}"),
+        // There is no year 0, and no century 0.
+        "decade" => floor_div(y, 10), "century" => if y > 0 { (y + 99) / 100 } else { -((100 - y) / 100) }, "millennium" => if y > 0 { (y + 999) / 1000 } else { -((1000 - y) / 1000) },
+        "isoyear" => { let (year, _) = iso_week(days); if year > 0 { year } else { year - 1 } }
+        "epoch" => days * 86_400,
+        "julian" => { if t.is(.Date) { return .Num(decimal.Decimal.from_i64(days + JULIAN)) }; if rest == 0 { fail too_precise() }; return .Num(numeric_add(decimal.Decimal.from_i64(days + JULIAN), numeric_divide(decimal.Decimal.from_i64(rest), decimal.Decimal.from_i64(DAY_US))?)?) }
+        _ => fail no_unit(unit, t),
     }
     .Num(decimal.Decimal.from_i64(n))
 }

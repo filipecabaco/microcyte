@@ -268,12 +268,16 @@ priv fn read_time_pattern(f: str) -> Vec<TimeMark> {
 }
 priv fn wide(s: str, plain: bool, to: u64) -> str { if plain || s.len() >= to { s.clone() } else { "$s${" ".repeat(to - s.len())}" } }
 priv fn figures(n: i64, width: u64, plain: bool) -> str { if plain { "$n" } else if n < 0 { "-${pad(-n, width)}" } else { pad(n, width) } }
-priv fn iso_week(days: i64) -> (i64, i64) { let thursday = days - floor_mod(days + 3, 7) + 3; let (y, _, _) = civil_of(thursday); (y, (thursday - days_of(y, 1, 1)) / 7 + 1) }
+fn iso_week(days: i64) -> (i64, i64) { let thursday = days - floor_mod(days + 3, 7) + 3; let (y, _, _) = civil_of(thursday); (y, (thursday - days_of(y, 1, 1)) / 7 + 1) }
 priv fn half_word(w: str, late: bool) -> str { let small = w.starts_with("a") || w.starts_with("p"); let dots = w.contains("."); let out = if late { if dots { "P.M." } else { "PM" } } else if dots { "A.M." } else { "AM" }; if small { lower(out) } else { out.clone() } }
 
-/// `to_char` of a time in the time zone of the server, or without one.
-fn time_text(us: i64, f: str) -> str fails { SqlError } { moment_text(us, .None, f)? }
-fn moment_text(us: i64, span: Option<Span>, f: str) -> str fails { SqlError } {
+/// `to_char` of a moment as the clocks of the connection show it, or of a time without a zone.
+fn Ctx.time_text(c: Ctx, db: Db, us: i64, zoned: bool, f: str) -> str fails { SqlError } {
+    let z = if zoned { db.zone.get() } else { Zone {} }
+    moment_text(z.local(us), .None, f, z.ahead_at(us) / 1_000_000, if zoned { clock_name(c.settings, z, us) } else { "" })?
+}
+/// `ahead` and `zone` are how many seconds its clocks are ahead and what they are called.
+fn moment_text(us: i64, span: Option<Span>, f: str, ahead: i64, zone: str) -> str fails { SqlError } {
     let days = floor_div(us, DAY_US)
     let rest = floor_mod(us, DAY_US)
     let (y, m, d) = civil_of(days)
@@ -302,7 +306,7 @@ fn moment_text(us: i64, span: Option<Span>, f: str) -> str fails { SqlError } {
             "MS" | "FF3" => pad(part / 1000, 3), "US" | "FF6" => pad(part, 6), "FF1" => "${part / 100_000}", "FF2" => figures(part / 10_000, 2, false), "FF4" => figures(part / 100, 4, false), "FF5" => figures(part / 10, 5, false),
             "AM" | "PM" | "am" | "pm" | "A.M." | "P.M." | "a.m." | "p.m." => half_word(w, hour % 24 >= 12),
             "AD" | "BC" => "AD", "ad" | "bc" => "ad", "A.D." | "B.C." => "A.D.", "a.d." | "b.c." => "a.d.",
-            "TZ" => "UTC", "tz" => "utc", "TZH" => "+00", "TZM" => "00", "OF" => "+00",
+            "TZ" => zone.clone(), "tz" => lower(zone), "TZH" => ahead_text(ahead, false)[0..3].clone(), "TZM" => pad((if ahead < 0 { -ahead } else { ahead }) / 60 % 60, 2), "OF" => { let all = ahead_text(ahead, false); if all.len() > 6 { all[0..6].clone() } else { all } }
             // Whole names are as wide as the longest one.
             "Month" => wide(month, no, 9), "MONTH" => wide(upper(month), no, 9), "month" => wide(lower(month), no, 9), "Mon" => month[0..3].clone(), "MON" => upper(month[0..3].clone()), "mon" => lower(month[0..3].clone()),
             "Day" => wide(day, no, 9), "DAY" => wide(upper(day), no, 9), "day" => wide(lower(day), no, 9), "Dy" => day[0..3].clone(), "DY" => upper(day[0..3].clone()), "dy" => lower(day[0..3].clone()),
@@ -321,13 +325,14 @@ priv fn not_word(got: str, w: str, detail: str) -> SqlError { SqlError { code: "
 priv fn no_such_time(s: str) -> SqlError { bad("22008", "date/time field value out of range: \"$s\"") }
 priv const NOT_ALLOWED: str = "The given value did not match any of the allowed values for this field."
 
-/// `to_timestamp` and `to_date`: the microseconds since 1970 that a text says by a pattern.
-fn moment_from(s: str, f: str, only_day: bool) -> i64 fails { SqlError } {
+/// `to_timestamp` and `to_date`: the microseconds since 1970 that a text says by a pattern. What says nothing of a zone is of the one at `home`.
+fn moment_from(s: str, f: str, only_day: bool, home: Zone) -> i64 fails { SqlError } {
     let b: [u8] = s
     let marks = read_time_pattern(f)
     let (year, month, day, doy, hour, minute, second, part, zone): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = (0, 1, 1, 0, 0, 0, 0, 0, 0)
     let (iso, week, iso_day, julian, of_day): (i64, i64, i64, i64, i64) = (0, 0, 1, 0, -1)
     let (late, early, twelve, had_year, old, zone_sign) = (false, false, false, false, false, 1i64)
+    let (zoned, short) = (false, "")
     let at: u64 = 0
     let exact = f.starts_with("FX") || f.starts_with("fx")
     if exact { fail unsupported("\"FX\" in to_timestamp", 0) }
@@ -368,7 +373,24 @@ fn moment_from(s: str, f: str, only_day: bool) -> i64 fails { SqlError } {
             at += w.len()
             continue
         }
-        if low is "tz" | "of" | "rm" | "cc" | "q" && !(low is "q") { fail unsupported("the pattern \"$w\" in to_timestamp", 0) }
+        if low is "rm" | "cc" { fail unsupported("the pattern \"$w\" in to_timestamp", 0) }
+        if low is "tz" | "of" {
+            let from = at
+            if low == "tz" && is_letter(b[at]) && !figure(b[at]) {
+                while at < b.len() && is_letter(b[at]) && !figure(b[at]) { at += 1 }
+                short = std.text.from_utf8_lossy(b[from..at])
+                if zone_meant(short, home, 0)? is .Some((_, true)) && (at >= b.len() || gap(b[at])) { zoned = true; continue }
+                while at < b.len() && !gap(b[at]) { at += 1 }
+                fail not_word(std.text.from_utf8_lossy(b[from..at]), w, "Time zone abbreviation is not recognized.")
+            }
+            if b[at] is '+' | '-' { at += 1 }
+            while at < b.len() && (figure(b[at]) || (b[at] == ':' && at + 1 < b.len() && figure(b[at + 1]))) { at += 1 }
+            let said = std.text.from_utf8_lossy(b[from..at])
+            let bare = if b[from] is '+' | '-' { said[1..said.len()].clone() } else { said.clone() }
+            zone = (zone_offset(bare) ?? fail not_word(said, w, "Value must be an integer.")) / 60_000_000 * (if b[from] == '-' { -1 } else { 1 })
+            zoned = true
+            continue
+        }
         // A number: as many digits as the pattern has, or all when something else stands after it.
         let width: u64 = match w { "YYYY" | "IYYY" => 4, "Y,YYY" => 5, "YYY" | "IYY" | "DDD" | "IDDD" | "MS" | "FF3" => 3, "Y" | "I" | "D" | "ID" | "W" | "Q" | "FF1" => 1, "US" | "FF6" => 6, "FF4" => 4, "FF5" => 5, "SSSS" | "SSSSS" => 5, "J" => 7, _ => 2 }
         let free = t.plain || k + 1 == marks.len() || (marks[k + 1].literal && !(marks[k + 1].word.len() > 0 && figure(marks[k + 1].word.byte(0))))
@@ -399,7 +421,7 @@ fn moment_from(s: str, f: str, only_day: bool) -> i64 fails { SqlError } {
             "IDDD" => { week = (n - 1) / 7 + 1; iso_day = (n - 1) % 7 + 1 }
             "J" => julian = n,
             "HH24" => hour = n, "HH12" | "HH" => { hour = n; twelve = true; if n < 1 || n > 12 { fail SqlError { code: "22007", msg: "hour \"$n\" is invalid for the 12-hour clock", hint: "Use the 24-hour clock, or give an hour between 1 and 12." } } }
-            "MI" => minute = n, "SS" => second = n, "SSSS" | "SSSSS" => of_day = n, "TZH" => zone = zone_sign * n * 60, "TZM" => zone += zone_sign * n,
+            "MI" => minute = n, "SS" => second = n, "SSSS" | "SSSSS" => of_day = n, "TZH" => { zone = zone_sign * n * 60; zoned = true }, "TZM" => zone += zone_sign * n,
             _ => { let unit: i64 = 1; for _ in digits.len()..6 { unit *= 10 }; part += n * unit }
         }
     }
@@ -421,5 +443,8 @@ fn moment_from(s: str, f: str, only_day: bool) -> i64 fails { SqlError } {
         }
     }
     if only_day { return days }
-    days * DAY_US + ((hour * 60 + minute - zone) * 60 + second) * 1_000_000 + part
+    let local = days * DAY_US + ((hour * 60 + minute) * 60 + second) * 1_000_000 + part
+    if !zoned { return home.moment(local) }
+    if short != "" && zone_meant(short, home, local)? is .Some((z, _)) { return z.moment(local) }
+    local - zone * 60_000_000
 }

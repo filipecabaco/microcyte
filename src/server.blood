@@ -444,6 +444,7 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             if n != of.types.len() { fail bad("08P01", "bind message supplies $n parameters, but prepared statement \"$name\" requires ${of.types.len()}") }
             if kinds.len() > 1 && kinds.len() != n { fail bad("08P01", "bind message has ${kinds.len()} parameter formats but $n parameters") }
             let values: Vec<Value> = []
+            s.slots[c.slot].db[0].zone.set(zone_in(c.session.settings))
             for i in 0..n {
                 let .Some((from, to)) = p.sized()? else { values.push(.Null); continue }
                 values.push(if is_binary(kinds, i) { read_binary(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)? } else { read_text(s.slots[c.slot].db[0], p.data[from..to], of.types[i], c.session.me)? })
@@ -577,6 +578,8 @@ priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
         say_notices(mut c.outbox, a)
         if c.awaits(a) { return }
         if c.wal.len() > 0 && c.wal[0].tag != "" { a.tag = c.wal[0].tag.clone(); if c.wal[0].mute { a.has_rows = false } }
+        // The statement itself can have changed the time zone.
+        s.slots[c.slot].db[0].zone.set(zone_in(c.session.settings))
         say_copied(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)?
         say_rows(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)
         // The last one is confirmed only when it is on disk.
@@ -601,7 +604,8 @@ priv fn Server.wind_up(mut s: Server, mut c: Conn, sync: bool, tag: str) needs {
     s.hand_round(mut c)
     c.deliver()
     if c.session.state is .Idle && c.portals.len() > 0 { c.portals = Map.new() }
-    say_ready(mut c.outbox, c.session)
+    c.session.weigh(s.shared)
+    say_ready(mut c.outbox, mut c.session)
 }
 /// Asks the client for the rows of a COPY.
 priv fn Conn.awaits(mut c: Conn, a: Answer) -> bool {
@@ -625,7 +629,8 @@ priv fn Server.done(mut s: Server, mut c: Conn) {
     c.deliver()
     c.sql = ""
     c.phase = .Ready
-    say_ready(mut c.outbox, c.session)
+    c.session.weigh(s.shared)
+    say_ready(mut c.outbox, mut c.session)
 }
 /// Ends what a connection waits for, with an error.
 fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {

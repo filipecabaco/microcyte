@@ -63,6 +63,7 @@ priv fn Ctx.when_node(mut c: Ctx, db: Db, text: str, vars: Vec<Var>) -> Node fai
     c.vars = move mine
     b.scopes.push(Scope {})
     b.no_sums = "trigger WHEN conditions"
+    b.fixed = true
     b.condition(db, parse_expr(text)?, "WHEN")?
 }
 fn Ctx.create_trigger(mut c: Ctx, mut db: Db, s: TriggerSpec) -> Answer fails { SqlError } {

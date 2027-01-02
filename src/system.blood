@@ -50,6 +50,8 @@ priv fn system_layout(name: str) -> str {
         "pg_stat_ssl" => "pid:i ssl:b version:t cipher:t bits:i client_dn:t client_serial:m issuer_dn:t",
         "pg_locks" => "locktype:t database:o relation:o page:i tuple:s virtualxid:t transactionid:u classid:o objid:o objsubid:s virtualtransaction:t pid:i mode:t granted:b fastpath:b waitstart:z",
         "pg_stat_user_tables" | "pg_stat_all_tables" => "relid:o schemaname:N relname:N seq_scan:I last_seq_scan:z seq_tup_read:I idx_scan:I last_idx_scan:z idx_tup_fetch:I n_tup_ins:I n_tup_upd:I n_tup_del:I n_tup_hot_upd:I n_tup_newpage_upd:I n_live_tup:I n_dead_tup:I n_mod_since_analyze:I n_ins_since_vacuum:I last_vacuum:z last_autovacuum:z last_analyze:z last_autoanalyze:z vacuum_count:I autovacuum_count:I analyze_count:I autoanalyze_count:I total_vacuum_time:f total_autovacuum_time:f total_analyze_time:f total_autoanalyze_time:f",
+        "pg_timezone_names" => "name:t abbrev:t utc_offset:S is_dst:b",
+        "pg_timezone_abbrevs" => "abbrev:t utc_offset:S is_dst:b",
         "pg_cursors" => "name:t statement:t is_holdable:b is_binary:b is_scrollable:b creation_time:z",
         "pg_collation" => "oid:o collname:N collnamespace:o collowner:o collprovider:c collisdeterministic:b collencoding:i collcollate:t collctype:t colllocale:t collicurules:t collversion:t",
         "information_schema.tables" => "table_catalog:N table_schema:N table_name:N table_type:t is_insertable_into:t",
@@ -514,6 +516,11 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
             for k in 3..30 { row.push(if k is 4 | 7 | 18 | 19 | 20 | 21 { Value.Null } else if k == 6 || k == 8 { if x.indexes.len() > 0 { n(0) } else { Value.Null } } else if k == 14 { n(row_count(x, c.me)) } else if k >= 26 { .Float(0.0) } else { n(0) }) }
             out.push(move row)
         },
+        "pg_timezone_names" => for z in ZONE_NAMES {
+            let (ahead, dst, short) = (zone_named(z.0) ?? Zone {}).clock(c.now)
+            out.push([t(z.0), t(short), .Span(Span { us: ahead * 1_000_000 }), .Bool(dst)])
+        },
+        "pg_timezone_abbrevs" => for z in ZONES { out.push([t(upper(z.0)), .Span(Span { us: z.1 * 60_000_000 }), .Bool(z.0.ends_with("dt") || z.0 is "west" | "bst" | "cest" | "mest" | "eest" | "msd" | "brst")]) },
         "pg_cursors" | "pg_prepared_statements" => for row in c.held_rows(name) { out.push(row.clone()) },
         "pg_settings" => { for i in 0..c.settings.len() { if !(c.settings[i].0 is "role" | "session_authorization") && !quiet_setting(c.settings[i].0) { out.push(setting_row(c.settings[i].0, c.settings[i].1, "")) } }; for name in tuning_names() { let v = ""; for (k, w) in c.settings { if k == name { v = w.clone() } }; let (raw, unit) = bare_setting(name, v); out.push(setting_row(name, raw, unit)) } },
 
@@ -681,7 +688,7 @@ fn system_oid(i: u64) -> i64 { SYSTEM_OIDS[i] }
 /// Whether Postgres has a system table of this name, which is asked when there is none here.
 fn in_postgres(name: str) -> bool {
     name.starts_with("pg_stat") || name is "pg_locks" | "pg_cursors" | "pg_prepared_statements" | "pg_prepared_xacts" | "pg_file_settings" | "pg_hba_file_rules" | "pg_ident_file_mappings" | "pg_aios" | "pg_backend_memory_contexts"
-        | "pg_shmem_allocations" | "pg_shmem_allocations_numa" | "pg_dsm_registry_allocations" | "pg_replication_origin" | "pg_replication_origin_status" | "pg_replication_slots" | "pg_wait_events" | "pg_timezone_names" | "pg_timezone_abbrevs" | "pg_config" | "pg_largeobject"
+        | "pg_shmem_allocations" | "pg_shmem_allocations_numa" | "pg_dsm_registry_allocations" | "pg_replication_origin" | "pg_replication_origin_status" | "pg_replication_slots" | "pg_wait_events" | "pg_config" | "pg_largeobject"
         | "pg_parameter_acl" | "pg_policies" | "pg_rules" | "pg_shadow" | "pg_group" | "pg_user" | "pg_user_mapping" | "pg_user_mappings" | "pg_foreign_table" | "pg_foreign_server" | "pg_foreign_data_wrapper" | "pg_seclabel" | "pg_seclabels" | "pg_shseclabel" | "pg_shdepend" | "pg_shdescription"
         | "pg_subscription" | "pg_subscription_rel" | "pg_ts_config" | "pg_ts_config_map" | "pg_ts_dict" | "pg_ts_parser" | "pg_ts_template" | "pg_available_extensions" | "pg_available_extension_versions" | "pg_matviews" | "pg_publication_tables" | "pg_db_role_setting" | "pg_auth_members" | "pg_authid"
         | "pg_opclass" | "pg_opfamily" | "pg_amop" | "pg_amproc" | "pg_am" | "pg_aggregate" | "pg_cast" | "pg_collation" | "pg_conversion" | "pg_operator" | "pg_range" | "pg_tablespace" | "pg_event_trigger" | "pg_partitioned_table" | "pg_publication_rel" | "pg_toast"

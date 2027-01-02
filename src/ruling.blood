@@ -220,10 +220,14 @@ fn Ctx.try_deeds(mut c: Ctx, mut db: Db, t: Table, event: str, all: Vec<Deed>, t
         let items: Vec<Item> = []
         for (of, name, _) in by { let i = t.column(name) ?? continue; items.push(Item { x: .Cast { x: .Null, to: t.columns[i].ty, modifier: -1, named: plain(""), pos: Pos {} }, name: .Some("$of.$name") }) }
         let st = c.deed_statement(db, d, .Query { query: core_of(move items, [], .None), alias: PAIR, lateral: false, columns: [] }, by, cond, [])?
-        let was = c.planning
+        let (was, making) = (c.planning, db.making.take())
         c.planning = true
+        c.lasting = true
+        db.making = .Some(ANYWHERE)
         let tried: Result<Answer, SqlError> = try c.carry_out(mut db, st)
         c.planning = was
+        c.lasting = false
+        db.making = move making
         if tried is .Err(e) { let why = e.clone(); why.pos = 0; fail move why }
     }
 }

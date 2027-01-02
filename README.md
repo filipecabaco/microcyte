@@ -130,8 +130,8 @@ native build and on the WebAssembly one.
 The same migrations also run once for each of 20 tenants with Ecto's `prefix`, each tenant in a schema of its
 own, with the same results as on Postgres.
 
-Of the integration tests of `ecto_sql` 3.15.0, 490 of 495 pass here, with 8 more left out. Three of the others expect a
-server that asks for passwords, which this run did not have, and two are about time zones.
+Of the integration tests of `ecto_sql` 3.15.0, 493 of 495 pass here, with 8 more left out. The other two expect a server
+that asks for passwords, which this run did not have.
 
 ## Measured on an Apple laptop, January 2027
 
@@ -139,7 +139,7 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 
 | | |
 |---|---|
-| The program | one file of 8.0 MB |
+| The program | one file of 8.4 MB |
 | An empty server | 4.8 MB of memory with one thread, 6.3 MB with 8 |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
@@ -187,6 +187,9 @@ tables and servers.
 **Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, window functions
 with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb` and arrays.
 
+**Time zones.** All of the IANA, out of its release 2026f, which is in the public domain (`tools/zones.exs` puts them in). A
+connection that does not say which one it wants has UTC.
+
 **Extensions.** `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin` and
 `btree_gist`.
 
@@ -214,7 +217,10 @@ Something that is not supported is an error that says so, not another answer.
   holds only null.
 - The extensions `hstore`, `ltree`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
   not in the list above.
-- Collations that sort other than by bytes, and ICU. Time zones other than UTC.
+- Collations that sort other than by bytes, and ICU.
+- A time zone that is not one of the IANA and has daylight saving time, as `EST5EDT,M3.2.0,M11.1.0`. And where `TimeZone`
+  is not UTC, a moment in a constraint, view, index or policy that does not say how far it is ahead of UTC: write
+  `'2026-01-02 00:00+00'`.
 - Base types, functions in C or in languages other than SQL and PL/pgSQL, subscriptions that connect. Permanent
   replication slots, and physical replication.
 - Numbers with more than 28 digits.

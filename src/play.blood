@@ -35,7 +35,7 @@ pub struct Frame {
 }
 /// What belongs to one routine, and is put aside while another one runs.
 priv struct Scene {
-    vars: Vec<Var> = [], named: Vec<Named> = [], params: Vec<(Ty, Value)> = [], outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, conflict: u64 = 0, settings: Option<Vec<(str, str)>> = .None,
+    lasting: bool = false, vars: Vec<Var> = [], named: Vec<Named> = [], params: Vec<(Ty, Value)> = [], outer: Vec<Vec<Value>> = [], base: u64 = 0, found: std.Map<u64, Found>, with_plans: std.Map<u64, Query>, with_rows: std.Map<u64, Vec<Vec<Value>>>, conflict: u64 = 0, settings: Option<Vec<(str, str)>> = .None,
     /// Whose rights count in it, when these are those of its owner.
     who: Option<Who> = .None, definer: bool = false,
     still: Option<Still> = .None, joint: Option<Joint> = .None,
@@ -148,7 +148,7 @@ fn Ctx.open(mut c: Ctx, db: Db, r: Routine, args: Vec<Value>, types: Vec<Ty>, gi
         vars.push(move v)
     }
     let fixed = vars.len()
-    let scene = Scene { vars: move vars, params: move params, found: std.Map.new(), with_plans: std.Map.new(), with_rows: std.Map.new(), conflict: if code.sql { 1 } else { code.conflict } }
+    let scene = Scene { lasting: r.atomic > 0, vars: move vars, params: move params, found: std.Map.new(), with_plans: std.Map.new(), with_rows: std.Map.new(), conflict: if code.sql { 1 } else { code.conflict } }
     if r.settings.len() > 0 {
         let settings = c.settings.clone()
         for (name, value) in r.settings { if settings.find_index({ s => lower(s.0) == name }) is .Some(i) { settings[i].1 = value.clone() } else { settings.push((name.clone(), value.clone())) } }
@@ -161,14 +161,14 @@ fn Ctx.open(mut c: Ctx, db: Db, r: Routine, args: Vec<Value>, types: Vec<Ty>, gi
     Frame { r: r.clone(), code: move code, gives, shape: move shape, fixed, outside: move scene }
 }
 /// Puts what belongs to the caller aside, or back again.
-fn Ctx.swap(mut c: Ctx, mut f: Frame) {
+fn Ctx.swap(mut c: Ctx, db: Db, mut f: Frame) {
     let s = std.mem.replace(mut f.outside, Scene { found: std.Map.new(), with_plans: std.Map.new(), with_rows: std.Map.new() })
     let settings: Option<Vec<(str, str)>> = if s.settings.is_some() { .Some(std.mem.take(mut c.settings)) } else { .None }
-    if s.settings is .Some(x) { c.settings = x.clone() }
+    if s.settings is .Some(x) { c.settings = x.clone(); c.zoned(db) }
     let (who, definer) = (if s.who.is_some() { Option.Some(c.who.clone()) } else { Option<Who>.None }, c.definer)
     if s.who is .Some(w) { c.user = w.name.clone(); c.who = w.clone(); c.definer = s.definer }
     f.outside = Scene {
-        vars: std.mem.replace(mut c.vars, s.vars.clone()), named: std.mem.replace(mut c.named, s.named.clone()), params: std.mem.replace(mut c.params, s.params.clone()), outer: std.mem.take(mut c.outer), base: c.base, conflict: c.conflict,
+        lasting: std.mem.replace(mut c.lasting, s.lasting), vars: std.mem.replace(mut c.vars, s.vars.clone()), named: std.mem.replace(mut c.named, s.named.clone()), params: std.mem.replace(mut c.params, s.params.clone()), outer: std.mem.take(mut c.outer), base: c.base, conflict: c.conflict,
         found: std.mem.replace(mut c.found, std.Map.new()), with_plans: std.mem.replace(mut c.with_plans, std.Map.new()), with_rows: std.mem.replace(mut c.with_rows, std.Map.new()), settings: move settings, who: move who, definer,
     }
     c.base = s.base
@@ -186,10 +186,10 @@ fn Ctx.swap(mut c: Ctx, mut f: Frame) {
     c.with_plans = move whole.with_plans
     c.with_rows = move whole.with_rows
 }
-priv fn Ctx.close(mut c: Ctx, move f: Frame) {
+priv fn Ctx.close(mut c: Ctx, db: Db, move f: Frame) {
     c.inside -= 1
     let frame = move f
-    c.swap(mut frame)
+    c.swap(db, mut frame)
     if frame.r.oid != 0 { c.codes.push((frame.r.oid, std.mem.take(mut frame.code))) }
 }
 fn code_of(db: Db, r: Routine, me: u64) -> Code fails { SqlError } {
@@ -216,11 +216,11 @@ fn Ctx.call_reading(mut c: Ctx, db: Db, oid: i64, args: Vec<Value>, types: Vec<T
     // One that looks at fewer schemas finds what it finds in more of them too, since every name in it is a full one.
     if c.other_path(db, r) is .Some(p) { if p.any({ s => !db.search.contains(s) }) { fail unsupported("calling ${r.signature()} here, since it has its own search_path,", 0) } }
     let f = c.open(db, r, args, types, gives)?
-    c.swap(mut f)
+    c.swap(db, mut f)
     c.inside += 1
     let ran: Result<(), SqlError> = try c.go_reading(db, mut f)
     let out = std.mem.take(mut f.out)
-    c.close(move f)
+    c.close(db, move f)
     ran?
     out
 }
@@ -228,18 +228,18 @@ priv fn Ctx.go_reading(mut c: Ctx, db: Db, mut f: Frame) needs { Machine } fails
     while true {
         let ran: Result<(), SqlError> = try c.play(db, mut f)
         let .Err(e) = ran else { return }
-        if e.code == PAUSE && f.wants is .Some(.Turn { .. }) { let _ = c.rescue(mut f, no_turn())?; continue }
+        if e.code == PAUSE && f.wants is .Some(.Turn { .. }) { let _ = c.rescue(db, mut f, no_turn())?; continue }
         if e.code == PAUSE && f.wants is .Some(st) && (writes(st) || st is .Set { .. }) && f.r.volatile < 2 && !f.r.procedure { fail c.told(mut f, bad("0A000", "${command(st)} is not allowed in a non-volatile function")) }
         // A setting is not part of the database, apart from where names are looked for.
         if e.code == PAUSE && f.wants is .Some(.Set { name, value, local }) && lower(name) != "search_path" {
-            let did: Result<(), SqlError> = try c.set_within(name, value, local)
-            if did is .Err(x) { let _ = c.rescue(mut f, x)?; continue }
+            let did: Result<(), SqlError> = try c.set_within(db, name, value, local)
+            if did is .Err(x) { let _ = c.rescue(db, mut f, x)?; continue }
             f.wants = .None
             f.got.push(done("SET"))
             continue
         }
         if e.code == PAUSE { fail unsupported("a change by ${f.r.signature()}, which is called where nothing can change,", 0) }
-        let _ = c.rescue(mut f, e)?
+        let _ = c.rescue(db, mut f, e)?
     }
 }
 /// Runs a routine that may change the database.
@@ -256,7 +256,7 @@ fn Ctx.perform(mut c: Ctx, mut db: Db, move frame: Frame) -> Vec<Value> needs { 
     if path is .Some(p) { db.search = p.clone() }
     let free = c.free
     if !(f.r.procedure || f.r.oid == 0) || f.r.settings.len() > 0 || f.r.definer { c.free = false }
-    c.swap(mut f)
+    c.swap(db, mut f)
     c.inside += 1
     for k in std.mem.take(mut f.held) { c.opened += 1; let next = k.clone(); next.number = c.opened; c.cursors.push(move next) }
     let ran: Result<(), SqlError> = try c.go_writing(mut db, mut f)
@@ -265,14 +265,14 @@ fn Ctx.perform(mut c: Ctx, mut db: Db, move frame: Frame) -> Vec<Value> needs { 
         // The rows of its loops are there already, and stay.
         for w in f.loops { if w is .Through { name, .. } && c.cursors.find_index({ k => k.name == name }) is .Some(i) { f.held.push(c.cursors[i].clone()) } }
         c.inside -= 1
-        c.swap(mut f)
+        c.swap(db, mut f)
         db.search = move before
         c.parked.push(move f)
         fail e.clone()
     }
     if db.next_oid != from { c.claimed.push((from, db.next_oid)) }
     let out = std.mem.take(mut f.out)
-    c.close(move f)
+    c.close(db, move f)
     db.search = move before
     ran?
     out
@@ -295,15 +295,17 @@ priv fn Ctx.go_writing(mut c: Ctx, mut db: Db, mut f: Frame) needs { Machine } f
                 match done_ { .Ok(a) => { f.got.push(a.clone()); .None }, .Err(x) => { if x.code == TURN { fail c.told(mut f, x) }; .Some(x.clone()) } }
             }
         }
-        if problem is .Some(x) { let mark = c.rescue(mut f, x)?; if mark.me != 0 { db.undo(mark) } }
+        if problem is .Some(x) { let mark = c.rescue(db, mut f, x)?; if mark.me != 0 { db.undo(mark) } }
     }
 }
 /// What `SET` does in a routine.
-priv fn Ctx.set_within(mut c: Ctx, name: str, value: str, local: bool) fails { SqlError } {
+priv fn Ctx.set_within(mut c: Ctx, db: Db, name: str, value: str, local: bool) fails { SqlError } {
+    let value = if lower(name) != "timezone" { value.clone() } else if value == "" { c.zone_at_first.clone() } else { zone_setting(value)? }
     if lower(name) is "role" | "session_authorization" { c.assume(lower(name), value)? }
     may_limit(name, value, !c.confined && !c.who.limited)?
     c.assigned.push((name.clone(), value.clone(), local))
     if c.settings.find_index({ x => lower(x.0) == lower(name) }) is .Some(i) { c.settings[i].1 = value.clone() } else { c.settings.push((lower(name), value.clone())) }
+    c.zoned(db)
 }
 /// Runs a statement of a routine.
 priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer needs { Machine } fails { SqlError } {
@@ -311,7 +313,7 @@ priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer 
         .Reset("role" | "session_authorization") => return c.nested(mut db, r, .Set { name: if st is .Reset(w) { w.clone() } else { "" }, value: "", local: false })?,
         .Set { name, value, local } => {
             if r.volatile < 2 && !r.procedure { fail bad("0A000", "SET is not allowed in a non-volatile function") }
-            c.set_within(name, value, local)?
+            c.set_within(db, name, value, local)?
             if lower(name) == "search_path" { db.search = db.path_of(value, c.user, c.me) }
             return done("SET")
         }
@@ -352,7 +354,7 @@ priv fn Ctx.nested(mut c: Ctx, mut db: Db, r: Routine, st: Statement) -> Answer 
     a
 }
 /// An error ends a routine, unless there is a handler. Then what was done since is undone up to the mark.
-priv fn Ctx.rescue(mut c: Ctx, mut f: Frame, e: SqlError) -> Mark fails { SqlError } {
+priv fn Ctx.rescue(mut c: Ctx, db: Db, mut f: Frame, e: SqlError) -> Mark fails { SqlError } {
     let told = c.told(mut f, e)
     c.kept = std.Map.new()
     f.got = []
@@ -368,6 +370,7 @@ priv fn Ctx.rescue(mut c: Ctx, mut f: Frame, e: SqlError) -> Mark fails { SqlErr
     c.waiting.truncate(t.waiting)
     c.claims = without_claims(std.mem.take(mut c.claims), c.pid, t.claims)
     c.settings = t.settings.clone()
+    c.zoned(db)
     c.unstage(t.staged)
     c.cursors.retain({ k => k.number <= t.opened })
     c.signals.truncate(t.signals)
@@ -480,13 +483,12 @@ priv fn Ctx.ask(mut c: Ctx, db: Db, mut f: Frame, st: Statement) -> Answer needs
             return Answer { tag: "SELECT ${rows.len()}", columns: plan.columns.clone(), rows: move rows, has_rows: true }
         }
     }
-    // One that changes nothing needs no one else, only a database of its own to look at.
     if st is .Explain(_) && f.r.volatile < 2 && !f.r.procedure { fail bad("0A000", "EXPLAIN is not allowed in a non-volatile function") }
-    if st is .Explain(x) && !writes(st) {
-        let own = db.clone()
-        let steps = c.drawn(mut own, x, x.analyze)?
-        let ran: Option<std.Map<str, Ran>> = if c.trace.take() is .Some(t) { .Some(t.ran.clone()) } else { .None }
-        return return_rows(c, db, x, ran, -1, -1, steps)
+    if st is .Explain(x) && x.st is .Select(q) && !x.generic {
+        let got: Result<Option<Answer>, SqlError> = try c.explained(db, x, q)
+        c.sketch = .None
+        c.trace = .None
+        if got? is .Some(a) { return a.clone() }
     }
     f.wants = .Some(st.clone())
     f.got_at.push(f.asked - 1)
@@ -1146,7 +1148,7 @@ fn Ctx.check_routine(mut c: Ctx, mut db: Db, r: Routine, within: u64) needs { Ma
     let before = db.search.clone()
     if c.other_path(db, r) is .Some(p) { db.search = p.clone() }
     let steps = code.steps.clone()
-    c.swap(mut f)
+    c.swap(db, mut f)
     let planning = c.planning
     let learned = std.mem.take(mut c.learned)
     c.planning = true
@@ -1164,7 +1166,7 @@ fn Ctx.check_routine(mut c: Ctx, mut db: Db, r: Routine, within: u64) needs { Ma
     }
     c.planning = planning
     c.learned = move learned
-    c.swap(mut f)
+    c.swap(db, mut f)
     db.search = move before
     if ran is .Err(e) { let out = e.clone(); let at = out.pos; out = e.inside(within); if out.context == "" && at == 0 { out.context = "SQL function \"${r.name}\"" }; fail move out }
 }

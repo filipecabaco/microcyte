@@ -43,9 +43,10 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
             boxed("${show_expr(l, if closed && is_sum_of(l) { 99 } else { own - 1 }, s)} $word ${show_expr(r, if closed && is_sum_of(r) { 99 } else { own }, s)}$kind", own, least, s)
         }
         .Call { name, args, star, distinct, order, filter, .. } => {
-            let known = args.len() == 0 && !star && name is "current_timestamp" | "current_date" | "current_user" | "session_user" | "current_role" | "current_schema" | "current_catalog"
+            let known = args.len() == 0 && !star && name is "current_timestamp" | "current_date" | "current_time" | "localtime" | "localtimestamp" | "current_user" | "session_user" | "current_role" | "current_schema" | "current_catalog"
             if known { return upper(name) }
             if name == "extract" && args.len() == 2 && args[0] is .Text(field) { return "EXTRACT(${if s is .Stored { as_literal(field) } else { field.clone() }} FROM ${show_expr(args[1], 0, s)})" }
+            if name == AT_ZONE && args.len() is 1 | 2 { return "(${show_expr(args[args.len() - 1], 14, s)} AT ${if args.len() == 1 { "LOCAL" } else { "TIME ZONE ${show_expr(args[0], 14, s)}" }})" }
             if name is "coalesce" | "greatest" | "least" | "nullif" { return "${upper(name)}(${show_exprs(args, s)})" }
             let called = if name is "position" | "substring" | "trim" | "row" | "interval" | "extract" { "\"$name\"" } else { std.text.join([quote_name(dotted_name(p)) for p in name.split(".")], ".") }
             let sorted = if order.len() == 0 { "" } else { " ORDER BY ${show_order(order, s)}" }
@@ -54,6 +55,7 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
         .Over { call, window } => "${show_expr(call, 0, s)} OVER ${show_window(window, s)}",
         .Row { items, .. } => "ROW(${show_exprs(items, s)})",
         .Field { x, name, .. } => "(${show_expr(x, 0, s)}).${quote_name(name)}",
+        .Cast { x: .Call { name, args, .. }, to, modifier, .. } if modifier >= 0 && args.len() == 0 && (match name { "current_timestamp" => to == ty(.Timestamptz), "current_time" => to == ty(.Timetz), "localtimestamp" => to == ty(.Timestamp), "localtime" => to == ty(.Time), _ => false }) => "${upper(name)}($modifier)",
         .Cast { x, to, modifier, named, .. } => {
             let named = if to.kind is .Named { "${if named.schema == "" { "" } else { "${quote_name(named.schema)}." }}${quote_name(named.name)}${if to.array { "[]" } else { "" }}" } else { format_type(to, modifier) }
             if x is .Text(t) { "${as_literal(t)}::$named" } else if x is .Star { .. } && to.is(.Record) { "${show_expr(x, 0, s)}::$named" } else if x is .Null { "NULL::$named" } else if s is .Pretty { "${show_expr(x, 14, s)}::$named" } else { "(${show_expr(x, 14, s)})::$named" }

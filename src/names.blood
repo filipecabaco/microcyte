@@ -266,7 +266,7 @@ fn numbered(db: Db, e: Expr, me: u64) -> Option<str> fails { SqlError } {
 /// A default as Postgres shows it.
 fn shown_default(db: Db, text: str, me: u64) -> str {
     let head = "nextval('"
-    if text.len() < 18 && lower(text) is "current_user" | "session_user" | "current_role" | "user" | "current_date" | "current_timestamp" | "localtimestamp" { return upper(text) }
+    if text.len() < 18 && lower(text) is "current_user" | "session_user" | "current_role" | "user" | "current_date" | "current_timestamp" | "localtimestamp" | "localtime" | "current_time" { return upper(text) }
     if !text.starts_with(head) { return dressed(db, .None, text, false, me) }
     let end = head.len()
     while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }

@@ -31,18 +31,27 @@ struct Read {
     /// Microseconds since midnight.
     us: Option<i64> = .None,
     half: Option<bool> = .None,
-    /// Microseconds that the time zone is ahead.
-    ahead: Option<i64> = .None,
+    /// Microseconds that the time zone is ahead, or what it is called.
+    ahead: Option<i64> = .None, zone: str = "",
     /// A day or a moment that has a name.
     days: Option<i64> = .None, moment: Option<i64> = .None,
 }
-/// A moment as it stands there, and how far its time zone is ahead.
-pub struct Moment { days: i64 = 0, us: i64 = 0, ahead: i64 = 0, endless: i64 = 0, timed: bool = false, dated: bool = true }
+/// A moment as it stands there, and its time zone when that stands there too. `placed`: the zone is that of a place, which is not
+/// equally far ahead all year. `exact` is the moment itself for a word that means one.
+pub struct Moment { days: i64 = 0, us: i64 = 0, zone: Option<Zone> = .None, placed: bool = false, exact: Option<i64> = .None, endless: i64 = 0, timed: bool = false, dated: bool = true }
 
 priv fn Read.dated(r: Read) -> bool { r.year.is_some() || r.month.is_some() || r.day.is_some() }
 
+/// Reads a value of `date`, `timestamp` or `timestamptz`. What has no time zone is one of the clocks at `home`.
+fn read_when(s: str, t: Ty, now: i64, home: Zone) -> Value fails { SqlError } {
+    if parse_moment(s) is .Some((us, ahead)) {
+        if t.kind is .Date { return .Int(floor_div(us, DAY_US)) }
+        return .Int(if !(t.kind is .Timestamptz) { us } else if ahead is .Some(by) { us - by } else { home.moment(us) })
+    }
+    read_moment(s, t, now, home)?.as_value(s, t, home)?
+}
 /// Reads a date, a moment or a time of day. `now` is what the words are about that depend on the day.
-fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
+fn read_moment(s: str, t: Ty, now: i64, home: Zone) -> Moment fails { SqlError } {
     let wrong = bad("22007", "invalid input syntax for type ${t.name()}: \"$s\"")
     let range = bad("22008", "date/time field value out of range: \"$s\"")
     let w = lower(s)
@@ -71,7 +80,7 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
             }
             let from = at
             while at < n && (is_digit(b[at]) || b[at] == ':') { at += 1 }
-            if r.ahead.is_some() { fail move wrong }
+            if r.ahead.is_some() || r.zone != "" { fail move wrong }
             r.ahead = .Some(sign * (zone_offset(w[from..at].clone()) ?? fail bad("22009", "time zone displacement out of range: \"$s\"")))
             continue
         }
@@ -134,7 +143,13 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
             while at < n && b[at] >= 'a' && b[at] <= 'z' { at += 1 }
             let word = w[from..at].clone()
             if at < n && b[at] == '.' { at += 1 }
-            if at < n && b[at] is '/' | '_' { fail unsupported("the time zone \"${s[from..n]}\"", 0) }
+            if at < n && b[at] is '/' | '_' {
+                if month_named(word).is_some() && at + 1 < n && is_digit(b[at + 1]) { fail unsupported("the date \"$s\"", 0) }
+                if tokens == 1 || r.ahead.is_some() || r.zone != "" { fail move wrong }
+                at = zone_end(b, at)
+                r.zone = w[from..at].clone()
+                continue
+            }
             if month_named(word) is .Some(m) {
                 if r.spelled { fail move wrong }
                 if r.month is .Some(was) { if r.day.is_some() { fail move wrong }; r.day = .Some(was) }
@@ -154,7 +169,7 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
             }
             if WEEKDAYS.any({ d => d == word }) || word is "at" | "on" | "weds" | "thur" | "thurs" { continue }
             match word {
-                "t" => { if !r.dated() && !t.is(.Time) { fail move wrong }; clock = true }
+                "t" => { if !r.dated() && !(t.kind is .Time | .Timetz) { fail move wrong }; clock = true }
                 "am" | "pm" => { if r.half.is_some() { fail move wrong }; r.half = .Some(word == "pm") }
                 "bc" => r.bc = true,
                 "ad" => {}
@@ -167,12 +182,12 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
                 "infinity" | "inf" => { if tokens > 1 { fail move wrong }; r.moment = .Some(NEVER) }
                 "epoch" => { if tokens > 1 { fail move wrong }; r.moment = .Some(0) }
                 "now" => { if tokens > 1 { fail move wrong }; r.moment = .Some(now) }
-                "today" | "tomorrow" | "yesterday" => { if r.dated() || r.days.is_some() { fail move wrong }; r.days = .Some(floor_div(now, DAY_US) + (if word == "today" { 0 } else if word == "tomorrow" { 1 } else { -1 })) }
+                "today" | "tomorrow" | "yesterday" => { if r.dated() || r.days.is_some() { fail move wrong }; r.days = .Some(floor_div(home.local(now), DAY_US) + (if word == "today" { 0 } else if word == "tomorrow" { 1 } else { -1 })) }
                 "allballs" => { if r.us.is_some() { fail move wrong }; r.us = .Some(0); r.ahead = .Some(0) }
                 _ => {
-                    let i = ZONES.find_index({ z => z.0 == word }) ?? fail move wrong
-                    if r.ahead.is_some() { fail move wrong }
-                    r.ahead = .Some(ZONES[i].1 * 60_000_000)
+                    if r.ahead.is_some() || r.zone != "" { fail move wrong }
+                    if at < n && (b[at] is '+' | '-' || is_digit(b[at])) { at = zone_end(b, at) }
+                    r.zone = w[from..at].clone()
                 }
             }
             continue
@@ -183,7 +198,8 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
     if r.moment is .Some(m) {
         if r.dated() || r.us.is_some() || tokens > 1 { fail move wrong }
         if is_endless(m) { return Moment { endless: m, timed: true } }
-        return Moment { days: floor_div(m, DAY_US), us: floor_mod(m, DAY_US), timed: true }
+        let here = if w.contains("now") { home.local(m) } else { m }
+        return Moment { days: floor_div(here, DAY_US), us: floor_mod(here, DAY_US), exact: .Some(m), timed: true }
     }
     let us = r.us ?? 0
     if r.half is .Some(pm) {
@@ -204,22 +220,32 @@ fn read_moment(s: str, t: Ty, now: i64) -> Moment fails { SqlError } {
             days
         }
         (.None, .Some(y), .None, .Some(d)) if r.doy => { if d < 1 || d > 366 { fail move range }; days_of(y, 1, 1) + d - 1 }
-        (.None, .None, .None, .None) if r.us.is_some() => return Moment { us, ahead: r.ahead ?? 0, timed: true, dated: false },
+        (.None, .None, .None, .None) if r.us.is_some() => floor_div(home.local(now), DAY_US),
         _ => fail move wrong,
     }
+    let dated = r.dated() || r.days.is_some()
     if days < -JULIAN || days > 2_145_031_948 { fail bad("22008", "${if t.is(.Date) { "date" } else { "timestamp" }} out of range: \"$s\"") }
-    Moment { days, us, ahead: r.ahead ?? 0, timed: r.us.is_some() }
+    let m = Moment { days, us, zone: if r.ahead is .Some(by) { .Some(Zone { ahead: by / SECOND_US }) } else { .None }, timed: r.us.is_some(), dated }
+    if r.zone != "" {
+        let (z, short) = zone_meant(r.zone, home, if days > 106_751_000 { 0 } else { days * DAY_US + us })? ?? fail if r.zone.contains("/") || r.zone.contains("_") { bad("22023", "time zone \"${r.zone}\" not recognized") } else { move wrong }
+        m.zone = .Some(z)
+        m.placed = !short
+    }
+    m
 }
+/// Where the name of a time zone ends that has more than letters in it.
+priv fn zone_end(b: [u8], from: u64) -> u64 { let at = from; while at < b.len() && (is_digit(b[at]) || (b[at] >= 'a' && b[at] <= 'z') || b[at] is '/' | '_' | '+' | '-' | ':') { at += 1 }; at }
 /// What day 0 of the count that astronomers use is, seen from 1970.
 const JULIAN: i64 = 2440588
 /// As a date or a moment of a type is kept.
-fn Moment.as_value(m: Moment, s: str, t: Ty) -> Value fails { SqlError } {
+fn Moment.as_value(m: Moment, s: str, t: Ty, home: Zone) -> Value fails { SqlError } {
     if m.endless != 0 { return .Int(m.endless) }
     if !m.dated { fail bad("22007", "invalid input syntax for type ${t.name()}: \"$s\"") }
     if t.is(.Date) { return .Int(m.days) }
     let wide = bad("22008", "timestamp out of range: \"$s\"")
     if m.days > 106_751_000 { fail move wide }
-    .Int(m.days * DAY_US + m.us - (if t.is(.Timestamptz) { m.ahead } else { 0 }))
+    if !t.is(.Timestamptz) { return .Int(m.days * DAY_US + m.us) }
+    .Int(m.exact ?? (m.zone ?? home).moment(m.days * DAY_US + m.us))
 }
 
 /// Takes one field of a date.
@@ -252,7 +278,7 @@ priv fn clock_time(s: str, wrong: SqlError, range: SqlError) -> i64 fails { SqlE
     hour * 3_600_000_000 + minute * 60_000_000 + us
 }
 /// `1`, `01`, `0130`, `01:30`, `01:30:15`, in microseconds.
-priv fn zone_offset(s: str) -> Option<i64> {
+fn zone_offset(s: str) -> Option<i64> {
     let parts: Vec<str> = [p.clone() for p in s.split(":")]
     if parts.len() == 1 && parts[0].len() is 3 | 4 { let k = s.len() - 2; parts = [s[0..k].clone(), s[k..s.len()].clone()] }
     if parts.len() > 3 { return .None }

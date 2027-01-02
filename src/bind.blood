@@ -33,6 +33,8 @@ pub struct Scope {
 }
 /// `domain` is that of the column that it is, and `coll` its collation if that is not the one of its type. `row` has the types of a row of values, which is not of a type itself.
 pub struct Bound { node: Node, ty: Ty, modifier: i64 = -1, domain: i64 = 0, coll: i64 = 0, row: Vec<Ty> = [],
+    /// It is a literal of something that is stored and can be a moment, which means the same in every time zone.
+    lasting: bool = false,
     /// What is in a row of values, and what the parts are called, when they have names.
     items: Vec<Bound> = [], names: Vec<str> = [],
     /// Whether there is no such row, for one that can be missing.
@@ -94,7 +96,8 @@ pub struct Binder { me: u64, scopes: Vec<Scope> = [], lowest: u64 = std.u64.MAX,
     slots: bool = false, unfit: bool = false, used: Vec<(u64, Ty)> = [],
     /// The query that may read itself, and how many expressions the place at hand is a subquery of inside it.
     itself: Itself = Itself {}, asides: u64 = 0,
-    stored: u64 = 0, noting: bool = false, uses: Vec<(i64, i64)> = [], refs: Vec<(u64, str)> = [], stars: Vec<(u64, Vec<(str, str)>)> = [],
+    /// `fixed`: what it reads is an expression that is stored, as the default of a column.
+    fixed: bool = false, stored: u64 = 0, noting: bool = false, uses: Vec<(i64, i64)> = [], refs: Vec<(u64, str)> = [], stars: Vec<(u64, Vec<(str, str)>)> = [],
     /// Where the name of a table stands for a whole row of it, and the number of its type.
     wholes: Vec<(u64, str, i64)> = [],
     /// What the columns of each `NATURAL JOIN` were that both sides had.
@@ -126,6 +129,24 @@ fn convert(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me: u64
     if to.id >= FIRST_OID && !x.is_row() && x.ty.base() != to && !(x.node is .Const(.Null)) && db.vets(to) { return .Call { f: .Guard, args: [turned(db, move x, to, modifier, explicit, me)?], types: [to] } }
     turned(db, move x, to, modifier, explicit, me)?
 }
+/// Whether a literal of something that is stored can be a moment. Without a time zone it is one of UTC then, whoever reads it.
+priv fn may_be_moment(s: str) -> bool { s.len() >= 6 && std.bytes.of_str(s).any({ c => c >= '0' && c <= '9' }) && (s.contains("-") || s.contains(" ") || s.contains("/") || s.contains(",") || s.contains(":")) }
+/// In `Db.making`: what is made is read in the zone of whoever uses it, so that nothing in it may depend on that.
+const ANYWHERE: str = "*"
+priv fn read_lasting(db: Db, s: str, to: Ty, me: u64) -> Value fails { SqlError } {
+    let here = db.zone.get()
+    let anywhere = db.making is .Some(text) && text == ANYWHERE
+    if here.is_utc() && !anywhere { return read_typed(db, s, to, me)? }
+    db.zone.set(Zone {})
+    let got: Result<Value, SqlError> = try read_typed(db, s, to, me)
+    db.zone.set(if here.is_utc() { Zone { ahead: 3600 } } else { here })
+    let other: Result<Value, SqlError> = try read_typed(db, s, to, me)
+    db.zone.set(here)
+    if db.making is .Some(text) && (anywhere || text == "" || text.contains(s) || s.contains("'")) && got is .Ok(v) && other is .Ok(w) && show_value(w, to) != show_value(v, to) {
+        fail SqlError { code: "0A000", msg: "storing \"$s\" without its time zone is not supported by microcyte ${if anywhere { "in a rule" } else { "while TimeZone is not UTC" }}", hint: "Write how far it is ahead of UTC behind it, as in '2026-01-02 03:04+05'." }
+    }
+    got?
+}
 priv fn turned(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me: u64) -> Node fails { SqlError } {
     if x.node is .Param { n, ty: t } && t.is(.Unknown) { return .Param { n, ty: to } }
     if x.ty.base() == to && (modifier < 0 || modifier == x.modifier) { return move x.node }
@@ -147,7 +168,7 @@ priv fn turned(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me:
     if x.node is .Const(v) {
         if v.is_null() { return .Const(.Null) }
         if x.ty.is(.Unknown) && v is .Text(s) {
-            let read = read_typed(db, s, to, me)?
+            let read = if x.lasting { read_lasting(db, s, to, me)? } else { read_typed(db, s, to, me)? }
             return .Const(if modifier < 0 { move read } else { fit(read, to, modifier, explicit)? })
         }
     }
@@ -383,7 +404,7 @@ fn Binder.expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     match e {
         .Null => bound(.Const(.Null), ty(.Unknown)),
         .Bool(v) => bound(.Const(.Bool(v)), bool_),
-        .Text(s) => bound(.Const(text(s)), ty(.Unknown)),
+        .Text(s) => Bound { node: .Const(text(s)), ty: ty(.Unknown), lasting: (b.fixed || b.stored > 0) && may_be_moment(s) },
         .Number(n) => {
             if !(n.contains(".") || n.contains("e") || n.contains("E")) {
                 let v = try { std.num.parse_i64(n)? } catch { _ => return bound(.Const(.Num(parse_numeric(n)?)), ty(.Numeric)) }
@@ -733,8 +754,8 @@ priv fn Binder.times(b: Binder, db: Db, op: str, how: Math, move x: Bound, move 
         if l.is(.Date) { fail SqlError { code: "42725", msg: "operator is not unique: date $op unknown", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } }
         r = if how is .Mul | .Div { ty(.Float8) } else if how is .Sub { l } else { span }
     }
-    let moment = l.is_time() || l.is(.Time)
-    if l.is(span.kind) && (r.is_time() || r.is(.Time)) && how is .Add { return b.times(db, op, how, move y, Bound { node: convert(db, move x, span, -1, false, b.me)?, ty: span }, pos)? }
+    let moment = l.is_time() || l.kind is .Time | .Timetz
+    if l.is(span.kind) && (r.is_time() || r.kind is .Time | .Timetz) && how is .Add { return b.times(db, op, how, move y, Bound { node: convert(db, move x, span, -1, false, b.me)?, ty: span }, pos)? }
     if l.is_number() && r.is(.Interval) && how is .Mul { return b.times(db, op, how, move y, Bound { node: convert(db, move x, ty(.Float8), -1, false, b.me)?, ty: ty(.Float8) }, pos)? }
     let plus = how is .Add | .Sub
     let (left, right, gives) = if moment && r.is(.Interval) && plus { let t = if l.is(.Date) { ty(.Timestamp) } else { l }; (t, span, t) }
@@ -781,14 +802,15 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
         }
         "+" | "-" | "*" | "/" | "%" | "^" => {
             let how: Math = match op { "+" => Math.Add, "-" => .Sub, "*" => .Mul, "/" => .Div, "%" => .Rem, _ => .Pow }
-            if op == "+" && (l.is_int() || l.is(.Time)) && r.is(.Date) { return b.built_operator(db, op, move y, move x, pos)? }
+            if op == "+" && (l.is_int() || l.kind is .Time | .Timetz) && r.is(.Date) { return b.built_operator(db, op, move y, move x, pos)? }
+            if op == "+" && l.is(.Date) && r.is(.Timetz) { return bound(.Math { op: .Add, kind: .Timestamptz, l: move x.node, r: move y.node }, ty(.Timestamptz)) }
             if op == "+" && l.is(.Date) && r.is(.Time) {
                 let (day, of_day) = (convert(db, move x, ty(.Timestamp), -1, false, b.me)?, convert(db, move y, ty(.Interval), -1, true, b.me)?)
                 return bound(.Math { op: .Add, kind: .Timestamp, l: move day, r: move of_day }, ty(.Timestamp))
             }
             if l.is(.Date) && r.is_int() || (l.is(.Date) && r.is(.Unknown) && false) { if op == "+" || op == "-" { return bound(.Math { op: how, kind: .Date, l: move x.node, r: move y.node }, l) } }
             if op == "-" && l.is(.Date) && (r.is(.Date) || r.is(.Unknown)) { return bound(.Math { op: how, kind: .Int4, l: move x.node, r: (convert(db, move y, l, -1, false, b.me)?) }, ty(.Int4)) }
-            if l.is_time() || r.is_time() || l.is(.Interval) || r.is(.Interval) || l.is(.Time) || r.is(.Time) { return b.times(db, op, how, move x, move y, pos)? }
+            if l.is_time() || r.is_time() || l.is(.Interval) || r.is(.Interval) || l.kind is .Time | .Timetz || r.kind is .Time | .Timetz { return b.times(db, op, how, move x, move y, pos)? }
             let t = common_type([l, r]) ?? ty(.Text)
             if l.is(.Unknown) && r.is(.Unknown) { fail SqlError { code: "42725", msg: "operator is not unique: unknown $op unknown", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } }
             if how is .Pow && t.is_int() { t = ty(.Float8) }
@@ -1097,6 +1119,7 @@ priv fn truth_of(name: str, args: Vec<Expr>) -> Option<Expr> {
 priv fn Binder.no_sets(mut b: Binder, what: str) -> str { if b.scopes.len() == 0 { return "" }; let top = b.scopes.len() - 1; std.mem.replace(mut b.scopes[top].no_sets, what.clone()) }
 priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     let .Call { name, args, star, distinct, order, filter, pos } = e else { fail bad("XX000", "not a call") }
+    if name == AT_ZONE { return b.call(db, call("timezone", args.clone(), pos))? }
     if is_sum(name) || db.is_own_sum(name, b.me) { return b.sum(db, e)? }
     if window_function(name).is_some() { fail bad_at("42809", "window function $name requires an OVER clause", pos.at) }
     if b.json_row(db, name, args)? is .Some(row) { return row }

@@ -104,9 +104,12 @@ fn switch_of(value: str) -> Option<bool> {
     if v is "0" | "of" | "off" || "false".starts_with(v) || "no".starts_with(v) { return .Some(false) }
     .None
 }
+/// Whether `fitted` knows how the value of a setting has to look.
+fn has_form(name: str) -> bool { quiet_setting(name) || lower(name) == "timezone" }
 /// A setting as Postgres would show it, once it was found to fit.
 fn fitted(name: str, value: str) -> str fails { SqlError } {
     let n = lower(name)
+    if n == "timezone" { return if value == "" { "" } else { zone_setting(value)? } }
     if n == "session_preload_libraries" { return value.clone() }
     if n == "session_replication_role" {
         let v = lower(value)

@@ -32,7 +32,7 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
         .Math { op, kind, l, r } => {
             let x = c.eval(db, l, row)?
             let y = c.eval(db, r, row)?
-            if x.is_null() || y.is_null() { .Null } else { compute(op, kind, x, y)? }
+            if x.is_null() || y.is_null() { .Null } else { compute(op, kind, x, y, db.zone.get())? }
         }
         .Cast { x, from_, to, modifier, explicit } => { let v = c.eval(db, x, row)?; cast(db, v, from_, to, modifier, explicit, c.me)? }
         .Case { arms, other } => {
@@ -720,11 +720,11 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         .Series if vs.len() > 2 && vs[2] is .Span(_) => {
             let .Span(by) = vs[2] else { return [] }
             let (from, to) = (if vs[0] is .Int(k) { k } else { 0 }, if vs[1] is .Int(k) { k } else { 0 })
-            if vs.len() > 3 && vs[3] is .Text(zone) { if !(lower(zone) is "utc" | "gmt" | "z" | "etc/utc") { fail unsupported("the time zone \"$zone\"", 0) } }
+            let z = if vs.len() < 4 { Zone {} } else if vs[3] is .Bool(_) { db.zone.get() } else { zone_asked(vs[3], db.zone.get(), from)? }
             let (days, rest) = by.days_and_rest()
             if days == 0 && rest == 0 { fail bad("22023", "step size cannot equal zero") }
             let at = from
-            while (days >= 0 && at <= to) || (days < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = later(at, by)? }
+            while (days >= 0 && at <= to) || (days < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = z.later(at, by)? }
         }
         .Series if vs[0] is .Num(_) => {
             let .Num(at) = vs[0] else { return [] }

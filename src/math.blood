@@ -46,15 +46,22 @@ fn numeric_round(d: decimal.Decimal, places: i64) -> decimal.Decimal fails { Sql
 fn whole(n: i64, k: Kind) -> Value fails { SqlError } { if !int_fits(n, k) { fail out_of_range(ty(k)) }; .Int(n) }
 fn finite(f: f64, sound: bool) -> Value fails { SqlError } { if sound && std.f64.is_infinite(f) { fail bad("22003", "value out of range: overflow") }; .Float(f) }
 
-fn compute(op: Math, k: Kind, a: Value, b: Value) -> Value fails { SqlError } {
+/// `z` is the zone whose days and months count for a moment.
+fn compute(op: Math, k: Kind, a: Value, b: Value, z: Zone) -> Value fails { SqlError } {
     match (a, b) {
         (.Span(x), .Span(y)) => .Span(x.add(if op is .Sub { y.neg()? } else { y })?),
         (.Span(x), .Float(y)) => .Span(x.scale(y, op is .Div)?),
         (.Int(x), .Span(y)) => {
             if k is .Time { let by = floor_mod(y.us, DAY_US); return .Int(floor_mod(if op is .Sub { x - by } else { x + by }, DAY_US)) }
             if k is .Date { if is_endless(x) { return .Int(x) } }
-            .Int(later(x, if op is .Sub { y.neg()? } else { y })?)
+            .Int((if k is .Timestamptz { z } else { Zone {} }).later(x, if op is .Sub { y.neg()? } else { y })?)
         }
+        // A time of day stays one in its zone, and with a day it is a moment.
+        (.Array(pair), .Span(y)) => {
+            let (at, west) = (int_of(pair[0]), int_of(pair[1]) * 1_000_000)
+            .Array([.Int(floor_mod(floor_mod(at - west, DAY_US) + floor_mod(if op is .Sub { -y.us } else { y.us }, DAY_US), DAY_US) + west), pair[1].clone()])
+        }
+        (.Int(day), .Array(pair)) => .Int(if is_endless(day) { day } else { day_start(day)?.checked_add(int_of(pair[0])) ?? fail out_of_range(ty(k)) }),
         // Between two moments, in days and time. Between two times of day there is less than a day.
         (.Int(x), .Int(y)) if k is .Interval => { if is_endless(x) || is_endless(y) { if x == y { fail span_range() }; fail unsupported("an infinite interval", 0) }; let us = x.checked_sub(y) ?? fail span_range(); .Span(Span { days: us / DAY_US, us: us % DAY_US }) }
         (.Int(x), .Int(y)) => {
@@ -187,12 +194,18 @@ priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { Sql
     // As text has the spaces at its end, and as anything else it does not.
     if v is .Padded(s) { return if to.is(.Unknown) { text(s) } else if to.is_text() { .Text(unpadded(s)) } else { read_typed(db, s, to, me)? } }
     if to.is(.Bpchar) { return .Padded(show_typed(db, v, from, me)) }
-    if v is .Cased(s) { return if to.is_text() { text(s) } else { parse_value(s, to)? } }
+    if v is .Cased(s) { return if to.is_text() { text(s) } else { read_typed(db, s, to, me)? } }
     if to.is(.Citext) { return .Cased(show_typed(db, v, from, me)) }
     if to.is_text() { return .Text(if v is .Bool(b) { if b { "true" } else { "false" } } else { show_typed(db, v, from, me) }) }
     if from.is(.Timetz) || to.is(.Timetz) {
         if v is .Array(vs) && vs[0] is .Int(us) && vs[1] is .Int(west) { return .Int(floor_mod(us - west * 1_000_000, DAY_US)) }
-        if v is .Int(us) { return if is_endless(us) { .Null } else { .Array([.Int(floor_mod(us, DAY_US)), .Int(0)]) } }
+        if v is .Int(us) { return if is_endless(us) { .Null } else if from.is(.Time) { db.zone.get().today_at(db.now, us) } else { db.zone.get().time_of_day(us) } }
+    }
+    if v is .Int(n) && from.is(.Timestamptz) != to.is(.Timestamptz) && from.is_time() && !to.array {
+        // What the clocks of the zone show at the moment, and the other way around.
+        let z = db.zone.get()
+        if to.is(.Timestamptz) { return .Int(z.moment(if from.is(.Date) { day_start(n)? } else { n })) }
+        return recast(db, .Int(z.local(n)), ty(.Timestamp), to, me)?
     }
     if from.is(.Record) || to.is(.Record) || from.is(.Range) || to.is(.Range) || from.is(.Point) { return v.clone() }
     if to.is(.Cidr) && v is .Bytes(b) { let (bytes, bits) = address_parts(b); let whole = address(bytes, bits); let size = bytes.len(); return .Bytes(address(whole[1..size + 1].to_vec(), bits)) }
@@ -340,7 +353,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
         .Null => .Null,
         .Bool(b) => .Bool(b),
         .Bytes(_) | .Cased(_) | .Padded(_) | .Span(_) => .Str(show_value(v, t)),
-        .Int(n) => if t.is(.Time) { .Str(show_time(n)) } else if t.is(.Timestamptz) { .Str(show_when(n, "T", "+00:00")) } else if t.is(.Timestamp) { .Str(show_when(n, "T", "")) } else if t.is(.Date) { .Str(show_date(n)) } else { .Num("$n") },
+        .Int(n) => if t.is(.Time) { .Str(show_time(n)) } else if t.is(.Timestamptz) { .Str(db.zone.get().show(n, true)) } else if t.is(.Timestamp) { .Str(show_when(n, "T", "")) } else if t.is(.Date) { .Str(show_date(n)) } else { .Num("$n") },
         .Float(f) => if std.f64.is_finite(f) { .Num(parse_numeric(show_float(f))?.to_str()) } else { .Str(show_float(f)) },
         .Num(d) => .Num(d.to_str()),
         .Text(s) => if t.is_json() { Json.parse(s)? } else { .Str(s.clone()) },
