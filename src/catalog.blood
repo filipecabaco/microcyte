@@ -30,7 +30,7 @@ namespace microcyte
     QueryEither, QueryNext, QueryNot, QueryHolds, QuerySize, QueryTree,
     Highlight, WordsMatch, WordConfig, Lexize, Rank, RankCovers,
     /// A row of values without a type of its own.
-    RowOf, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
+    RowOf, RowCalled, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
     Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
 @derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),

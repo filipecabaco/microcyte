@@ -343,8 +343,8 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
             if lower(name) == "default_text_search_config" && value != "" {
                 let _ = config_number(db, read_name(value)?, s.me) catch { _ => fail bad("22023", "invalid value for parameter \"default_text_search_config\": \"$value\"") }
             }
-            s.set(name, value, local)?
-            return (done("SET"), .None)
+            s.set(name, loaded(value), local)?
+            return (done(if value == LOADED { "LOAD" } else { "SET" }), .None)
         }
         .Reset(name) => { if name == "all" { s.reset_all() } else { s.set(name, "", false)? }; return (done("RESET"), .None) }
         .Show(name) => {
@@ -391,7 +391,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         if into.is_none() { of = .Some(move from) }
     }
     if asked is .Some(x) { let whole = x.clone(); whole.st = move st; whole.kept = s.settings.any({ y => y.0 == "plan_cache_mode" && y.1 == "force_generic_plan" }); st = .Explain(move whole); of = .None }
-    if st is .Copy(x) { if x.reads && s.read_only { fail bad("25006", "cannot execute COPY FROM in a read-only transaction") } }
+    if st is .Copy(x) | .CopyRows(x) { if x.reads && s.read_only { fail bad("25006", "cannot execute COPY FROM in a read-only transaction") } }
     if st is .Declare(d) { if !d.hold && s.implicit { fail bad("25P01", "DECLARE CURSOR can only be used in transaction blocks") } }
     if s.read_only && (writes(st) || s.writes_all) {
         fail bad("25006",
@@ -668,6 +668,7 @@ fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machin
             Answer { tag: move tag, columns: plan.columns.clone(), rows: move rows, has_rows: true }
         }
         .Explain(x) => {
+            c.careful(x.st)?
             let steps = c.drawn(mut db, x, x.analyze)?
             let ran: Option<std.Map<str, Ran>> = if c.trace.take() is .Some(t) { .Some(t.ran.clone()) } else { .None }
             return_rows(c, db, x, ran, -1, -1, steps)
@@ -679,8 +680,8 @@ fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machin
         .Close(name) => c.close_cursor(name)?,
         .Insert { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "3")? } else { c.as_before(mut db, st)? },
         .Update { .. } if marks_indexes(st) => c.mark_indexes(mut db, st)?,
-        .Update { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "2")? } else { c.as_before(mut db, st)? },
-        .Delete { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "4")? } else { c.as_before(mut db, st)? },
+        .Update { table, .. } => { c.careful(st)?; if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "2")? } else { c.as_before(mut db, st)? } }
+        .Delete { table, .. } => { c.careful(st)?; if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "4")? } else { c.as_before(mut db, st)? } }
         .Merge { .. } => c.as_before(mut db, st)?,
         .With { parts, st: inner, reads } => c.with_changes(mut db, parts, inner, reads)?,
         .Account { deed, names, change, if_exists } => c.account(mut db, deed, names, change, if_exists)?,
@@ -776,7 +777,8 @@ priv fn Session.save_of(s: Session, name: str) -> u64 fails { SqlError } {
 /// Goes back to settings of before. Those that a program made up since then stay, and are empty, as in Postgres.
 priv fn merged(before: Vec<(str, str)>, now: Vec<(str, str)>) -> Vec<(str, str)> {
     let out = before.clone()
-    for i in before.len()..now.len() { out.push((now[i].0.clone(), "")) }
+    // What was loaded stays.
+    for i in before.len()..now.len() { out.push((now[i].0.clone(), if now[i].0 == CAREFUL { now[i].1.clone() } else { "" })) }
     out
 }
 priv fn Session.reset_all(mut s: Session) {
@@ -789,12 +791,20 @@ priv fn Session.first(s: Session, i: u64) -> str {
     let name = lower(s.settings[i].0)
     if name == "application_name" { return s.began_as.clone() }
     if name == "session_authorization" { return s.user.clone() }
+    if name == CAREFUL { return "on" }
     for (k, v) in s.start { if k == name { return if k == "timezone" { zone_setting(v) ?? "UTC" } else { v.clone() } } }
     if i < SETTINGS.len() { SETTINGS[i].1.clone() } else { "" }
 }
 /// What roles say about the settings of those who connect. One that cannot be is left out, as in Postgres.
 fn Session.begin_with(mut s: Session, all: Vec<(str, str)>) {
-    for (name, value) in all { let ok: Result<(), SqlError> = try s.assign(name, value); if ok is .Ok(_) { s.start.push((lower(name), value.clone())) } }
+    for (name, value) in all {
+        let ok: Result<(), SqlError> = try s.assign(name, value)
+        if ok is .Ok(_) { s.start.push((lower(name), value.clone())) }
+        // That it cannot be loaded would keep everyone out of a Postgres, so others are left out here.
+        if lower(name) is "session_preload_libraries" | "local_preload_libraries" && value.split(",").any({ w => w.trim() == "safeupdate" }) {
+            s.settings.push((CAREFUL, "on"))
+        }
+    }
 }
 /// Changes a setting, until the end of the transaction when `local`.
 priv fn Session.set(mut s: Session, name: str, value: str, local: bool) fails { SqlError } {

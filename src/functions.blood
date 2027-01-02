@@ -127,6 +127,12 @@ priv fn Ctx.look(mut c: Ctx) needs { Machine } fails { SqlError } {
     }
     c.look_at = c.steps + LOOK
 }
+/// How many rows of one value a function in `FROM` can give before they would take more files than `temp_file_limit` lets them.
+fn Ctx.most_rows(c: Ctx) -> u64 {
+    let most = limit_in(c.settings, "temp_file_limit", -1)
+    if most < 0 { std.u64.MAX } else { ((limit_in(c.settings, "work_mem", 4096) + most) * 1024 / 24).to_u64() }
+}
+fn too_many_files(c: Ctx) -> SqlError { bad("53400", "temporary file size exceeds \"temp_file_limit\" (${limit_in(c.settings, "temp_file_limit", -1)}kB)") }
 fn Ctx.hold(mut c: Ctx, values: u64) fails { SqlError } {
     c.held += values
     if c.held > c.room {
@@ -157,10 +163,26 @@ fn Ctx.random(mut c: Ctx) -> [u8; 32] {
     std.crypto.sha256(data)
 }
 
+/// What is asked of a JSON without reading all of it.
+fn json_asked(f: Fun, v: Value, key: Value, t: Ty) -> Value fails { SqlError } {
+    let .Text(s) = v else { return .Null }
+    if f is .JsonTypeof { return text(json_kind(s)) }
+    if key.is_null() { return .Null }
+    if f is .JsonHasKey { return .Bool(if key is .Text(k) { json_has(s, k)? } else { false }) }
+    let n = int_of(key)
+    let found: Option<str> = if f is .JsonGet | .JsonGetText {
+        if key is .Text(k) { json_field(s, k, t.is(.Json))? } else { .None }
+    } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") {
+        .Some(s.clone())
+    } else {
+        json_item(s, n)
+    }
+    if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
+}
 fn is_strict(f: Fun) -> bool {
     match f {
         .Plus(m) => !(m is .QuotedOrNull | .JsonSetLax | .Overlaps),
-        .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .JsonRecord => false,
+        .Concat | .CountNulls | .CountValues | .ConcatWs | .Greatest | .Least | .JsonBuildObject | .JsonBuildArray | .ArrayToString | .StringToArray | .QuoteNullable | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayPosition | .ArrayPositions | .ArrayRemove | .ArrayReplace | .ArrayFill | .PutCell | .PutSlice | .PutField | .ToJson | .Setting | .Format | .RowJson | .TextObject | .TextArray | .AsJson | .Notify | .FormatType | .Guard | .RangeMake | .RowText | .RowOf | .RowCalled | .JsonRecord => false,
         _ => true,
     }
 }
@@ -475,16 +497,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .PgTypeof => .Int(t.oid()),
 
-        .JsonGet | .JsonGetText | .JsonAt | .JsonAtText => {
-            let found: Option<str> = if f is .JsonGet | .JsonGetText {
-                json_field(s, str_of(vs[1]), t.is(.Json))?
-            } else if n is 0 | -1 && !t.is(.Json) && !(json_kind(s) is "array" | "object") {
-                .Some(s.clone())
-            } else {
-                json_item(s, n)
-            }
-            if found is .Some(x) { if f is .JsonGet | .JsonAt { .Text(x.clone()) } else { json_part_text(x)? } } else { .Null }
-        }
+        .JsonGet | .JsonGetText | .JsonAt | .JsonAtText | .JsonHasKey | .JsonTypeof => json_asked(f, vs[0], if vs.len() > 1 { vs[1].clone() } else { .Null }, t)?,
         .JsonPath | .JsonPathText => {
             let j: Option<str> = .Some(s.clone())
             let keys = if vs[1] is .Array(ks) { ks.clone() } else { vs.slice(1, vs.len()) }
@@ -496,7 +509,6 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             if j is .Some(x) { if f is .JsonPath { .Text(x.trim().clone()) } else { json_part_text(x)? } } else { .Null }
         }
         .JsonContains => .Bool(Json.parse(s)?.contains(Json.parse(str_of(vs[1]))?)),
-        .JsonHasKey => .Bool(json_has(s, str_of(vs[1]))?),
         .JsonHasAny | .JsonHasAll => {
             let any = f is .JsonHasAny
             for k in cells(vs[1]) { if !k.is_null() && json_has(s, words_of(k))? == any { return .Bool(any) } }
@@ -516,7 +528,6 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .JsonBuildArray => { let xs: Vec<Json> = []; for i in 0..vs.len() { xs.push(json_of(db, vs[i], types[i], c.me)?) }; .Text(Json.List(move xs).show()) }
         .ToJson => if vs[0].is_null() { .Null } else { .Text(json_of(db, vs[0], t, c.me)?.show()) },
-        .JsonTypeof => text(json_kind(s)),
         .JsonArrayLength => match json_kind(s) {
             "array" => .Int(json_count(s).to_i64()), "object" => fail bad("22023", "cannot get array length of a non-array"),
             _ => fail bad("22023", "cannot get array length of a scalar"),
@@ -611,7 +622,15 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             }
         }
         .JsonRecord => { let all = c.json_rows(db, vs, false)?; if all.len() == 1 { all[0].clone() } else { .Null } }
-        .RowOf => .Loose([(if i < types.len() { types[i].base() } else { vs[i].likely() }, vs[i].clone()) for i in 0..vs.len()]),
+        .RowOf => .Loose([(if i < types.len() { types[i].base() } else { vs[i].likely() }, vs[i].clone(), "") for i in 0..vs.len()]),
+        // The names come last, and before them the values, or all of them as one.
+        .RowCalled => {
+            let .Array(names) = vs[vs.len() - 1] else { return .Null }
+            let all: Vec<Value> = if vs.len() == 2 && types.len() > 0 && vs[0] is .Array(xs) && types[0].is(.Record) && xs.len() == names.len() && names.len() == types.len() - 1 { xs.clone() } else { vs.slice(0, vs.len() - 1) }
+            if all.len() == 1 && names.len() != 1 && vs.len() == 2 { return vs[0].clone() }
+            let from = if types.len() == names.len() + 1 { 1 } else { 0u64 }
+            .Loose([(types[i + from].base(), all[i].clone(), if names[i] is .Text(n) { n.clone() } else { "" }) for i in 0..std.num.min(all.len(), names.len())])
+        }
         .Updatable => if vs[0] is .Int(oid) { .Int(if db.table_of(oid, c.me) is .Some(i) { c.changeable(db, i, vs[1] is .Bool(true)) } else { 0 }) } else { .Null },
         .OtherTemp => if vs[0] is .Int(oid) { .Bool(oid < 0 && oid != db.temp) } else { .Null },
         .OwnTemp => .Int(if db.tables.any({ x => x.schema == db.temp }) { db.temp } else { 0 }),

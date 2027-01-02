@@ -280,7 +280,7 @@ priv fn Ctx.aim_as(mut c: Ctx, db: Db, at: u64, alias: str, verb: str, who: Who,
     if above.contains(t.oid) { fail endless(t.name) }
     let above = above.clone()
     above.push(t.oid)
-    if t.is_far() && !c.planning { fail db.no_handler(t.oid, c.me) }
+    if t.is_far() && !c.planning { fail db.not_changed(t.oid, verb, c.me) }
     if t.kind == "" { return Aim { at, scope: table_scope(t, alias) } }
     if t.kind == "v" && c.watch(db, at, match verb { "insert into" => ON_INSERT, "update" => ON_UPDATE, _ => ON_DELETE }, []).has(2, true) {
         return Aim { at, scope: table_scope(t, alias), instead: true, alias: alias.clone() }

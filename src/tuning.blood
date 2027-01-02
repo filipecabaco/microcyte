@@ -3,7 +3,9 @@ namespace microcyte
 /// Settings of Postgres that tune it, or say what it logs. Nothing here depends on them, so they are kept, checked and
 /// shown as Postgres would, and change nothing: name, `b` for a Boolean, `i` and `r` for numbers or the words that fit,
 /// the unit, the least, the most, and the value of a new connection.
-const TUNING: [(str, str, str, str, str, str); 138] = [
+const TUNING: [(str, str, str, str, str, str); 140] = [
+    ("max_stack_depth", "i", "kB", "100", "2147483647", "2048"),
+    ("compute_query_id", "auto regress on off", "", "", "", "auto"),
     ("microcyte.max_database_size", "i", "kB", "0", "2147483647", "0"), ("microcyte.max_statement_memory", "i", "kB", "1024", "2147483647", "524288"),
     ("microcyte.max_statement_time", "i", "ms", "0", "2147483647", "5000"),
     ("backend_flush_after", "i", "8kB", "0", "256", "0"), ("backslash_quote", "safe_encoding on off", "", "", "", "safe_encoding"), ("check_function_bodies", "b", "", "", "", "on"),
@@ -79,6 +81,11 @@ fn may_limit(name: str, value: str, free: bool) fails { SqlError } {
 const STATEMENT_TIME: i64 = 5000
 const STATEMENT_MEMORY: i64 = 524288
 /// A number of a setting in its own unit, or `usual` when nobody changed it.
+/// A number among the settings of a statement.
+fn limit_in(all: Vec<(str, str)>, name: str, usual: i64) -> i64 {
+    let .Some(i) = all.find_index({ x => x.0 == name }) else { return usual }
+    if all[i].1 == "" { usual } else { (std.num.parse_f64(bare_setting(name, all[i].1).0) ?? 0.0).to_i64() }
+}
 fn Session.limit(s: Session, name: str, usual: i64) -> i64 {
     // The first ones are others.
     let i = SETTINGS.len()
@@ -136,7 +143,13 @@ fn fitted(name: str, value: str) -> str fails { SqlError } {
     let (_, kind, unit, least, most, _) = TUNING[at]
     match kind {
         "b" => if switch_of(value) is .Some(on) { if on { "on" } else { "off" } } else { fail bad("22023", "parameter \"$n\" requires a Boolean value") },
-        "i" | "r" => fitted_number(n, value.trim(), unit, kind == "i", least, most)?,
+        "i" | "r" => {
+            let out = fitted_number(n, value.trim(), unit, kind == "i", least, most)?
+            if n == "max_stack_depth" && (std.num.parse_f64(bare_setting(n, out).0) ?? 0.0) > STACK_KB.to_f64() {
+                fail SqlError { code: "22023", msg: "invalid value for parameter \"$n\": ${(std.num.parse_f64(bare_setting(n, out).0) ?? 0.0).to_i64()}", detail: "\"$n\" must not exceed ${STACK_KB}kB." }
+            }
+            out
+        }
         _ => {
             let v = lower(value)
             let words = [w.clone() for w in kind.split(" ")]

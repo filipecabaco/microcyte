@@ -2,7 +2,8 @@ namespace microcyte
 // Extensions, and what they bring: functions, operators and operator classes that are only there once one is created.
 
 /// Those there are, with their versions and what Postgres says about them.
-const EXTENSIONS: [(str, str, str); 9] = [
+const EXTENSIONS: [(str, str, str); 10] = [
+    ("file_fdw", "1.0", "foreign-data wrapper for flat file access"),
     ("plpgsql", "1.0", "PL/pgSQL procedural language"), ("citext", "1.8", "data type for case-insensitive character strings"), ("pgcrypto", "1.4", "cryptographic functions"),
     ("uuid-ossp", "1.1", "generate universally unique identifiers (UUIDs)"), ("pg_trgm", "1.6", "text similarity measurement and index searching based on trigrams"),
     ("unaccent", "1.1", "text search dictionary that removes accents"), ("fuzzystrmatch", "1.2", "determine similarities and distance between strings"),
@@ -194,6 +195,13 @@ fn Ctx.leave_extension(mut c: Ctx, mut db: Db, o: Object, cascade: bool) -> Vec<
     let users = c.extension_users(db, o)?
     if users.len() > 0 && !cascade { fail in_use("extension ${o.name}", 1, std.text.join(["${u.what} depends on ${u.needs}" for u in users], "\n")) }
     let also: Vec<str> = []
+    if o.name == "file_fdw" && db.objects.find_index({ x => of_files(x) && x.there(c.me) }) is .Some(i) {
+        let wrapper = db.objects[i].clone()
+        let all = c.hangers(db, wrapper)
+        if all.len() > 0 && !cascade { fail in_use("extension ${o.name}", 1, std.text.join([if h.text != "" { h.text.clone() } else { "${h.what} depends on ${h.needs}" } for h in all], "\n")) }
+        also = c.drop_hangers(mut db, all)
+        db.drop_object(.Wrapper, wrapper.oid, c.me)
+    }
     for u in users { also.push(db.spelled("drop cascades to ${u.what}", c.me)); c.lose(mut db, u.loss)? }
     c.untie(mut db, o.oid)?
     also

@@ -2,7 +2,8 @@ namespace microcyte
 // COPY: rows as text, CSV or binary, from the client and to it.
 
 pub enum CopyWord { Nothing, Word(str), List(Vec<str>), Star }
-pub struct CopySpec { table: Option<Name>, columns: Vec<str>, query: Option<Statement>, reads: bool, options: Vec<(str, CopyWord, u64)>, where_: Option<Expr>, pos: u64 }
+/// `file` is one of the server, or nothing for the client.
+pub struct CopySpec { file: str = "", table: Option<Name>, columns: Vec<str>, query: Option<Statement>, reads: bool, options: Vec<(str, CopyWord, u64)>, where_: Option<Expr>, pos: u64 }
 /// How rows are written. `header`: 0 none, 1 a line that is skipped, 2 one that has to match.
 pub struct CopyForm {
     csv: bool = false, binary: bool = false, delimiter: u8 = '\t', nothing: str = "", default: Option<str> = .None, header: u64 = 0, quote: u8 = '"', escape: u8 = '"',
@@ -33,8 +34,7 @@ fn Parser.copy_deed(mut p: Parser, pos: u64) -> Statement fails { SqlError } {
     }
     let at = p.pos().at
     if p.take("program") { fail unsupported("COPY with a program", at) }
-    if p.words[p.i].token is .Text(_) { fail unsupported("COPY with a file of the server", at) }
-    if !p.take("stdin") { if !p.take("stdout") { fail p.wrong() } }
+    if p.words[p.i].token is .Text(_) { s.file = p.literal()? } else if !p.take("stdin") { if !p.take("stdout") { fail p.wrong() } }
 
     let _ = p.take("with")
     if p.take("(") {
@@ -58,7 +58,7 @@ fn Parser.copy_deed(mut p: Parser, pos: u64) -> Statement fails { SqlError } {
     }
     let at = p.pos().at
     if p.take("where") { if !s.reads { fail bad_at("42601", "WHERE clause not allowed with COPY TO", at) }; s.where_ = .Some(p.expr()?) }
-    .Copy(move s)
+    if s.file != "" && s.reads { .CopyRows(move s) } else { .Copy(move s) }
 }
 priv fn Parser.bare_names(mut p: Parser) -> Vec<str> fails { SqlError } { let out: Vec<str> = []; while true { out.push(p.name()?); if !p.take(",") { break } }; out }
 priv fn Parser.copy_text(mut p: Parser) -> CopyWord fails { SqlError } {
@@ -77,7 +77,7 @@ priv fn says_yes(name: str, v: CopyWord) -> bool fails { SqlError } {
 }
 priv fn one_byte(s: str, what: str) -> u8 fails { SqlError } { if s.len() != 1 { fail bad("0A000", "COPY $what must be a single one-byte character") }; s.byte(0) }
 /// Looks at the options. `names` are the columns that are copied.
-priv fn CopySpec.form(s: CopySpec, names: Vec<str>) -> CopyForm fails { SqlError } {
+fn CopySpec.form(s: CopySpec, names: Vec<str>) -> CopyForm fails { SqlError } {
     let f = CopyForm { reads: s.reads, width: names.len() }
     let texts: Vec<(str, str)> = []
     let lists: Vec<(str, CopyWord)> = []
@@ -172,6 +172,20 @@ priv fn Db.sequence_at(db: Db, name: Name, all: Vec<Sequence>, me: u64) -> bool 
 // -- to the client -----------------------------------------------------------
 
 fn Ctx.copy_out(mut c: Ctx, mut db: Db, s: CopySpec) -> Answer needs { Machine } fails { SqlError } {
+    if s.file != "" {
+        c.may_use_files(true, "COPY to a file")?
+        if !s.file.starts_with("/") { fail bad("42602", "relative path not allowed for COPY to file") }
+        if c.planning { return done("") }
+        let rest = CopySpec { table: s.table.clone(), columns: s.columns.clone(), query: s.query.clone(), reads: false, options: [o.clone() for o in s.options], where_: .None, pos: s.pos }
+        let inside = std.mem.replace(mut c.inside, 0)
+        let got: Result<Answer, SqlError> = try c.copy_out(mut db, rest)
+        c.inside = inside
+        let a = match move got { .Ok(a) => a, .Err(e) => fail move e }
+        let told = std.bytes.Bytes.new()
+        say_copied(mut told, db, a, c.me)?
+        put_server_file(s.file, bare_data(told.view_of()))?
+        return done(a.tag)
+    }
     if c.inside > 0 { fail bad("0A000", "cannot COPY to/from client in PL/pgSQL") }
     if s.reads { return c.copy_ready(db, s)? }
     if s.query is .Some(q) {
@@ -209,6 +223,17 @@ priv fn Answer.as_copy(a: Answer, move f: CopyForm) -> Answer {
     out.tag = "COPY ${out.rows.len()}"
     out.has_rows = false
     out.copy = .Some(move f)
+    out
+}
+/// What is in the messages that bring rows.
+priv fn bare_data(told: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at + 5 <= told.len() {
+        let size = told[at + 1].to_u64() << 24 | told[at + 2].to_u64() << 16 | told[at + 3].to_u64() << 8 | told[at + 4].to_u64()
+        if told[at] == 'd' { out.push_bytes(told[at + 5..at + 1 + size]) }
+        at += 1 + size
+    }
     out
 }
 /// Says that rows come, or that they are awaited.
@@ -282,7 +307,12 @@ priv fn Ctx.copy_ready(mut c: Ctx, db: Db, s: CopySpec) -> Answer fails { SqlErr
 /// Rows that came with COPY, for `insert`: where each was in the data, how the first one that is wrong failed, and which are wanted.
 pub struct Handed { rows: Vec<Vec<Option<Value>>> = [], spots: Vec<(u64, u64, u64)> = [], wrong: Option<SqlError> = .None, where_: Option<Expr> = .None, skipped: u64 = 0 }
 fn Ctx.copy_rows(mut c: Ctx, mut db: Db, s: CopySpec) -> Answer needs { Machine } fails { SqlError } {
+    if s.file != "" {
+        c.may_use_files(false, "COPY from a file")?
+        if c.planning { return done("") }
+    }
     let ready = c.copy_ready(db, s)?
+    if s.file != "" { c.copied = take_server_file(s.file)? }
     let f = ready.copy ?? fail unsupported("this COPY", 0)
     let (at, places) = c.copied_table(db, s)?
     let t = db.tables[at].clone()
@@ -429,7 +459,7 @@ priv fn CopyForm.parts(f: CopyForm, d: Vec<u8>, from: u64, to: u64) -> Vec<Part2
     }
     out
 }
-priv fn Ctx.read_rows(mut c: Ctx, db: Db, t: Table, places: Vec<u64>, f: CopyForm, d: Vec<u8>) -> Handed needs { Machine } fails { SqlError } {
+fn Ctx.read_rows(mut c: Ctx, db: Db, t: Table, places: Vec<u64>, f: CopyForm, d: Vec<u8>) -> Handed needs { Machine } fails { SqlError } {
     let h = Handed {}
     let l = Lines {}
     let head = f.header

@@ -107,6 +107,7 @@ fn Ctx.make_far(mut c: Ctx, mut db: Db, s: ThingSpec, mut o: Object) fails { Sql
     if !c.who.may(db, "W", of.oid, A_USAGE, c.me) { fail no_right("foreign-data wrapper ${of.name}") }
     o.numbers.push(of.oid)
     o.texts = s.texts.clone()
+    if of_files(of) && s.said.len() > 0 { fail SqlError { code: "HV00D", msg: "invalid option \"${s.said[0].1}\"", hint: "There are no valid options in this context." } }
     for x in far_kept([], s.said)? { o.texts.push(x.clone()) }
 }
 /// Someone may map themselves with the right to use a server, and its owner everyone.
@@ -220,8 +221,120 @@ fn Ctx.keep_far(mut c: Ctx, mut db: Db, t: Table, column: str, said: Vec<(str, s
     let o = Object { class: .Foreign, oid: 0, name: column.clone(), on: t.oid, numbers: [server] }
     if there is .Some(x) { o = x.clone() } else { o.oid = db.new_oid() }
     o.texts = far_kept(o.texts, said)?
+    let files = db.reads_files(if db.far_part(t.oid, "", c.me) is .Some(x) { x.numbers[0] } else { server }, c.me)
     if column != "" && o.texts.len() == 0 { if there.is_some() { db.drop_object(.Foreign, o.oid, c.me) }; return }
     db.put_object(move o, c.me)
+    if files { c.vet_file(db, t, column, said)? }
+}
+// -- files -------------------------------------------------------------------
+
+/// Whether someone may read or write files of the server.
+fn Ctx.may_use_files(c: Ctx, writes: bool, what: str) fails { SqlError } {
+    let (role, name): (i64, str) = if writes { (4570, "pg_write_server_files") } else { (4569, "pg_read_server_files") }
+    if c.who.limited && !c.who.roles.contains(role) {
+        fail SqlError { code: "42501", msg: "permission denied to $what", detail: "Only roles with privileges of the \"$name\" role may $what.",
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone." }
+    }
+    if c.confined {
+        fail SqlError { code: "42501", msg: "permission denied to $what", detail: "Files are not for connections that come through the port of a database.",
+            hint: "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone." }
+    }
+}
+/// The way to a file from the directory that is open to statements.
+priv fn inner_path(path: str) -> str needs { Machine } fails { SqlError } {
+    let base = Machine.files()
+    if base == "" {
+        fail SqlError { code: "0A000", msg: "files of the server are not open to statements",
+            hint: "Start microcyte with --files DIR to open those in a directory, or use psql's \\copy." }
+    }
+    let inner = if path.starts_with("$base/") { path[base.len() + 1..path.len()].clone() } else { "" }
+    for part in inner.split("/") {
+        if part is "" | "." | ".." || part.contains("\u{0}") { fail SqlError { code: "42501", msg: "file \"$path\" is not open to statements", detail: "Only those in $base are." } }
+    }
+    inner
+}
+priv fn file_trouble(path: str, kind: std.sys.IoKind, writes: bool) -> SqlError {
+    if kind is .IsDir { return bad("42809", "\"$path\" is a directory") }
+    let (code, why): (str, str) = match kind { .NotFound | .NotDir => ("58P01", "No such file or directory"), .Denied | .NotPermitted => ("42501", "Permission denied"), _ => ("58030", "$kind") }
+    SqlError { code, msg: "could not open file \"$path\" for ${if writes { "writing" } else { "reading" }}: $why",
+        hint: "COPY ${if writes { "TO" } else { "FROM" }} instructs the PostgreSQL server process to ${if writes { "write" } else { "read" }} a file. You may want a client-side facility such as psql's \\copy." }
+}
+fn take_server_file(path: str) -> Vec<u8> needs { Machine } fails { SqlError } {
+    let inner = inner_path(path)?
+    Machine.take_file(inner, COPY_ROOM) catch { e => fail file_trouble(path, e.kind, false) }
+}
+fn put_server_file(path: str, data: Vec<u8>) needs { Machine } fails { SqlError } {
+    let inner = inner_path(path)?
+    Machine.put_file(inner, data) catch { e => fail file_trouble(path, e.kind, true) }
+}
+/// The wrapper of a server, if it is the one that reads files.
+priv fn Db.reads_files(db: Db, server: i64, me: u64) -> bool {
+    if db.object(.Server, server, me) is .Some(s) && db.object(.Wrapper, db.objects[s].numbers[1], me) is .Some(w) { of_files(db.objects[w]) } else { false }
+}
+fn of_files(o: Object) -> bool { o.class is .Wrapper && o.name == "file_fdw" && o.numbers.len() > 1 }
+/// The options of a foreign table and its columns, as those of `COPY`, and the file.
+priv fn Db.file_form(db: Db, t: Table, me: u64) -> (str, CopyForm, Vec<u64>) fails { SqlError } {
+    let places = [i for i in 0..t.columns.len() if t.columns[i].made_of == ""]
+    let s = CopySpec { table: .None, columns: [], query: .None, reads: true, options: [], where_: .None, pos: 0 }
+    let file = ""
+    if db.far_part(t.oid, "", me) is .Some(o) {
+        for x in o.texts {
+            let cut = x.split_once("=") catch { _ => continue }
+            if cut.before == "filename" { file = cut.after.clone() } else { s.options.push((cut.before.clone(), .Word(cut.after.clone()), 0)) }
+        }
+    }
+    for what in ["force_not_null", "force_null"] {
+        let yes = ["$what=$v" for v in ["true", "on", "1", "yes"]]
+        let on = [t.columns[i].name.clone() for i in places if db.far_part(t.oid, t.columns[i].name, me) is .Some(o) && o.texts.any({ x => yes.contains(lower(x)) })]
+        if on.len() > 0 { s.options.push((what.clone(), .List(move on), 0)) }
+    }
+    (move file, s.form([t.columns[i].name.clone() for i in places])?, move places)
+}
+/// Looks at what was said about a table whose rows are in a file.
+priv fn Ctx.vet_file(c: Ctx, db: Db, t: Table, column: str, said: Vec<(str, str, str)>) fails { SqlError } {
+    for (how, name, _) in said {
+        if how == "drop" { continue }
+        if column != "" {
+            if !(name is "force_not_null" | "force_null") { fail SqlError { code: "HV00D", msg: "invalid option \"$name\"" } }
+            continue
+        }
+        if !(name is "filename" | "program" | "format" | "header" | "delimiter" | "quote" | "escape" | "null" | "default" | "encoding" | "on_error" | "log_verbosity" | "reject_limit") {
+            fail SqlError { code: "HV00D", msg: "invalid option \"$name\"" }
+        }
+        if name == "program" { fail unsupported("the option \"program\" of a file_fdw foreign table", 0) }
+        if name == "filename" && (c.confined || (c.who.limited && !c.who.roles.contains(4569))) {
+            fail SqlError { code: "42501", msg: "permission denied to set the \"filename\" option of a file_fdw foreign table",
+                detail: if c.who.limited { "Only roles with privileges of the \"pg_read_server_files\" role may set this option." } else { "Files are not for connections that come through the port of a database." } }
+        }
+    }
+    let (file, _, _) = db.file_form(t, c.me)?
+    if file == "" { fail bad("HV002", "either filename or program is required for file_fdw foreign tables") }
+}
+fn Db.far_file(db: Db, table: i64, me: u64) -> Option<str> {
+    let o = db.far_part(table, "", me) ?? return .None
+    for x in o.texts { if x.starts_with("filename=") && db.reads_files(o.numbers[0], me) { return .Some(x[9..x.len()].clone()) } }
+    .None
+}
+/// The rows of a foreign table, which are in a file.
+fn Ctx.far_scan(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
+    let t = db.tables[at].clone()
+    if !(if db.far_part(t.oid, "", c.me) is .Some(o) { db.reads_files(o.numbers[0], c.me) } else { false }) { fail db.no_handler(t.oid, c.me) }
+    let (file, f, places) = db.file_form(t, c.me)?
+    let h = c.read_rows(db, t, places, f, take_server_file(file)?)?
+    if h.wrong is .Some(e) { fail e.clone() }
+    let out: Vec<Vec<Value>> = []
+    for r in h.rows {
+        let row = [Value.Null for _ in t.columns]
+        for k in 0..places.len() { if r[k] is .Some(v) { row[places[k]] = v.clone() } }
+        c.base = base
+        if c.passes(db, tests, which, row)? { c.hold_row(row)?; out.push(move row) }
+    }
+    out
+}
+/// Why a foreign table cannot be changed.
+fn Db.not_changed(db: Db, table: i64, verb: str, me: u64) -> SqlError {
+    if db.far_part(table, "", me) is .Some(o) && db.reads_files(o.numbers[0], me) && db.table_of(table, me) is .Some(at) { return bad("0A000", "cannot $verb foreign table \"${db.tables[at].name}\"") }
+    db.no_handler(table, me)
 }
 /// Why nothing can be read from or written to a foreign table.
 fn Db.no_handler(db: Db, table: i64, me: u64) -> SqlError {

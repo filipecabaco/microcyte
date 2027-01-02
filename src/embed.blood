@@ -12,6 +12,9 @@ pub struct Memory { files: Map<str, Vec<u8>>, saves: Vec<(str, Save)> = [], now:
 pub layer InMemory(m: view std.sync.Mutex<Memory>): Machine {
     fn exists(path: str) -> bool fails { std.sys.IoError } { m.with { mut x => x.files.contains(path.clone()) } }
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { m.with { mut x => x.files.get_cloned(path) } ?? fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    fn files() -> str { "" }
+    fn take_file(inner: str, _most: u64) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: inner.clone() } }
+    fn put_file(inner: str, _data: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: inner.clone() } }
     fn read_part(path: str, at: u64, n: u64) -> Vec<u8> fails { std.sys.IoError } {
         let got: Option<Vec<u8>> = m.with { mut x => if x.files.get_view(path) is .Some(d) { let end = std.num.min(at + n, d.len()); .Some(if at < end { d[at..end].to_vec() } else { [] }) } else { .None } }
         got ?? fail std.sys.IoError { kind: .NotFound, path: path.clone() }

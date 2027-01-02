@@ -42,7 +42,9 @@ pub struct OutColumn { name: str, ty: Ty, modifier: i64, table: i64 = 0, number:
 pub struct Sort { i: u64, desc: bool, nulls_first: bool, json: bool = false }
 pub struct Query { columns: Vec<OutColumn>, body: Rows, order: Vec<Sort> = [], limit: Option<Node> = .None, offset: Option<Node> = .None, with_: Vec<(u64, Query)> = [],
     /// What `WITH` calls it.
-    name: str = "" }
+    name: str = "",
+    /// Nothing outside may be tested in it: a view with `security_barrier`, or a `WITH` that is `MATERIALIZED`.
+    apart: bool = false }
 pub enum Rows { Core(CorePlan), Values(Vec<Vec<Node>>), Nested(Query), Set { op: SetOp, all: bool, l: Query, r: Query },
     /// One that reads itself: `step` reads the rows of the last round as those of the `WITH` query `id`. All that was numbered in it goes to `last`.
     Loop { id: u64, last: u64, all: bool, first: Query, step: Query } }

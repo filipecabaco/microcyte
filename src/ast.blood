@@ -47,7 +47,9 @@ pub enum Expr {
 @derive(Eq) pub struct Order { x: Expr, desc: bool, nulls_first: bool }
 
 @derive(Eq) pub struct Select { ctes: Vec<Cte> = [], body: Body, order: Vec<Order> = [], limit: Option<Expr> = .None, offset: Option<Expr> = .None }
-@derive(Eq) pub struct Cte { name: str, columns: Vec<str>, query: Select, height: u64, pos: Pos, recursive: bool = false }
+@derive(Eq) pub struct Cte { name: str, columns: Vec<str>, query: Select, height: u64, pos: Pos, recursive: bool = false,
+    /// 1 for `MATERIALIZED` and 2 for `NOT MATERIALIZED`.
+    how: u64 = 0 }
 @derive(Eq) pub enum Body {
     Core(Core),
     Values(Vec<Vec<Expr>>),

@@ -668,7 +668,7 @@ fn Ctx.truncate(mut c: Ctx, mut db: Db, names: Vec<Name>, restart: bool, cascade
     let out = done("TRUNCATE TABLE")
     let oids: Vec<i64> = []
     for n in names { let t = db.tables[db.need_target(n, 0, c.me)?]; if t.kind != "" { fail not_a(t, "table", false) }
-        if t.is_far() { fail db.no_handler(t.oid, c.me) }
+        if t.is_far() { fail db.not_changed(t.oid, "truncate", c.me) }
         if n.only && db.split_of(t.oid, c.me).is_some() {
             fail SqlError { code: "42809", msg: "cannot truncate only a partitioned table",
                 hint: "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly." }

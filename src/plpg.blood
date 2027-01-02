@@ -50,7 +50,9 @@ pub enum Step {
 }
 @derive(std.Default) pub struct Code { steps: Vec<Step> = [], lines: Vec<(u64, str)> = [], sql: bool = false,
     /// Whether a name that is both a variable and a column is an error, the column, or the variable.
-    conflict: u64 = 0 }
+    conflict: u64 = 0,
+    /// Whether its parameters may be asked for by number.
+    numbered: bool = true }
 
 /// The conditions that a handler can name.
 priv const CONDITIONS: [(str, str); 92] = [

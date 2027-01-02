@@ -73,6 +73,8 @@ pub struct Server {
     me: u64 = 0, width: u64 = 1, nap: i64 = 0, priv seen: u64 = 0,
     /// The listener of each port that belongs to a database, and those not listened to yet.
     priv doors: Map<i32, str>, priv door_of: Map<str, i32>, priv fresh: Vec<i32> = [],
+    /// Databases whose port another program has, which are tried again.
+    barred: Vec<(str, u64)> = [],
 }
 
 fn Server.new(dir: str, port: u64, sync: std.os.SyncMode) -> Server needs { Machine } fails { SqlError } {
@@ -157,7 +159,17 @@ fn Server.open_doors(mut s: Server) -> Vec<(str, u64)> needs { Machine } fails {
             shut.push((name.clone(), port))
         }
     }
+    s.barred = shut.clone()
     shut
+}
+/// Tries the ports again that another program had.
+fn Server.retry_doors(mut s: Server) needs { Machine } {
+    for (name, port) in std.mem.take(mut s.barred) {
+        // The database may be gone by now, or be a later one with another port.
+        if Machine.port_of(name) != port { continue }
+        let got: Result<(), std.sys.IoError> = try s.open_door(name, port)
+        if got is .Err(_) { s.barred.push((name.clone(), port)) }
+    }
 }
 priv fn port_taken() -> std.sys.IoKind { .Other { code: std.os.EADDRINUSE } }
 /// Gives a new database its port, which is listened to and written down before the database is there.
@@ -209,9 +221,13 @@ priv fn Server.look_around(mut s: Server, c: Conn) needs { Machine } fails { Sql
         if c.around is .All { all = all_databases(s.dir)? } else {
             for x in lex(c.sql) catch { _ => [] } { if x.token is .Word(w) | .Name(w) | .Text(w) { if !all.contains(w) && w != "" && w.len() < 64 && has_database(s.dir, w) { all.push(w.clone()) } } }
         }
-        names = [d for d in move all if s.shared.users.reaches(by, d)]
+        all.retain({ d => s.shared.users.reaches(by, d) })
+        names = move all
     }
-    s.shared.databases = [(n.clone(), Machine.port_of(n), s.shared.users.owner_number(n)) for n in names]
+    // There can be a million, so that each is there only once.
+    let out = Vec.with_capacity<(str, u64, i64)>(names.len())
+    for n in move names { let (port, owner) = (Machine.port_of(n), s.shared.users.owner_number(n)); out.push((move n, port, owner)) }
+    s.shared.databases = move out
 }
 
 priv fn Server.errand(mut s: Server, mut c: Conn, e: Errand, mut a: Answer) needs { Machine } fails { SqlError } {
@@ -435,7 +451,9 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
                 types.push(if oid == 0 || oid == 705 { ty(.Unknown) } else { s.slots[c.slot].db[0].type_at(oid) ?? fail unsupported("a parameter of the type with oid $oid", 0) })
             }
             if name != "" && c.session.prepared.contains(name.clone()) { fail bad("42P05", "prepared statement \"$name\" already exists") }
-            let made = c.session.prepare(mut s.slots[c.slot].db[0], mut s.shared, c.sql, move types)?
+            let tried: Result<Prepared, SqlError> = try c.session.prepare(mut s.slots[c.slot].db[0], mut s.shared, c.sql, move types)
+            if tried is .Err(e) { fail s.slots[c.slot].db[0].spoken(e, c.session.me) }
+            let made = tried?
             c.session.prepared.insert(move name, move made)
             say_plain(mut c.outbox, '1')
         }

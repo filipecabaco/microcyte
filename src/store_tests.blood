@@ -25,7 +25,7 @@ test "a crash at any byte keeps all confirmed transactions" {
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { std.sys.Host, OnFiles(1, hub, signs) } {
+    provide { std.sys.Host, OnFiles(1, hub, signs, "") } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -65,7 +65,7 @@ test "a changed byte is found, never read as data" {
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { std.sys.Host, OnFiles(1, hub, signs) } {
+    provide { std.sys.Host, OnFiles(1, hub, signs, "") } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -96,7 +96,7 @@ test "shrinking keeps everything" {
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { std.sys.Host, OnFiles(1, hub, signs) } {
+    provide { std.sys.Host, OnFiles(1, hub, signs, "") } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()
@@ -128,7 +128,7 @@ test "others see only what is committed" {
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { std.sys.Host, OnFiles(1, hub, signs) } {
+    provide { std.sys.Host, OnFiles(1, hub, signs, "") } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.path()

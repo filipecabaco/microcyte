@@ -107,7 +107,7 @@ fn Parser.with_parts(mut p: Parser) -> Vec<Part> fails { SqlError } {
         let name = p.name()?
         let columns = if p.sees("(") { p.names()? } else { Vec.new<str>() }
         p.need("as")?
-        if p.take("not") { p.need("materialized")? } else { let _ = p.take("materialized") }
+        let how: u64 = if p.take("not") { p.need("materialized")?; 2 } else if p.take("materialized") { 1 } else { 0 }
         p.need("(")?
         let from = p.i
         let others = p.height
@@ -123,7 +123,7 @@ fn Parser.with_parts(mut p: Parser) -> Vec<Part> fails { SqlError } {
         let reads = p.names_since(from, named)
         p.need(")")?
         if p.sees("search") || p.sees("cycle") { fail unsupported("SEARCH and CYCLE", p.pos().at) }
-        out.push(Part { cte: Cte { name: move name, columns: move columns, query: move query, height: p.height, pos, recursive }, st: move st, reads: move reads })
+        out.push(Part { cte: Cte { name: move name, columns: move columns, query: move query, height: p.height, pos, recursive, how }, st: move st, reads: move reads })
         p.height = std.num.max(p.height, others)
         if !p.take(",") { break }
     }
@@ -182,11 +182,27 @@ priv fn Ctx.foresee(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Mac
     c.planning = was
     got?
 }
-/// Statements become others through rules, which can't be while they are a part of one.
-priv fn Ctx.unruled(c: Ctx, db: Db, st: Statement) fails { SqlError } {
+/// Statements become others through rules. One that is a part of another can only become a single one.
+priv fn Ctx.unruled(c: Ctx, db: Db, st: Statement, inner: bool) fails { SqlError } {
+    c.careful(st)?
     let (table, event): (Name, str) = match st { .Insert { table, .. } => (table.clone(), "3"), .Update { table, .. } => (table.clone(), "2"), .Delete { table, .. } => (table.clone(), "4"), _ => return }
     let .Some(at) = c.has_rules(db, table) else { return }
-    if db.rules_of(db.tables[at].oid, c.me).any({ o => is_on(o) && o.texts[0] == event }) { fail unsupported("WITH and a change of \"${table.name}\", which has rules for that,", 0) }
+    let all = [o.clone() for o in db.rules_of(db.tables[at].oid, c.me) if is_on(o) && o.texts[0] == event]
+    if all.len() == 0 { return }
+    if all.len() == 1 && all[0].texts[1] != "" && all[0].texts[2] == "" && all[0].texts.len() < 5 && (!inner || all[0].texts.len() == 4) { return }
+    if !inner { fail bad("0A000", "WITH cannot be used in a query that is rewritten by rules into multiple queries") }
+    let what = if all.any({ o => o.texts[1] == "" }) {
+        "DO ALSO rules"
+    } else if all.any({ o => o.texts[2] != "" }) {
+        "conditional DO INSTEAD rules"
+    } else if all.any({ o => o.texts.len() > 4 }) || all.len() > 1 {
+        "multi-statement DO INSTEAD rules"
+    } else {
+        // That it gives nothing back is said first.
+        if (match st { .Insert { returning, .. } => returning.len(), .Update { returning, .. } => returning.len(), .Delete { returning, .. } => returning.len(), _ => 0 }) > 0 { return }
+        "DO INSTEAD NOTHING rules"
+    }
+    fail bad("0A000", "$what are not supported for data-modifying statements in WITH")
 }
 /// Puts into `order` what a part reads, and what that reads.
 priv fn place_reads(parts: Vec<Part>, upto: u64, reads: Vec<str>, mut order: Vec<u64>) {
@@ -213,7 +229,7 @@ priv fn Ctx.all_parts(mut c: Ctx, mut db: Db, parts: Vec<Part>, st: Statement, r
             continue
         }
         if p.cte.recursive && p.reads.contains(p.cte.name) { fail bad_at("42P19", "recursive query \"${p.cte.name}\" must not contain data-modifying statements", p.cte.pos.at) }
-        c.unruled(db, inner)?
+        c.unruled(db, inner, true)?
         let a = c.foresee(mut db, inner)?
         if p.cte.columns.len() > a.columns.len() { fail bad_at("42P10", "WITH query \"${p.cte.name}\" has ${a.columns.len()} columns available but ${p.cte.columns.len()} columns specified", p.cte.pos.at) }
         for i in 0..p.cte.columns.len() { a.columns[i].name = p.cte.columns[i].clone() }
@@ -223,7 +239,7 @@ priv fn Ctx.all_parts(mut c: Ctx, mut db: Db, parts: Vec<Part>, st: Statement, r
         c.named.push(Named { name: p.cte.name.clone(), id, columns: a.columns.clone(), height: 0, mute: !a.has_rows })
         plans.push(.None)
     }
-    c.unruled(db, st)?
+    c.unruled(db, st, false)?
     if c.planning { return c.carry_out(mut db, st)? }
     let changes = parts.any({ p => p.st.is_some() })
     if changes {

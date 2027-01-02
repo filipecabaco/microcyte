@@ -78,9 +78,14 @@ fn Binder.select(mut b: Binder, db: Db, s: Select) -> Query fails { SqlError } {
     if s.offset is .Some(e) { let x = b.expr(db, e)?; q.offset = .Some(b.count(db, move x, "OFFSET")?) }
     b.no_sums = move outside
     b.leave()
-    b.named.truncate(mark)
-    for x in q.with_ { plans.push(x.clone()) }
-    q.with_ = move plans
+    if plans.len() > 0 {
+        let reads = [n.reads for n in b.named.view_of()[mark..b.named.len()]]
+        b.named.truncate(mark)
+        plans = q.settle_parts(move plans, reads)
+        for x in q.with_ { plans.push(x.clone()) }
+        q.with_ = move plans
+    }
+    q.sink()
     q
 }
 /// One query of a `WITH`, and how those after it know it.
@@ -101,6 +106,7 @@ fn Binder.named_query(mut b: Binder, db: Db, c: Cte) -> (Named, Query) fails { S
     if height > MAX_HEIGHT { fail bad("54001", "the statement has more than $MAX_HEIGHT operations inside each other") }
     b.reach = reach
     q.name = c.name.clone()
+    if c.how == 1 { q.apart = true }
     b.ids += 1
     (Named { name: c.name.clone(), id: b.ids, columns: q.columns.clone(), height }, move q)
 }
@@ -291,7 +297,7 @@ priv fn Binder.core(mut b: Binder, db: Db, core: Core, order: Vec<Order>) -> Que
         let before = b.scopes[top].sets.len()
         let x: Bound = match w { .Expr(e) => b.expr(db, e)?, .Column(c) => b.found(top, c, Pos {})? }
         if !(x.node is .Given(_)) { for k in before..b.scopes[top].sets.len() { b.scopes[top].sets[k].deep = true } }
-        if x.is_row() { x = bound(as_record(x), ty(.Record)) }
+        if x.is_row() { x = bound(as_loose(x), ty(.Record)) }
         let (home, place): (i64, i64) = match w {
             .Column(c) => (b.scopes[top].columns[c].home, b.scopes[top].columns[c].place),
             .Expr(e) => if e is .Column { parts, .. } && b.scopes[top].columns.find_index({ k => k.name == parts[parts.len() - 1] && (parts.len() == 1 || k.table == parts[parts.len() - 2]) }) is .Some(c) {
@@ -580,6 +586,7 @@ priv fn Binder.table_source(mut b: Binder, db: Db, base: u64, s: Source) -> (Fee
             if b.named[i].name != short { continue }
             if b.named[i].mute { fail bad_at("0A000", "WITH query \"$short\" does not have a RETURNING clause", pos.at) }
             b.reach = std.num.max(b.reach, b.named[i].height)
+            b.named[i].reads += 1
             let width = b.named[i].columns.len()
             return (.With { id: b.named[i].id, base, width }, scope_of(shown, columns, b.named[i].columns, 0)?)
         }
@@ -749,6 +756,7 @@ fn Binder.relation(mut b: Binder, db: Db, at: u64, base: u64, shown: str, column
     }
     let q = b.view_query(db, t, if keeps { how & KEEPING } else { 0 })?
     if keeps { width += b.lift_keeps(mut q, mut scope, base) }
+    if t.is_barrier() { q.apart = true }
     (.Query { query: move q, base, width }, move scope)
 }
 /// What is asked of a query outside keeps only rows that it gives in the end, so that it is done there, if this query leaves
@@ -852,7 +860,7 @@ fn Binder.record_args(mut b: Binder, db: Db, call: Expr, defs: Vec<TypeRef>, col
         for f in db.fields(to.id, b.me) { gives.push(OutColumn { name: f.0.clone(), ty: f.1, modifier: f.2 }) }
     } else { for i in 0..defs.len() { gives.push(OutColumn { name: columns[i].clone(), ty: db.meant(defs[i].ty, defs[i].named, pos.at, b.me)?, modifier: defs[i].modifier }) } }
     let first: Node = if fills { b.turn(db, all[0].clone(), to)? } else { .Const(.Null) }
-    let shape: Vec<(Ty, Value)> = [(k.ty, Value.Array([.Text(k.name.clone()), .Int(k.modifier)])) for k in gives]
+    let shape: Vec<(Ty, Value, str)> = [(k.ty, Value.Array([.Text(k.name.clone()), .Int(k.modifier)]), "") for k in gives]
     ([b.turn(db, all[at].clone(), j)?, move first, .Const(.Loose(move shape)), .Const(.Text(name.clone()))], move gives, to)
 }
 /// What a function that gives rows takes and gives. `own`: its columns are called `shown`, whatever it calls them.
@@ -1071,7 +1079,7 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
             ([x.node.clone()], move fields)
         } else { if defs.len() > 0 { fail bad_at("42601", "a column definition list is only allowed for functions returning \"record\"", pos.at) }; ([x.node.clone()], [OutColumn { name: shown.clone(), ty: x.ty, modifier: x.modifier }]) }
     } else {
-        let (nodes, one_) = b.set_args(db, call, f, shown, alias.is_some())?
+        let (nodes, one_) = b.set_args(db, call, f, shown, false)?
         if defs.len() > 0 {
             fail bad_at("42601",
                 if one_.len() > 1 {
@@ -1096,5 +1104,6 @@ priv fn Binder.set_call(mut b: Binder, db: Db, call: Expr, numbered: bool, alias
     let scope = scope_of(shown, columns, gives, 0)?
     for i in 0..scope.columns.len() { scope.columns[i].of_type = of }
     if width == 1 && !numbered && of == 0 && lone { scope.columns[0].lone = true }
+    if !numbered && b.query_of_call(db, nodes, gives) is .Some(q) { return (.Query { query: q.clone(), base, width }, move scope) }
     (.Call { f, args: move nodes, numbered, base, width }, move scope)
 }

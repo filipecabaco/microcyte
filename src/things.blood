@@ -369,7 +369,13 @@ fn Ctx.make_thing(mut c: Ctx, mut db: Db, s: ThingSpec) -> Answer needs { Machin
     }
     let o = Object { class: s.class, oid: db.new_oid(), schema, name: s.name.name.clone(), numbers: [c.who.number] }
     match s.class {
-        .Extension => { for l in c.make_extension(db, s, mut o)? { out.notices.push(l.clone()) } }
+        .Extension => {
+            for l in c.make_extension(db, s, mut o)? { out.notices.push(l.clone()) }
+            if s.name.name == "file_fdw" {
+                if db.thing(.Wrapper, plain("file_fdw"), 0, c.me).is_some() { fail bad("42710", "foreign-data wrapper \"file_fdw\" already exists") }
+                db.put_object(Object { class: .Wrapper, oid: db.new_oid(), schema: 0, name: "file_fdw", numbers: [c.who.number, 1] }, c.me)
+            }
+        }
         .Statistics => c.make_statistics(mut db, s, mut o)?,
         .Publication => {
             if c.who.limited { c.may_in_database(A_CREATE)? }
@@ -769,6 +775,7 @@ fn Ctx.drop_things(mut c: Ctx, mut db: Db, class: Class, names: Vec<Name>, on: N
         } } } } }
     }
     for o in all {
+        if of_files(o) { fail SqlError { code: "2BP01", msg: "cannot drop foreign-data wrapper file_fdw because extension file_fdw requires it", hint: "You can drop extension file_fdw instead." } }
         if class is .Wrapper | .Server | .Dictionary | .WordTemplate {
             for h in c.hangers(db, o) { if !all.any({ x => x.oid == h.oid }) && !hang.any({ x => x.oid == h.oid && x.what == h.what }) { hang.push(h.clone()) } }
         }

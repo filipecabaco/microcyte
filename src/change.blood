@@ -698,6 +698,8 @@ priv fn Ctx.picked(mut c: Ctx, db: Db, aim: Aim, members: Vec<Heir>, feed: Optio
         if c.trace.is_some() { c.note("p", out.len(), places.len()) }
         return out
     }
+    // Without a row to change nobody asks what there would be for it.
+    if places.len() == 0 && c.trace.is_none() && !feed_writes(f) { return out }
     let others = c.feed(db, f, tests, mut filters)?
     c.base = 0
     for (s, p) in places {
@@ -813,7 +815,7 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
         if tree.len() > 0 {
             // It may belong in another partition now.
             let m = tree[c.route(db, tree, row)?].member.clone()
-            if db.tables[m.at].is_far() { fail db.no_handler(db.tables[m.at].oid, c.me) }
+            if db.tables[m.at].is_far() { fail db.not_changed(db.tables[m.at].oid, "route rows into", c.me) }
             if m.at != here {
                 to = spots.find_index({ x => x.m.at == m.at }) ?? { spots.push(c.spot(db, m, ON_UPDATE, names, false)?); spots.len() - 1 }
                 own = m.lower(row, [], db.tables[m.at].columns.len())

@@ -376,7 +376,7 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
         .Num(d) => .Num(d.to_str()),
         .Text(s) => if t.is_json() { Json.parse(s)? } else { .Str(s.clone()) },
         .Array(vs) => { let out: Vec<Json> = []; for x in vs { out.push(json_of(db, x, t.item(), me)?) }; .List(move out) }
-        .Loose(parts) => { let out: Vec<Field> = []; for i in 0..parts.len() { out.push(Field { key: "f${i + 1}", value: json_of(db, parts[i].1, parts[i].0, me)? }) }; .Object(ordered(move out)) }
+        .Loose(parts) => { let out: Vec<Field> = []; for i in 0..parts.len() { out.push(Field { key: loose_name(parts, i), value: json_of(db, parts[i].1, parts[i].0, me)? }) }; .Object(ordered(move out)) }
         .Grid { sides, items } => { let out: Vec<Json> = []; for x in items { out.push(json_of(db, x, t.item(), me)?) }; grid_json(sides, move out) }
     }
 }

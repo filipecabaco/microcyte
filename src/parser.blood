@@ -67,7 +67,7 @@ const AT_ZONE: str = "pg_catalog.timezone"
 /// Words that cannot name a table or column without quotes.
 fn is_reserved(w: str) -> bool {
     match w {
-        "all" | "and" | "any" | "array" | "as" | "asc" | "both" | "case" | "cast" | "check" | "collate" | "column" | "constraint" | "create" | "current_date"
+        "all" | "analyse" | "analyze" | "and" | "any" | "asymmetric" | "symmetric" | "current_catalog" | "current_role" | "deferrable" | "initially" | "placing" | "variadic" | "array" | "as" | "asc" | "both" | "case" | "cast" | "check" | "collate" | "column" | "constraint" | "create" | "current_date"
         | "current_timestamp" | "current_time" | "localtime" | "localtimestamp" | "current_user" | "default" | "desc" | "distinct" | "do" | "else" | "end" | "except" | "false" | "for" | "foreign" | "from" | "grant" | "group"
         | "having" | "in" | "intersect" | "into" | "lateral" | "leading" | "limit" | "not" | "null" | "offset" | "on" | "only" | "or" | "order" | "primary" | "references"
         | "returning" | "select" | "session_user" | "some" | "table" | "then" | "to" | "trailing" | "true" | "union" | "unique" | "user" | "using" | "when" | "where"

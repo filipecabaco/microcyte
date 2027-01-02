@@ -24,6 +24,10 @@ priv fn calm(n: Node) -> bool {
         _ => false,
     }
 }
+/// Where the parts of an index that are expressions are counted from, among the columns that conditions are about.
+const FORMED: u64 = 1 << 62
+/// From how many rows on a whole table is read in the order of an index instead of sorted.
+const WALKS: u64 = 250
 fn known_before(n: Node) -> bool { let r = reach(n); r.high == 0 && !r.all }
 priv fn swapped(op: Cmp) -> Cmp { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, same => same } }
 
@@ -44,14 +48,43 @@ priv fn facts_of(base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Fact> {
     }
     out
 }
+/// The same about the parts of an index that are expressions.
+priv fn Index.formed_facts(i: Index, base: u64, tests: Vec<Node>, which: Vec<u64>, mut out: Vec<Fact>) {
+    let .Some(plan) = i.plan else { return }
+    for e in 0..i.columns.len() {
+        if i.columns[e] != EXPRESSION { continue }
+        let part = plan.parts[e]
+        for w in which {
+            match tests[w] {
+                .Compare { op: .Ne, .. } => {}
+                .IsNull { x, negated: true } => { if same(x, part, base) { out.push(Fact { col: FORMED + e, op: .Ne, x: .Const(.Null), many: false, w }) } }
+                .Compare { op, l, r } => {
+                    let (y, how) = if same(l, part, base) { (r.clone(), op) } else if same(r, part, base) { (l.clone(), swapped(op)) } else { continue }
+                    if known_before(y) && (op is .Eq || calm(y)) { out.push(Fact { col: FORMED + e, op: how, x: move y, many: false, w }) }
+                }
+                .Quantified { op: .Eq, x, array, all: false } => { if same(x, part, base) && known_before(array) && calm(array) { out.push(Fact { col: FORMED + e, op: .Eq, x: array.clone(), many: true, w }) } }
+                .In { x, list, negated: false } => { if same(x, part, base) && list.all({ y => known_before(y) && calm(y) }) { out.push(Fact { col: FORMED + e, op: .Eq, x: .List(list.clone()), many: true, w }) } }
+                _ => {}
+            }
+        }
+    }
+}
+/// Whether something that a query sorts by is part `j` of an index.
+priv fn Index.orders(i: Index, j: u64, w: Ordered) -> bool {
+    if i.columns[j] != EXPRESSION { return w.x is .Col(k) && k == i.columns[j] }
+    // The key of an array begins with how many it has, so that an index has them in another order.
+    if i.plan is .Some(p) { same(w.x, p.parts[j], 0) && !p.types[j].base().array } else { false }
+}
+priv struct Ordered { x: Node, desc: bool, nulls_first: bool }
 /// What these facts say about an index. With `order`, its rows have to come in that order too, and the second part says whether backwards.
-priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort>>) -> Option<(Seek, bool)> {
+priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Ordered>>) -> Option<(Seek, bool)> {
     let i = t.indexes[n]
-    if !i.treed() || i.idle() || i.broken() { return .None }
+    if i.idle() || i.broken() { return .None }
+    let parts = [if i.columns[j] == EXPRESSION { FORMED + j } else { i.columns[j] } for j in 0..i.columns.len()]
     let s = Seek { n, eq: [], by: [], worth: 0 }
     let e: u64 = 0
     while e < i.columns.len() {
-        let k = i.columns[e]
+        let k = parts[e]
         let .Some(j) = facts.find_index({ f => f.col == k && f.op is .Eq && !f.many }) else { break }
         s.eq.push(facts[j].x.clone())
         s.by.push(facts[j].w)
@@ -60,7 +93,7 @@ priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort
     s.worth = e * 100
     if e == i.columns.len() { s.worth += if i.unique { 2000 } else { 1000 } }
     if e < i.columns.len() {
-        let k = i.columns[e]
+        let k = parts[e]
         let several: Option<u64> = if order.is_none() { facts.find_index({ f => f.col == k && f.many }) } else { .None }
         for f in facts {
             if f.col != k || f.many || several.is_some() { continue }
@@ -79,25 +112,30 @@ priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort
         }
     }
     // Whether no row that is looked at can have a null there.
-    let never_null = [j < e || (j == e && (s.low.is_some() || s.high.is_some() || s.filled)) || t.columns[i.columns[j]].not_null for j in 0..i.columns.len()]
+    let never_null = [j < e || (j == e && (s.low.is_some() || s.high.is_some() || s.filled)) || (parts[j] < FORMED && t.columns[parts[j]].not_null) for j in 0..i.columns.len()]
     let back = false
     if order is .Some(wanted) {
         let j = e
         for o in 0..wanted.len() {
             let w = wanted[o]
-            if i.columns.slice(0, e).contains(w.i) { continue }
+            if [x for x in 0..e if i.orders(x, w)].len() > 0 { continue }
             // Rows that are in order by all of a unique key need no more, but several can have the same one with a null in it.
             if j >= i.columns.len() { for x in 0..j { if !i.unique || !never_null[x] { return .None } }; break }
-            if i.columns[j] != w.i || (j > e && w.desc != back) || (w.nulls_first != w.desc && !never_null[j]) { return .None }
+            if !i.orders(j, w) || (j > e && w.desc != back) || (w.nulls_first != w.desc && !never_null[j]) { return .None }
             back = w.desc
             j += 1
         }
         if j == e { return .None }
-    } else if !i.whole() {
+    } else if i.filter != "" {
         // It leaves out what the query does not want either.
         s.worth += 30
     } else if s.worth == 0 { return .None }
     .Some((move s, back))
+}
+priv fn Table.facts_on(t: Table, n: u64, facts: Vec<Fact>, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Fact> {
+    let out = [Fact { col: f.col, op: f.op, x: f.x.clone(), many: f.many, w: f.w } for f in facts]
+    if t.indexes[n].formed() { t.indexes[n].formed_facts(base, tests, which, mut out) }
+    out
 }
 /// The best index for conditions, if any serves.
 fn Table.seek_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Seek> {
@@ -107,15 +145,15 @@ fn Table.seek_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Opt
     let best: Option<Seek> = .None
     for n in 0..t.indexes.len() {
         if !t.serves(n, tests, which, base) { continue }
-        if t.seek_in(n, facts, .None) is .Some((s, _)) { if best is .Some(b) { if b.worth >= s.worth { continue } }; best = .Some(s.clone()) }
+        if t.seek_in(n, t.facts_on(n, facts, base, tests, which), .None) is .Some((s, _)) { if best is .Some(b) { if b.worth >= s.worth { continue } }; best = .Some(s.clone()) }
     }
     best
 }
 
-/// How a query that sorts a table and wants only the first rows can read them in order.
+/// How a query that sorts a table can read it in order: for the first rows, or when there are so many that sorting them takes longer.
 pub struct InOrder { at: u64, whence: u64, width: u64, seek: Seek, back: bool }
 fn walk_of(db: Db, q: Query) -> Option<InOrder> {
-    if q.order.len() == 0 || q.limit.is_none() { return .None }
+    if q.order.len() == 0 { return .None }
     let .Core(p) = q.body else { return .None }
     if p.group.is_some() || p.having.is_some() || p.distinct || p.distinct_on > 0 || p.sets.len() > 0 || p.windows.len() > 0 { return .None }
     let (at, whence, width): (u64, u64, u64) = match p.from_ {
@@ -124,28 +162,26 @@ fn walk_of(db: Db, q: Query) -> Option<InOrder> {
         _ => return .None,
     }
     let t = db.tables[at]
-    if t.is_far() || t.indexes.len() == 0 { return .None }
-    let order: Vec<Sort> = []
+    if t.is_far() || t.indexes.len() == 0 || (q.limit.is_none() && t.rows.len() > 0 && t.rows.len() < WALKS) { return .None }
+    let order: Vec<Ordered> = []
     for o in q.order {
-        let .Col(k) = p.targets[o.i] else { return .None }
-        // The key of an array begins with how many it has, so that an index has them in another order.
-        if k >= t.columns.len() || o.json || t.columns[k].ty.base().array { return .None }
-        order.push(Sort { i: k, desc: o.desc, nulls_first: o.nulls_first })
+        if o.json || (p.targets[o.i] is .Col(k) && (k >= t.columns.len() || t.columns[k].ty.base().array)) { return .None }
+        order.push(Ordered { x: p.targets[o.i].clone(), desc: o.desc, nulls_first: o.nulls_first })
     }
     let which = [i for i in 0..p.where_.len()]
     let facts = facts_of(0, p.where_, which)
     let best: Option<InOrder> = .None
     for n in 0..t.indexes.len() {
         if !t.serves(n, p.where_, which, 0) { continue }
-        if t.seek_in(n, facts, .Some(order.clone())) is .Some((s, back)) {
+        let wanted = [Ordered { x: o.x.clone(), desc: o.desc, nulls_first: o.nulls_first } for o in order]
+        if t.seek_in(n, t.facts_on(n, facts, 0, p.where_, which), .Some(move wanted)) is .Some((s, back)) {
             if best is .Some(b) { if b.seek.worth >= s.worth { continue } }
             best = .Some(InOrder { at, whence, width, seek: s.clone(), back })
         }
     }
     let .Some(w) = best else { return .None }
     // Another index may leave fewer rows to sort than there would be to go past.
-    if t.special_for(0, p.where_, which).is_some() { return .None }
-    if t.seek_for(0, p.where_, which) is .Some(s) { if s.n != w.seek.n && s.worth > w.seek.worth { return .None } }
+    if t.seek_for(0, p.where_, which) is .Some(s) { if s.n != w.seek.n && (s.worth > w.seek.worth || q.limit.is_none()) { return .None } }
     .Some(w.clone())
 }
 

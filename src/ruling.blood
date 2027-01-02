@@ -53,7 +53,7 @@ fn Db.rules_of(db: Db, table: i64, me: u64) -> Vec<Object> {
     out
 }
 /// Whether a rule is one that runs. Those switched off have another letter than `O` and `A`.
-priv fn is_on(o: Object) -> bool { o.numbers.len() < 2 || o.numbers[1] is 79 | 65 }
+fn is_on(o: Object) -> bool { o.numbers.len() < 2 || o.numbers[1] is 79 | 65 }
 
 // -- making ------------------------------------------------------------------
 

@@ -172,7 +172,9 @@ fn Ctx.change_as(mut c: Ctx, db: Db, at: u64, columns: Vec<str>, bit: u64, inste
     who
 }
 /// Whether a view reads with the rights of whoever asks, and not with those of its owner.
-fn Table.as_caller(t: Table) -> bool { t.options.any({ o => o is "security_invoker=true" | "security_invoker=on" | "security_invoker=1" | "security_invoker=yes" }) }
+priv fn Table.has_on(t: Table, name: str) -> bool { t.options.any({ o => o.starts_with("$name=") && switch_of(o[name.len() + 1..o.len()]) == .Some(true) }) }
+fn Table.as_caller(t: Table) -> bool { t.has_on("security_invoker") }
+fn Table.is_barrier(t: Table) -> bool { t.has_on("security_barrier") }
 
 // -- what depends on what ----------------------------------------------------
 

@@ -113,6 +113,7 @@ priv fn Ctx.table_links(c: Ctx, db: Db, t: Table, mut l: Links) {
 }
 priv fn Ctx.object_links(c: Ctx, db: Db, o: Object, mut l: Links) {
     match o.class {
+        .Wrapper => { if of_files(o) && db.extension("file_fdw", c.me) is .Some(x) { l.add(2328, o.oid, 0, 3079, x.oid, 0, "e") } }
         .Trigger => l.add(2620, o.oid, 0, OF_TABLE, o.on, 0, "a"),
         .Rule => { l.add(OF_RULE, o.oid, 0, OF_TABLE, o.on, 0, "a"); for (on, column) in rule_uses(db, o, c.me) { l.add(OF_RULE, o.oid, 0, OF_TABLE, on, column, "n") } }
         .Type => {

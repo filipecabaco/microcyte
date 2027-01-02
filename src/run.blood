@@ -155,6 +155,12 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
         }
         .List(xs) => { let out: Vec<Value> = []; for x in xs { out.push(c.eval(db, x, row)?) }; .Array(move out) }
         .Call { f, args, types } => {
+            // A long JSON is looked into where it is.
+            if f is .JsonGet | .JsonGetText | .JsonAt | .JsonAtText | .JsonHasKey | .JsonTypeof && args[0] is .Param { .. } | .Col(_) {
+                let key: Value = if args.len() > 1 { c.eval(db, args[1], row)? } else { .Null }
+                if args[0] is .Param { n, .. } && n >= SLOTS { return json_asked(f, c.vars[n - SLOTS].value, key, types[0])? }
+                if args[0] is .Col(i) { return json_asked(f, row[i - c.base], key, types[0])? }
+            }
             let vs: Vec<Value> = []
             for a in args { vs.push(c.eval(db, a, row)?) }
             call_function(mut c, db, f, vs, types)?
@@ -164,7 +170,7 @@ fn Ctx.eval(mut c: Ctx, db: Db, node: Node, row: Vec<Value>) -> Value needs { Ma
             for a in args { vs.push(c.eval(db, a, row)?) }
             if strict && vs.any({ v => v.is_null() }) { return .Null }
             if many { fail bad("0A000", "set-valued function called in context that cannot accept a set") }
-            let out = c.call_reading(db, oid, vs, types, gives)?
+            let out = c.call_reading(db, oid, move vs, types, gives)?
             if out.len() > 0 { out[0].clone() } else if gives.is(.Void) { .Text("") } else { .Null }
         }
     }
@@ -192,7 +198,7 @@ priv fn Ctx.query_rows(mut c: Ctx, db: Db, q: Query) -> Vec<Vec<Value>> needs { 
     let limit = c.count(db, q.limit, "LIMIT")?
     let skip = c.count(db, q.offset, "OFFSET")? ?? 0
     let most: Option<u64> = limit.map({ move n => n.saturating_add(skip) })
-    let first: Option<Vec<Vec<Value>>> = if most is .Some(n) && walk_of(db, q) is .Some(w) && q.body is .Core(p) { c.walk(db, p, w, n)? } else { .None }
+    let first: Option<Vec<Vec<Value>>> = if walk_of(db, q) is .Some(w) && q.body is .Core(p) { c.walk(db, p, w, most ?? std.u64.MAX)? } else { .None }
     let in_order = first.is_some()
     let rows = if move first is .Some(got) { move got } else { match q.body {
         .Core(core) => c.core(db, core, if q.order.len() > 0 { .None } else { limit.map({ move n => n.saturating_add(skip) }) })?,
@@ -309,6 +315,11 @@ fn Ctx.core_rows(mut c: Ctx, db: Db, p: CorePlan) -> Vec<Vec<Value>> needs { Mac
     if count { c.note("#j", rows.len(), before) }
     if p.group is .Some(g) {
         rows = c.group(db, g, move rows)?
+        // A few groups come in the order of their keys, unless the rows had an order of their own.
+        if rows.len() > 1 && rows.len() <= ORDERLY && g.keys.len() > 0 && !(p.from_ is .Some(.Query { query, .. }) && query.order.len() > 0) {
+            let order = [Sort { i, desc: false, nulls_first: false } for i in 0..g.keys.len()]
+            rows.sort_by({ (a: Vec<Value>, b: Vec<Value>) -> std.Ordering => by_order(a, b, order) })
+        }
         let made = rows.len()
         if p.having is .Some(h) {
             let kept: Vec<Vec<Value>> = []
@@ -328,6 +339,8 @@ priv fn only_counts(p: CorePlan, f: Feed, filters: Vec<Filter>) -> bool {
     g.keys.len() == 0 && g.sums.all({ s => s.args.all({ n => known_before(n) }) && s.order.all({ o => known_before(o.0) }) && (if s.filter is .Some(n) { known_before(n) } else { true }) })
         && filters.all({ x => x.fits(base, width) || (x.reach.high == 0 && !x.reach.all) })
 }
+/// How many groups are put in order, though nobody asked for it.
+const ORDERLY: u64 = 1000
 /// How many databases are looked at in one go.
 const AT_ONCE: u64 = 1000
 fn of_databases(name: str) -> bool { name is "pg_database" | "microcyte_ports" }
@@ -514,7 +527,7 @@ fn Ctx.passes(mut c: Ctx, db: Db, tests: Vec<Node>, which: Vec<u64>, row: Vec<Va
 }
 /// The rows of a table that pass, found by an index where conditions name all of its columns.
 priv fn Ctx.scan(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>, bare: bool) -> Vec<Vec<Value>> needs { Machine } fails { SqlError } {
-    if db.tables[at].is_far() { fail db.no_handler(db.tables[at].oid, c.me) }
+    if db.tables[at].is_far() { return c.far_scan(db, at, base, tests, which)? }
     let out: Vec<Vec<Value>> = []
     if bare { for _ in c.rows_of(db, at, base, tests, which)? { out.push([]) }; return out }
     for i in c.rows_of(db, at, base, tests, which)? { let row = db.tables[at].values_at(i); c.hold_row(row)?; out.push(move row) }
@@ -578,9 +591,6 @@ fn Ctx.rows_of(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: 
 }
 priv fn Ctx.index_keys(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
     if db.tables[at].indexes.len() == 0 { return .None }
-    for n in 0..db.tables[at].indexes.len() {
-        if !db.tables[at].indexes[n].treed() && !db.tables[at].indexes[n].idle() && c.special_places(db, at, n, base, tests, which)? is .Some(places) { return .Some(move places) }
-    }
     let .Some(s) = db.tables[at].seek_for(base, tests, which) else { return .None }
     c.sought(db, at, s)?
 }
@@ -718,7 +728,7 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
         // One that gives a single row gives one of nulls.
         if strict && vs.any({ v => v.is_null() }) { return if many { [] } else { spread([.Null], gives, width) } }
         c.shape = shape.clone()
-        let out = c.call_reading(db, oid, vs, types, gives)?
+        let out = c.call_reading(db, oid, move vs, types, gives)?
         if out.len() == 0 && !many { out.push(if gives.is(.Void) { .Text("") } else { .Null }) }
         c.step(out.len())?
         if width == 0 && gives.is(.Record) {
@@ -746,14 +756,16 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             let (days, rest) = by.days_and_rest()
             if days == 0 && rest == 0 { fail bad("22023", "step size cannot equal zero") }
             let at = from
-            while (days >= 0 && at <= to) || (days < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = z.later(at, by)? }
+            let most = c.most_rows()
+            while (days >= 0 && at <= to) || (days < 0 && at >= to) { if out.len() > most { fail too_many_files(c) }; c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = z.later(at, by)? }
         }
         .Series if vs[0] is .Num(_) => {
             let .Num(at) = vs[0] else { return [] }
             let .Num(to) = vs[1] else { return [] }
             let by = if vs.len() > 2 && vs[2] is .Num(d) { d } else { decimal.Decimal.ONE }
             if by.is_zero() { fail bad("22023", "step size cannot equal zero") }
-            while if by.is_negative() { at.ge(to) } else { at.le(to) } { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Num(at)]); at = numeric_add(at, by)? }
+            let most = c.most_rows()
+            while if by.is_negative() { at.ge(to) } else { at.le(to) } { if out.len() > most { fail too_many_files(c) }; c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Num(at)]); at = numeric_add(at, by)? }
         }
         .PathRows => {
             let (found, wrong, _) = c.path_found(words_of(vs[0]), words_of(vs[1]), if vs.len() > 2 { words_of(vs[2]) } else { "" })?
@@ -775,7 +787,8 @@ fn Ctx.set_rows(mut c: Ctx, db: Db, f: SetFun, args: Vec<Node>, row: Vec<Value>)
             let by: i64 = if vs.len() > 2 && vs[2] is .Int(n) { n } else { 1 }
             if by == 0 { fail bad("22023", "step size cannot equal zero") }
             let at = from
-            while (by > 0 && at <= to) || (by < 0 && at >= to) { c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = at.checked_add(by) ?? break }
+            let most = c.most_rows()
+            while (by > 0 && at <= to) || (by < 0 && at >= to) { if out.len() > most { fail too_many_files(c) }; c.step(1)?; c.hold(1 + ROW_COST)?; out.push([.Int(at)]); at = at.checked_add(by) ?? break }
         }
         .Unnest if vs[0] is .Text(_) => if vs[0] is .Text(s) {
             for x in read_vector(s)? {

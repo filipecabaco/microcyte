@@ -1,0 +1,210 @@
+namespace microcyte
+// How many rows each step of a plan will give, which EXPLAIN tells. It is worked out from a sample of the values of each column,
+// the same that `pg_stats` shows, with the usual rules: what is common is as common as in the sample, a limit cuts through the
+// range that the other values spread over, and conditions do not depend on each other.
+
+/// Enough rows for a guess.
+priv const FEW: u64 = 3000
+/// Chances where nothing is known about the values.
+priv const EQUAL: f64 = 0.005
+priv const ABOVE: f64 = 0.3333333333333333
+/// How many different values something has, when nobody knows.
+priv const KINDS_OF_VALUES: f64 = 200.0
+/// What a step costs: to read 8 kB, to handle a row, and to work out one thing.
+const PAGE_COST: f64 = 1.0
+const ROW_TAKES: f64 = 0.01
+const WORK_TAKES: f64 = 0.0025
+
+pub struct Seen { at: u64, k: u64, s: Sampled }
+
+/// Where a column of the rows at hand comes from: a table and the place in it.
+priv fn Drawer.origin(d: Drawer, c: Ctx, db: Db, n: Node) -> Option<(u64, u64)> {
+    let .Col(i) = n else { return .None }
+    if i >= d.rows.len() { return .None }
+    if d.here is .Some((base, at)) { if i >= base { return if db.tables[at].column(d.rows[i].name) is .Some(k) { .Some((at, k)) } else { .None } } }
+    if d.rows[i].of == 0 || d.rows[i].nth < 1 { return .None }
+    let at = db.table_of(d.rows[i].of, c.me) ?? return .None
+    let k = d.rows[i].nth.to_u64() - 1
+    if k < db.tables[at].columns.len() { .Some((at, k)) } else { .None }
+}
+/// The sample of a column, by its place in `seen`.
+priv fn Drawer.known_of(mut d: Drawer, c: Ctx, db: Db, n: Node) -> Option<u64> {
+    let (at, k) = d.origin(c, db, n) ?? return .None
+    if d.seen.find_index({ x => x.at == at && x.k == k }) is .Some(i) { return .Some(i) }
+    let many = d.live(c, db, at)
+    if many == 0 || db.tables[at].is_far() { return .None }
+    d.seen.push(Seen { at, k, s: db.sampled(at, k, many, FEW, c.me) })
+    .Some(d.seen.len() - 1)
+}
+/// How many rows a table has for this statement.
+fn Drawer.live(mut d: Drawer, c: Ctx, db: Db, at: u64) -> u64 {
+    for (a, n) in d.sizes { if a == at { return n } }
+    let n: u64 = 0
+    for p in 0..db.tables[at].rows.len() { if db.tables[at].sees(p, c.me) { n += 1 } }
+    d.sizes.push((at, n))
+    n
+}
+priv fn Sampled.missing(s: Sampled) -> f64 { s.nulls.to_f64() / s.n.to_f64() }
+priv fn Sampled.listed(s: Sampled) -> f64 { let n: u64 = 0; for g in s.common { n += g.1 }; n.to_f64() / s.n.to_f64() }
+/// The chance that a row has this value, or any one that is not known yet.
+priv fn Sampled.equal(s: Sampled, v: Option<Value>) -> f64 {
+    let kinds = std.f64.max(s.distinct, 1.0)
+    let .Some(x) = v else { return (1.0 - s.missing()) / kinds }
+    for g in s.common { if compare(s.vals[g.0].0, x) == .Equal { return g.1.to_f64() / s.n.to_f64() } }
+    let others = kinds - s.common.len().to_f64()
+    let out = std.f64.max(1.0 - s.missing() - s.listed(), 0.0) / std.f64.max(others, 1.0)
+    if s.common.len() > 0 { std.f64.min(out, s.common[s.common.len() - 1].1.to_f64() / s.n.to_f64()) } else { out }
+}
+/// The chance that a row has less than this.
+priv fn Sampled.below(s: Sampled, v: Value) -> f64 {
+    let n: u64 = 0
+    for g in s.common { if compare(s.vals[g.0].0, v) == .Less { n += g.1 } }
+    let listed = n.to_f64() / s.n.to_f64()
+    let rest = std.f64.max(1.0 - s.missing() - s.listed(), 0.0)
+    if s.bounds.len() < 2 { return listed + rest * (if s.common.len() > 0 { 0.5 } else { ABOVE }) }
+    let parts = (s.bounds.len() - 1).to_f64()
+    let up: u64 = 0
+    while up < s.bounds.len() && compare(s.vals[s.bounds[up]].0, v) == .Less { up += 1 }
+    if up == 0 { return listed }
+    if up == s.bounds.len() { return listed + rest }
+    let (low, high) = (as_number(s.vals[s.bounds[up - 1]].0), as_number(s.vals[s.bounds[up]].0))
+    let within: f64 = 0.5
+    if low is .Some(a) && high is .Some(b) && as_number(v) is .Some(x) { if b > a { within = (x - a) / (b - a) } }
+    listed + rest * ((up - 1).to_f64() + within) / parts
+}
+priv fn as_number(v: Value) -> Option<f64> { match v { .Int(n) => .Some(n.to_f64()), .Float(x) => .Some(x), .Num(d) => .Some(d.to_f64()), _ => .None } }
+/// The first column of a comparison with something, which is known when it is a constant.
+priv fn column_first(op: Cmp, l: Node, r: Node) -> (Node, Cmp, Node) { if l is .Col(_) || !(r is .Col(_)) { (l.clone(), op, r.clone()) } else { (r.clone(), match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, same => same }, l.clone()) } }
+
+/// The chance that a row meets a condition.
+fn Drawer.chance(mut d: Drawer, c: Ctx, db: Db, n: Node) -> f64 {
+    let out = match n {
+        .Const(.Bool(true)) => 1.0,
+        .Const(_) => 0.0,
+        .And(_, _) => { let all: Vec<Node> = []; conjuncts(n.clone(), mut all); return d.together(c, db, all) }
+        .Or(a, b) => { let (x, y) = (d.chance(c, db, a), d.chance(c, db, b)); x + y - x * y }
+        .Not(x) => 1.0 - d.chance(c, db, x),
+        .Compare { op, l, r } => d.compared(c, db, op, l, r),
+        .IsNull { x, negated } => { let p = d.none_in(c, db, x); if negated { 1.0 - p } else { p } }
+        .IsDistinct { l, r, negated } => {
+            // Nothing is equal to null, and that is all that is asked here.
+            let p = if r is .Const(.Null) { 0.0 } else { d.compared(c, db, .Eq, l, r) }
+            if negated { p } else { 1.0 - p }
+        }
+        .In { x, list, negated } => { let p: f64 = 0.0; for y in list { p += d.compared(c, db, .Eq, x, y) }; if negated { 1.0 - std.f64.min(p, 1.0) } else { p } }
+        .Quantified { op: .Eq, x, array: .Const(.Array(vs)), all: false } => { let p: f64 = 0.0; for v in vs { p += d.compared(c, db, .Eq, x, .Const(v.clone())) }; p }
+        .Quantified { op: .Eq, x, all: false, .. } => 10.0 * d.compared(c, db, .Eq, x, .Window(0)),
+        .Col(_) => d.compared(c, db, .Eq, n, .Const(.Bool(true))),
+        .Call { f, .. } => if f is .Like | .Ilike | .Match | .MatchAnyCase { EQUAL } else if f is .JsonContains | .ArrayContains | .ArrayOverlap | .WordsMatch { 0.001 } else { ABOVE },
+        .Sub { query, use_: .Exists, correlated: true, .. } => d.matched(c, db, query),
+        .Sub { .. } => 0.5,
+        _ => ABOVE,
+    }
+    std.f64.max(std.f64.min(out, 1.0), 0.0)
+}
+/// Whether a foreign key leads from this column to that one, all by itself.
+priv fn leads(db: Db, from: (u64, u64), to: (u64, u64)) -> bool {
+    let target = db.tables[to.0].oid
+    db.tables[from.0].foreign.any({ f => f.target == target && f.columns.len() == 1 && f.columns[0] == from.1 && f.target_columns[0] == to.1 })
+}
+/// The chance that `EXISTS` finds something for a row, when it compares one column with one of that row.
+priv fn Drawer.matched(mut d: Drawer, c: Ctx, db: Db, q: Query) -> f64 {
+    let .Core(p) = q.body else { return 0.5 }
+    let .Some(.Table { at, base, .. }) = p.from_ else { return 0.5 }
+    if p.group.is_some() || p.where_.len() != 1 { return 0.5 }
+    let .Compare { op: .Eq, l, r } = p.where_[0] else { return 0.5 }
+    let (i, o) = if l is .Col(i) && r is .Outer { up: 1, i: o } { (i, o) } else if r is .Col(i) && l is .Outer { up: 1, i: o } { (i, o) } else { return 0.5 }
+    if i < base || i - base >= db.tables[at].columns.len() || db.tables[at].is_far() { return 0.5 }
+    let there = (at, i - base)
+    let .Some(here) = d.origin(c, db, .Col(o)) else { return 0.5 }
+    if leads(db, here, there) { return 1.0 }
+    let .Some(k) = d.known_of(c, db, .Col(o)) else { return 0.5 }
+    let many = d.live(c, db, at)
+    if many == 0 { return 0.0 }
+    let kinds = std.f64.max(db.sampled(at, i - base, many, FEW, c.me).distinct, 1.0)
+    (1.0 - d.seen[k].s.missing()) * std.f64.min(kinds / std.f64.max(d.seen[k].s.distinct, 1.0), 1.0)
+}
+priv fn Drawer.none_in(mut d: Drawer, c: Ctx, db: Db, x: Node) -> f64 { if d.known_of(c, db, x) is .Some(i) { d.seen[i].s.missing() } else { EQUAL } }
+priv fn Drawer.compared(mut d: Drawer, c: Ctx, db: Db, op: Cmp, l: Node, r: Node) -> f64 {
+    let (x, how, y) = column_first(op, l, r)
+    if how is .Eq | .Ne && y is .Col(_) {
+        // What a foreign key leads to is there, once.
+        if d.origin(c, db, x) is .Some(a) && d.origin(c, db, y) is .Some(b) {
+            let target: Option<u64> = if leads(db, a, b) { .Some(b.0) } else if leads(db, b, a) { .Some(a.0) } else { .None }
+            if target is .Some(t) {
+                let same = 1.0 / std.f64.max(d.live(c, db, t).to_f64(), 1.0)
+                return if how is .Eq { same } else { 1.0 - same }
+            }
+        }
+    }
+    let known: Option<Value> = if y is .Const(v) { .Some(v.clone()) } else { .None }
+    if known is .Some(.Null) { return 0.0 }
+    let .Some(i) = d.known_of(c, db, x) else {
+        let same = if d.known_of(c, db, y) is .Some(k) { d.seen[k].s.equal(.None) } else { EQUAL }
+        return match how { .Eq => same, .Ne => 1.0 - same, _ => ABOVE }
+    }
+    let none = d.seen[i].s.missing()
+    if how is .Eq | .Ne {
+        let same = d.seen[i].s.equal(known)
+        if known.is_none() { if d.known_of(c, db, y) is .Some(k) { same = std.f64.min(same, d.seen[k].s.equal(.None)) } }
+        return if how is .Eq { same } else { 1.0 - none - same }
+    }
+    let .Some(v) = known else { return ABOVE }
+    let less = d.seen[i].s.below(v)
+    match how { .Lt => less, .Le => std.f64.min(less, 1.0 - none), _ => 1.0 - none - less }
+}
+/// The chance that a row meets all of these. Two that limit a column from both sides are one range.
+fn Drawer.together(mut d: Drawer, c: Ctx, db: Db, tests: Vec<Node>) -> f64 {
+    let all: Vec<Node> = []
+    for t in tests { conjuncts(t.clone(), mut all) }
+    let out: f64 = 1.0
+    // The column, whether it is the lower end, and the chance of it alone.
+    let ends: Vec<(u64, bool, f64)> = []
+    for n in all {
+        let p = d.chance(c, db, n)
+        if n is .Compare { op, l, r } && !(op is .Eq | .Ne) {
+            let (x, how, y) = column_first(op, l, r)
+            if x is .Col(i) && y is .Const(_) {
+                let low = how is .Gt | .Ge
+                if ends.find_index({ e => e.0 == i && e.1 != low }) is .Some(j) {
+                    let both = std.f64.max(ends[j].2 + p - 1.0 + d.none_in(c, db, x), 0.0)
+                    out = out * both
+                    let _ = ends.swap_remove(j) ?? (0, false, 0.0)
+                } else { ends.push((i, low, p)) }
+                continue
+            }
+        }
+        out = out * p
+    }
+    for e in ends { out = out * e.2 }
+    out
+}
+fn Drawer.fewer(mut d: Drawer, c: Ctx, db: Db, rows: f64, tests: Vec<Node>) -> f64 { if tests.len() == 0 { rows } else { rounded(rows * d.together(c, db, tests)) } }
+fn rounded(x: f64) -> f64 { let n = (x + 0.5f64).to_i64(); if n < 1 { 1.0 } else { n.to_f64() } }
+/// How many groups rows make by these keys.
+fn Drawer.groups_of(mut d: Drawer, c: Ctx, db: Db, rows: f64, keys: Vec<Node>) -> f64 {
+    let out: f64 = 1.0
+    for k in keys { out = out * (if d.known_of(c, db, k) is .Some(i) { std.f64.max(d.seen[i].s.distinct, 1.0) } else if k is .Const(_) { 1.0 } else { KINDS_OF_VALUES }) }
+    std.f64.min(rounded(out), rows)
+}
+/// How many rows a function in `FROM` gives: what it says itself, or what is usual.
+fn rows_of_call(db: Db, f: SetFun, args: Vec<Node>, me: u64) -> f64 {
+    match f {
+        .User(_) | .One => {
+            if args.len() == 0 { return 1.0 }
+            let .User { oid, many, .. } = args[0] else { return 1.0 }
+            if !many { return 1.0 }
+            let said = if db.routine(oid, me) is .Some(r) { std.num.parse_f64(r.rows) ?? 0.0 } else { 0.0 }
+            if said > 0.0 { said } else { 1000.0 }
+        }
+        .Series => if args.len() >= 2 && constant_number(args[0]) is .Some(a) && constant_number(args[1]) is .Some(b) {
+            let by = if args.len() > 2 { constant_number(args[2]) ?? 1.0 } else { 1.0 }
+            if by == 0.0 || (b - a) / by < 0.0 { 1.0 } else { std.f64.floor((b - a) / by) + 1.0 }
+        } else { 1000.0 },
+        .Unnest | .Members(_) => if args.len() == 1 && args[0] is .Const(.Array(xs)) { std.f64.max(xs.len().to_f64(), 1.0) } else if args.len() == 1 && args[0] is .List(xs) { xs.len().to_f64() } else { 10.0 },
+        .JsonRows(many, _) => if many { 100.0 } else { 1.0 },
+        .JsonItems | .JsonItemsText | .JsonEach | .JsonEachText | .JsonKeys => 100.0,
+        _ => 1000.0,
+    }
+}
+fn constant_number(n: Node) -> Option<f64> { match n { .Const(v) => as_number(v), .Cast { x, .. } => constant_number(x), _ => .None } }

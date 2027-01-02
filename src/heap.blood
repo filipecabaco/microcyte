@@ -266,37 +266,41 @@ priv fn against(b: [u8], from: u64, columns: Vec<u64>, key: [u8]) -> Option<std.
     }
     .Some(.Equal)
 }
+priv fn Table.comes_before(t: Table, i: Index, piece: u64, k: u64, key: Vec<u8>, after: bool) -> bool {
+    if !i.formed() { return t.is_before(i, i.tree[piece][k], key, after) }
+    let own: [u8] = i.keys[piece][k]
+    match std.bytes.cmp(own[0..std.num.min(own.len(), key.len())], key) { .Less => true, .Greater => false, .Equal => after }
+}
 /// Where the rows with a key begin in an index, or with `after` where they end.
 fn Table.bound(t: Table, i: Index, key: Vec<u8>, after: bool) -> (u64, u64) {
     if i.tree.len() == 0 { return (0, 0) }
     // The last piece that begins before.
     let low: u64 = 0
     let high = i.tree.len() - 1
-    if t.is_before(i, i.tree[high][0], key, after) { low = high }
+    if t.comes_before(i, high, 0, key, after) { low = high }
     while low < high {
         let mid = (low + high + 1) / 2
-        if t.is_before(i, i.tree[mid][0], key, after) { low = mid } else { high = mid - 1 }
+        if t.comes_before(i, mid, 0, key, after) { low = mid } else { high = mid - 1 }
     }
     let piece = low
     let n = i.tree[piece].len()
-    if t.is_before(i, i.tree[piece][n - 1], key, after) { return (piece, n) }
+    if t.comes_before(i, piece, n - 1, key, after) { return (piece, n) }
     low = 0
     high = n - 1
     while low < high {
         let mid = (low + high) / 2
-        if t.is_before(i, i.tree[piece][mid], key, after) { low = mid + 1 } else { high = mid }
+        if t.comes_before(i, piece, mid, key, after) { low = mid + 1 } else { high = mid }
     }
     (piece, low)
 }
 /// Where rows with this key are, some of them perhaps no longer. The index need not be one of the table yet.
 fn Table.find(t: Table, i: Index, key: Vec<u8>) -> Vec<u64> {
-    if !i.treed() { return i.kept(key) }
     let out: Vec<u64> = []
     let (piece, k) = t.bound(i, key, false)
     while piece < i.tree.len() {
         while k < i.tree[piece].len() {
             let p = i.tree[piece][k].to_u64()
-            if !(t.key_in(i, p) is .Some(own) && own == key) { return out }
+            if !(if i.formed() { i.keys[piece][k] == key } else { t.key_in(i, p) is .Some(own) && own == key }) { return out }
             out.push(p)
             k += 1
         }
@@ -304,6 +308,21 @@ fn Table.find(t: Table, i: Index, key: Vec<u8>) -> Vec<u64> {
         k = 0
     }
     out
+}
+/// Puts a row of an index over expressions where its key belongs.
+fn Table.index_formed(mut t: Table, n: u64, move key: Vec<u8>, p: u64) {
+    let (piece, k) = t.bound(t.indexes[n], key, true)
+    let many = t.indexes[n].tree.len()
+    t.indexes[n].put_in(piece, k, p)
+    // The pieces of the keys are divided as those of the rows are.
+    if many == 0 { t.indexes[n].keys.push([move key]); return }
+    if t.indexes[n].tree.len() == many { t.indexes[n].keys[piece].insert(k, move key) catch { _ => return }; return }
+    if k == PIECE && piece + 1 == many { t.indexes[n].keys.push([move key]); return }
+    let rest: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(PIECE)
+    for j in PIECE / 2..PIECE { rest.push(std.mem.take(mut t.indexes[n].keys[piece][j])) }
+    t.indexes[n].keys[piece].truncate(PIECE / 2)
+    if k > PIECE / 2 { rest.insert(k - PIECE / 2, move key) catch { _ => return } } else { t.indexes[n].keys[piece].insert(k, move key) catch { _ => return } }
+    t.indexes[n].keys.insert(piece + 1, move rest) catch { _ => return }
 }
 priv fn Index.put_in(mut i: Index, piece: u64, k: u64, p: u64) {
     let n = p.to_u32()

@@ -9,8 +9,8 @@ pub enum Value { Null, Bool(bool), Int(i64), Float(f64), Num(decimal.Decimal), T
     Grid { sides: Vec<(i64, i64)>, items: Vec<Value> },
     /// `character(n)`, with the spaces at its end that no comparison sees.
     Padded(str),
-    /// A row of values that has no type of its own, so each says what it is.
-    Loose(Vec<(Ty, Value)>) }
+    /// A row of values that has no type of its own, so each says what it is, and what it is called where somebody named it.
+    Loose(Vec<(Ty, Value, str)>) }
 /// Without the spaces at the end.
 fn unpadded(s: str) -> str { let end = s.len(); while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }; s[0..end].clone() }
 

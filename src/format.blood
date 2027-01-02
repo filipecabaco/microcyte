@@ -70,6 +70,7 @@ priv fn digits_at(f: str, mut at: u64) -> Option<u64> fails { SqlError } {
     while at < f.len() && is_digit(f.byte(at)) { n = n * 10 + (f.byte(at) - '0').to_u64(); at += 1; if n > 2_147_483_647 { fail bad("22003", "number is out of range") } }
     if at == from { .None } else { .Some(n) }
 }
+fn loose_name(parts: Vec<(Ty, Value, str)>, i: u64) -> str { if parts[i].2 == "" { "f${i + 1}" } else { parts[i].2.clone() } }
 /// What `to_json` writes: no spaces, and `json` stays as it was written.
 fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
     match v {
@@ -79,11 +80,12 @@ fn json_text_of(db: Db, v: Value, t: Ty, me: u64) -> str fails { SqlError } {
         .Grid { sides, items } => { let out: Vec<str> = []; for x in items { out.push(json_text_of(db, x, t.item(), me)?) }; grid_text(sides, move out, "[", "]", false) }
         .Array(xs) if t.is(.Record) => {
             let fields = db.fields(t.id, me)
+            if fields.len() == 0 && xs.len() > 0 { fail unsupported("JSON of a record whose columns are not known", 0) }
             let out: Vec<str> = []
             for i in 0..std.num.min(xs.len(), fields.len()) { out.push("${Json.Str(fields[i].0.clone()).show()}:${json_text_of(db, xs[i], fields[i].1.base(), me)?}") }
             "{${std.text.join(out, ",")}}"
         }
-        .Loose(parts) => { let out: Vec<str> = []; for i in 0..parts.len() { out.push("\"f${i + 1}\":${json_text_of(db, parts[i].1, parts[i].0, me)?}") }; "{${std.text.join(out, ",")}}" }
+        .Loose(parts) => { let out: Vec<str> = []; for i in 0..parts.len() { out.push("${Json.Str(loose_name(parts, i)).show()}:${json_text_of(db, parts[i].1, parts[i].0, me)?}") }; "{${std.text.join(out, ",")}}" }
         _ => json_of(db, v, t, me)?.show(),
     }
 }

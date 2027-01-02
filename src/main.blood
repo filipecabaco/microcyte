@@ -5,6 +5,7 @@ const USAGE: str = """
 microcyte: many small databases that speak Postgres
 
   microcyte [--dir DIR] [--port PORT] [--ports FIRST-LAST|none] [--sync stable|ordered] [--threads N] [--nap SECONDS]
+            [--files DIR]
   microcyte --version | --help
 
   --dir   where the databases are kept (default: ./microcyte-data)
@@ -17,6 +18,8 @@ microcyte: many small databases that speak Postgres
           Every database belongs to one of them
   --nap   after how many seconds without a message a database leaves the memory, although clients are
           connected. It comes back with the next message (default: 10, and 0 is never)
+  --files the directory whose files COPY and file_fdw may read and write, named by their whole path. Without it there
+          is none. Not for those who connect to the port of a database
 
 Then: psql -h 127.0.0.1 -p 5433 postgres
 """
@@ -33,6 +36,7 @@ pub fn main() -> u8 {
         let ports: Option<(u64, u64)> = .Some((10_000, 29_999))
         let threads: u64 = 0
         let nap: i64 = 10
+        let files = ""
         let at: u64 = 0
         while at < args.len() {
             let value = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
@@ -48,6 +52,11 @@ pub fn main() -> u8 {
                 }
                 "--threads" => { threads = std.num.parse_u64(value) ?? 0; threads > 0 && threads <= MOST_THREADS }
                 "--nap" => { nap = std.num.parse_i64(value) ?? -1; nap >= 0 && nap <= 1_000_000_000 }
+                "--files" => {
+                    files = value.clone()
+                    while files.len() > 1 && files.ends_with("/") { files = files[0..files.len() - 1].clone() }
+                    files.starts_with("/") && files.len() > 1
+                }
                 "--sync" => { if value == "ordered" { sync = .Ordered }; value is "ordered" | "stable" }
                 _ => false,
             }
@@ -55,13 +64,13 @@ pub fn main() -> u8 {
             at += 2
         }
         if threads == 0 { for _ in 0..std.num.min(std.os.cpu_count(), 8) { threads += 1 } }
-        try { serve(dir, port, ports, sync, threads, nap * 1_000_000)?; 0 } catch {
+        try { serve(dir, port, ports, sync, threads, nap * 1_000_000, files)?; 0 } catch {
             SqlError { msg, .. } => { std.sys.Stdio.eprintln("microcyte: $msg"); 1 }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("microcyte: $kind $path"); 1 }
         }
     }
 }
-priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode, threads: u64, nap: i64) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { SqlError, std.sys.IoError } {
+priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncMode, threads: u64, nap: i64, files: str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { SqlError, std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? {
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
         // 0700, as Postgres wants it.
@@ -71,11 +80,17 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
     let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail bad("55006", "another server uses $dir") }
+    if files != "" {
+        if !(stat_of(files)?.kind is .Dir) { fail bad("42809", "$files is not a directory") }
+        // Whoever could write there could take over all databases.
+        if within(dir, files)? { fail bad("42809", "the databases must not be in the directory of --files") }
+        if within(files, dir)? { fail bad("42809", "the directory of --files must not be among the databases") }
+    }
     let hub = new_hub(threads)
     defer end_hub(move hub)
     let signs = std.sync.Atomic.new(0u64)
     defer { let _ = std.sync.Atomic.into_inner(move signs) }
-    provide { OnFiles(threads, hub, signs) } {
+    provide { OnFiles(threads, hub, signs, files) } {
         if !has_database(dir, "postgres") { create_database(dir, "postgres", .None)? }
         if ports is .Some((first, last)) {
             let (p, without) = Ports.load(dir, first, last, all_databases(dir)?)?
@@ -85,18 +100,18 @@ priv fn serve(dir: str, port: u64, ports: Option<(u64, u64)>, sync: std.os.SyncM
         // Makes the file of users shorter when it is time, before the threads read it.
         let _ = Users.load(dir)?
     }
-    if threads == 1 { thread(hub, signs, 0, threads, dir, port, sync, nap) } else { std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap) }) }
+    if threads == 1 { thread(hub, signs, 0, threads, dir, port, sync, nap, files) } else { std.tasks.for_n_unordered(threads, threads, { n => thread(hub, signs, n, threads, dir, port, sync, nap, files) }) }
 }
 /// All that one thread does. It ends only with the program.
-priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64, threads: u64, dir: str, port: u64, sync: std.os.SyncMode, nap: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64, threads: u64, dir: str, port: u64, sync: std.os.SyncMode, nap: i64, files: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     let why = ""
-    provide { OnFiles(threads, hub, signs) } {
+    provide { OnFiles(threads, hub, signs, files) } {
         try {
             let s = Server.new(dir, port, sync)?
             s.on_thread(n, threads, nap)
             // The first one has the port that all databases share.
             if n == 0 { s.listen()? }
-            for (name, taken) in s.open_doors()? { std.sys.Stdio.eprintln("microcyte: another program has port $taken, which belongs to database \"$name\". Whoever connects there does not reach microcyte.") }
+            for (name, taken) in s.open_doors()? { std.sys.Stdio.eprintln("microcyte: another program has port $taken, which belongs to database \"$name\". Whoever connects there does not reach microcyte until that program ends. Port $port has the database by its name.") }
             if n == 0 { std.sys.Stdio.eprintln("microcyte listens on 127.0.0.1:$port, databases are in $dir${if s.shared.users.open() { ". There are no users: everyone on this computer gets in" } else { "" }}") }
             s.run(hub)?
         } catch {
@@ -109,3 +124,18 @@ priv fn thread(hub: std.sync.Mutex<Common>, signs: std.sync.Atomic<u64>, n: u64,
     std.os.exit(1)
 }
 
+priv fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+/// Whether a directory is another one or in it, whatever links lead there.
+priv fn within(dir: str, other: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let goal = stat_of(other)?
+    let (path, here) = (dir.clone(), stat_of(dir)?)
+    while true {
+        if here.inode == goal.inode && here.dev == goal.dev { return true }
+        path.push("/..")
+        let up = stat_of(path)?
+        // Above the root is the root.
+        if up.inode == here.inode && up.dev == here.dev { return false }
+        here = up
+    }
+    false
+}

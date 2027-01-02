@@ -70,8 +70,18 @@ fn Db.upkeep(db: Db, s: VacuumSpec, word: str, me: u64) -> Vec<str> fails { SqlE
     }
     out
 }
+/// Whether `UPDATE` and `DELETE` need a `WHERE`, as with the library `safeupdate`, and the value that stands for loading that.
+const CAREFUL: str = "safeupdate.enabled"
+const LOADED: str = "\u{2}"
+fn loaded(value: str) -> str { if value == LOADED { "on" } else { value.clone() } }
+/// Refuses a change of all rows, where that is asked for.
+fn Ctx.careful(c: Ctx, st: Statement) fails { SqlError } {
+    let word = match st { .Update { where_: .None, .. } => "UPDATE", .Delete { where_: .None, .. } => "DELETE", _ => return }
+    for (name, value) in c.settings { if name == CAREFUL && !(lower(value) is "off" | "false" | "no" | "0") { fail bad("21000", "$word requires a WHERE clause") } }
+}
 fn Parser.load(mut p: Parser) -> Statement fails { SqlError } {
     let file = p.literal()?
+    if file is "safeupdate" | "$$libdir/safeupdate" { return .Set { name: CAREFUL, value: LOADED, local: false } }
     if !(file is "plpgsql" | "$$libdir/plpgsql") { fail bad("58P01", "could not access file \"$file\": No such file or directory") }
     .Nothing("LOAD")
 }

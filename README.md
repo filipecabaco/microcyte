@@ -75,11 +75,26 @@ after that. 0 takes the limit on time or size away.
 Postgres, and everyone can set those. A connection that sends many statements at once lets the others go first after
 20 ms of work.
 
+## Files of the server
+
+New since 0.0.4, and so not yet in what the installer gets. So are `file_fdw`, `safeupdate` and trying a port again.
+
+`COPY` with the name of a file, and tables of `file_fdw`, reach only what is inside the directory that `--files DIR` names.
+Without it they are refused.
+
+- `DIR` is an absolute path. It may not hold the databases, nor be among them.
+- Links in it are not followed, and a path with `..` is refused.
+- It takes a superuser, or a member of `pg_read_server_files` or `pg_write_server_files`, on the port that reaches all
+  databases. Nobody can on the port of a single one.
+
 ## A port for each database
 
 Port 5433 reaches every database by its name. Each database also has a port of its own, from
 `--ports 10000-29999`, and keeps it when the server starts again. `DIR/ports` holds the list, a line
-`PORT NAME` for each.
+`PORT NAME` for each. That range is enough for 20,000 databases. When it is full, `CREATE DATABASE` fails and asks for a wider one.
+
+When another program has the port of a database at the start, microcyte says so and tries again every 5 seconds. Until
+then the database is reached by its name.
 
 On its own port a client gets that database whatever name it asks for. It sees no other, and cannot create
 or drop one. A router therefore only has to pass bytes on: it finds the port of a tenant and connects.
@@ -148,10 +163,10 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 | 20,000 databases asleep, each listening on its port | 6.6 MB of memory, no measurable CPU |
 | An open database with a connection that is in use | 13 to 15 KB |
 | The same once it rests | 0.6 KB that the server counts, about 3.5 KB of the process with 2,000 of them |
-| Waking one and answering | 0.2 ms |
+| Waking one and answering, over an open connection | 0.07 ms |
 | 100,000 rows of six columns, 16 MB of data, while open | about 23 MB |
 | 100,000 small rows, while open | 3.3 to 8.4 MB |
-| Small lookups in many databases, one thread, two, eight | 77,000, 122,000 and 145,000 a second, the last held back by the client |
+| Small lookups in many databases, one thread, two, eight | 77,000, 130,000 and 146,000 a second, the last held back by the client |
 | A range of 21 rows, or the newest 20, of 100,000 rows by an index | 0.04 ms each |
 | Connect to a sleeping one by its port, and query it | 0.16 ms median, 0.43 ms for 99% |
 | A query on an open connection | 0.04 ms median |
@@ -182,8 +197,8 @@ in nearly all of its forms. Indexes on expressions, with `WHERE`, `INCLUDE` and 
 
 **Other objects.** Schemas, sequences, views (also ones that can be changed), materialized views, rules, triggers, event
 triggers, functions and procedures in SQL and PL/pgSQL, aggregates, operators, casts, domains, enums, composite and range
-types, collations, extended statistics, publications, text search configurations, comments, and the definitions of foreign
-tables and servers.
+types, collations, extended statistics, publications, text search configurations, comments, and foreign
+tables: those of `file_fdw` can be read, of others there is only the definition.
 
 **Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, window functions
 with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb` and arrays.
@@ -191,8 +206,9 @@ with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPL
 **Time zones.** All of the IANA, out of its release 2026f, which is in the public domain (`tools/zones.exs` puts them in). A
 connection that does not say which one it wants has UTC.
 
-**Extensions.** `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin` and
-`btree_gist`.
+**Extensions.** `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin`,
+`btree_gist` and `file_fdw`. `LOAD 'safeupdate'` refuses `UPDATE` and `DELETE` without a `WHERE`, also by way of
+`session_preload_libraries`.
 
 **Catalog.** What `psql` and `pg_dump` ask for, and much of `information_schema`. A dump from here can be restored on
 Postgres, and the other way around when it uses nothing from the list of what is refused.
@@ -226,11 +242,8 @@ Something that is not supported is an error that says so, not another answer.
   replication slots, and physical replication.
 - Numbers with more than 28 digits.
 - MD5 passwords, and passwords outside of ASCII unless `\password` sends them. TLS.
-- A PL/pgSQL function that gives back a `record` and has no `OUT` parameters, and JSON of what one in SQL gives. `RETURNS TABLE`
-  works.
 - Operators of `money` and `inet` that compute, and the networks that hold an address (`<<`, `>>`, `&&`).
 - Two tables of the same name from different schemas in one `FROM`, without an alias.
-
 - Statements nested more than 100 levels deep, and those that hold more than `microcyte.max_statement_memory`: with a
   million databases, `select datname from pg_database` works and `select *` does not.
 
@@ -238,7 +251,8 @@ Something that is not supported is an error that says so, not another answer.
 
 - `EXPLAIN` shows how microcyte runs a statement, which is not always how Postgres would: there are no bitmap scans, merge
   joins or parallel workers, and the costs are its own guesses. `ANALYZE` counts the rows and loops of every step, but only
-  has a time for the whole. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY`, `SETTINGS` and `SERIALIZE` are accepted and show nothing.
+  has a time for the whole. Conditions are moved into views, subqueries and tables with policies, a `WITH` that is read once becomes
+  part of the query unless it is `MATERIALIZED`, and simple SQL functions are put in the place of their calls. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY` and `SERIALIZE` are accepted and show nothing.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
 - `pg_locks` shows only locks that somebody asked for: advisory ones, and those who wait. `pg_stat_user_tables` has the rows of each
   table, and does not count scans and changes.
@@ -265,8 +279,10 @@ Something that is not supported is an error that says so, not another answer.
   aggregates start over for each row, so a wide sliding frame over many rows can take too long, which is an error.
 - An index serves `=`, `IN` and `= ANY` on its first parts, a range on the part after them, and `ORDER BY` with `LIMIT`
   in one direction, with nulls where Postgres puts them by itself, and not for arrays. One with
-  a `WHERE` does so when the query has the same condition, and one on an expression serves only `=`. Conditions outside of a view are not looked up
-  inside of it. Everything else reads the whole table.
+  a `WHERE` does so when the query has the same condition. Everything else reads the whole table.
+- Up to 1,000 groups of a `GROUP BY` come in the order of their keys when nothing else is asked for. Postgres gives them in any order.
+- Functions can call each other 60 levels deep, and `max_stack_depth` can only make that less. `temp_file_limit` is only looked at
+  by `generate_series`.
 - One statement runs at a time on each thread, and a running one cannot be cancelled. It ends at its limits: see above.
 - A database is held in memory while its connections are busy. Connections with prepared statements keep a little more when they rest.
 

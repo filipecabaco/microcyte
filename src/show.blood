@@ -143,7 +143,7 @@ fn show_query(q: Select, s: Style, depth: u64) -> str {
     let out = ""
     let gap = if s is .Stored { " " } else { "\n${" ".repeat(depth * 8)}" }
     if q.ctes.len() > 0 {
-        out.push(" WITH ${if q.ctes[0].recursive { "RECURSIVE " } else { "" }}${std.text.join(["${quote_name(c.name)}${if c.columns.len() == 0 { "" } else { "(${std.text.join([quote_name(n) for n in c.columns], ", ")})" }} AS (${if s is .Stored { "" } else { "\n${" ".repeat(depth * 8 + 8)}" }}${show_query(c.query, s, depth + 1)}${if s is .Stored { "" } else { "\n${" ".repeat(depth * 8 + 8)}" }})" for c in q.ctes], ", ")}")
+        out.push(" WITH ${if q.ctes[0].recursive { "RECURSIVE " } else { "" }}${std.text.join(["${quote_name(c.name)}${if c.columns.len() == 0 { "" } else { "(${std.text.join([quote_name(n) for n in c.columns], ", ")})" }} AS ${if c.how == 1 { "MATERIALIZED " } else if c.how == 2 { "NOT MATERIALIZED " } else { "" }}(${if s is .Stored { "" } else { "\n${" ".repeat(depth * 8 + 8)}" }}${show_query(c.query, s, depth + 1)}${if s is .Stored { "" } else { "\n${" ".repeat(depth * 8 + 8)}" }})" for c in q.ctes], ", ")}")
         if !(s is .Stored) { out.push("$gap") }
     }
     out.push(show_body(q.body, s, depth))
@@ -392,7 +392,7 @@ fn Walker.select(mut w: Walker, db: Db, q: Select) -> Select fails { SqlError } 
         // It sees those before it, and maybe itself.
         if c.recursive { w.ctes.push(c.name.clone()) }
         let query = w.select(db, c.query)?
-        ctes.push(Cte { name: c.name.clone(), columns: c.columns.clone(), query: move query, height: if w.job is .Level { 0 } else { c.height }, pos: c.pos, recursive: c.recursive })
+        ctes.push(Cte { name: c.name.clone(), columns: c.columns.clone(), query: move query, height: if w.job is .Level { 0 } else { c.height }, pos: c.pos, recursive: c.recursive, how: c.how })
         w.ctes.push(c.name.clone())
     }
     let body = w.body(db, q.body)?

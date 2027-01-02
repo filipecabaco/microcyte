@@ -98,11 +98,11 @@
     <p class="lead">A database is one file. It is in memory only while somebody uses it.</p>
     <ol class="life">
       <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests</h3><p>What remains in memory is its name, its port and its place on disk: about 0.6 KB in the engine.</p></li>
-      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-wake"/><circle cx="32" cy="32" r="10" class="c-wakecore"/></svg><h3>A message wakes it</h3><p>The engine reads the file and answers. Both together take 0.2 ms for a small one.</p></li>
+      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-wake"/><circle cx="32" cy="32" r="10" class="c-wakecore"/></svg><h3>A message wakes it</h3><p>The engine reads the file and answers. Both together take less than 0.1 ms for a small one.</p></li>
       <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests again</h3><p>After 10 seconds without a message it leaves memory. Clients stay connected and do not notice.</p></li>
     </ol>
     <div class="pair">
-      <div><h3>One port for each</h3><p>A client on the port of a database reaches that one and sees no other. A router only has to pass bytes on. Port 5433 reaches all of them by name.</p></div>
+      <div><h3>One port for each</h3><p>A client on the port of a database reaches that one and sees no other. A router only has to pass bytes on. The ports are 10000 to 29999 unless <code>--ports</code> says otherwise, which is enough for 20,000 databases. Port 5433 reaches all of them by name, and with <code>--ports none</code> there can be a million.</p></div>
       <div><h3>Copies for new agents</h3><p>Prepare one database, then give each new agent a copy with <code>create database agent2 template agent1</code>.</p></div>
       <div><h3>Limits for each</h3><p>A statement may run for 5 seconds and hold 512 MB, unless you say otherwise. You can also limit the size of a database and its connections.</p></div>
       <div><h3>Users and rights</h3><p>Passwords with SCRAM-SHA-256, roles, grants and row level security. Until you create the first user, it asks for no password.</p></div>
@@ -114,14 +114,14 @@
       <tr><th scope="row">A resting database, in the engine</th><td>0.6 KB</td></tr>
       <tr><th scope="row">The same in memory of the process, with an idle connection, 2,000 of them</th><td>3.5 KB each</td></tr>
       <tr><th scope="row">The process with one empty database, one thread</th><td>4.9 MB</td></tr>
-      <tr><th scope="row">Wake a database and get an answer</th><td>0.2 ms</td></tr>
+      <tr><th scope="row">Wake a database and get an answer</th><td>0.07 ms</td></tr>
       <tr><th scope="row">A range of 21 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
       <tr><th scope="row">The newest 20 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
       <tr><th scope="row">Small lookups, one thread</th><td>77,000 a second</td></tr>
-      <tr><th scope="row">Small lookups, two threads</th><td>122,000 a second</td></tr>
+      <tr><th scope="row">Small lookups, two threads</th><td>130,000 a second</td></tr>
     </table>
     </div>
-    <p class="note">Version 0.0.3, the native program, on an Apple laptop, 2 January 2027. The console above shows what your own browser takes.</p>
+    <p class="note">Version 0.0.4, the native program, on an Apple laptop, 2 January 2027. The console above shows what your own browser takes.</p>
   </div>
 </section>
 

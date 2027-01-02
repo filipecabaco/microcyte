@@ -90,13 +90,13 @@ fn Db.mend_indexes(mut db: Db, tables: Vec<Name>, indexes: Vec<Name>, me: u64) {
 }
 /// Whether an index is over plain columns and has all rows.
 fn Index.whole(i: Index) -> bool { i.texts.len() == 0 && i.filter == "" }
-/// Whether an index over plain columns keeps its rows in order. One that leaves rows out does too, once `Ctx.fill` filled it.
-fn Index.treed(i: Index) -> bool { !i.columns.contains(EXPRESSION) }
+/// Whether any part of an index is an expression.
+fn Index.formed(i: Index) -> bool { i.columns.contains(EXPRESSION) }
 /// Whether the conditions of a query say that all rows it wants are in an index.
 fn Table.serves(t: Table, n: u64, tests: Vec<Node>, which: Vec<u64>, base: u64) -> bool {
     let i = t.indexes[n]
     if i.whole() { return true }
-    i.treed() && i.filled == t.rows.len() && (if i.plan is .Some(p) { implied(p.filter, tests, which, base) } else { false })
+    i.filled == t.rows.len() && (if i.plan is .Some(p) { implied(p.filter, tests, which, base) } else { false })
 }
 fn Table.has_special(t: Table) -> bool { t.indexes.any({ i => !i.whole() }) }
 
@@ -246,14 +246,19 @@ priv fn follows(given: Node, want: Node, base: u64) -> bool {
 /// The key of a row in an index, or `.None` when it is not in it.
 fn Ctx.index_key(mut c: Ctx, i: Index, row: Vec<Value>) -> Option<Vec<u8>> needs { Machine } fails { SqlError } {
     if i.whole() { return i.key(row) }
+    if c.any_key(i, row)? is .Some((key, free)) { if !free { return .Some(key.clone()) } }
+    .None
+}
+/// The key of a row in an index that is not over all rows and columns, and whether it is one that other rows may have too.
+priv fn Ctx.any_key(mut c: Ctx, i: Index, row: Vec<Value>) -> Option<(Vec<u8>, bool)> needs { Machine } fails { SqlError } {
     let .Some(plan) = i.plan else { fail bad("XX000", "index \"${i.name}\" is not ready") }
     if !plan.calls { return c.key_of(Db { name: "", path: "" }, plan, i, row)? }
     let all = std.mem.take(mut c.around)
-    let got: Result<Option<Vec<u8>>, SqlError> = if all.len() == 0 { .Err(bad("XX000", "index \"${i.name}\" is not ready")) } else { try c.key_of(all[0], plan, i, row) }
+    let got: Result<Option<(Vec<u8>, bool)>, SqlError> = if all.len() == 0 { .Err(bad("XX000", "index \"${i.name}\" is not ready")) } else { try c.key_of(all[0], plan, i, row) }
     c.around = move all
     got?
 }
-priv fn Ctx.key_of(mut c: Ctx, none: Db, plan: IndexPlan, i: Index, row: Vec<Value>) -> Option<Vec<u8>> needs { Machine } fails { SqlError } {
+priv fn Ctx.key_of(mut c: Ctx, none: Db, plan: IndexPlan, i: Index, row: Vec<Value>) -> Option<(Vec<u8>, bool)> needs { Machine } fails { SqlError } {
     let base = c.base
     c.base = 0
     for f in plan.filter { if !c.truth(none, f, row)? { c.base = base; return .None } }
@@ -262,10 +267,10 @@ priv fn Ctx.key_of(mut c: Ctx, none: Db, plan: IndexPlan, i: Index, row: Vec<Val
     for p in plan.parts {
         let v = c.eval(none, p, row)?
         if v.is_null() { empty = true }
-        if i.treed() { push_index_key(mut out, v) } else { push_key(mut out, v) }
+        push_index_key(mut out, v)
     }
     c.base = base
-    if empty && !i.state.contains("n") { .None } else { .Some(move out) }
+    .Some((move out, empty && !i.state.contains("n")))
 }
 /// Whether an index that leaves rows out has this one.
 priv fn Ctx.meets(mut c: Ctx, i: Index, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
@@ -306,7 +311,7 @@ fn Ctx.fill(mut c: Ctx, mut t: Table, build: bool) -> Option<(u64, u64)> needs {
 
         while t.indexes[i].filled < t.rows.len() {
             let at = t.indexes[i].filled
-            if t.indexes[i].treed() {
+            if !t.indexes[i].formed() {
                 // Rows with a null in the key are in it too, so that it has all that its condition wants.
                 if t.row_gone(at) != REMOVED {
                     let row = t.values_at(at)
@@ -318,9 +323,9 @@ fn Ctx.fill(mut c: Ctx, mut t: Table, build: bool) -> Option<(u64, u64)> needs {
                 t.indexes[i].filled = at + 1
                 continue
             }
-            if t.row_gone(at) != REMOVED && c.index_key(t.indexes[i], t.values_at(at))? is .Some(key) {
-                if build && t.indexes[i].unique && t.indexes[i].kept(key).len() > 0 { return .Some((i, at)) }
-                t.indexes[i].put(move key, at)
+            if t.row_gone(at) != REMOVED && c.any_key(t.indexes[i], t.values_at(at))? is .Some((key, free)) {
+                if build && t.indexes[i].unique && !free && t.find(t.indexes[i], key).len() > 0 { return .Some((i, at)) }
+                t.index_formed(i, key.clone(), at)
             }
             t.indexes[i].filled = at + 1
         }
@@ -338,55 +343,9 @@ fn Ctx.ready(mut c: Ctx, mut db: Db) needs { Machine } {
         }
     }
 }
-/// Where the rows are that an index finds for these tests, or `.None` when it cannot tell.
-fn Ctx.special_places(mut c: Ctx, db: Db, at: u64, n: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
-    let i = db.tables[at].indexes[n]
-    let .Some(plan) = i.plan else { return .None }
-    if i.treed() || i.filled != db.tables[at].rows.len() || !implied(plan.filter, tests, which, base) { return .None }
-    let key: Vec<u8> = []
-    for part in plan.parts {
-        let found = false
-        for w in which {
-            let .Compare { op: .Eq, l, r } = tests[w] else { continue }
-            let other = if same(l, part, base) { r } else if same(r, part, base) { l } else { continue }
-            let known = reach(other)
-            if known.high > 0 || known.all { continue }
-            let v = c.eval(db, other, [])?
-            if v.is_null() { return .Some([]) }
-            push_key(mut key, v)
-            found = true
-            break
-        }
-        if !found { return .None }
-    }
-    .Some(i.kept(key))
-}
-
 /// Which index `Ctx.index_keys` takes, and the conditions that it stands for.
 fn Table.index_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<(u64, Vec<u64>)> {
-    if t.special_for(base, tests, which) is .Some(x) { return .Some(x.clone()) }
     if t.seek_for(base, tests, which) is .Some(s) { return .Some((s.n, s.by.clone())) }
-    .None
-}
-fn Table.special_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<(u64, Vec<u64>)> {
-    for n in 0..t.indexes.len() {
-        let i = t.indexes[n]
-        if i.treed() || i.idle() { continue }
-        let .Some(plan) = i.plan else { continue }
-        if i.filled != t.rows.len() || !implied(plan.filter, tests, which, base) { continue }
-        let by: Vec<u64> = []
-        for part in plan.parts {
-            for w in which {
-                let .Compare { op: .Eq, l, r } = tests[w] else { continue }
-                let other = if same(l, part, base) { r } else if same(r, part, base) { l } else { continue }
-                let known = reach(other)
-                if known.high > 0 || known.all { continue }
-                by.push(w)
-                break
-            }
-        }
-        if by.len() == plan.parts.len() { return .Some((n, move by)) }
-    }
     .None
 }
 

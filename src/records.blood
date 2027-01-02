@@ -23,11 +23,11 @@ fn Ctx.json_rows(mut c: Ctx, db: Db, vs: Vec<Value>, many: bool) -> Vec<Value> n
     out
 }
 /// The fields that are not there are as in `start`, or null.
-priv fn Ctx.json_row(mut c: Ctx, db: Db, p: JsonPieces, shape: Vec<(Ty, Value)>, start: Vec<Value>) -> Vec<Value> needs { Machine } fails { SqlError } {
+priv fn Ctx.json_row(mut c: Ctx, db: Db, p: JsonPieces, shape: Vec<(Ty, Value, str)>, start: Vec<Value>) -> Vec<Value> needs { Machine } fails { SqlError } {
     let .Object(fs) = p else { fail bad("22023", "cannot call populate_composite on ${if p is .List(_) { "an array" } else { "a scalar" }}") }
     let out: Vec<Value> = []
     for i in 0..shape.len() {
-        let (t, .Array(about)) = shape[i] else { continue }
+        let (t, .Array(about), _) = shape[i] else { continue }
         let (key, size) = (words_of(about[0]), if about[1] is .Int(m) { m } else { -1i64 })
         let found = part_called(fs, key)
         if found.is_none() && i < start.len() { out.push(start[i].clone()); continue }
@@ -55,7 +55,7 @@ priv fn Ctx.json_value(mut c: Ctx, db: Db, s: str, given: Ty, given_size: i64, k
     }
     if !(p is .Str(_)) && t.is(.Record) && !t.array {
         if t.id == 0 { fail bad("0A000", "input of anonymous composite types is not implemented") }
-        return .Array(c.json_row(db, p, [(f.1, Value.Array([.Text(f.0.clone()), .Int(f.2)])) for f in db.fields(t.id, c.me)], [])?)
+        return .Array(c.json_row(db, p, [(f.1, Value.Array([.Text(f.0.clone()), .Int(f.2)]), "") for f in db.fields(t.id, c.me)], [])?)
     }
     if !t.array && t.is(.Json) { return .Text(s.clone()) }
     if !t.array && t.is(.Jsonb) { return .Text(Json.parse(s)?.show()) }

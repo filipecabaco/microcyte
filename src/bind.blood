@@ -47,10 +47,20 @@ fn as_record(x: Bound) -> Node {
     let text: Node = .Call { f: .RowText, args: [as_record(i) for i in x.items], types: x.row.clone() }
     if x.gone is .Some(none) { .Case { arms: [(none.clone(), Node.Const(.Null))], other: move text } } else { move text }
 }
+priv fn both_types(first: Ty, rest: Vec<Ty>) -> Vec<Ty> { let out: Vec<Ty> = [first]; for t in rest { out.push(t) }; out }
 /// As above, but what comes out still knows its parts.
 fn as_loose(x: Bound) -> Node {
-    if !x.opens() { return x.node.clone() }
-    let row: Node = .Call { f: .RowOf, args: [as_loose(i) for i in x.items], types: x.row.clone() }
+    let named = x.names.len() == x.row.len() && x.names.any({ n => n != "" })
+    if !x.opens() {
+        // A routine with more than one thing to give has them in order, and its description has the names.
+        if !named || !x.is_row() || !(x.node is .User { .. }) { return x.node.clone() }
+        return .Call { f: .RowCalled, args: [x.node.clone(), .Const(.Array([.Text(n.clone()) for n in x.names]))], types: both_types(ty(.Record), x.row) }
+    }
+    let parts = [as_loose(i) for i in x.items]
+    let row: Node = if named {
+        parts.push(.Const(.Array([.Text(n.clone()) for n in x.names])))
+        .Call { f: .RowCalled, args: move parts, types: x.row.clone() }
+    } else { .Call { f: .RowOf, args: move parts, types: x.row.clone() } }
     if x.gone is .Some(none) { .Case { arms: [(none.clone(), Node.Const(.Null))], other: move row } } else { move row }
 }
 /// A row as the object that JSON makes of it, or `.None` for one whose parts are not known here.
@@ -78,7 +88,9 @@ fn Bound.is_row(x: Bound) -> bool { x.ty.is(.Record) && x.ty.id == 0 }
 fn Bound.is_null(x: Bound) -> bool { x.ty.is(.Unknown) && x.node is .Const(.Null) }
 /// A `WITH` query that is planned. `height` counts those that it reads.
 /// `mute`: it changes data and has no RETURNING.
-pub struct Named { name: str, id: u64, columns: Vec<OutColumn>, height: u64, mute: bool = false }
+pub struct Named { name: str, id: u64, columns: Vec<OutColumn>, height: u64, mute: bool = false,
+    /// How often it was read.
+    reads: u64 = 0 }
 pub struct Binder { me: u64, scopes: Vec<Scope> = [], lowest: u64 = std.u64.MAX, ids: u64 = 0, named: Vec<Named> = [],
     /// The height of the highest `WITH` query that was read.
     reach: u64 = 0,
@@ -109,6 +121,8 @@ pub struct Binder { me: u64, scopes: Vec<Scope> = [], lowest: u64 = std.u64.MAX,
     who: Who = Who {}, crew: Vec<Who> = [], policing: Vec<i64> = [], secure: bool = true, reads: Vec<i64> = [], keeps: Vec<(u64, u64)> = [],
     /// The views that it is inside of. `runs`: what it makes is to run, and not only to be looked at.
     inside: Vec<i64> = [], runs: bool = false,
+    /// How many functions deep it is, whose queries were put where they are called.
+    within: u64 = 0,
     /// An outer join can leave what is read now without a row.
     outer: bool = false }
 
@@ -161,10 +175,10 @@ priv fn read_lasting(db: Db, s: str, to: Ty, me: u64) -> Value fails { SqlError 
 }
 priv fn turned(db: Db, move x: Bound, to: Ty, modifier: i64, explicit: bool, me: u64) -> Node fails { SqlError } {
     if x.node is .Param { n, ty: t } && t.is(.Unknown) { return .Param { n, ty: to } }
+    if x.is_row() && to.is(.Record) && to.id == 0 { return as_loose(x) }
     if x.ty.base() == to && (modifier < 0 || modifier == x.modifier) { return move x.node }
     if db.casts && !(x.ty.is(.Record) && x.ty.id == 0) && db.cast_for(x.ty, to, me) is .Some(o) { return cast_node(db, o, move x, to, modifier, explicit, me)? }
     if x.is_row() {
-        if to.is(.Record) && to.id == 0 { return as_loose(x) }
         if to.is(.Text) { return as_record(x) }
         if !to.is(.Record) { fail unsupported("a row of values here", 0) }
         let .List(nodes) = x.node else { fail unsupported("a row of values here", 0) }
@@ -1226,7 +1240,12 @@ priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } 
     if name == OBJECT_ADDRESS && args.len() == 3 { return b.row_query(db, address_query(args, pos)?)? }
     if truth_of(name, args) is .Some(x) { return b.expr(db, x)? }
     if name == "row_to_json" && args.len() == 1 && args[0] is .Row { .. } { if row_object(b.expr(db, args[0])?, false) is .Some(n) { return bound(n.clone(), ty(.Json)) } }
-    if name == "row_to_json" { fail unsupported("row_to_json() of anything but a table of the query", pos.at) }
+    if name == "row_to_json" && args.len() == 1 {
+        let x = b.expr(db, args[0])?
+        if x.ty.is(.Record) { return bound(.Call { f: .AsJson, args: [if x.is_row() { as_loose(x) } else { x.node.clone() }], types: [x.ty] }, ty(.Json)) }
+        fail no_function(name, [x.ty], pos)
+    }
+    if name == "row_to_json" { fail unsupported("row_to_json() with more than a row", pos.at) }
     if name == "merge_action" && args.len() == 0 {
         let level = b.scopes.len()
         while level > 0 {
@@ -1276,7 +1295,9 @@ priv fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } 
             pos: pos.at, hint: "No function matches the given name and argument types. You might need to add explicit type casts." }
     }
     if all.len() == 1 && name is "to_json" | "to_jsonb" | "row_to_json" && row_object(all[0], name == "to_jsonb") is .Some(x) { return bound(x.clone(), ty(if name == "to_jsonb" { .Jsonb } else { .Json })) }
-    if all.any({ a => a.is_row() }) { fail unsupported("a row of values given to a function", pos.at) }
+    if name is "to_json" | "to_jsonb" | "row_json" | "json_build_object" | "jsonb_build_object" | "json_build_array" | "jsonb_build_array" {
+        for i in 0..all.len() { if all[i].is_row() { all[i] = bound(as_loose(all[i]), ty(.Record)) } }
+    } else if all.any({ a => a.is_row() }) { fail unsupported("a row of values given to a function", pos.at) }
     if name == "pg_typeof" && all.len() == 1 && all[0].domain != 0 { return bound(.Const(.Int(all[0].whole().oid())), ty(.Regtype)) }
     if name is "enum_range" | "enum_first" | "enum_last" || (all.len() > 0 && all[0].ty.is(.Range)) { if b.typed_call(db, name, all, pos)? is .Some(found) { return found } }
     match name {
@@ -1367,7 +1388,7 @@ fn Binder.aggregate(mut b: Binder, db: Db, e: Expr) -> Aggregate fails { SqlErro
         lines = name == "json_agg"
     }
     for i in 0..all.len() { if all[i].is_row() { all[i] = bound(as_loose(all[i]), ty(.Record)) } }
-    if all.any({ a => a.is_row() }) && !(name is "array_agg" | "count") { fail unsupported("a row of values given to an aggregate", pos.at) }
+    if all.any({ a => a.is_row() }) && !(name is "array_agg" | "count" | "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg") { fail unsupported("a row of values given to an aggregate", pos.at) }
     let .Some((f, takes, gives)) = find_sum(name, types, star) else {
         if db.is_own_sum(name, b.me) {
             if b.own_sum(db, name, all, star, pos)? is .Some((nodes, own, gives)) {

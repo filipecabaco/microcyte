@@ -67,15 +67,19 @@ fn Ctx.stats_rows(mut c: Ctx, db: Db) -> Vec<Vec<Value>> needs { Machine } fails
     c.stats = .Some(out.clone())
     out
 }
-priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<Value> needs { Machine } fails { SqlError } {
+/// What is known of a column from some of its rows. `vals` are in order, each with the row that it was in. `groups` are the different
+/// ones, as where each begins and how often it is there, and so are the `common` ones. `bounds` divide the others into equal parts.
+pub struct Sampled { n: u64, nulls: u64 = 0, wide: u64 = 0, bytes: u64 = 0, vals: Vec<(Value, u64)> = [], groups: Vec<(u64, u64)> = [], common: Vec<(u64, u64)> = [], distinct: f64 = 0.0, bounds: Vec<u64> = [] }
+/// Looks at no more than `most` of the `many` rows of a table.
+fn Db.sampled(db: Db, at: u64, k: u64, many: u64, most: u64, me: u64) -> Sampled {
     let t = db.tables[at]
     let ty_ = t.columns[k].ty.base()
-    let taken = std.num.min(many, SAMPLE)
+    let taken = std.num.min(many, most)
     let vals: Vec<(Value, u64)> = []
     let (left, n, nulls, wide, bytes): (u64, u64, u64, u64, u64) = (many, 0, 0, 0, 0)
     let dice: u64 = 0x9e3779b97f4a7c15
     for p in 0..t.rows.len() {
-        if !t.sees(p, c.me) { continue }
+        if !t.sees(p, me) { continue }
         // Each row has the chance that fills the sample with the rows that are left.
         left -= 1
         dice = dice ^ dice << 13
@@ -86,20 +90,14 @@ priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<
         let some = t.some_values(p, k, k + 1)
         let v: Value = if k < some.len() { some[k].clone() } else { .Null }
         if v.is_null() { nulls += 1; continue }
-        let size = stored_width(db, v, ty_, c.me)
-        c.step(4 + size / 64)?
+        let size = stored_width(db, v, ty_, me)
         bytes += size
         if size > WIDE { wide += 1; continue }
-        c.hold(2 + size / VALUE_SIZE)?
         vals.push((move v, n - nulls))
     }
     let filled = n - nulls
-    let none: Value = .Null
-    let row: Vec<Value> = [.Text(db.schema_name(t.schema)), text(t.name), text(t.columns[k].name), .Bool(false), real(nulls.to_f64() / n.to_f64()),
-        .Int(if ty_.size() > 0 { ty_.size() } else if filled == 0 { 0 } else { (bytes / filled).to_i64() })]
     // Values of some types cannot be told apart.
-    if filled == 0 || !ty_.sorts() { row.push(.Float(0.0)); for _ in 7..17 { row.push(none.clone()) }; return row }
-    c.step(vals.len() * 8)?
+    if filled == 0 || !ty_.sorts() { return Sampled { n, nulls, wide, bytes } }
     vals.sort_by({ (a: (Value, u64), b: (Value, u64)) -> std.Ordering => { let o = compare(a.0, b.0); if o == .Equal { a.1.cmp(b.1) } else { o } } })
     // Each value, as where it begins and how often it is there.
     let groups: Vec<(u64, u64)> = []
@@ -117,7 +115,6 @@ priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<
         std.f64.round(m * d / (m - f + f * m / (total * share)))
     }
     let grows = all > total / 10.0
-    row.push(real(if grows { -(all / total) } else { all }))
     // The common ones: all of them when they are few. Then those that are there more than once, and in a sample clearly more often than others.
     let common: Vec<(u64, u64)> = []
     if !grows && wide == 0 && groups.len() <= MOST_COMMON { common = groups.clone() } else if distinct > singles {
@@ -137,10 +134,6 @@ priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<
             common.truncate(common.len() - 1)
         }
     }
-    if common.len() == 0 { row.push(none.clone()); row.push(none.clone()) } else {
-        row.push(.Array([Value.Text(show_typed(db, vals[g.0].0, ty_, c.me)) for g in common]))
-        row.push(.Array([real(g.1.to_f64() / n.to_f64()) for g in common]))
-    }
     // The others, divided into parts with as many in each.
     let named: std.Map<u64, bool> = std.Map.new()
     for g in common { named.insert(g.0, true) }
@@ -148,8 +141,30 @@ priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<
     for g in groups { if !named.contains(g.0) { for i in g.0..g.0 + g.1 { rest.push(i) } } }
     let bounds = std.num.min(groups.len() - common.len(), MOST_COMMON + 1)
     // The order of `jsonb` is not that of its text.
+    let edges: Vec<u64> = if bounds < 2 || ty_.is(.Jsonb) { [] } else { [rest[i * (rest.len() - 1) / (bounds - 1)] for i in 0..bounds] }
+    Sampled { n, nulls, wide, bytes, vals: move vals, groups: move groups, common: move common, distinct: all, bounds: move edges }
+}
+priv fn Ctx.column_stats(mut c: Ctx, db: Db, at: u64, k: u64, many: u64) -> Vec<Value> needs { Machine } fails { SqlError } {
+    let t = db.tables[at]
+    let ty_ = t.columns[k].ty.base()
+    c.step(std.num.min(many, SAMPLE) * 12)?
+    let s = db.sampled(at, k, many, SAMPLE, c.me)
+    c.hold(s.vals.len() * 2 + s.bytes / VALUE_SIZE)?
+    c.step(s.bytes / 64)?
+    let (vals, n) = (s.vals.view_of(), s.n)
+    let filled = n - s.nulls
+    let none: Value = .Null
+    let row: Vec<Value> = [.Text(db.schema_name(t.schema)), text(t.name), text(t.columns[k].name), .Bool(false), real(s.nulls.to_f64() / n.to_f64()),
+        .Int(if ty_.size() > 0 { ty_.size() } else if filled == 0 { 0 } else { (s.bytes / filled).to_i64() })]
+    if filled == 0 || !ty_.sorts() { row.push(.Float(0.0)); for _ in 7..17 { row.push(none.clone()) }; return row }
+    let total = many.to_f64()
+    row.push(real(if s.distinct > total / 10.0 { -(s.distinct / total) } else { s.distinct }))
+    if s.common.len() == 0 { row.push(none.clone()); row.push(none.clone()) } else {
+        row.push(.Array([Value.Text(show_typed(db, vals[g.0].0, ty_, c.me)) for g in s.common]))
+        row.push(.Array([real(g.1.to_f64() / n.to_f64()) for g in s.common]))
+    }
     let ordered = !ty_.is(.Jsonb)
-    row.push(if bounds < 2 || !ordered { none.clone() } else { .Array([Value.Text(show_typed(db, vals[rest[i * (rest.len() - 1) / (bounds - 1)]].0, ty_, c.me)) for i in 0..bounds]) })
+    row.push(if s.bounds.len() == 0 { none.clone() } else { .Array([Value.Text(show_typed(db, vals[i].0, ty_, c.me)) for i in s.bounds]) })
     // Whether larger values are further back in the table.
     let (x, y, xx, yy, xy): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
     for i in 0..vals.len() { let (a, b) = (i.to_f64(), vals[i].1.to_f64()); x += a; y += b; xx += a * a; yy += b * b; xy += a * b }

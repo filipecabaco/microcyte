@@ -308,8 +308,9 @@ priv fn Parser.modes(mut p: Parser) -> Modes fails { SqlError } {
 }
 /// Settings of programs have a point in their names.
 fn Parser.setting_name(mut p: Parser) -> str fails { SqlError } {
-    let n = p.label()?
-    while p.take(".") { n.push(".${p.label()?}") }
+    if p.take("all") { return "all" }
+    let n = p.name()?
+    while p.take(".") { n.push(".${p.name()?}") }
     n
 }
 /// Settings are kept as text. `''` asks for the default.

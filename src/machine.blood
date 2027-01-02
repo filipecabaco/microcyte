@@ -16,6 +16,12 @@ pub service Machine {
     fn remove(path: str) fails { std.sys.IoError }
     /// The names of all databases in a directory.
     fn names(dir: str) -> Vec<str> fails { std.sys.IoError }
+    /// The directory whose files statements may read and write, or nothing.
+    fn files() -> str
+    /// A file in there, if it has no more than `most` bytes, and putting one there. `inner` is the path from that directory on.
+    /// Links are not followed, as they could lead out of it.
+    fn take_file(inner: str, most: u64) -> Vec<u8> fails { std.sys.IoError }
+    fn put_file(inner: str, data: [u8]) fails { std.sys.IoError }
     /// Listens on a port of this computer, where there are ports.
     fn listen(port: u64) -> i32 fails { std.sys.IoError }
     fn unlisten(listener: i32)
@@ -44,7 +50,15 @@ pub service Machine {
     fn put_ports(move p: Ports)
 }
 
-pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.Atomic<u64>): Machine needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+/// Fails where a part of the path is a link, or not there.
+priv fn no_links(base: str, inner: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = base.clone()
+    for part in inner.split("/") {
+        path = "$path/$part"
+        if std.sys.Fs.lstat(path)?.kind is .Symlink { fail std.sys.IoError { kind: .Denied, path } }
+    }
+}
+pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.Atomic<u64>, open_dir: str): Machine needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn threads() -> u64 { width }
     fn post(to: u64, move what: Post) { post(h, s, to, move what) }
     fn letters(me: u64) -> Vec<Post> { letters(h, s, me) }
@@ -92,6 +106,18 @@ pub layer OnFiles(width: u64, h: view std.sync.Mutex<Common>, s: view std.sync.A
             }
         }
         out
+    }
+    fn files() -> str { open_dir.clone() }
+    fn take_file(inner: str, most: u64) -> Vec<u8> fails { std.sys.IoError } {
+        no_links(open_dir, inner)?
+        if std.sys.Fs.lstat("$open_dir/$inner")?.kind is .Dir { fail std.sys.IoError { kind: .IsDir, path: inner.clone() } }
+        std.sys.Fs.read_regular_bounded_nofollow("$open_dir/$inner", most)?.view_of().to_vec()
+    }
+    fn put_file(inner: str, data: [u8]) fails { std.sys.IoError } {
+        if inner.contains("/") { no_links(open_dir, std.path.parent(inner) ?? "")? }
+        let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$open_dir/$inner")?) } catch { _ => .None }
+        if there is .Some(x) && !(x.kind is .File) { fail std.sys.IoError { kind: if x.kind is .Dir { .IsDir } else { .Denied }, path: inner.clone() } }
+        replace_file("$open_dir/$inner", data)?
     }
     fn listen(port: u64) -> i32 fails { std.sys.IoError } {
         let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port.to_u16()), std.sys.ListenOptions {})?

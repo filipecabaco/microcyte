@@ -118,6 +118,20 @@ priv fn JsonReader.past_string(mut r: JsonReader, b: [u8]) -> bool {
 /// Goes past a value that was read before, so that nothing can be wrong with it.
 priv fn JsonReader.past(mut r: JsonReader, b: [u8]) {
     let deep: u64 = 0
+    if r.at < b.len() && b[r.at] is '[' | '{' {
+        // Only texts and what opens and closes matter in there.
+        let (at, end) = (r.at, b.len())
+        while at < end {
+            let x = b[at]
+            at += 1
+            if x == '"' {
+                while at < end && b[at] != '"' { at += if b[at] == '\\' { 2 } else { 1 } }
+                at += 1
+            } else if x is '[' | '{' { deep += 1 } else if x is ']' | '}' { deep -= 1; if deep == 0 { break } }
+        }
+        r.at = std.num.min(at, end)
+        return
+    }
     while r.at < b.len() {
         match b[r.at] {
             '"' => { let _ = r.past_string(b) }
@@ -182,7 +196,12 @@ fn json_field(s: str, key: str, twice: bool) -> Option<str> fails { SqlError } {
     while true {
         let from = r.at + 1
         let hit = false
-        if r.past_string(b) { r.at = from - 1; hit = r.string(b)? == key } else { hit = r.at - 1 == from + key.len() && std.bytes.cmp(b[from..r.at - 1], key) == .Equal }
+        if r.past_string(b) { r.at = from - 1; hit = r.string(b)? == key } else {
+            let long = r.at - 1 - from
+            hit = long == key.len() && std.bytes.cmp(b[from..r.at - 1], key) == .Equal
+            // `jsonb` has the shorter names first, so that it does not come any more.
+            if !twice && long > key.len() { return .None }
+        }
         r.space(b)
         r.word(b, ":")?
         r.space(b)
@@ -191,7 +210,7 @@ fn json_field(s: str, key: str, twice: bool) -> Option<str> fails { SqlError } {
         if hit { found = .Some((at, r.at)); if !twice { break } }
         if !r.more(b) { break }
     }
-    if found is .Some((x, y)) { .Some(std.text.from_utf8_lossy(b[x..y])) } else { .None }
+    if found is .Some((x, y)) { .Some(s[x..y].clone()) } else { .None }
 }
 /// An item of a list as it is written, counted from the end when negative.
 fn json_item(s: str, i: i64) -> Option<str> {
@@ -202,7 +221,7 @@ fn json_item(s: str, i: i64) -> Option<str> {
     while true {
         let from = r.at
         r.past(b)
-        if at == 0 { return .Some(std.text.from_utf8_lossy(b[from..r.at])) }
+        if at == 0 { return .Some(s[from..r.at].clone()) }
         at -= 1
         if !r.more(b) { return .None }
     }

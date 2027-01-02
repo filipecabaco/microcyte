@@ -1,0 +1,11 @@
+create table an(a int, b text);
+explain (verbose, costs off) select json_build_object('a', a), jsonb_build_array('x', b, 'y'::varchar), concat('a', b), concat_ws('-', a, 'z'), format('%s', 'x', a), num_nulls('a', b), json_build_object('a'::text, a) from an;
+explain (verbose, costs off) select * from (select sum(a) s from an) x;
+explain (verbose, costs off) select * from (select sum(a) s from an) x, an;
+explain (verbose, costs off) select x.s+1, an.a from (select sum(a) s from an) x, an;
+explain (verbose, costs off) select * from (select sum(a) s, count(*) from an) x, an;
+explain (verbose, costs off) select x.s, y.a from (select sum(a) s from an) x join an y on y.a = x.s;
+explain (verbose, costs off) select * from (select 1 as one, 'x'::text t) x, an;
+explain (verbose, costs off) select * from (select 1 as one, 'x'::text t) x, lateral (select sum(a)+x.one s from an) y;
+explain (verbose, costs off) select * from (select 1 as one) x left join an on an.a=x.one;
+explain (verbose, costs off) select y.* from (select sum(a) s from an) x, lateral generate_series(1, x.s) y;
