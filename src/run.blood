@@ -445,8 +445,8 @@ priv fn Ctx.feed_rows(mut c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut filters
         _ => [i for i in 0..filters.len() if filters[i].fits(base, width)],
     }
     for i in mine { filters[i].done = true }
-    if f is .Table { at, .. } { return c.scan(db, at, base, tests, mine, bare)? }
-    if f is .Family { members, whence, .. } { return c.scan_all(db, members, whence, base, width, tests, mine, bare)? }
+    if f is .Table { at, .. } { c.reads_table(db, at)?; return c.scan(db, at, base, tests, mine, bare)? }
+    if f is .Family { members, whence, .. } { for m in members { c.reads_table(db, m.at)? }; return c.scan_all(db, members, whence, base, width, tests, mine, bare)? }
     if f is .System { name, .. } && of_databases(name) {
         let out: Vec<Vec<Value>> = []
         let (from, to) = (c.first_base, std.num.min(c.last_base, c.databases.len()))
@@ -579,7 +579,7 @@ fn Ctx.rows_of(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: 
 priv fn Ctx.index_keys(mut c: Ctx, db: Db, at: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
     if db.tables[at].indexes.len() == 0 { return .None }
     for n in 0..db.tables[at].indexes.len() {
-        if !db.tables[at].indexes[n].whole() && !db.tables[at].indexes[n].idle() && c.special_places(db, at, n, base, tests, which)? is .Some(places) { return .Some(move places) }
+        if !db.tables[at].indexes[n].treed() && !db.tables[at].indexes[n].idle() && c.special_places(db, at, n, base, tests, which)? is .Some(places) { return .Some(move places) }
     }
     let .Some(s) = db.tables[at].seek_for(base, tests, which) else { return .None }
     c.sought(db, at, s)?

@@ -7,6 +7,7 @@ Mix.install([{:postgrex, "~> 0.22"}])
 defmodule Ranges do
   @columns "id int primary key, a int not null, b int, t text not null, n numeric not null, f float8 not null, d date not null, z timestamptz, u int unique"
   @indexes ["(a)", "(b)", "(a, t)", "(t)", "(n, id)", "(f)", "(d, a)", "(z)", "(a, b)", "(a, n, id)", "(b, z)", "(a, z, b)"]
+  @partial ["(b, z) where z is not null", "(z, id) where a > 0", "(a, n) where b is not null", "(t, id) where a = 3", "(u) where u > 200"]
 
   def run([mine, real, user | more]) do
     [count, seed] = Enum.map(more, &String.to_integer/1) ++ Enum.drop([3000, 1], length(more))
@@ -20,7 +21,7 @@ defmodule Ranges do
         Postgrex.query!(c, "create table #{t} (#{@columns})", [])
         Postgrex.query!(c, "insert into #{t} values " <> Enum.join(rows, ", "), [])
       end
-      for i <- @indexes, do: Postgrex.query!(c, "create index on #{ri}#{i}", [])
+      for i <- @indexes ++ @partial, do: Postgrex.query!(c, "create index on #{ri}#{i}", [])
       # Places in an index that lead to rows which are gone, and rows that came later.
       changes = ["update $T set a = a + 1, t = t || 'x' where id % 7 = 0", "delete from $T where id % 11 = 0", "update $T set n = -n, b = null where id % 13 = 0"]
       for t <- [ri, rn], s <- changes, do: Postgrex.query!(c, String.replace(s, "$T", t), [])
@@ -70,8 +71,8 @@ defmodule Ranges do
       10 -> c = pick(~w(id a b)); "#{c} #{pick(~w(< > =))} (select #{pick(~w(min max))}(a) + #{:rand.uniform(5)} from $T)"
       11 -> d = pick(@all); "#{c} = #{value(c)} and #{d} #{pick(~w(< > =))} #{value(d)}"
       13 -> "#{pick(~w(b z u a))} is not null"
-      14 -> "a = #{value("a")} and #{pick(~w(b z))} is #{pick(["", "not "])}null"
-      12 -> pick(["b is null", "a = 3 and t > 'a' and t <= 'c'", "a = 2 and b >= 0", "not a > 3", "a > null", "z > timestamptz '2026-05-01 00:00+00' - interval '30 days'", "n > 1 or a = 2"])
+      14 -> "#{pick(["a = #{value("a")}", "b = #{value("b")}"])} and #{pick(~w(b z))} is #{pick(["", "not "])}null"
+      12 -> pick(["b is null", "a = 3", "a > 0", "u > 200", "a > 0 and z > #{value("z")}", "a = 3 and t >= #{value("t")}", "z is not null and b = #{value("b")}", "b is not null and a = #{value("a")} and n < #{value("n")}", "a = 3 and t > 'a' and t <= 'c'", "a = 2 and b >= 0", "not a > 3", "a > null", "z > timestamptz '2026-05-01 00:00+00' - interval '30 days'", "n > 1 or a = 2"])
     end
   end
 

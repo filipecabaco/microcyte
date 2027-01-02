@@ -137,7 +137,11 @@ test "others see only what is committed" {
         let _ = run(mut a, mut db, mut g, "create table t(id int primary key, v int); insert into t values (1, 1), (2, 2)")?
         let _ = run(mut a, mut db, mut g, "begin; update t set v = 10 where id = 1; delete from t where id = 2; insert into t values (3, 3); create table u(x int); alter table t add column w int default 5")?
         assert rows(mut a, mut db, mut g, "select * from t order by id")? == "1|10|5;3|3|5"
-        assert rows(mut b, mut db, mut g, "select * from t order by id")? == "1|1;2|2"
+        // Whoever wants to read waits for the one that changes what the table is.
+        b.take("select * from t order by id")?
+        let (_, reads) = b.step(mut db, mut g, 0)?
+        assert reads is .Wait
+        b.failed(mut db)
         assert failure(mut b, mut db, mut g, "select * from u") == "42P01"
         b.take("insert into t values (4, 4)")?
         let (_, errand) = b.step(mut db, mut g, 0)?

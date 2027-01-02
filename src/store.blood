@@ -56,7 +56,7 @@ pub struct Table {
     note: str = "",
     /// The connection that a temporary table belongs to, or 0, and what the end of a transaction does: `drop`, `delete` or nothing.
     /// It is never written to the log.
-    temp: i64 = 0, ends: str = "",
+    temp: i64 = 0, ends: str = "", taken: u64 = 0,
     /// `u` when it was made `UNLOGGED`, and for its replica identity `A` all, `N` nothing or `X` an index. What `WITH` said, each as `name=value`.
     state: str = "", options: Vec<str> = [],
     /// `v` for a view and `m` for a materialized one, with the query as `show_query` stores it. The state `p` says that
@@ -83,6 +83,8 @@ pub struct Db {
     /// The transaction that writes at the moment, or 0, and what it did. The others that go on, the one that changes what tables are,
     /// and one that nobody may write next to.
     others: Vec<Work> = [], line: Vec<Place> = [], backs: u64 = 0, shaper: u64 = 0, alone: u64 = 0,
+    /// How many transactions took rows away. Each table knows the last one that did so to it, as twice that and 1 when it put none there.
+    takings: u64 = 0,
     writer: u64 = 0, writer_pid: i64 = 0, locks: Vec<Lock> = [], claims: Option<Claims> = .None, touched: Vec<(u64, u64)> = [], undone: u64 = 0, pending: Vec<u8> = [], last_tx: u64 = 0,
     schemas: Vec<Schema> = [Schema { oid: PUBLIC, name: "public" }], objects: Vec<Object> = [],
     /// Something here has an owner, rights or policies.
@@ -337,6 +339,10 @@ fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails
             db.sequences[i].changed = false
         }
     }
+    db.takings += 1
+    for i in 0..db.touched.len() { let (t, p) = db.touched[i]; if t < db.tables.len() && db.tables[t].row_gone(p) == me { db.tables[t].taken = db.takings << 1 | 1 } }
+    for i in 0..db.touched.len() { let (t, p) = db.touched[i]; if t < db.tables.len() && db.tables[t].taken >> 1 == db.takings && db.tables[t].row_made(p) == me { db.tables[t].taken = db.takings << 1 } }
+    for i in 0..db.cut.len() { for t in db.cut[i].1 { if t < db.tables.len() { db.tables[t].taken = db.takings << 1 | 1 } } }
     let from_ = db.lsn()
     if db.pending.len() > 0 {
         db.count(me)

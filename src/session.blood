@@ -23,7 +23,8 @@ pub struct Session {
     strange: Vec<(u64, str, u64)> = [],
     waiting: Vec<Statement> = [], writes_all: bool = false, called: Vec<str> = [], said: Vec<str> = [], params: Vec<(Ty, Value)> = [],
     /// The transaction holds the turn to write from its first statement, so that nothing changes under it.
-    strict: bool = false, read_only: bool = false, ran: bool = false,
+    /// `since` is what `Db.takings` was, and 1, when it ran something that needs no turn before.
+    strict: bool = false, read_only: bool = false, ran: bool = false, since: u64 = 0,
     saves: Vec<SavePoint> = [], wants: Option<(i64, i64)> = .None,
     /// What it waits for others can have at the same time. Its statement is done but for something that has to wait.
     shares: bool = false, owes: bool = false,
@@ -209,7 +210,26 @@ priv fn Session.takes_turn(s: Session, db: Db, st: Statement) -> bool {
         let .Some(p) = s.prepared.get_cloned(name) else { return false }
         return p.writes_all || db.may_write(p.called, s.me) || (if p.statement is .Some(x) { s.takes_turn(db, x) } else { false })
     }
-    writes(st) || s.writes_all || s.is_strict() || st is .Do { .. } | .CallRoutine(_) | .Resume || db.may_write(s.called, s.me) || (st is .Tend { .. } && db.has_events(s.me)) || st is .Tend { what: "CLUSTER", .. }
+    writes(st) || s.writes_all || (s.is_strict() && !s.looks_nowhere(db, st)) || (st is .Tend { what: "REINDEX", .. } && db.has_broken(s.me)) || st is .Do { .. } | .CallRoutine(_) | .Resume || db.may_write(s.called, s.me) || (st is .Tend { .. } && db.has_events(s.me)) || st is .Tend { what: "CLUSTER", .. }
+}
+/// Whether a statement looks at nothing that others can change, as in `select 1`.
+priv fn Session.looks_nowhere(s: Session, db: Db, st: Statement) -> bool {
+    let .Select(q) = st else { return false }
+    let .Core(k) = q.body else { return false }
+    if k.from_.len() > 0 || q.ctes.len() > 0 || s.called.any({ n => db.objects.any({ o => o.class is .Function && o.name == n }) }) { return false }
+    let text = lower(s.text)
+    !text.contains("from") && !text.contains("table") && !text.contains("with")
+}
+/// A transaction that is REPEATABLE READ or SERIALIZABLE has the database to itself from the first statement that looks at anything.
+/// When rows were taken away between its first one and that, and it finds nothing to change, those may have been the ones.
+priv fn Session.misses(s: Session, db: Db, st: Statement, tag: str) fails { SqlError } {
+    if s.since == 0 || !tag.ends_with(" 0") { return }
+    let name = match st { .Update { table, .. } | .Delete { table, .. } => table.clone(), _ => return }
+    let .Some(at) = db.table(name, s.me) else { return }
+    for m in db.members(at, s.me) {
+        let (when, only) = (db.tables[m.at].taken >> 1, db.tables[m.at].taken & 1 == 1)
+        if when >= s.since { fail bad("40001", "could not serialize access due to concurrent ${if only { "delete" } else { "update" }}") }
+    }
 }
 priv fn Session.gives_up(s: Session) -> bool { s.waiting[0] is .Locking { nowait: true, .. } | .LockTable { nowait: true, .. } }
 priv fn Session.value(s: Session, name: str) -> str { if s.setting(name) is .Some(i) { s.settings[i].1.clone() } else { "" } }
@@ -380,6 +400,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
     if s.takes_turn(db, st) { s.take_turn(mut db, st)? }
     if st is .LockTable { .. } && s.implicit { fail bad("25P01", "LOCK TABLE can only be used in transaction blocks") }
     s.ran = true
+    if s.strict && s.since == 0 && (s.me == 0 || db.alone != s.me) { s.since = db.takings + 1 }
     s.wants = .None
     s.patience = .None
     let mark = db.mark(s.me)
@@ -427,6 +448,7 @@ fn Session.step(mut s: Session, mut db: Db, mut g: Shared, now: i64) -> (Answer,
         } else {
         let a = c.run(mut db, st)?
         if s.me != 0 { db.has_room(most, s.me)? }
+        s.misses(db, st, a.tag)?
         if of is .Some(p) {
             if p.has_rows && (a.columns.len() != p.columns.len() || [i for i in 0..a.columns.len()].any({ i => a.columns[i].ty != p.columns[i].ty })) {
                 fail bad("0A000", "cached plan must not change result type")
@@ -586,7 +608,7 @@ priv fn turns_rights(st: Statement) -> bool { match st {
 fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
     if c.planning { return c.carry_out(mut db, st)? }
     c.entitled(db, st)?
-    let shapes = (writes(st) && !only_rows(st)) || st is .Tend { what: "CLUSTER", .. }
+    let shapes = (writes(st) && !only_rows(st)) || st is .Tend { what: "CLUSTER", .. } || (st is .Tend { what: "REINDEX", .. } && db.has_broken(c.me)) || marks_indexes(st)
     if shapes { c.shapes(mut db)? }
     let tag = event_tag(st)
     if tag != "" && (c.eventless || !db.has_events(c.me)) { tag = "" }
@@ -602,18 +624,21 @@ fn Ctx.run(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fa
     let out = ran?
     // What the statement says comes before what its triggers say.
     if watch is .Some(w) { for n in std.mem.take(mut out.notices) { c.said.push(n.clone()) }; c.report(mut db, st, tag, w)? }
-    if shapes { c.had_alone(db, if st is .CreateIndex { .. } { SHARE_LOCK } else { ACCESS_EXCLUSIVE })? }
+    if shapes { c.had_alone(db, mode_of(st))? }
     c.claim(mut db, from)
     if turns_rights(st) || db.next_oid != from { c.gather(db) }
     if turns_rights(st) && c.users is .Some(u) { db.lend_roles(u, c.login, true) }
     out
 }
+priv fn marks_indexes(st: Statement) -> bool { if st is .Update { table, .. } { table.name == "pg_index" && table.schema is "" | "pg_catalog" } else { false } }
 fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
     if !c.planning && uses_rows(st) { c.ready(mut db) }
     if !c.planning {
         match st {
             .Truncate { names, .. } | .DropTable { names, .. } => c.needs_tables(db, names, ACCESS_EXCLUSIVE)?,
-            .AlterTable { name, .. } => c.needs_tables(db, [name.clone()], ACCESS_EXCLUSIVE)?,
+            .AlterTable { name, .. } => c.needs_tables(db, [name.clone()], mode_of(st))?,
+            .CreatePolicy(p) | .AlterPolicy { spec: p, .. } => c.needs_tables(db, [p.table.clone()], ACCESS_EXCLUSIVE)?,
+            .DropPolicy { table, .. } => c.needs_tables(db, [table.clone()], ACCESS_EXCLUSIVE)?,
             .CreateIndex { table, .. } => c.needs_tables(db, [table.clone()], SHARE_LOCK)?, .CreateTrigger(x) => c.needs_tables(db, [x.table.clone()], SHARE_ROW)?,
             _ => {},
         }
@@ -653,6 +678,7 @@ fn Ctx.carry_out(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machin
         .Fetch { name, how, moves } => c.fetch_rows(name, how, moves)?,
         .Close(name) => c.close_cursor(name)?,
         .Insert { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "3")? } else { c.as_before(mut db, st)? },
+        .Update { .. } if marks_indexes(st) => c.mark_indexes(mut db, st)?,
         .Update { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "2")? } else { c.as_before(mut db, st)? },
         .Delete { table, .. } => if c.has_rules(db, table) is .Some(at) { c.ruled(mut db, st, at, "4")? } else { c.as_before(mut db, st)? },
         .Merge { .. } => c.as_before(mut db, st)?,
@@ -852,6 +878,7 @@ priv fn Session.over(mut s: Session, mut db: Db, back: Option<Vec<(str, str)>>, 
     s.implicit = false
     s.lone = false
     s.strict = false
+    s.since = 0
     s.read_only = s.value("default_transaction_read_only") == "on"
     s.wants = .None
     s.patience = .None

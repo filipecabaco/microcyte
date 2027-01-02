@@ -389,7 +389,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
                     options.push(n((if desc { 1 } else { 0 }) + (if m.contains("NULLS FIRST") || (desc && !m.contains("NULLS LAST")) { 2 } else { 0 })))
                 }
                 out.push([n(k.oid), n(x.oid), n(all.len().to_i64()), n(count), b(k.unique || k.over()), b(k.state.contains("n")), b(k.primary), b(k.state.contains("x")),
-                    b(!k.state.contains("d")), b(k.state.contains("C")), b(!k.state.contains("o")), b(true), b(true), b(k.state.contains("I")), places(all),
+                    b(!k.state.contains("d")), b(k.state.contains("C")), b(!k.state.contains("o") && !k.state.contains("Z")), b(!k.state.contains("R")), b(true), b(k.state.contains("I")), places(all),
                     .Array([n(if i < types.len() { db.index_collation(x, k, i, types[i], c.me) } else { 0 }) for i in 0..k.columns.len()]), .Array(move options),
                     some(std.text.join([dressed(db, .Some(x.clone()), k.texts[i], false, c.me) for i in 0..k.columns.len() if k.columns[i] == EXPRESSION], ", ").replace(", \nCASE", ",\nCASE")),
                     if k.filter == "" { NO } else { t(dressed(db, .Some(x.clone()), k.filter, false, c.me)) }, .Array(move classes)])

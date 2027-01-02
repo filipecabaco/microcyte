@@ -105,10 +105,11 @@ another one has changed waits for that one to end, as in Postgres, and so do key
 
 - The statements of one database run one after the other. Only transactions overlap.
 - A statement that had to wait starts over from the beginning. Postgres goes on with the row that it waited for.
-- Transactions that change what tables are (`CREATE`, `ALTER`, `DROP`) take turns, also for different tables. They do not wait for
-  those that only read.
-- REPEATABLE READ and SERIALIZABLE have a database to themselves: other writers wait until they end. So they never fail with
-  error 40001.
+- Transactions that change what tables are (`CREATE`, `ALTER`, `DROP`) take turns, also for different tables. As in Postgres they
+  wait for transactions that read the table, and who wants to read it waits for them.
+- REPEATABLE READ and SERIALIZABLE have a database to themselves from the first statement that looks at a table: other writers wait
+  until they end. So they fail with error 40001 only when they ran something like `SELECT 1` before that, somebody else changed the
+  table in between, and their `UPDATE` or `DELETE` finds nothing.
 
 ## Logical replication
 
@@ -246,7 +247,9 @@ Something that is not supported is an error that says so, not another answer.
   For `jsonb` the width is a guess, and there is no histogram or correlation.
 - `pg_stat_get_backend_subxact` always says 0 savepoints. The connections can be asked for inside of functions and triggers, though
   not in a trigger put off until the end of the transaction, nor in WebAssembly. That is an error.
-- `max_connections` says 10000. There is no such limit.
+- `max_connections` says 100, as in a new Postgres. There is no such limit.
+- A superuser can set `indisvalid` and `indisready` in `pg_index`, and nothing else in the catalogs. Such an index is not used, and is still
+  kept up to date and unique.
 - `transaction_timeout` can be set and has no effect. Neither has any other timeout in WebAssembly, where no time passes
   during a statement: it ends after 20 million steps.
 - The last digit of `sin`, `gamma` and their like can differ.
@@ -261,8 +264,8 @@ Something that is not supported is an error that says so, not another answer.
 - When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other
   aggregates start over for each row, so a wide sliding frame over many rows can take too long, which is an error.
 - An index serves `=`, `IN` and `= ANY` on its first parts, a range on the part after them, and `ORDER BY` with `LIMIT`
-  in one direction, with nulls where Postgres puts them by itself, and not for arrays. One on an expression or with
-  a `WHERE` serves only `=`, and the latter when the query has the same condition. Conditions outside of a view are not looked up
+  in one direction, with nulls where Postgres puts them by itself, and not for arrays. One with
+  a `WHERE` does so when the query has the same condition, and one on an expression serves only `=`. Conditions outside of a view are not looked up
   inside of it. Everything else reads the whole table.
 - One statement runs at a time on each thread, and a running one cannot be cancelled. It ends at its limits: see above.
 - A database is held in memory while its connections are busy. Connections with prepared statements keep a little more when they rest.

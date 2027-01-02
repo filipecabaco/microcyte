@@ -47,7 +47,7 @@ priv fn facts_of(base: u64, tests: Vec<Node>, which: Vec<u64>) -> Vec<Fact> {
 /// What these facts say about an index. With `order`, its rows have to come in that order too, and the second part says whether backwards.
 priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort>>) -> Option<(Seek, bool)> {
     let i = t.indexes[n]
-    if !i.whole() || i.idle() { return .None }
+    if !i.treed() || i.idle() || i.broken() { return .None }
     let s = Seek { n, eq: [], by: [], worth: 0 }
     let e: u64 = 0
     while e < i.columns.len() {
@@ -93,6 +93,9 @@ priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort
             j += 1
         }
         if j == e { return .None }
+    } else if !i.whole() {
+        // It leaves out what the query does not want either.
+        s.worth += 30
     } else if s.worth == 0 { return .None }
     .Some((move s, back))
 }
@@ -100,9 +103,10 @@ priv fn Table.seek_in(t: Table, n: u64, facts: Vec<Fact>, order: Option<Vec<Sort
 fn Table.seek_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Seek> {
     if t.indexes.len() == 0 { return .None }
     let facts = facts_of(base, tests, which)
-    if facts.len() == 0 { return .None }
+    if facts.len() == 0 && !t.has_special() { return .None }
     let best: Option<Seek> = .None
     for n in 0..t.indexes.len() {
+        if !t.serves(n, tests, which, base) { continue }
         if t.seek_in(n, facts, .None) is .Some((s, _)) { if best is .Some(b) { if b.worth >= s.worth { continue } }; best = .Some(s.clone()) }
     }
     best
@@ -132,6 +136,7 @@ fn walk_of(db: Db, q: Query) -> Option<InOrder> {
     let facts = facts_of(0, p.where_, which)
     let best: Option<InOrder> = .None
     for n in 0..t.indexes.len() {
+        if !t.serves(n, p.where_, which, 0) { continue }
         if t.seek_in(n, facts, .Some(order.clone())) is .Some((s, back)) {
             if best is .Some(b) { if b.seek.worth >= s.worth { continue } }
             best = .Some(InOrder { at, whence, width, seek: s.clone(), back })
@@ -140,7 +145,7 @@ fn walk_of(db: Db, q: Query) -> Option<InOrder> {
     let .Some(w) = best else { return .None }
     // Another index may leave fewer rows to sort than there would be to go past.
     if t.special_for(0, p.where_, which).is_some() { return .None }
-    if t.seek_for(0, p.where_, which) is .Some(s) { if s.worth > w.seek.worth { return .None } }
+    if t.seek_for(0, p.where_, which) is .Some(s) { if s.n != w.seek.n && s.worth > w.seek.worth { return .None } }
     .Some(w.clone())
 }
 

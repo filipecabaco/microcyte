@@ -64,7 +64,7 @@ const FIXED: [(str, str); 36] = [
     ("autovacuum_vacuum_insert_threshold", "1000"), ("autovacuum_vacuum_max_threshold", "100000000"), ("autovacuum_vacuum_scale_factor", "0.2"), ("autovacuum_vacuum_threshold", "50"), ("autovacuum_work_mem", "-1"),
     ("autovacuum_worker_slots", "16"), ("log_autovacuum_min_duration", "10min"),
     ("default_with_oids", "off"),
-    ("max_connections", "10000"),
+    ("max_connections", "100"),
     ("wal_level", "logical"), ("max_slot_wal_keep_size", "64MB"), ("max_replication_slots", "10"), ("max_wal_senders", "10"), ("synchronous_standby_names", ""),
     ("bytea_output", "hex"), ("array_nulls", "on"), ("lc_messages", "C"), ("lc_monetary", "C"), ("lc_numeric", "C"), ("lc_time", "C"), ("xmloption", "content"), ("quote_all_identifiers", "off"),
     ("transform_null_equals", "off"), ("default_table_access_method", "heap"), ("default_tablespace", ""), ("temp_tablespaces", ""),

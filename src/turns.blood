@@ -213,6 +213,7 @@ fn Ctx.leans_on(mut c: Ctx, t: Table, p: u64) needs { Machine } fails { SqlError
 // -- locks of tables ---------------------------------------------------------
 
 /// The modes of Postgres, from 1 for ACCESS SHARE to 8 for ACCESS EXCLUSIVE.
+const ACCESS_SHARE: u64 = 1
 const ROW_SHARE: u64 = 2
 const ROW_EXCLUSIVE: u64 = 3
 const SHARE_LOCK: u64 = 5
@@ -236,6 +237,14 @@ fn Ctx.takes_oid(mut c: Ctx, oid: i64, mode: u64) fails { SqlError } {
     let pid = c.pid
     if !c.locks.any({ l => l.space == TABLES && l.key == oid && l.pid == pid && l.mode == mode }) { c.locks.push(Lock { space: TABLES, key: oid, pid, count: 1, xact: true, mode }) }
 }
+/// Reads a table. Whoever wants to change what it is waits until the transaction ends. One of a single statement only has to
+/// wait itself, since nobody comes in between.
+fn Ctx.reads_table(mut c: Ctx, db: Db, at: u64) fails { SqlError } {
+    let oid = db.tables[at].oid
+    if c.reading == oid || db.tables[at].temp != 0 || c.pid == 0 { return }
+    if !c.brief { c.takes_oid(oid, ACCESS_SHARE)? } else if c.locks.len() > 0 && table_holder(c.locks, oid, ACCESS_SHARE, c.pid) != 0 { fail c.waits(TABLE_MODE + ACCESS_SHARE.to_i64(), oid, false) }
+    c.reading = oid
+}
 /// Takes a table until the transaction ends. Nobody else has one that is temporary.
 fn Ctx.takes(mut c: Ctx, db: Db, at: u64, mode: u64) fails { SqlError } { if db.tables[at].temp == 0 { c.takes_oid(db.tables[at].oid, mode)? } }
 
@@ -248,6 +257,23 @@ fn only_rows(st: Statement) -> bool {
         .Dynamic { st: inner, .. } => only_rows(inner), .Explain(x) => only_rows(x.st), .Declare(d) => only_rows(d.st),
         .Copy(s) => if s.query is .Some(q) { only_rows(q) } else { true },
         .With { parts, st: inner, .. } => only_rows(inner) && parts.all({ x => if x.st is .Some(y) { only_rows(y) } else { true } }),
+        _ => false,
+    }
+}
+/// How strongly a statement takes the tables that it changes. Where Postgres lets others write next to it, they wait here, and
+/// those that read do not.
+fn mode_of(st: Statement) -> u64 {
+    match st {
+        .CreateIndex { .. } => SHARE_LOCK,
+        .CreateTrigger(_) | .Comment { .. } | .CommentRoutine { .. } | .CommentCast { .. } | .Grant(_) | .RenameIndex { .. } | .Tend { what: "REINDEX", .. } | .Update { .. } => SHARE_ROW,
+        .AlterTable { changes, .. } => if changes.all({ x => is_gentle(x) }) { SHARE_ROW } else { ACCESS_EXCLUSIVE },
+        _ => ACCESS_EXCLUSIVE,
+    }
+}
+priv fn is_gentle(x: Change) -> bool {
+    match x {
+        .AddForeign(_) | .Trigger { .. } | .ValidateConstraint(_) | .Clustered(_) => true,
+        .Look { said, .. } => !said.any({ s => s.starts_with("storage") || s.starts_with("compression") }),
         _ => false,
     }
 }

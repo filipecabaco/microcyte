@@ -20,6 +20,8 @@ pub struct Ctx {
     /// Which statements on which tables are running the rules for them.
     firing: Vec<(i64, str)> = [],
     /// Locks by number, and the one that has to be waited for. Settings that the statement made.
+    /// The table that it read last, which it has for sure.
+    reading: i64 = 0,
     /// `brief`: the transaction ends with the statement.
     locks: Vec<Lock> = [], claims: Option<Claims> = .None, brief: bool = false, lines_up: Option<Place> = .None, wants: Option<(i64, i64)> = .None, shares: bool = false, assigned: Vec<(str, str, bool)> = [],
     /// The numbers that this connection took from sequences, the latest last.

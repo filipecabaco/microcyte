@@ -27,8 +27,77 @@ fn Ctx.surround(mut c: Ctx, db: Db, t: Table) {
 
 /// Whether it is of a method that only finds what is not looked up by index here. Such an index has no rows.
 fn Index.idle(i: Index) -> bool { i.how is "gin" | "gist" | "brin" | "spgist" }
+/// Whether somebody marked it as not valid in `pg_index`. Then no query uses it, though it is kept up to date.
+fn Index.broken(i: Index) -> bool { i.state.contains("Z") || i.state.contains("R") }
+fn Db.has_broken(db: Db, me: u64) -> bool { db.tables.any({ t => t.there(me) && t.indexes.any({ i => i.broken() }) }) }
+priv fn as_named(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+priv fn parse_select(sql: str) -> Select fails { SqlError } {
+    for st in parse(sql)? { if st is .Select(q) { return q.clone() } }
+    fail unsupported("this query", 0)
+}
+/// `UPDATE pg_index` of a superuser, which is how programs try what happens after `CREATE INDEX CONCURRENTLY` failed.
+fn Ctx.mark_indexes(mut c: Ctx, mut db: Db, st: Statement) -> Answer needs { Machine } fails { SqlError } {
+    let .Update { table, alias, set, from_, where_, returning, .. } = st else { return done("") }
+    if c.who.limited { fail no_right("table pg_index") }
+    if returning.len() > 0 { fail unsupported("UPDATE pg_index ... RETURNING", 0) }
+    let q = parse_select("select pg_index.indexrelid from pg_index")?
+    let .Core(k) = q.body.clone() else { return done("") }
+    if alias is .Some(n) { let .Core(named) = parse_select("select ${as_named(n)}.indexrelid from pg_index as ${as_named(n)}")?.body else { return done("") }; k = move named }
+    for s in from_ { k.from_.push(s.clone()) }
+    k.where_ = where_.clone()
+    for a in set {
+        if !(a.column is "indisvalid" | "indisready") || a.path.len() > 0 || a.of > 0 { fail unsupported("setting \"${a.column}\" in pg_index", a.pos) }
+        k.items.push(Item { x: a.value.clone() ?? { fail unsupported("DEFAULT for a column of pg_index", a.pos) }, name: .None })
+    }
+    q.body = .Core(move k)
+    let b = c.binder()
+    let plan = b.select(db, q)?
+    if c.planning || c.idle() { c.learn_query(plan); return done("UPDATE 0") }
+    let rows = c.query(db, plan)?
+    for r in rows {
+        let .Int(oid) = r[0] else { continue }
+        for at in 0..db.tables.len() {
+            if !db.tables[at].there(c.me) { continue }
+            let .Some(n) = db.tables[at].indexes.find_index({ i => i.oid == oid }) else { continue }
+            let next = db.tables[at].version(c.me)
+            for i in 0..set.len() {
+                let letter = if set[i].column == "indisvalid" { "Z" } else { "R" }
+                let bare = next.indexes[n].state.replace(letter, "")
+                next.indexes[n].state = match r[i + 1] { .Bool(true) => bare, .Bool(false) => "$bare$letter", _ => { fail bad("23502", "null value in column \"${set[i].column}\" of relation \"pg_index\" violates not-null constraint") } }
+            }
+            db.replace_table(at, move next, false, c.me)
+            break
+        }
+    }
+    let _ = table
+    done("UPDATE ${rows.len()}")
+}
+/// `REINDEX` makes them valid again.
+fn Db.mend_indexes(mut db: Db, tables: Vec<Name>, indexes: Vec<Name>, me: u64) {
+    if !db.has_broken(me) { return }
+    let all: Vec<i64> = []
+    for n in tables { if db.table(n, me) is .Some(at) { for m in db.members(at, me) { all.push(db.tables[m.at].oid) } } }
+    for at in 0..db.tables.len() {
+        let t = db.tables[at]
+        if !t.there(me) || !t.indexes.any({ i => i.broken() }) { continue }
+        let whole = all.contains(t.oid)
+        let mine: Vec<u64> = [i for i in 0..t.indexes.len() if whole || indexes.any({ n => if db.index(n, me) is .Some((x, y)) { x == at && y == i } else { false } })]
+        if mine.len() == 0 { continue }
+        let next = t.version(me)
+        for i in mine { next.indexes[i].state = next.indexes[i].state.replace("Z", "").replace("R", "") }
+        db.replace_table(at, move next, false, me)
+    }
+}
 /// Whether an index is over plain columns and has all rows.
 fn Index.whole(i: Index) -> bool { i.texts.len() == 0 && i.filter == "" }
+/// Whether an index over plain columns keeps its rows in order. One that leaves rows out does too, once `Ctx.fill` filled it.
+fn Index.treed(i: Index) -> bool { !i.columns.contains(EXPRESSION) }
+/// Whether the conditions of a query say that all rows it wants are in an index.
+fn Table.serves(t: Table, n: u64, tests: Vec<Node>, which: Vec<u64>, base: u64) -> bool {
+    let i = t.indexes[n]
+    if i.whole() { return true }
+    i.treed() && i.filled == t.rows.len() && (if i.plan is .Some(p) { implied(p.filter, tests, which, base) } else { false })
+}
 fn Table.has_special(t: Table) -> bool { t.indexes.any({ i => !i.whole() }) }
 
 fn index_plan(db: Db, t: Table, i: Index, me: u64) -> IndexPlan fails { SqlError } {
@@ -193,10 +262,26 @@ priv fn Ctx.key_of(mut c: Ctx, none: Db, plan: IndexPlan, i: Index, row: Vec<Val
     for p in plan.parts {
         let v = c.eval(none, p, row)?
         if v.is_null() { empty = true }
-        push_key(mut out, v)
+        if i.treed() { push_index_key(mut out, v) } else { push_key(mut out, v) }
     }
     c.base = base
     if empty && !i.state.contains("n") { .None } else { .Some(move out) }
+}
+/// Whether an index that leaves rows out has this one.
+priv fn Ctx.meets(mut c: Ctx, i: Index, row: Vec<Value>) -> bool needs { Machine } fails { SqlError } {
+    let .Some(plan) = i.plan else { fail bad("XX000", "index \"${i.name}\" is not ready") }
+    let all = std.mem.take(mut c.around)
+    let base = c.base
+    c.base = 0
+    let none = Db { name: "", path: "" }
+    let got: Result<bool, SqlError> = try {
+        let yes = true
+        for f in plan.filter { if !(if all.len() > 0 { c.truth(all[0], f, row)? } else if plan.calls { fail bad("XX000", "index \"${i.name}\" is not ready") } else { c.truth(none, f, row)? }) { yes = false; break } }
+        yes
+    }
+    c.base = base
+    c.around = move all
+    got?
 }
 /// Understands the texts of the indexes of a table, where that was not done yet.
 fn plan_indexes(db: Db, t: Table, me: u64) -> Vec<(u64, IndexPlan)> fails { SqlError } {
@@ -221,6 +306,18 @@ fn Ctx.fill(mut c: Ctx, mut t: Table, build: bool) -> Option<(u64, u64)> needs {
 
         while t.indexes[i].filled < t.rows.len() {
             let at = t.indexes[i].filled
+            if t.indexes[i].treed() {
+                // Rows with a null in the key are in it too, so that it has all that its condition wants.
+                if t.row_gone(at) != REMOVED {
+                    let row = t.values_at(at)
+                    if c.meets(t.indexes[i], row)? {
+                        if build && t.indexes[i].unique && c.index_key(t.indexes[i], row)? is .Some(key) { if t.find(t.indexes[i], key).len() > 0 { return .Some((i, at)) } }
+                        t.index_row_in(i, at)
+                    }
+                }
+                t.indexes[i].filled = at + 1
+                continue
+            }
             if t.row_gone(at) != REMOVED && c.index_key(t.indexes[i], t.values_at(at))? is .Some(key) {
                 if build && t.indexes[i].unique && t.indexes[i].kept(key).len() > 0 { return .Some((i, at)) }
                 t.indexes[i].put(move key, at)
@@ -245,7 +342,7 @@ fn Ctx.ready(mut c: Ctx, mut db: Db) needs { Machine } {
 fn Ctx.special_places(mut c: Ctx, db: Db, at: u64, n: u64, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<Vec<u64>> needs { Machine } fails { SqlError } {
     let i = db.tables[at].indexes[n]
     let .Some(plan) = i.plan else { return .None }
-    if i.filled != db.tables[at].rows.len() || !implied(plan.filter, tests, which, base) { return .None }
+    if i.treed() || i.filled != db.tables[at].rows.len() || !implied(plan.filter, tests, which, base) { return .None }
     let key: Vec<u8> = []
     for part in plan.parts {
         let found = false
@@ -274,7 +371,7 @@ fn Table.index_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Op
 fn Table.special_for(t: Table, base: u64, tests: Vec<Node>, which: Vec<u64>) -> Option<(u64, Vec<u64>)> {
     for n in 0..t.indexes.len() {
         let i = t.indexes[n]
-        if i.whole() || i.idle() { continue }
+        if i.treed() || i.idle() { continue }
         let .Some(plan) = i.plan else { continue }
         if i.filled != t.rows.len() || !implied(plan.filter, tests, which, base) { continue }
         let by: Vec<u64> = []

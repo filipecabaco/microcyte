@@ -290,7 +290,7 @@ fn Table.bound(t: Table, i: Index, key: Vec<u8>, after: bool) -> (u64, u64) {
 }
 /// Where rows with this key are, some of them perhaps no longer. The index need not be one of the table yet.
 fn Table.find(t: Table, i: Index, key: Vec<u8>) -> Vec<u64> {
-    if !i.whole() { return i.kept(key) }
+    if !i.treed() { return i.kept(key) }
     let out: Vec<u64> = []
     let (piece, k) = t.bound(i, key, false)
     while piece < i.tree.len() {
@@ -324,6 +324,12 @@ fn Index.add(mut i: Index, t: Table, p: u64) {
     let .Some(key) = t.key_in(i, p) else { return }
     let (piece, k) = t.bound(i, key, true)
     i.put_in(piece, k, p)
+}
+/// Tells one of the indexes of a table about a row.
+fn Table.index_row_in(mut t: Table, n: u64, p: u64) {
+    let .Some(key) = t.key_in(t.indexes[n], p) else { return }
+    let (piece, k) = t.bound(t.indexes[n], key, true)
+    t.indexes[n].put_in(piece, k, p)
 }
 /// Tells all indexes of a table about a row.
 fn Table.index_row(mut t: Table, p: u64) {

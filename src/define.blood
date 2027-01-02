@@ -886,6 +886,7 @@ fn Ctx.let_go(mut c: Ctx, mut db: Db, oid: i64, but: i64, columns: Vec<u64>, wha
     out
 }
 fn Ctx.tend(c: Ctx, mut db: Db, what: str, tables: Vec<Name>, indexes: Vec<Name>, columns: Vec<Vec<str>>) -> Answer fails { SqlError } {
+    if what == "REINDEX" { db.mend_indexes(tables, indexes, c.me) }
     if what == "ANALYZE" { return Answer { tag: "ANALYZE", notices: db.upkeep(VacuumSpec { tables: tables.clone(), columns: columns.clone() }, "analyze", c.me)? } }
     for n in tables {
         let at = db.need_target(n, 0, c.me)?
