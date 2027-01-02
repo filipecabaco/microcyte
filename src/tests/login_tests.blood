@@ -171,6 +171,34 @@ test "a login cannot be cheated" {
     assert told(mut e, 5) == "E(08P01)"
     e.close()
 }
+test "who tries many passwords has to wait, and who knows theirs does not" {
+    let t = Tries {}
+    let now: i64 = 1_000_000_000
+    for _ in 0..1000 { assert t.turn(7, now) == Option.Some(now); t.right(7) }
+    for _ in 0..TRIES_FREE { assert t.turn(7, now) == Option.Some(now) }
+    for i in 1..TRIES_WAITING + 1 { assert t.turn(7, now) == Option.Some(now + i * TRY_TIME) }
+    // Those who are sent away do not make it longer for the others.
+    for _ in 0..100 { assert t.turn(7, now).is_none() }
+    assert t.turn(8, now) == Option.Some(now)
+    assert t.turn(7, now + TRY_TIME) == Option.Some(now + (TRIES_WAITING + 1) * TRY_TIME)
+    let later = now + 60_000_000
+    assert t.turn(7, later) == Option.Some(later)
+}
+test "a login that began before its user was another one does not become that one" {
+    let e = with_admin()?
+    for (id, change) in [(2i32, ["drop user x", "create user x superuser password 'new'"]), (3, ["alter user x password 'other'", "select 1"]), (4, ["alter user x valid until '1960-01-01'", "select 1"])] {
+        for sql in ["drop user if exists x", "create user x superuser password 'old'"] { assert say(mut e, 1, sql).ends_with("Z") }
+        e.connect(id, "")
+        let _ = e.feed(id, start_as("x", DB), 0)
+        let _ = told(mut e, id)
+        let _ = e.feed(id, first_message("n,,n=,r=abc"), 0)
+        let answer = between(told(mut e, id), "R11(", ")")
+        for sql in change { assert say(mut e, 1, sql).ends_with("Z") }
+        let _ = e.feed(id, framed('p', proof("old", "n=,r=abc", answer)), 0)
+        assert told(mut e, id) == "E(28P01)"
+    }
+    e.close()
+}
 test "the server answers for a user who does not exist as for one who does" {
     let e = with_admin()?
     let salts: Vec<str> = []

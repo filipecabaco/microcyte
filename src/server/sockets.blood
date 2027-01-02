@@ -33,8 +33,17 @@ priv fn close_socket(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(st
 priv fn Server.accept(mut s: Server, mut poll: std.sys.Poller, listener: i32, own: str) needs { std.sys.Net, std.sys.Poll, Machine } {
     while true {
         let l = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
+        let full = false
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { e => { full = e.kind is .Other(n) && n is ENFILE | EMFILE; .None } }
         let _ = std.os.into_raw(move l)
+        if full {
+            // Who waits at the door is told again and again, so the door is shut until there is room.
+            std.sys.Poll.deregister(mut poll, listener) ?? ()
+            if s.deaf.len() == 0 { s.deaf_since = Machine.now() }
+            s.deaf.push(listener)
+            for t in 0..s.width { if t != s.me { Machine.post(t, .Crowded) } }
+            s.make_room(mut poll)
+        }
         let .Some(client) = next else { return }
         let fd = std.os.into_raw(move client)
         let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
@@ -91,21 +100,48 @@ priv fn Server.open_letters(mut s: Server, mut poll: std.sys.Poller) needs { std
             .Door { name, fd } => s.keep_door(name, fd),
             .Shut(name) => s.close_door(name),
             .Cancel { pid, secret } => s.cancel(pid, secret),
+            .Crowded => s.make_room(mut poll),
         }
     }
 }
+/// The program may not have more files open, or the computer.
+priv const ENFILE: i32 = 23
+priv const EMFILE: i32 = 24
+/// How many of those who did not say yet who they are have to go at once when it is full.
+priv const ROOM: u64 = 8
+/// Sends away those who have taken longest to say who they are: a client that wants to log in does so at once.
+priv fn Server.make_room(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let all = std.mem.take(mut s.strangers)
+    let gone: u64 = 0
+    for (fd, since) in all {
+        if gone == ROOM { s.strangers.push((fd, since)); continue }
+        if s.send_away(mut poll, fd, since) { gone += 1 }
+    }
+}
+/// Whether a connection did not say yet who it is. The number may have gone to a later one.
+priv fn Server.is_strange(mut s: Server, fd: i32, since: i64) -> bool {
+    let .Some(c) = s.conns.remove(fd) else { return false }
+    let strange = c.since == since && c.phase is .Hello | .Proving
+    s.conns.insert(fd, move c)
+    strange
+}
+/// Closes a connection that did not say yet who it is. False when it did, or is gone.
+priv fn Server.send_away(mut s: Server, mut poll: std.sys.Poller, fd: i32, since: i64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !s.is_strange(fd, since) { return false }
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_socket(fd)
+    true
+}
+/// For how long nobody gets in when it is full.
+priv const DEAF_TIME: i64 = 100_000
 
 /// Closes connections that take too long to say who they are, so that they cannot use up all there may be.
 priv fn Server.show_out(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Machine } {
     let now = Machine.now()
     let left: Vec<(i32, i64)> = []
     for (fd, since) in std.mem.take(mut s.strangers) {
-        let .Some(c) = s.conns.remove(fd) else { continue }
-        // The number may have gone to a later connection.
-        if c.since != since || !(c.phase is .Hello | .Proving) { s.conns.insert(fd, move c); continue }
-        if now - since < LOGIN_TIME { s.conns.insert(fd, move c); left.push((fd, since)); continue }
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-        close_socket(fd)
+        if now - since >= LOGIN_TIME { let _ = s.send_away(mut poll, fd, since) } else if s.is_strange(fd, since) { left.push((fd, since)) }
     }
     s.strangers = move left
 }
@@ -115,7 +151,7 @@ const RETRY: i64 = 5_000_000
 /// How long there is nothing to do but to wait for sockets, in nanoseconds.
 priv fn Server.patience(s: Server) -> Option<u64> needs { Machine } {
     if s.later.len() > 0 { return .Some(0) }
-    let most: Option<u64> = if s.strangers.len() > 0 { .Some(2_000_000_000) } else if s.barred.len() > 0 { .Some(RETRY.to_u64() * 1000) } else { .None }
+    let most: Option<u64> = if s.deaf.len() > 0 { .Some(DEAF_TIME.to_u64() * 1000) } else if s.strangers.len() > 0 { .Some(2_000_000_000) } else if s.barred.len() > 0 { .Some(RETRY.to_u64() * 1000) } else { .None }
     let .Some((at, _)) = s.timers.peek_cloned() else { return most }
     let left = std.num.max(-at - Machine.now(), 0).to_u64() * 1000
     .Some(std.num.min(left, most ?? left))
@@ -132,6 +168,9 @@ fn Server.run(mut s: Server, h: std.sync.Mutex<Common>) needs { std.sys.Net, std
     let (looked, tried) = (Machine.now(), Machine.now())
     while true {
         if s.barred.len() > 0 && Machine.now() - tried > RETRY { tried = Machine.now(); s.retry_doors() }
+        if s.deaf.len() > 0 && Machine.now() - s.deaf_since > DEAF_TIME {
+            for fd in std.mem.take(mut s.deaf) { if s.listens(fd) { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: if fd == s.listener { LISTENER } else { fd.to_u64() } }, std.sys.Interest.of(.Readable)) ?? () } }
+        }
         if s.strangers.len() > 0 && Machine.now() - looked > 1_000_000 { looked = Machine.now(); s.show_out(mut poll) }
         s.open_letters(mut poll)
         for fd in std.mem.take(mut s.fresh) { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))? }

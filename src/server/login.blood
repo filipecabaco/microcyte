@@ -92,6 +92,28 @@ fn Login.finish(l: Login, message: str) -> str fails { SqlError } {
     "v=${std.enc.base64_str(std.crypto.hmac_sha256(l.secret.server, all), .Standard)}"
 }
 
+/// How many passwords were tried lately, so that nobody tries them all. Each that was wrong counts for `TRY_TIME`, and beyond
+/// `TRIES_FREE` of them a login is looked at only when its turn comes, the right ones too: otherwise whoever guesses would
+/// not wait for an answer that is late. Users share places, by a number that nobody knows, and so this tells nothing about
+/// which users there are and never gets larger.
+pub struct Tries { at: Vec<i64> = [] }
+const TRY_TIME: i64 = 100_000
+const TRIES_FREE: i64 = 10
+/// How many may wait for their turn. All others are sent away.
+const TRIES_WAITING: i64 = 50
+priv const TRY_PLACES: u64 = 1024
+fn Users.place_of(u: Users, user: str) -> u64 { let h = std.crypto.hmac_sha256(u.mock, "tries $user"); (h[0].to_u64() * 256 + h[1].to_u64()) % TRY_PLACES }
+/// When a password may be looked at, which counts as a wrong one until `Tries.right`. Nothing if too many wait already.
+fn Tries.turn(mut t: Tries, place: u64, now: i64) -> Option<i64> {
+    if t.at.len() == 0 { t.at = Vec.filled<i64>(TRY_PLACES, 0) }
+    let until = std.num.max(t.at[place], now) + TRY_TIME
+    let turn = until - TRIES_FREE * TRY_TIME
+    if turn > now + TRIES_WAITING * TRY_TIME { return .None }
+    t.at[place] = until
+    .Some(std.num.max(turn, now))
+}
+fn Tries.right(mut t: Tries, place: u64) { t.at[place] -= TRY_TIME }
+
 /// How long a client may take to say who it is, in microseconds.
 const LOGIN_TIME: i64 = 60_000_000
 /// How much of a client that did not say who it is yet is kept.
@@ -113,6 +135,13 @@ fn Server.prove(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         if c.inbox.byte(0) != 'p' { fail bad("08P01", "expected SASL response, got message type ${c.inbox.byte(0)}") }
         if len < 4 || len > 65_536 { fail bad("08P01", "invalid message length") }
         if c.inbox.len() < len + 1 { return false }
+        // Where no time passes by itself nobody can wait for it.
+        if Machine.wakes() && c.tried != "" && c.judged == 0 {
+            let now = Machine.now()
+            c.judged = s.tries.turn(s.shared.users.place_of(c.tried), now) ?? fail bad("53300", "too many logins with a wrong password for user \"${c.tried}\"")
+            if c.judged > now { c.timer = c.judged; s.timers.push((-c.judged, c.fd)) }
+        }
+        if c.judged > 0 && Machine.now() < c.judged { return false }
         let body = Vec.new<u8>()
         body.push_bytes(c.inbox.view_range(5, len + 1))
         c.inbox.consume(len + 1)
@@ -125,9 +154,15 @@ fn Server.prove(mut s: Server, mut c: Conn) -> bool needs { Machine } {
             let .Some((from, to)) = p.sized()? else { fail malformed_scram("The first message is empty.") }
             let answer = l.begin(readable(p.data[from..to])?)?
             say_auth(mut c.outbox, 11, answer)
+            c.tried = l.user.clone()
             c.login = .Some(std.Box.new(move l))
         } else {
-            say_auth(mut c.outbox, 12, l.finish(readable(body)?)?)
+            let proven = l.finish(readable(body)?)?
+            // The user can have changed since, or be another one of the same name.
+            let now = s.shared.users.login(l.user, l.database, l.words, Machine.now())
+            if now.hopeless || !std.crypto.ct_eq(now.secret.stored, l.secret.stored) { fail l.refusal() }
+            if c.judged > 0 { s.tries.right(s.shared.users.place_of(l.user)) }
+            say_auth(mut c.outbox, 12, proven)
             s.welcome(mut c, l.user, l.database, l.words)?
         }
         true
@@ -185,7 +220,7 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
         c.session.start.retain({ x => x.0 != name })
         c.session.start.push((name, v.clone()))
     }
-    let drawn = Machine.random(4) catch { _ => Vec.new<u8>() }
+    let drawn = Machine.random(4) catch { e => fail bad("58000", "no random numbers: $e") }
     for b in drawn { c.secret = c.secret * 256 + b.to_i64() }
     s.by_pid.insert(c.session.pid, c.fd)
     c.phase = .Ready

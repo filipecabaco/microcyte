@@ -4,6 +4,9 @@
 #   elixir compare/orms.exs 5433 5432 USER              # all
 #   elixir compare/orms.exs 5433 5432 USER prisma       # one or more of them
 #
+# With a password in PGPASSWORD all of them log in with it, as USER: microcyte then has to ask for it.
+# With MAKER=NAME:PASSWORD that superuser makes the databases, and USER only owns them, as an application should.
+# Drizzle reads the columns of a key in no order, and Postgres gives them in one or the other: `title, author` may be `author, title`.
 # It needs node, uv and ruby. What they install is kept in a folder for temporary files.
 defmodule Orms do
   # How each is installed, and the commands whose output is compared.
@@ -55,10 +58,11 @@ defmodule Orms do
   end
 
   defp output(name, dir, commands, port, user) do
-    for d <- ["orm_#{name}", "orm_#{name}_shadow"], s <- ["drop database if exists #{d}", "create database #{d}"] do
-      {_, 0} = System.cmd("psql", ["-h", "localhost", "-p", port, "-U", user, "-d", "postgres", "-qc", s], stderr_to_stdout: true)
+    [maker | word] = String.split(System.get_env("MAKER", user), ":", parts: 2)
+    for d <- ["orm_#{name}", "orm_#{name}_shadow"], s <- ["drop database if exists #{d}", "create database #{d} owner #{user}"] do
+      {_, 0} = System.cmd("psql", ["-h", "localhost", "-p", port, "-U", maker, "-d", "postgres", "-qc", s], stderr_to_stdout: true, env: for(w <- word, do: {"PGPASSWORD", w}))
     end
-    url = "postgresql://#{user}@localhost:#{port}/orm_#{name}"
+    url = "postgresql://#{user}#{if p = System.get_env("PGPASSWORD"), do: ":" <> URI.encode_www_form(p)}@localhost:#{port}/orm_#{name}"
     env = [{"DATABASE_URL", url}, {"SHADOW_URL", url <> "_shadow"}, {"NO_COLOR", "1"}, {"CI", "1"}, {"PYTHONHASHSEED", "0"}, {"PGTZ", "UTC"}, {"TZ", "UTC"}, {"PRISMA_HIDE_UPDATE_MESSAGE", "1"}, {"CHECKPOINT_DISABLE", "1"}]
     Enum.flat_map(commands, fn c ->
       {out, code} = System.shell(c, cd: dir, env: env, stderr_to_stdout: true)

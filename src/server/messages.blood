@@ -482,7 +482,7 @@ fn Server.expire(mut s: Server, now: i64) needs { Machine } {
         // The number may have gone to a later connection.
         if c.timer == -at {
             c.timer = 0
-            if c.parked && c.session.sleeps() is .Some(w) && w <= now {
+            if c.phase is .Proving { s.woken.push(fd) } else if c.parked && c.session.sleeps() is .Some(w) && w <= now {
                 c.parked = false
                 c.session.wants = .None
                 s.parked.retain({ p => p != fd })

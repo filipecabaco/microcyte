@@ -43,8 +43,8 @@ struct Conn {
     proved: bool = false, login: Option<std.Box<Login>> = .None,
     /// The number of its user. A later user with the same name has another one.
     number: i64 = 0,
-    /// When it came.
-    since: i64 = 0,
+    /// When it came, whose password it shows next, and when that is looked at.
+    since: i64 = 0, tried: str = "", judged: i64 = 0,
     /// It belongs to another thread, which has to be told all that it said.
     moves: Option<(u64, Vec<u8>)> = .None,
     /// There is one if it is for replication.
@@ -68,14 +68,18 @@ pub struct Server {
     /// numbers below 0 are of slots: -1 is the first one.
     later: Vec<i32> = [], timers: std.BinaryHeap<(i64, i32)>,
     /// Connections that did not say yet who they are, and when they came.
-    strangers: Vec<(i32, i64)> = [], port: u64, priv listener: i32 = -1,
+    strangers: Vec<(i32, i64)> = [], tries: Tries = Tries {}, port: u64, priv listener: i32 = -1,
     /// Which thread this is, and of how many. After how many microseconds without work something may rest, or 0. Which version of the users it has.
     me: u64 = 0, width: u64 = 1, nap: i64 = 0, priv seen: u64 = 0,
     /// The listener of each port that belongs to a database, and those not listened to yet.
     priv doors: Map<i32, str>, priv door_of: Map<str, i32>, priv fresh: Vec<i32> = [],
     /// Databases whose port another program has, which are tried again.
     barred: Vec<(str, u64)> = [],
+    /// The listeners that are not listened to for a moment, and since when.
+    deaf: Vec<i32> = [], deaf_since: i64 = 0,
 }
+/// Whether a socket is one that clients come in through.
+fn Server.listens(s: Server, fd: i32) -> bool { fd == s.listener || s.doors.contains(fd) }
 
 fn Server.new(dir: str, port: u64, sync: std.os.SyncMode) -> Server needs { Machine } fails { SqlError } {
     let secret = Machine.random(32) catch { e => fail bad("58000", "no random numbers: $e") }

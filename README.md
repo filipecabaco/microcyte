@@ -44,7 +44,10 @@ create database ann_db owner ann;
 - Login is SCRAM-SHA-256, as in Postgres, so a password is never sent. But connections are not encrypted: all
   else, such as a new password in `CREATE USER`, can be read by whoever can read the traffic. `\password` of
   `psql` sends only a hash.
-- A client has a minute to log in. Wrong passwords are not counted or slowed down.
+- Ten wrong passwords for a user are free. From then on logins as that user are looked at ten times a second in each
+  thread, the right ones too, and when 50 wait already the next are refused with 53300. Connections that are open
+  do not notice. So choose long passwords: whoever can reach the port can still make a user wait.
+- A client has a minute to log in. When no more connections fit, those that did not log in yet go first.
 - Users are in `DIR/users`. Deleting that file while the server is stopped lets everyone in again, which is the
   way back when the password of the last superuser is lost. New files can be read only by the user who runs the
   server, and so can `DIR` itself when microcyte makes it.

@@ -100,6 +100,7 @@ Use Postgres 18, and `--locale=C`, since microcyte sorts by bytes. Then run what
 | Sleeping and waking, threads | `rest.exs BINARY PORT` |
 | Types on the wire | `driver.exs` |
 | The catalog, `RETURNING`, errors | `orms.exs`: an application of each ORM. Needs node, uv and ruby |
+| Login and accepting connections | `passwords.exs`, and `guessing.exs PROGRAM NEW_DIR PORT`, which attacks a server of its own |
 | Logins | `passwords.exs` |
 | Replication | `run.exs` with `compare/logical/*.sql`, `stream.exs` |
 

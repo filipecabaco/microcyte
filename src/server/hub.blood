@@ -11,6 +11,8 @@ pub enum Post {
     Door { name: str, fd: i32 },
     Shut(str),
     Cancel { pid: i64, secret: i64 },
+    /// No more clients fit in.
+    Crowded,
 }
 /// `taken` says that somebody has the ports, and `locked` that somebody has what only one may use at a time.
 pub linear struct Common { ports: Option<Ports> = .None, taken: bool = false, held: Map<str, bool>, counts: Map<str, i64>, boxes: Vec<Vec<Post>>, locked: bool = false, bells: Vec<Bell> }
