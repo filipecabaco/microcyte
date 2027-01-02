@@ -187,20 +187,21 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 
 | | |
 |---|---|
-| The program | one file of 8.4 MB |
-| An empty server | 4.9 MB of memory with one thread, 5.9 MB with 8 |
+| The program, 0.0.6 | one file of 9.9 MB, 4.9 MB to download |
+| An empty server | 1.1 MB of memory of its own with one thread, 2.1 MB with 8. With the parts of the program that are in memory, 3.3 and 4.4 MB |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
 | Counting or searching 1,000,000 of them in `pg_database` | 1 s, in which the process answers nobody else, and 110 MB that it keeps afterwards |
 | 20,000 databases asleep, each listening on its port | 6.6 MB of memory, no measurable CPU |
-| An open database with a connection that is in use | 13 to 15 KB |
-| The same once it rests | 0.6 KB that the server counts, about 3.5 KB of the process with 2,000 of them |
+| An open database with a connection that is in use | 11 KB, or 14 KB with 10 prepared statements |
+| The same once it rests | 1.0 KB that the server counts, about 3.3 KB of the process with 2,000 of them |
+| The same with 1 or 10 prepared statements, from 0.0.6 on | 1.2 or 2.8 KB that the server counts |
 | Waking one and answering, over an open connection | 0.07 ms |
 | 100,000 rows of six columns, 16 MB of data, while open | about 23 MB |
 | 100,000 small rows, while open | 3.3 to 8.4 MB |
-| Small lookups in many databases, one thread, two, eight | 77,000, 130,000 and 146,000 a second, the last held back by the client |
+| Small lookups in many databases, one thread, two, eight | 74,000, 130,000 and 143,000 a second, the last held back by the client |
 | A range of 21 rows, or the newest 20, of 100,000 rows by an index | 0.04 ms each |
-| Connect to a sleeping one by its port, and query it | 0.16 ms median, 0.43 ms for 99% |
+| Connect to a sleeping one by its port, and query it | 0.17 ms median, 0.36 ms for 99% |
 | A query on an open connection | 0.04 ms median |
 | Write, `--sync ordered` | 0.34 ms median, 2.5 ms for 99% |
 | Write, `--sync stable` (default, measured in December 2026) | 4.0 ms median |
@@ -214,7 +215,7 @@ The million were links to one file, to spare the disk of the test. As files of t
 blood build microcyte.main --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 8388608 -o microcyte.wasm
 ```
 
-This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 9 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
+This needs `wasm-ld`; `BLOOD_WASM_LD` can point to one. The module is 10 MB, imports nothing, and has the same engine. It has no files and no sockets: the program
 around it passes in the bytes of each client, takes the answers out, and stores what the module asks it to
 save. What it saves without a name are the users, and it has to give them back at the next start: without them,
 nobody is asked for a password. An answer is held back until that is stored. `src/server/web.blood` describes the functions, and
@@ -323,7 +324,7 @@ Something that is not supported is an error that says so, not another answer.
 - Functions can call each other 60 levels deep, and `max_stack_depth` can only make that less. `temp_file_limit` is only looked at
   by `generate_series`.
 - One statement runs at a time on each thread, and a running one cannot be cancelled. It ends at its limits: see above.
-- A database is held in memory while its connections are busy. Connections with prepared statements keep a little more when they rest.
+- A database is held in memory while its connections are busy. One that rests keeps the text of its prepared statements, about 0.2 KB for a short one.
 
 ## Tests
 

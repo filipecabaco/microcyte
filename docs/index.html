@@ -43,7 +43,7 @@
   <canvas class="smear" aria-hidden="true"></canvas>
   <div class="wrap">
     <h1>A million databases in one drop.</h1>
-    <p class="lead">Microcyte gives each agent a small database of its own. One process holds them all. Each speaks Postgres, has its own port, and takes about half a kilobyte of memory while it rests.</p>
+    <p class="lead">Microcyte gives each agent a small database of its own. One process holds them all. Each speaks Postgres, has its own port, and takes about a kilobyte of memory while it rests.</p>
   </div>
   <div class="wrap">
     <div class="intro"><h2>This one runs in your browser</h2><p>The real engine, as WebAssembly. Nothing leaves the page.</p></div>
@@ -122,7 +122,7 @@
     <h2>How it works</h2>
     <p class="lead">A database is one file. It is in memory only while somebody uses it.</p>
     <ol class="life">
-      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests</h3><p>What remains in memory is its name, its port and its place on disk: about 0.6 KB in the engine.</p></li>
+      <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests</h3><p>What remains in memory is its name, its port and its place on disk, and who is connected: about 1 KB.</p></li>
       <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-wake"/><circle cx="32" cy="32" r="10" class="c-wakecore"/></svg><h3>A message wakes it</h3><p>The engine reads the file and answers. Both together take less than 0.1 ms for a small one.</p></li>
       <li><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="26" class="c-rest"/><circle cx="32" cy="32" r="10" class="c-core"/></svg><h3>It rests again</h3><p>After 10 seconds without a message it leaves memory. Clients stay connected and do not notice.</p></li>
     </ol>
@@ -136,17 +136,19 @@
     <h3 id="measures">Measured</h3>
     <div class="scroll" tabindex="0" role="region" aria-labelledby="measures">
     <table class="facts">
-      <tr><th scope="row">A resting database, in the engine</th><td>0.6 KB</td></tr>
-      <tr><th scope="row">The same in memory of the process, with an idle connection, 2,000 of them</th><td>3.5 KB each</td></tr>
-      <tr><th scope="row">The process with one empty database, one thread</th><td>4.9 MB</td></tr>
+      <tr><th scope="row">A resting database with an idle connection, as the engine counts</th><td>1.0 KB</td></tr>
+      <tr><th scope="row">The same with 10 prepared statements (30.9 KB in 0.0.5)</th><td>2.8 KB</td></tr>
+      <tr><th scope="row">In use, with 10 prepared statements (34.5 KB in 0.0.5)</th><td>13.6 KB</td></tr>
+      <tr><th scope="row">Memory of the process for each of 2,000 that rest, without prepared statements</th><td>3.3 KB</td></tr>
+      <tr><th scope="row">The process with one empty database, one thread</th><td>1.1 MB</td></tr>
       <tr><th scope="row">Wake a database and get an answer</th><td>0.07 ms</td></tr>
       <tr><th scope="row">A range of 21 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
       <tr><th scope="row">The newest 20 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
-      <tr><th scope="row">Small lookups, one thread</th><td>77,000 a second</td></tr>
+      <tr><th scope="row">Small lookups, one thread</th><td>74,000 a second</td></tr>
       <tr><th scope="row">Small lookups, two threads</th><td>130,000 a second</td></tr>
     </table>
     </div>
-    <p class="note">Version 0.0.4, the native program, on an Apple laptop, 2 January 2027. The console above shows what your own browser takes.</p>
+    <p class="note">Version 0.0.6, the native program, on an Apple laptop, 2 January 2027. Memory is what macOS counts as the program's own. The console above shows what your own browser takes.</p>
   </div>
 </section>
 

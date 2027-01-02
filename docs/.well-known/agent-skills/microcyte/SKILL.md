@@ -24,7 +24,7 @@ microcyte --dir ./data --port 5433
 psql -h 127.0.0.1 -p 5433 postgres
 ```
 
-`MICROCYTE_VERSION=v0.0.5` pins a release and `MICROCYTE_INSTALL` names another folder; set them on the `sh`, not on
+`MICROCYTE_VERSION=v0.0.6` pins a release and `MICROCYTE_INSTALL` names another folder; set them on the `sh`, not on
 the `curl`. Releases are for macOS 14.4+ and Linux, ARM and x86-64.
 
 It stays in the foreground. Before you start one, look whether the port is taken (`lsof -nP -iTCP:5433 -sTCP:LISTEN`):

@@ -336,7 +336,7 @@ class Console {
       const again = el("button", "", "Try again");
       again.type = "button";
       again.onclick = () => engine.start().catch(() => {});
-      this.loading.append(el("p", "", "The engine could not be loaded, so nothing can run here. " + x.why), el("p", "said", "It needs a browser with WebAssembly and web workers, and a file of about 8 MB. The rest of this page works without it."), el("div", "acts", again));
+      this.loading.append(el("p", "", "The engine could not be loaded, so nothing can run here. " + x.why), el("p", "said", "It needs a browser with WebAssembly and web workers, and a file of about 10 MB. The rest of this page works without it."), el("div", "acts", again));
       this.say("The engine could not be loaded");
     }
     this.show();
@@ -694,7 +694,7 @@ if (navigator.connection?.saveData) {
   go.onclick = () => first.run();
   const b = first.block();
   b.className = "loading";
-  b.append(el("p", "", "Your browser asks to save data. The engine is about 3 MB to download."), el("div", "acts", go));
+  b.append(el("p", "", "Your browser asks to save data. The engine is about 4 MB to download."), el("div", "acts", go));
   first.loading = b;
 } else {
   const begin = () => setTimeout(() => { if (!first.ran) first.run(); }, 50);

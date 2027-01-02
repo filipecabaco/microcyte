@@ -1,7 +1,7 @@
 namespace microcyte
 // The command line: reads the arguments and starts the server.
 
-const VERSION: str = "0.0.5"
+const VERSION: str = "0.0.6"
 const USAGE: str = """
 microcyte: many small databases that speak Postgres
 
