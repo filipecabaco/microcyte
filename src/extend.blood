@@ -2,7 +2,9 @@ namespace microcyte
 // Extensions, and what they bring: functions, operators and operator classes that are only there once one is created.
 
 /// Those there are, with their versions and what Postgres says about them.
-const EXTENSIONS: [(str, str, str); 10] = [
+const EXTENSIONS: [(str, str, str); 12] = [
+    ("isn", "1.3", "data types for international product numbering standards"),
+    ("ltree", "1.3", "data type for hierarchical tree-like structures"),
     ("file_fdw", "1.0", "foreign-data wrapper for flat file access"),
     ("plpgsql", "1.0", "PL/pgSQL procedural language"), ("citext", "1.8", "data type for case-insensitive character strings"), ("pgcrypto", "1.4", "cryptographic functions"),
     ("uuid-ossp", "1.1", "generate universally unique identifiers (UUIDs)"), ("pg_trgm", "1.6", "text similarity measurement and index searching based on trigrams"),
@@ -11,7 +13,14 @@ const EXTENSIONS: [(str, str, str); 10] = [
 ]
 fn extension_note(name: str) -> str { for (n, _, what) in EXTENSIONS { if n == name { return what.clone() } }; "" }
 /// The functions of each, written as those of `SIGS`.
-priv const EXTRAS: [(str, str, str, str, Fun); 29] = [
+priv const EXTRAS: [(str, str, str, str, Fun); 52] = [
+    ("isn", "is_valid", "E", "b", .IsbnValid), ("isn", "is_valid", "X", "b", .IsbnValid), ("isn", "make_valid", "E", "E", .IsbnSame), ("isn", "make_valid", "X", "X", .IsbnSame),
+    ("isn", "isbn", "X", "E", .IsbnSame), ("isn", "isbn13", "E", "X", .IsbnSame),
+    ("ltree", "nlevel", "l", "i", .Labels(.Level)), ("ltree", "subltree", "lii", "l", .Labels(.Subtree)), ("ltree", "subpath", "li", "l", .Labels(.Part)), ("ltree", "subpath", "lii", "l", .Labels(.Part)),
+    ("ltree", "index", "ll", "i", .Labels(.Place)), ("ltree", "index", "lli", "i", .Labels(.Place)), ("ltree", "text2ltree", "t", "l", .Labels(.Joined)), ("ltree", "ltree2text", "l", "t", .Labels(.Written)),
+    ("ltree", "lca", "h", "l", .Labels(.CommonAll)), ("ltree", "lca", "ll", "l", .Labels(.Common)), ("ltree", "lca", "lll", "l", .Labels(.Common)), ("ltree", "lca", "llll", "l", .Labels(.Common)),
+    ("ltree", "lca", "lllll", "l", .Labels(.Common)), ("ltree", "lca", "llllll", "l", .Labels(.Common)), ("ltree", "lca", "lllllll", "l", .Labels(.Common)), ("ltree", "lca", "llllllll", "l", .Labels(.Common)),
+    ("ltree", "ltree_addltree", "ll", "l", .Labels(.Joined)),
     ("unaccent", "unaccent", "t", "t", .Unaccent), ("unaccent", "unaccent", "Dt", "t", .Unaccent),
     ("fuzzystrmatch", "levenshtein", "tt", "i", .Levenshtein), ("fuzzystrmatch", "levenshtein", "ttiii", "i", .Levenshtein),
     ("fuzzystrmatch", "levenshtein_less_equal", "tti", "i", .LevenshteinUpTo), ("fuzzystrmatch", "levenshtein_less_equal", "ttiiii", "i", .LevenshteinUpTo),
@@ -70,7 +79,10 @@ fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { 
             }
         }
     }
-    let names: Vec<(str, str)> = []
+    for r in db.routines(c.me) {
+        if [a.ty for a in r.args].any({ t => brought_by(t.kind) == o.name }) || brought_by(r.gives.kind) == o.name { fail unsupported("DROP EXTENSION ${o.name} while the function ${r.name} uses a type of it", 0) }
+    }
+    let names: Vec<(str, str)> = [(name.clone(), "type $near$name") for (from, name, k) in BROUGHT if from == o.name && brought_by(k) != ""]
     for i in 0..EXTRAS.len() {
         let (from, name, takes, _, _) = EXTRAS[i]
         if from != o.name || name is "gen_random_uuid" | "similarity_op" | "similarity_dist" || names.any({ n => n.0 == name }) { continue }
@@ -84,7 +96,7 @@ fn Ctx.extension_users(c: Ctx, db: Db, o: Object) -> Vec<ExtensionUser> fails { 
             continue
         }
         for k in t.columns {
-            if o.name == "citext" && k.ty.is(.Citext) { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: "type citext", loss: .Column { table: t.oid, name: k.name.clone() } }); continue }
+            if (o.name == "citext" && k.ty.is(.Citext)) || brought_by(k.ty.kind) == o.name { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: "type ${k.ty.base().name()}", loss: .Column { table: t.oid, name: k.name.clone() } }); continue }
             for (f, title) in names {
                 if mentions(k.default, f) { out.push(ExtensionUser { what: "default value for column ${k.name} of table $shown", needs: title.clone(), loss: .Default { table: t.oid, name: k.name.clone() } }); break }
                 if mentions(k.made_of, f) { out.push(ExtensionUser { what: "column ${k.name} of table $shown", needs: title.clone(), loss: .Column { table: t.oid, name: k.name.clone() } }); break }

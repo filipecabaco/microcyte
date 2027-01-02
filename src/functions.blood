@@ -309,6 +309,9 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Match | .MatchAnyCase => { let i = c.pattern(str_of(vs[1]), f is .MatchAnyCase)?; .Bool(c.patterns[i].matcher.is_match_bytes_at(s, 0)) }
         .RegexpReplace => c.replaced(vs)?,
         .Plus(m) => c.more_call(db, m, vs, types)?,
+        .Labels(l) => label_call(l, vs, types)?,
+        .IsbnValid => .Bool(true),
+        .IsbnSame => vs[0].clone(),
         .StringToArray | .ArrayToString | .ArrayNdims | .ArrayDims | .ArrayLength | .ArrayLower | .ArrayUpper | .Cardinality | .ArrayAppend | .ArrayPrepend | .ArrayJoin | .ArrayContains | .ArrayOverlap | .ArrayRemove | .ArrayReplace | .ArrayPosition | .ArrayPositions
         | .ArrayFill | .ArrayTrim | .ArrayReverse | .ArrayShuffle | .ArraySample | .ArraySort | .ArrayBucket | .ArrayStack | .Pick | .Slice | .PutCell | .PutSlice | .PutField => c.array_call(db, f, vs, types)?,
         .SimilarTo => .Text(similar_pattern(s, if vs.len() > 1 { str_of(vs[1]) } else { "\\" })?),

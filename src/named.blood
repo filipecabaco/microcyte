@@ -56,6 +56,7 @@ fn Db.type_at(db: Db, oid: i64) -> Option<Ty> {
 fn Db.type_in(db: Db, n: Name, me: u64) -> Option<Ty> {
     if marked([n.name.clone()]) is .Some(oid) { return db.type_at(oid) }
     if n.schema is "" | "pg_catalog" { if type_named(n.name) is .Some(t) { return .Some(t) } }
+    for (from, name, k) in BROUGHT { if n.name == name && brought_by(k) != "" && db.extension(from, me) is .Some(o) && db.spaces(n, me).contains(o.schema) { return .Some(ty(k)) } }
     if n.name == "citext" { for o in db.objects { if o.class is .Extension && o.name == "citext" && o.there(me) && db.schema_name(o.schema) == n.schema { return .Some(ty(.Citext)) } } }
     for s in db.spaces(n, me) {
         for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && o.there(me) { return db.type_coded(o.oid, false) } }
@@ -69,6 +70,7 @@ fn Db.meant(db: Db, t: Ty, n: Name, pos: u64, me: u64) -> Ty fails { SqlError } 
     if !(t.kind is .Named) { return t }
     if n.schema != "" && !(n.schema is "pg_catalog") && db.schema(n.schema, me).is_none() { fail bad_at("3F000", "schema \"${n.schema}\" does not exist", pos) }
     let .Some(found) = db.type_in(n, me) else {
+        if n.name is "ean13" | "ismn" | "ismn13" | "issn" | "issn13" | "upc" && db.extension("isn", me).is_some() { fail unsupported("the type ${n.name} of isn", pos) }
         for s in db.spaces(n, me) { for o in db.objects { if o.class is .Type && o.schema == s && o.name == n.name && o.there(me) { fail bad_at("42704", "type \"${n.shown()}\" is only a shell", pos) } } }
 
         fail bad_at("42704", "type \"${n.shown()}${if t.array { "[]" } else { "" }}\" does not exist", pos)
@@ -99,17 +101,22 @@ fn Db.type_shown(db: Db, oid: i64, me: u64) -> str {
     if found && type_named(o.name).is_none() { quote_name(o.name) } else { "${quote_name(db.schema_name(o.schema))}.${quote_name(o.name)}" }
 }
 /// A text with the names of types where it has their numbers.
-/// The type `citext` has the schema of its extension, which is said when it is not on the path.
-priv fn Db.with_citext(db: Db, text: str, me: u64) -> str {
-    for o in db.objects {
-        if !(o.class is .Extension) || o.name != "citext" || !o.there(me) || db.search.contains(o.schema) { continue }
+/// A type of an extension has the schema of that, which is said when it is not on the path.
+priv fn Db.with_brought(db: Db, text: str, me: u64) -> str {
+    let out = text.clone()
+    for (from, name, _) in BROUGHT {
+        if !out.contains(name) { continue }
+        let .Some(o) = db.extension(from, me) else { continue }
+        if db.search.contains(o.schema) { continue }
         let home = quote_name(db.schema_name(o.schema))
-        return if text is "citext" | "citext[]" { "$home.$text" } else { text.replace("::citext", "::$home.citext") }
+        // The names of some begin with that of another one, which has done it for them.
+        if out.contains("::$home.$name") { continue }
+        out = if out == name || out == "$name[]" { "$home.$out" } else { out.replace("::$name", "::$home.$name") }
     }
-    text.clone()
+    out
 }
 fn Db.spelled(db: Db, text: str, me: u64) -> str {
-    if text.contains("citext") { let told = db.with_citext(text, me); if told != text { return db.spelled(told, me) } }
+    if BROUGHT.any({ x => text.contains(x.1) }) { let told = db.with_brought(text, me); if told != text { return db.spelled(told, me) } }
     if !text.contains(MARK) { return text.clone() }
     let parts = text.split("\"$MARK")
     let out = parts[0].clone()

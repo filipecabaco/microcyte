@@ -2,6 +2,10 @@ namespace microcyte
 // The functions there are, and what they take and give.
 
 @derive(Copy, Eq) pub enum Fun {
+    /// Those of ltree.
+    Labels(Labels),
+    /// Those of isn. There are only valid numbers here, and both types keep them alike.
+    IsbnValid, IsbnSame,
     Lower, Upper, Length, Btrim, Ltrim, Rtrim, Substr, Replace, Concat, ConcatWs, Join, Left, Right, Strpos, SplitPart, Repeat, Reverse, Lpad, Rpad, Md5, StartsWith, Initcap, Chr, Ascii, QuoteIdent, QuoteLiteral,
     Like, Ilike, Match, MatchAnyCase, RegexpReplace, StringToArray, ByteLength, Encode, Decode, Sha256, JoinBytes,
     Neg, Abs, Round, RoundTo, Ceil, Floor, Trunc, Sqrt, Power, Sign, Ln, Exp, Random, Greatest, Least,
@@ -176,7 +180,7 @@ fn type_for(l: u8, given: Ty, first: Ty) -> Ty {
         'A' => ty(.Regnamespace), '9' => ty(.Regrole), 'F' => ty(.Regproc), 'G' => ty(.Regprocedure),
         'y' => ty(.Bytea), 'm' => ty(.Time), 'S' => ty(.Interval), 'C' => ty(.Citext), 'e' => first.item(), '=' => first, 'q' => array_of(.Int4), '4' => ty(.Inet),
         '5' => ty(.Cidr), '8' => path_type(), '0' => ty(.Lsn), '6' => ty(.Int2), '1' => ty(.Xid), '2' => ty(.Xid8), '3' => ty(.Snapshot), '7' => ty(.Varbit),
-        'L' => first.base().list(), _ => given,
+        'L' => first.base().list(), 'l' => ty(.Ltree), 'h' => array_of(.Ltree), 'k' => ty(.Lquery), 'H' => array_of(.Lquery), 'x' => ty(.Ltxtquery), 'E' => ty(.Isbn), 'X' => ty(.Isbn13), _ => given,
     }
 }
 /// The function of this name that takes these types: which, what to turn the arguments into, and what it gives.
@@ -288,7 +292,7 @@ fn stores_into(from: Ty, to: Ty) -> bool {
     if b.is_text() || (b.is(.Bpchar) && a.is_text()) { return true }
     if a.is(.Record) && b.is(.Record) && a.id == 0 { return true }
     match (a.kind, b.kind) {
-        (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
+        (.Isbn, .Isbn13) | (.Isbn13, .Isbn) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
         (.Json, .Jsonb) | (.Jsonb, .Json) | (.Timestamptz, .Timestamp | .Date | .Time) | (.Timestamp, .Date | .Time) | (.Text | .Varchar, .Citext) | (.Interval, .Time) => true,
         _ => false,
     }
@@ -305,7 +309,7 @@ fn casts_into(from: Ty, to: Ty) -> bool {
     if a.is_number() && b.is_number() { return true }
     if a.is_oid() && (b.is_int() || b.is_oid()) { return true }
     match (a.kind, b.kind) {
-        (.Xid8, .Xid) | (.Int4 | .Int8, .Bit) | (.Bit, .Int4 | .Int8) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
+        (.Isbn, .Isbn13) | (.Isbn13, .Isbn) | (.Xid8, .Xid) | (.Int4 | .Int8, .Bit) | (.Bit, .Int4 | .Int8) | (.Inet, .Cidr) | (.Timetz, .Time) | (.Timestamptz, .Timetz) | (.Int4 | .Int8 | .Numeric, .Money) | (.Money, .Numeric) => true,
         (.Json, .Jsonb) | (.Jsonb, .Json) | (.Timestamptz, .Timestamp | .Date) | (.Timestamp, .Date) | (.Int4, .Bool) | (.Bool, .Int4)
         | (.Jsonb, .Int2 | .Int4 | .Int8 | .Numeric | .Float8 | .Bool) | (.Timestamptz | .Timestamp, .Time) | (.Interval, .Time) => true,
         _ => false,
@@ -353,7 +357,7 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
     let t = if given[0].is(.Unknown) { ty(.Text) } else { given[0] }
     match name {
         "count" => .Some((.Count, [t], ty(.Int8))),
-        "min" | "max" => if t.is(.Bool) || !t.sorts() || t.is(.Jsonb) || t.is(.Uuid) || t.is(.Bit) || t.is(.Varbit) || t.is(.Macaddr) || t.is(.Range) {
+        "min" | "max" => if brought_by(t.kind) != "" || t.is(.Bool) || !t.sorts() || t.is(.Jsonb) || t.is(.Uuid) || t.is(.Bit) || t.is(.Varbit) || t.is(.Macaddr) || t.is(.Range) {
             .None
         } else {
             .Some((if name == "min" { .Min } else { .Max }, [t], if t.is(.Varchar) { ty(.Text) } else { t }))

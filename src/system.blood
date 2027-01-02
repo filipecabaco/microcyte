@@ -350,14 +350,16 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "pg_type" => { made_types(db, c.me, mut out); for i in mine { let x = db.tables[i]; out.push(type_row(x.oid, x.name, x.schema, -1, "c", "C", x.oid, 0, x.oid + 1, "record_")); out.push(array_row(x.oid + 1, "_${x.name}", x.schema, x.oid)) }; out.push(type_row(SHORT_VECTOR, "int2vector", CATALOG, -1, "b", "A", 0, 21, 1006, "int2vector")); out.push(type_row(OID_VECTOR, "oidvector", CATALOG, -1, "b", "A", 0, 26, 1013, "oidvector")); for k in KINDS {
             let i = info(k)
             let short = short_name(ty(k))
+            let home = CATALOG
+            if brought_by(k) != "" { let .Some(x) = db.extension(brought_by(k), c.me) else { continue }; home = x.schema }
             // Drivers choose how to read a type by the names of its functions.
-            let stem = if k is .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void | .Lsn | .Snapshot { "${short}_" } else { short.clone() }
+            let stem = if k is .Ltree | .Lquery | .Ltxtquery | .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void | .Lsn | .Snapshot { "${short}_" } else { short.clone() }
             let collation = kind_collation(k)
-            out.push([n(i.oid), t(short), n(CATALOG), n(OWNER), n(i.size), b(i.size > 0), t(if k is .Unknown | .Void { "p" } else { "b" }), t(i.category),
+            out.push([n(i.oid), t(short), n(home), n(OWNER), n(i.size), b(i.size > 0), t(if k is .Unknown | .Void { "p" } else { "b" }), t(i.category),
                 b(k is .Text | .Bool | .Float8 | .Timestamptz | .Oid), b(true), t(","), n(0), n(0), n(i.array), t("${stem}in"), t("${stem}out"), t("${stem}recv"),
                 t("${stem}send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
             if i.array != 0 {
-                out.push([n(i.array), t("_$short"), n(CATALOG), n(OWNER), n(-1), b(false), t("b"), t("A"), b(false), b(true), t(","), n(0), n(i.oid), n(0), t("array_in"),
+                out.push([n(i.array), t("_$short"), n(home), n(OWNER), n(-1), b(false), t("b"), t("A"), b(false), b(true), t(","), n(0), n(i.oid), n(0), t("array_in"),
                     t("array_out"), t("array_recv"), t("array_send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
             }
         } },

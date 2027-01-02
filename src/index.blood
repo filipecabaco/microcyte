@@ -154,6 +154,7 @@ priv fn lasting(n: Node, what: str) fails { SqlError } {
         .Call { f, args, types } => {
             good = match f {
                 .Plus(m) => !m.wavers() && !(m is .DateAdd | .DateTake && types.len() < 3) && !(m is .Overlaps && types.any({ t => t.is(.Timestamptz) }) && types.any({ t => t.is(.Interval) })),
+                .Labels(_) | .IsbnValid | .IsbnSame => true,
                 .Lower | .Upper | .Length | .Btrim | .Ltrim | .Rtrim | .Substr | .Replace | .Join | .Left | .Right | .Strpos | .SplitPart | .Repeat | .Reverse | .Lpad | .Rpad | .Md5 | .StartsWith | .Initcap
                 | .SimilarTo | .LikeEscape | .RegexpSubstr | .Chr | .Ascii | .QuoteIdent | .QuoteLiteral | .Like | .Ilike | .Match | .MatchAnyCase | .RegexpReplace | .StringToArray | .ByteLength | .Encode | .Decode | .Sha256 | .JoinBytes
                 | .Neg | .Abs | .Round | .RoundTo | .Ceil | .Floor | .Trunc | .TruncTo | .Sqrt | .Power | .Sign | .Ln | .Exp | .Greatest | .Least | .ToTimestamp

@@ -439,6 +439,7 @@ fn Ctx.typed_by(c: Ctx, db: Db, oid: i64) -> Vec<(str, i64, Class)> {
 fn Binder.operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound, pos: Pos) -> Bound fails { SqlError } {
     let (schema, name) = parted_op(op)
     let whole = (x.whole(), y.whole())
+    if brought_by(x.ty.kind) != "" || brought_by(y.ty.kind) != "" { if (b.brought_operator(db, op, x, y, pos) catch { e => fail of_domains(e, name, whole.0, whole.1) }) is .Some(found) { return found } }
     if !db.opers && !db.casts && schema == "" { return b.built_operator(db, op, move x, move y, pos) catch { e => fail of_domains(e, op, whole.0, whole.1) } }
     let all: Vec<Bound> = [x.clone(), y.clone()]
     if db.opers { if b.own_operator(db, op, all, pos, false)? is .Some(found) { return found } }
@@ -446,8 +447,7 @@ fn Binder.operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: Bound,
     if op == "||" {
         for i in 0..2 {
             if all[1 - i].ty.is(.Unknown) && db.easy_casts(b.me).any({ k => k.0 == all[i].ty.base() && k.1.is_text() }) {
-                fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at,
-                    hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+                fail ambiguous_operator(op, all[0].ty, all[1].ty, pos)
             }
         }
     }
@@ -488,8 +488,7 @@ priv fn Binder.by_cast(mut b: Binder, db: Db, op: str, all: Vec<Bound>, pos: Pos
         if made is .Ok(x) { hits.push(x.clone()) }
     } }
     if hits.len() > 1 {
-        fail SqlError { code: "42725", msg: "operator is not unique: ${all[0].ty.name()} $op ${all[1].ty.name()}", pos: pos.at,
-            hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+        fail ambiguous_operator(op, all[0].ty, all[1].ty, pos)
     }
     if hits.len() == 1 { .Some(hits[0].clone()) } else { .None }
 }

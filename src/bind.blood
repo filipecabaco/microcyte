@@ -831,7 +831,7 @@ priv fn Binder.times(b: Binder, db: Db, op: str, how: Math, move x: Bound, move 
     // A bare literal or parameter is what the other side needs. A difference is of two of the same type.
     if l.is(.Unknown) { l = if how is .Mul { ty(.Float8) } else if how is .Sub { r } else { span } }
     if r.is(.Unknown) {
-        if l.is(.Date) { fail SqlError { code: "42725", msg: "operator is not unique: date $op unknown", pos: pos.at, hint: "Could not choose a best candidate operator. You might need to add explicit type casts." } }
+        if l.is(.Date) { fail ambiguous_operator(op, l, r, pos) }
         r = if how is .Mul | .Div { ty(.Float8) } else if how is .Sub { l } else { span }
     }
     let moment = l.is_time() || l.kind is .Time | .Timetz
@@ -896,8 +896,7 @@ fn Binder.built_operator(mut b: Binder, db: Db, op: str, move x: Bound, move y: 
             if l.is_time() || r.is_time() || l.is(.Interval) || r.is(.Interval) || l.kind is .Time | .Timetz || r.kind is .Time | .Timetz { return b.times(db, op, how, move x, move y, pos)? }
             let t = common_type([l, r]) ?? ty(.Text)
             if l.is(.Unknown) && r.is(.Unknown) {
-                fail SqlError { code: "42725", msg: "operator is not unique: unknown $op unknown", pos: pos.at,
-                    hint: "Could not choose a best candidate operator. You might need to add explicit type casts." }
+                fail ambiguous_operator(op, l, r, pos)
             }
             if how is .Pow && t.is_int() { t = ty(.Float8) }
             if t.is(.Float4) && !(l.is(.Unknown) || r.is(.Unknown)) && l != r { t = ty(.Float8) }

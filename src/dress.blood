@@ -47,6 +47,7 @@ priv fn Binder.dressed_as(mut b: Binder, db: Db, e: Expr, want: Ty, said: bool) 
 priv fn sides(op: str, l: Ty, r: Ty) -> (Ty, Ty) {
     let none = ty(.Unknown)
     let text = ty(.Text)
+    if label_sides(op, l, r) is .Some(both) { return both }
     if op is "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" { return (if l.is(.Varchar) || l.is(.Unknown) { text } else { none }, text) }
     if l.kind is .Json | .Jsonb && !l.array {
         if op is "->" | "->>" | "?" && r.is(.Unknown) { return (none, text) }
@@ -100,7 +101,7 @@ priv fn Binder.dressing(mut b: Binder, db: Db, e: Expr) -> Expr {
                 let types: Vec<Ty> = []
                 for a in args { types.push(b.kind_of(db, if a is .Named { x, .. } { x } else { a })) }
                 let own: Option<Match> = db.call_of(called_name(name), types, [], 0, b.me) catch { _ => .None }
-                let takes: Vec<Ty> = if find_function(if name == AT_ZONE { "timezone" } else { name }, types) is .Some((_, t, _)) { t.clone() } else if own is .Some(m) { m.types.clone() } else { types.clone() }
+                let takes: Vec<Ty> = if find_function(if name == AT_ZONE { "timezone" } else { name }, types) is .Some((_, t, _)) { t.clone() } else if own is .Some(m) { m.types.clone() } else if db.extra_function(called_name(name), types, b.me) is .Some((_, t, _)) { t.clone() } else { types.clone() }
                 for i in 0..args.len() { out.push(if args[i] is .Named { .. } || i >= takes.len() { b.dressing(db, args[i]) } else { b.dressed_as(db, args[i], takes[i], true) }) }
             }
             .Call { name: name.clone(), args: move out, star, distinct, order: order.clone(), filter: filter.clone(), pos }

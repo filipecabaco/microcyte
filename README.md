@@ -207,7 +207,7 @@ with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPL
 connection that does not say which one it wants has UTC.
 
 **Extensions.** `plpgsql`, `citext`, `pgcrypto`, `uuid-ossp`, `pg_trgm`, `unaccent`, `fuzzystrmatch`, `btree_gin`,
-`btree_gist` and `file_fdw`. `LOAD 'safeupdate'` refuses `UPDATE` and `DELETE` without a `WHERE`, also by way of
+`btree_gist`, `file_fdw`, `ltree` and `isn` (of that only `isbn` and `isbn13`). `LOAD 'safeupdate'` refuses `UPDATE` and `DELETE` without a `WHERE`, also by way of
 `session_preload_libraries`.
 
 **Catalog.** What `psql` and `pg_dump` ask for, and much of `information_schema`. A dump from here can be restored on
@@ -232,7 +232,7 @@ Something that is not supported is an error that says so, not another answer.
 - `TABLESAMPLE`. Large objects. `PREPARE TRANSACTION`.
 - Values of the types `xml`, multiranges, and the geometric ones except `point`. Such a column can be made, and
   holds only null.
-- The extensions `hstore`, `ltree`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
+- The extensions `hstore`, `intarray`, `tablefunc`, `cube`, `earthdistance`, `pg_stat_statements` and all that are
   not in the list above.
 - Collations that sort other than by bytes, and ICU.
 - A time zone that is not one of the IANA and has daylight saving time, as `EST5EDT,M3.2.0,M11.1.0`. And where `TimeZone`

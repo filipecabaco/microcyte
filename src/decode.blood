@@ -385,7 +385,7 @@ priv fn Teller.introduce(mut t: Teller, db: Db, r: Route, shape: u64, at: i64, m
     t.told.push(shape)
     for k in r.as_.columns {
         let oid = k.ty.oid()
-        if oid < FIRST_OID && !k.ty.is(.Citext) { continue }
+        if oid < FIRST_OID && !k.ty.is(.Citext) && brought_by(k.ty.kind) == "" { continue }
         let o = std.bytes.Bytes.new()
         o.push_byte('Y')
         push_i32(mut o, oid)

@@ -467,6 +467,7 @@ priv fn sign_of(f: Fun) -> Option<str> {
         .JsonContains | .ArrayContains | .RangeHolds | .RangeHoldsItem | .QueryHolds => "@>", .ArrayOverlap | .RangeMeets | .QueryBoth => "&&", .RangeTouches => "-|-",
         .RangeBefore => "<<", .RangeEndsIn => "&<", .RangeStartsIn => "&>", .RangeTimes => "*", .RangePlus => "+", .RangeMinus => "-",
         .Like => "~~", .Ilike => "~~*", .Match => "~", .MatchAnyCase => "~*", .WordsMatch => "@@", .QueryNext => "<->", .Similar => "%", .Dissimilarity => "<->",
+        .Labels(l) => return if l.sign() == "" { .None } else { .Some(l.sign()) },
         .BitAnd => "&", .BitOr => "|", .BitXor => "#", .BitLeft => "<<", .BitRight => ">>",
         _ => "",
     }

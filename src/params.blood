@@ -163,6 +163,10 @@ fn push_binary(mut out: std.bytes.Bytes, db: Db, v: Value, t: Ty, me: u64) fails
             }
             return
         }
+        (.Int(_), .Isbn | .Isbn13) => fail bad("42883", "no binary output function available for type ${t.name()}"),
+        // These begin with the number of how they are written.
+        (.Bytes(b), .Ltree) => { out.push_byte(1); out.push_str(show_tree(b)); return }
+        (.Text(s), .Lquery | .Ltxtquery) => { out.push_byte(1); out.push_str(s); return }
         (.Bytes(b), .Inet | .Cidr) => {
             let (bytes, bits) = address_parts(b)
             out.push_byte(if bytes.len() == 4 { 2 } else { 3 })
@@ -341,6 +345,11 @@ fn read_binary(db: Db, d: [u8], t: Ty, me: u64) -> Value fails { SqlError } {
         return .Text(move out)
     }
     if t == vector_type() { return pull_vector(d)? }
+    if t.kind is .Isbn | .Isbn13 { fail bad("42883", "no binary input function available for type ${t.name()}") }
+    if t.kind is .Ltree | .Lquery | .Ltxtquery {
+        if d.len() == 0 || d[0] != 1 { fail bad("XX000", "unsupported ${t.name()} version number ${if d.len() == 0 { 0 } else { d[0].to_i64() }}") }
+        return parse_value(std.text.from_utf8_lossy(d[1..d.len()]), t)?
+    }
     if t.kind is .Timetz | .Inet | .Cidr | .Macaddr | .Point | .Opaque | .Snapshot { fail unsupported("a binary value of type ${t.name()}", 0) }
     let size: u64 = match t.kind {
         .Bool => 1, .Float4 => 4, .Money | .Xid8 | .Lsn => 8, .Int2 => 2,

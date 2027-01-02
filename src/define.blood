@@ -793,6 +793,7 @@ fn suits(db: Db, t: Table, mut i: Index, me: u64) fails { SqlError } {
             let fine = match class {
                 "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops" => how is "btree" | "hash" && (of.is_text() || of.is(.Bpchar)),
                 "jsonb_path_ops" => how == "gin" && of.is(.Jsonb),
+                "gist_ltree_ops" => how == "gist" && of.is(.Ltree), "gist__ltree_ops" => how == "gist" && of.array && of.kind is .Ltree, "hash_ltree_ops" => how == "hash" && of.is(.Ltree),
                 "gin_trgm_ops" | "gist_trgm_ops" => class.starts_with("${how}_") && of.is_text() && db.extension("pg_trgm", me).is_some(),
                 "array_ops" => of.array,
                 "text_ops" => of.is_text() || of.is(.Citext), "varchar_ops" => of.is_text(), "bpchar_ops" => of.is(.Bpchar),
@@ -805,7 +806,7 @@ fn suits(db: Db, t: Table, mut i: Index, me: u64) fails { SqlError } {
             continue
         }
         if of.is_words() && how is "btree" | "hash" | "brin" { fail unsupported("an index of sort $how on ${of.name()}", 0) }
-        let fits = plain_fits(how, of) || (how is "gin" | "gist" && scalar(of) && !(how == "gist" && of.is(.Name)) && db.extension("btree_$how", me).is_some())
+        let fits = (how == "gist" && of.kind is .Ltree) || plain_fits(how, of) || (how is "gin" | "gist" && scalar(of) && !(how == "gist" && of.is(.Name)) && db.extension("btree_$how", me).is_some())
         if !fits {
             fail SqlError { code: "42704", msg: "data type ${of.name()} has no default operator class for access method \"$how\"",
                 hint: "You must specify an operator class for the index or define a default operator class for the data type." }
