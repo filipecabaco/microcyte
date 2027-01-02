@@ -3,3 +3,4 @@
 /data/
 *.wasm
 !docs/microcyte.wasm
+erl_crash.dump
