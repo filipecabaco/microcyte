@@ -94,7 +94,7 @@ fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
         row.push(time_or_none(if b.pid == c.pid { c.now } else { b.began }))
         row.push(time_or_none(b.asked))
         row.push(time_or_none(b.changed))
-        let (kind, event, state): (str, str, str) = match b.mood { 'i' => ("Client", "ClientRead", "idle"), 'o' => ("Client", "ClientRead", "idle in transaction"), 'f' => ("Client", "ClientRead", "idle in transaction (aborted)"), 'w' => ("Lock", "transactionid", "active"), 'z' => ("Timeout", "PgSleep", "active"), 's' => ("Activity", "WalSenderMain", "active"), _ => ("", "", "active") }
+        let (kind, event, state): (str, str, str) = match b.mood { 'i' => ("Client", "ClientRead", "idle"), 'o' => ("Client", "ClientRead", "idle in transaction"), 'f' => ("Client", "ClientRead", "idle in transaction (aborted)"), 'w' => ("Lock", waits_on(b.wants), "active"), 'z' => ("Timeout", "PgSleep", "active"), 's' => ("Activity", "WalSenderMain", "active"), _ => ("", "", "active") }
         row.push(if kind == "" { .Null } else { text(kind) })
         row.push(if event == "" { .Null } else { text(event) })
         row.push(text(state))
@@ -105,9 +105,14 @@ fn Ctx.busy_rows(c: Ctx, name: str) -> Vec<Vec<Value>> fails { SqlError } {
     }
     out
 }
-/// `pg_locks`: those that programs ask for, tables that were locked by name, and who waits for the transaction that writes, as it is with a row in Postgres.
-/// Nobody locks a table by using it here.
-fn Ctx.lock_rows(c: Ctx, writer: i64) -> Vec<Vec<Value>> fails { SqlError } {
+/// What a connection waits for, in the word of Postgres. For a row it is the end of the transaction that has it.
+priv fn waits_on(wants: Option<(i64, i64)>) -> str {
+    let .Some((space, _)) = wants else { return "transactionid" }
+    if space == WRITER || (space >= ROWS && space < std.i64.MIN / 2) { "transactionid" } else if space > TABLE_MODE && space <= TABLE_MODE + 8 { "relation" } else { "advisory" }
+}
+/// `pg_locks`: those that programs ask for, tables that were locked by name or by changing them, and who waits for another transaction, as
+/// it is with a row in Postgres. Nobody locks a table by reading it here.
+fn Ctx.lock_rows(c: Ctx, writers: Vec<(u64, i64)>) -> Vec<Vec<Value>> fails { SqlError } {
     let .Some(all) = c.busy else { fail unsupported("pg_locks inside of a function", 0) }
     let home: Value = .Int(5 + (c.databases.find_index({ d => d.0 == c.database }) ?? 0).to_i64())
     let out: Vec<Vec<Value>> = []
@@ -116,6 +121,8 @@ fn Ctx.lock_rows(c: Ctx, writer: i64) -> Vec<Vec<Value>> fails { SqlError } {
     for b in all {
         if b.behind <= 0 { continue }
         if b.wants is .Some((space, key)) && lock_row(home, Lock { space, key, pid: b.pid, count: 0, xact: false, shared: b.shares }, .Int(b.changed)) is .Some(r) { out.push(move r); continue }
+        let writer: i64 = 0
+        for (me, pid) in writers { if pid == b.behind { writer = FIRST_XID + me.to_i64() } }
         for (pid, given) in [(b.behind, true), (b.pid, false)] {
             if given && led.contains(pid) { continue }
             if given { led.push(pid) }
@@ -126,8 +133,9 @@ fn Ctx.lock_rows(c: Ctx, writer: i64) -> Vec<Vec<Value>> fails { SqlError } {
 }
 /// One that nobody has yet has a `count` of 0.
 priv fn lock_row(home: Value, l: Lock, since: Value) -> Option<Vec<Value>> {
-    let (kind, table, class, key, sub): (str, Value, Value, Value, Value) = if l.space == TABLES { ("relation", .Int(l.key), .Null, .Null, .Null) } else if l.space == ONE { ("advisory", .Null, .Int((l.key >> 32) & 0xffffffff), .Int(l.key & 0xffffffff), .Int(1)) } else if l.space < -2147483648 || l.space > 2147483647 { return .None } else { ("advisory", .Null, .Int(l.space & 0xffffffff), .Int(l.key & 0xffffffff), .Int(2)) }
-    .Some([text(kind), home.clone(), move table, .Null, .Null, .Null, .Null, move class, move key, move sub, text("${l.pid}/0"), .Int(l.pid), text(if l.shared { "ShareLock" } else if l.space == TABLES { "AccessExclusiveLock" } else { "ExclusiveLock" }), .Bool(l.count > 0), .Bool(false), since.clone()])
+    let (kind, table, class, key, sub): (str, Value, Value, Value, Value) = if l.space == TABLES || (l.space > TABLE_MODE && l.space <= TABLE_MODE + 8) { ("relation", .Int(l.key), .Null, .Null, .Null) } else if l.space == ONE { ("advisory", .Null, .Int((l.key >> 32) & 0xffffffff), .Int(l.key & 0xffffffff), .Int(1)) } else if l.space < -2147483648 || l.space > 2147483647 { return .None } else { ("advisory", .Null, .Int(l.space & 0xffffffff), .Int(l.key & 0xffffffff), .Int(2)) }
+    let mode = if l.space > TABLE_MODE && l.space <= TABLE_MODE + 8 { (l.space - TABLE_MODE).to_u64() } else { l.mode }
+    .Some([text(kind), home.clone(), move table, .Null, .Null, .Null, .Null, move class, move key, move sub, text("${l.pid}/0"), .Int(l.pid), text(if kind == "relation" { MODES[mode] } else if l.shared { "ShareLock" } else { "ExclusiveLock" }), .Bool(l.count > 0), .Bool(false), since.clone()])
 }
 /// `pg_blocking_pids`: one waits for one other at most.
 fn Ctx.blockers(c: Ctx, pid: i64) -> Value fails { SqlError } {

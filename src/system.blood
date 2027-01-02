@@ -505,7 +505,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "pg_indexes" => for i in mine { for k in db.tables[i].indexes { out.push([.Text(db.schema_name(db.tables[i].schema)), t(db.tables[i].name), t(k.name), NO, t(index_definition(db, k.oid, 0, false, c.me))]) } },
         "pg_replication_slots" => return c.slot_rows(db),
         "pg_stat_activity" | "pg_stat_replication" | "pg_stat_ssl" => return c.busy_rows(name) catch { _ => [] },
-        "pg_locks" => return c.lock_rows(db.writer.to_i64()) catch { _ => [] },
+        "pg_locks" => return c.lock_rows(db.open_ones()) catch { _ => [] },
         // How many rows there are is known, and nobody counts what is done with them.
         "pg_stat_user_tables" | "pg_stat_all_tables" => for i in mine {
             let x = db.tables[i]

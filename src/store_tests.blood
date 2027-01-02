@@ -138,8 +138,10 @@ test "others see only what is committed" {
         assert rows(mut b, mut db, mut g, "select * from t order by id")? == "1|1;2|2"
         assert failure(mut b, mut db, mut g, "select * from u") == "42P01"
         b.take("insert into t values (4, 4)")?
+        let (_, errand) = b.step(mut db, mut g, 0)?
+        assert errand is .Wait
         assert b.must_wait(db)
-        b.waiting = []
+        b.failed(mut db)
         let _ = run(mut a, mut db, mut g, "rollback")?
         assert rows(mut a, mut db, mut g, "select * from t order by id")? == "1|1;2|2"
         assert failure(mut a, mut db, mut g, "insert into t values (5, 5); insert into t values (1, 1)") == "23505"

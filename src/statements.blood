@@ -57,13 +57,12 @@ priv fn Parser.statement_of(mut p: Parser, pos: Pos) -> Statement fails { SqlErr
     if p.take("lock") {
         let _ = p.take("table")
         let names = p.table_names()?
-        let light = p.take_all(["in", "access", "share", "mode"]) || p.take_all(["in", "row", "share", "mode"])
-        let beside = light || p.take_all(["in", "share", "update", "exclusive", "mode"])
-        if !beside && p.take("in") {
-            // One writer at a time is as strict as any of these is towards writers.
-            while !p.take("mode") { if p.words[p.i].token is .Word("access" | "row" | "share" | "exclusive" | "update") { p.i += 1 } else { fail p.wrong() } }
+        let mode = ACCESS_EXCLUSIVE
+        if p.take("in") {
+            mode = if p.take_all(["access", "share"]) { 1 } else if p.take_all(["access", "exclusive"]) { 8 } else if p.take_all(["row", "share"]) { 2 } else if p.take_all(["row", "exclusive"]) { 3 } else if p.take_all(["share", "update", "exclusive"]) { 4 } else if p.take_all(["share", "row", "exclusive"]) { 6 } else if p.take("share") { 5 } else if p.take("exclusive") { 7 } else { fail p.wrong() }
+            p.need("mode")?
         }
-        return .LockTable { names: move names, nowait: p.take("nowait"), beside, light }
+        return .LockTable { names: move names, nowait: p.take("nowait"), mode }
     }
     if p.take("commit") || p.take("end") { if !p.take("transaction") { let _ = p.take("work") }; return if p.chains()? { .EndChained(true) } else { .Commit } }
     if p.take("rollback") || p.take("abort") {

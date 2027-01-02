@@ -203,9 +203,8 @@ pub enum Statement {
     /// A query with `FOR UPDATE` or the like.
     /// `skips`: it leaves out the rows that others have, and so never waits.
     Locking { query: Select, nowait: bool, skips: bool },
-    /// `beside`: others may go on writing, and only this same lock has to wait. Tools use it to be the only one.
-    /// `light`: readers and writers go on next to it, so that it only says that the tables are there.
-    LockTable { names: Vec<Name>, nowait: bool, beside: bool, light: bool },
+    /// `mode` is the place of its name among `MODES`.
+    LockTable { names: Vec<Name>, nowait: bool, mode: u64 },
     Begin { word: str, modes: Modes }, Commit, Rollback,
     Savepoint(str), Release(str), RollbackTo(str),
     /// `COMMIT AND CHAIN`, or with false `ROLLBACK AND CHAIN`.

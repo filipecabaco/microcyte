@@ -20,22 +20,39 @@ pub struct Row { id: u64, values: Vec<Value>, made: u64, gone: u64 }
 
 /// A row that is larger has a block of its own. Allocators keep a few bytes of their own, and would take far more than 64 KB otherwise.
 const BLOCK: u64 = 65472
-/// The transaction that writes made the row, or took it away. Only one can write at a time, which is `Table.by`.
+/// A transaction that goes on made the row, or took it away. Which one is in `Table.by`, at the place that the bits below say.
+/// A block is smaller than 64 KB, so that those between the block and the place in it are free for that.
 const IS_MADE: u64 = 0x1000000000000000
 const IS_GONE: u64 = 0x2000000000000000
 const IS_REMOVED: u64 = 0x4000000000000000
 const IN_PLACE: u64 = 0x0fffffffffffffff
+priv const SPOT_BITS: u64 = 0x0fffffff0000ffff
+priv const WHO_MADE: u64 = 0x0000000000ff0000
+priv const WHO_TOOK: u64 = 0x00000000ff000000
 
-fn Table.row_made(t: Table, p: u64) -> u64 { if t.rows.spot(p) & IS_MADE != 0 { t.by } else { 0 } }
-fn Table.row_gone(t: Table, p: u64) -> u64 { let s = t.rows.spot(p); if s & IS_REMOVED != 0 { REMOVED } else if s & IS_GONE != 0 { t.by } else { 0 } }
+fn Table.row_made(t: Table, p: u64) -> u64 { let s = t.rows.spot(p); if s & IS_MADE != 0 { t.by[(s & WHO_MADE) >> 16] } else { 0 } }
+fn Table.row_gone(t: Table, p: u64) -> u64 { let s = t.rows.spot(p); if s & IS_REMOVED != 0 { REMOVED } else if s & IS_GONE != 0 { t.by[(s & WHO_TOOK) >> 24] } else { 0 } }
+/// The place of a transaction among those that changed rows here.
+priv fn Table.nth_of(mut t: Table, me: u64) -> u64 {
+    if t.by.find_index({ b => b == me }) is .Some(i) { return i }
+    if t.by.find_index({ b => b == 0 }) is .Some(i) { t.by[i] = me; return i }
+    t.by.push(me)
+    t.by.len() - 1
+}
+/// A transaction is over, and none of the rows here are of it any more.
+fn Table.without(mut t: Table, me: u64) {
+    if t.by.len() == 0 { return }
+    for i in 0..t.by.len() { if t.by[i] == me { t.by[i] = 0 } }
+    if t.by.all({ b => b == 0 }) { t.by = [] }
+}
 fn Table.sees(t: Table, p: u64, me: u64) -> bool { t.rows.spot(p) < IS_MADE || seen(t.row_made(p), t.row_gone(p), me) }
-fn Table.take_away(mut t: Table, p: u64, me: u64) { t.by = me; let s = t.rows.spot(p); t.rows.set(p, s | IS_GONE) }
-fn Table.bring_back(mut t: Table, p: u64) { let s = t.rows.spot(p); t.rows.set(p, s & (IN_PLACE | IS_MADE)) }
-fn Table.settle_row(mut t: Table, p: u64) { let s = t.rows.spot(p); t.rows.set(p, s & (IN_PLACE | IS_GONE | IS_REMOVED)) }
+fn Table.take_away(mut t: Table, p: u64, me: u64) { let who = t.nth_of(me); let s = t.rows.spot(p); t.rows.set(p, s & (SPOT_BITS | IS_MADE | WHO_MADE) | IS_GONE | who << 24) }
+fn Table.bring_back(mut t: Table, p: u64) { let s = t.rows.spot(p); t.rows.set(p, s & (SPOT_BITS | IS_MADE | WHO_MADE)) }
+fn Table.settle_row(mut t: Table, p: u64) { let s = t.rows.spot(p); t.rows.set(p, s & (SPOT_BITS | IS_GONE | IS_REMOVED | WHO_TOOK)) }
 fn Table.remove_row(mut t: Table, p: u64) {
     let s = t.rows.spot(p)
     if s & IS_REMOVED == 0 { t.dead += 1 }
-    t.rows.set(p, s & IN_PLACE | IS_REMOVED)
+    t.rows.set(p, s & SPOT_BITS | IS_REMOVED)
 }
 
 /// The same bytes without room for more.
@@ -57,7 +74,7 @@ priv fn Table.store(mut t: Table, id: u64, b: [u8]) -> u64 {
 /// Adds a row as the log has it: how many values there are, and then those.
 fn Table.add_raw(mut t: Table, id: u64, b: [u8], made: u64) -> u64 {
     let spot = t.store(id, b)
-    if made != 0 { t.by = made; spot = spot | IS_MADE }
+    if made != 0 { spot = spot | IS_MADE | t.nth_of(made) << 16 }
     t.rows.push(spot)
     t.rows.len() - 1
 }
@@ -73,7 +90,7 @@ fn Table.rewrite(mut t: Table, p: u64, values: [Value]) {
     let b = row_bytes(values)
     let spot = t.store(t.id_of(p), b)
     let s = t.rows.spot(p)
-    t.rows.set(p, s & (IS_MADE | IS_GONE | IS_REMOVED) | spot)
+    t.rows.set(p, s & (IS_MADE | IS_GONE | IS_REMOVED | WHO_MADE | WHO_TOOK) | spot)
 }
 /// How many bytes its rows take.
 fn Table.size(t: Table) -> u64 { let n: u64 = 0; for b in t.blocks { n += b.len() }; n }
@@ -81,12 +98,12 @@ fn Table.no_rows(mut t: Table) { t.rows = RowSpots {}; t.blocks = []; t.dead = 0
 
 priv fn block_of(spot: u64) -> u64 { (spot & IN_PLACE) >> 32 }
 /// Where the values of a row begin: behind its number.
-priv fn place_in(b: [u8], spot: u64) -> u64 { let at = spot & 0xffffffff; while b[at] >= 128 { at += 1 }; at + 1 }
+priv fn place_in(b: [u8], spot: u64) -> u64 { let at = spot & 0xffff; while b[at] >= 128 { at += 1 }; at + 1 }
 /// The number of a row.
 fn Table.id_of(t: Table, p: u64) -> u64 {
     let spot = t.rows.spot(p)
     let b: [u8] = t.blocks[block_of(spot)]
-    let s = Scan { at: spot & 0xffffffff }
+    let s = Scan { at: spot & 0xffff }
     s.number(b) catch { std.Malformed { .. } => 0 }
 }
 
@@ -142,12 +159,24 @@ fn Table.tidy(mut t: Table) {
         if was & IS_REMOVED != 0 { continue }
         let b: [u8] = blocks[block_of(was)]
         let from = place_in(b, was)
-        let s = Scan { at: was & 0xffffffff }
+        let s = Scan { at: was & 0xffff }
         let id = s.number(b) catch { std.Malformed { .. } => 0 }
         let spot = t.store(id, b[from..row_end(b, from) ?? from])
-        t.rows.push(spot | was & (IS_MADE | IS_GONE))
+        t.rows.push(spot | was & (IS_MADE | IS_GONE | WHO_MADE | WHO_TOOK))
     }
     t.dead = 0
+}
+/// Puts rows in the order of their numbers, from the `mixed`th on. Transactions that overlapped are in the log in the order in which they ended.
+fn Table.sort_rows(mut t: Table) {
+    if t.mixed == 0 { return }
+    let least = std.u64.MAX
+    for p in t.mixed..t.rows.len() { least = std.num.min(least, t.id_of(p)) }
+    let (low, high) = (0u64, t.mixed)
+    while low < high { let mid = (low + high) / 2; if t.id_of(mid) < least { low = mid + 1 } else { high = mid } }
+    let all: Vec<(u64, u64)> = [(t.id_of(p), t.rows.spot(p)) for p in low..t.rows.len()]
+    all.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) })
+    for i in 0..all.len() { t.rows.set(low + i, all[i].1) }
+    t.mixed = 0
 }
 
 // -- indexes -----------------------------------------------------------------

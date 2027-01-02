@@ -89,7 +89,7 @@ defmodule Rest do
     # A cancel request comes in on the first thread, for a connection of any.
     for d <- Enum.take(@dbs, 4) do
       [a, b] = [open(d), open(d)]
-      q!(a, "begin; create table if not exists held(n int); insert into held values (1)")
+      q!(a, "begin; lock table t in exclusive mode")
       t = Task.async(fn -> q(b, "insert into t(v) values ('late')") end)
       Process.sleep(150)
       same("it waits", Task.yield(t, 0), nil)

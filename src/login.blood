@@ -160,12 +160,50 @@ fn Server.welcome(mut s: Server, mut c: Conn, user: str, database: str, words: V
     c.session.begin_with(s.shared.users.begins_with(user, database))
     s.next_pid += s.width.to_i64()
     if s.next_pid > 0x7fff_ffff { s.next_pid = s.first_pid() }
-    for (k, v) in words { if k == "application_name" && c.session.setting(k) is .Some(i) { c.session.settings[i].1 = v.clone(); c.session.began_as = v.clone() } }
+    let asked: Vec<(str, str)> = []
+    for (k, v) in words { if k == "options" { for x in read_options(v)? { asked.push(x.clone()) } } }
+    for (k, v) in words { if !(k is "user" | "database" | "options" | "replication") && !k.starts_with("_pq_.") { asked.push((k.clone(), v.clone())) } }
+    for (k, v) in asked {
+        if lower(k) == "application_name" { if c.session.setting(k) is .Some(i) { c.session.settings[i].1 = v.clone(); c.session.began_as = v.clone() }; continue }
+        c.session.becomes(s.shared, k, v)?
+        may_limit(k, v, !c.session.confined && s.shared.users.is_super(user))?
+        c.session.assign(k, v)?
+        // This is what it goes back to, and not what roles say.
+        let name = lower(k)
+        c.session.start.retain({ x => x.0 != name })
+        c.session.start.push((name, v.clone()))
+    }
     let drawn = Machine.random(4) catch { _ => Vec.new<u8>() }
     for b in drawn { c.secret = c.secret * 256 + b.to_i64() }
     s.by_pid.insert(c.session.pid, c.fd)
     c.phase = .Ready
     say_welcome(mut c.outbox, c.session, c.secret)
+}
+/// The settings in the `options` of a client: `-c name=value` or `--name=value`, where `\` takes the next character as it is.
+priv fn read_options(s: str) -> Vec<(str, str)> fails { SqlError } {
+    let words: Vec<str> = []
+    let word = ""
+    let (within, taken) = (false, false)
+    for c in std.text.chars(s) {
+        if !taken && c == '\\' { taken = true; within = true; continue }
+        if !taken && c is ' ' | '\t' | '\n' | '\r' { if within { words.push(std.mem.take(mut word)) }; within = false; continue }
+        word.push_char(c)
+        taken = false
+        within = true
+    }
+    if within { words.push(move word) }
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        let rest = if w == "-c" { i += 1; if i > words.len() { fail bad("42601", "option requires an argument -- c") }; words[i - 1].clone() } else if w.starts_with("-c") { w[2..w.len()].clone() } else if w.starts_with("--") { w[2..w.len()].clone() } else { fail unsupported("the option \"$w\" of a connection", 0) }
+        let at = std.bytes.find_byte(rest, 0, rest.len(), '=')
+        if at >= rest.len() { fail bad("42601", "${if w.starts_with("--") { "--" } else { "-c " }}$rest requires a value") }
+        let name = rest[0..at].clone()
+        out.push((name.replace("-", "_"), rest[at + 1..rest.len()].clone()))
+    }
+    out
 }
 /// Whether a connection sent more than there is room for.
 fn Server.overfull(s: Server, c: Conn) -> bool { c.inbox.len() > if c.phase is .Hello | .Proving && !s.shared.users.open() { LOGIN_ROOM } else { LONGEST + 65_536 } }

@@ -359,7 +359,8 @@ priv fn Ctx.rescue(mut c: Ctx, mut f: Frame, e: SqlError) -> Mark fails { SqlErr
     f.got_at = []
     f.taken = 0
     f.wants = .None
-    // Nobody can catch that a statement has to wait, or takes too long.
+    // Nobody can catch that a statement has to wait, or takes too long. But that it waited for too long can be caught.
+    if e.code == WAIT && f.tries.len() > 0 { c.guarded = true }
     if e.code == WAIT || e.code == "57014" || f.tries.len() == 0 { fail move told }
     let t = f.tries.pop() ?? fail move told
     c.vars.truncate(t.vars)

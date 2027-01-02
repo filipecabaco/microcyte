@@ -177,7 +177,7 @@ fn Ctx.make_slot(mut c: Ctx, db: Db, name: str, plugin: str) -> i64 fails { SqlE
     if c.me != 0 && db.writer == c.me && db.touched.len() + db.pending.len() > 0 { fail bad("25001", "cannot create logical replication slot in transaction that has performed writes") }
     if !(plugin is "wal2json" | "pgoutput" | "test_decoding") { fail SqlError { code: "42501", msg: "library \"$plugin\" may not be used as an output plugin", hint: "microcyte has wal2json, pgoutput and test_decoding." } }
     // What another transaction did before this would be missing.
-    if db.writer != 0 && db.writer != c.me { c.wants = .Some((WRITER, 0)); fail bad(WAIT, "") }
+    if db.goes_on(0, c.pid) != 0 { c.awaits(db, 0)? }
     if c.news.len() == 0 { c.news = [News {}] }
     let end = c.news[0].end()
     c.news[0].slots.push(Tap { name: name.clone(), plugin: plugin.clone(), pid: c.pid, next: end, confirmed: db.lsn(), start: db.lsn(), since: c.from })
@@ -339,9 +339,11 @@ fn read_snapshot(s: str) -> Option<str> {
 /// What is over, and what goes on.
 fn Ctx.snapshot(c: Ctx, db: Db) -> str {
     let next = db.last_xid() + 1
-    if db.writer == 0 { return "$next:$next:" }
-    let one = FIRST_XID + db.writer.to_i64()
-    "$one:$next:${if db.writer == c.me { "" } else { "$one" }}"
+    let all = [FIRST_XID + me.to_i64() for (me, _) in db.open_ones()]
+    all.sort_by({ (a: i64, b: i64) -> std.Ordering => a.cmp(b) })
+    if all.len() == 0 { return "$next:$next:" }
+    let own = FIRST_XID + c.me.to_i64()
+    "${all[0]}:$next:${std.text.join(["$x" for x in all if x != own], ",")}"
 }
 fn Ctx.slot_value(mut c: Ctx, db: Db, f: More, vs: Vec<Value>, types: Vec<Ty>) -> Value fails { SqlError } {
     match f {

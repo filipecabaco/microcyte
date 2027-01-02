@@ -1,13 +1,20 @@
 namespace microcyte
 // Rows that `SELECT ... FOR UPDATE` and its like keep for a transaction.
 //
-// Who writes has the whole database to itself, so that most of the time nobody needs them. They are for queries that
-// skip what others have, which run without waiting for the writer, and for who wants to change such a row after that.
+// A row that a transaction changed says so itself. These are for those that it has to find unchanged later on.
 
 /// A row that a connection keeps. `force` is from 1 to 4: KEY SHARE, SHARE, NO KEY UPDATE and UPDATE.
 @derive(Copy) pub struct Claim { pid: i64, force: u64, nth: u64 }
 /// By the numbers of the table and the row. `log` has them in the order in which they were made.
 pub struct Claims { of: std.Map<(i64, i64), Vec<Claim>>, log: Vec<(i64, u64, i64, i64)> = [], n: u64 = 0 }
+fn Claims.keep(mut all: Claims, pid: i64, oid: i64, id: i64, force: u64) {
+    let had = all.of.get_cloned((oid, id)) ?? []
+    if had.any({ h => h.pid == pid && h.force >= force }) { return }
+    had.push(Claim { pid, force, nth: all.n })
+    all.log.push((pid, all.n, oid, id))
+    all.of.insert((oid, id), move had)
+    all.n += 1
+}
 
 /// What `how` of a table in FROM says about its rows: that they are kept, that those of others are left out or are an
 /// error, and that it is where a join can have no row. The force comes above these.
@@ -26,7 +33,7 @@ const TO_REMOVE: u64 = 4
 /// Stands for all rows of a table, whoever keeps them how.
 const WHOLE: u64 = 7
 
-/// What a connection waits for, as the numbers of a lock: that the one who writes ends, or a row, with the force in the table's number.
+/// What a connection waits for, as the numbers of a lock: that a transaction ends, or any, or a row, with the force in the table's number.
 const WRITER: i64 = std.i64.MIN + 2
 const ROWS: i64 = std.i64.MIN + 16
 
@@ -43,7 +50,8 @@ fn claimer(all: Option<Claims>, oid: i64, id: i64, force: u64, pid: i64) -> i64 
 }
 /// The connection that has what `pid` waits for, or 0.
 fn Db.blocker(db: Db, space: i64, key: i64, pid: i64, shares: bool) -> i64 {
-    if space == WRITER { return if db.writer_pid != pid && db.writer != 0 { db.writer_pid } else { 0 } }
+    if space == WRITER { let tx = key.to_u64() & 0xfff_ffff_ffff; let other = if db.backs_of(tx) == key.to_u64() >> 44 { db.goes_on(tx, pid) } else { 0 }; return if other != 0 { other } else { db.ahead(pid) } }
+    if space > TABLE_MODE && space <= TABLE_MODE + 8 { return table_holder(db.locks, key, (space - TABLE_MODE).to_u64(), pid) }
     if space >= ROWS && space < std.i64.MIN / 2 { let n = space - ROWS; return claimer(db.claims, n / 8, key, (n % 8).to_u64(), pid) }
     holder(db.locks, space, key, pid, shares)
 }
@@ -67,16 +75,21 @@ fn next_claim(all: Option<Claims>) -> u64 { if all is .Some(k) { k.n } else { 0 
 /// Waits for a row that someone else keeps.
 fn Ctx.needs_row(mut c: Ctx, oid: i64, id: i64, force: u64) fails { SqlError } {
     if c.claims.is_none() || claimer(c.claims, oid, id, force, c.pid) == 0 { return }
-    c.wants = .Some((ROWS + oid * 8 + force.to_i64(), id))
-    fail bad(WAIT, "")
+    fail c.waits(ROWS + oid * 8 + force.to_i64(), id, false)
 }
 /// The same for the row at a place of a table.
 fn Ctx.needs_place(mut c: Ctx, db: Db, at: u64, p: u64, force: u64) fails { SqlError } {
+    let by = db.tables[at].disputed(p, c.me)
+    if by != 0 { c.awaits_row(db, at, p, by)? }
     if c.claims.is_none() { return }
     c.needs_row(db.tables[at].oid, db.tables[at].id_of(p).to_i64(), force)?
 }
-/// A row has another number after it was changed. Those that keep it keep the new one.
-fn Ctx.carries(mut c: Ctx, db: Db, from_: u64, p: u64, to: u64, q: u64) {
+/// A row has another number after it was changed. Those that keep it or wait for it do so for the new one.
+fn Ctx.carries(mut c: Ctx, mut db: Db, from_: u64, p: u64, to: u64, q: u64) {
+    if db.line.len() > 0 {
+        let (oid, id, whole, next) = (db.tables[from_].oid, db.tables[from_].id_of(p), db.tables[to].oid, db.tables[to].id_of(q))
+        for i in 0..db.line.len() { if db.line[i].oid == oid && db.line[i].id == id { db.line[i].oid = whole; db.line[i].id = next } }
+    }
     if c.claims.is_none() { return }
     let (was, now) = ((db.tables[from_].oid, db.tables[from_].id_of(p).to_i64()), (db.tables[to].oid, db.tables[to].id_of(q).to_i64()))
     let all = std.mem.take(mut c.claims) ?? return
@@ -86,23 +99,25 @@ fn Ctx.carries(mut c: Ctx, db: Db, from_: u64, p: u64, to: u64, q: u64) {
     }
     c.claims = .Some(move all)
 }
-/// Whoever changes what a table is waits for all who keep rows of it.
-fn Ctx.needs_tables(mut c: Ctx, db: Db, names: Vec<Name>) fails { SqlError } {
-    if c.claims.is_none() { return }
-    for n in names { if db.table(n, c.me) is .Some(at) { for m in db.members(at, c.me) { c.needs_row(db.tables[m.at].oid, 0, WHOLE)? } } }
+/// Whoever changes what a table is waits for all who are at work in it.
+fn Ctx.needs_tables(mut c: Ctx, db: Db, names: Vec<Name>, mode: u64) fails { SqlError } {
+    for n in names { if db.table(n, c.me) is .Some(at) { for m in db.members(at, c.me) { c.takes(db, m.at, mode)?; if c.claims.is_some() && mode == ACCESS_EXCLUSIVE { c.needs_row(db.tables[m.at].oid, 0, WHOLE)? } } } }
 }
 /// Whether a query that keeps rows leaves one out. It waits, or fails, for one that is being changed.
 fn Ctx.leaves_out(mut c: Ctx, db: Db, at: u64, p: u64, how: u64) -> bool fails { SqlError } {
-    let changing = { let by = db.tables[at].row_gone(p); by != 0 && by != c.me }
+    let by = db.tables[at].disputed(p, c.me)
+    let changing = by != 0 && !(force_of(how) == KEY_SHARE && db.tables[at].same_key(p, by).is_some())
     if how & SKIPS != 0 { return changing || (c.claims.is_some() && claimer(c.claims, db.tables[at].oid, db.tables[at].id_of(p).to_i64(), force_of(how), c.pid) != 0) }
     if !changing { return false }
     if how & HURRIES != 0 { fail not_had(db.tables[at].name) }
-    c.wants = .Some((WRITER, 0))
-    fail bad(WAIT, "")
+    c.awaits_row(db, at, p, by)?
+    false
 }
 priv fn not_had(table: str) -> SqlError { bad("55P03", "could not obtain lock on row in relation \"$table\"") }
 /// Keeps rows that a query gives. `spots` are the columns that say which, each with how it is kept.
 fn Ctx.keep_rows(mut c: Ctx, db: Db, spots: Vec<(u64, u64)>, rows: Vec<Vec<Value>>, count: u64) needs { Machine } fails { SqlError } {
+    let taken: Vec<i64> = []
+    for (at, _) in spots { for r in rows { if r[at] is .Array(v) && v[0] is .Int(oid) { if !taken.contains(oid) { taken.push(oid); c.takes_oid(oid, ROW_SHARE)? } } } }
     let all = std.mem.take(mut c.claims) ?? Claims { of: std.Map.new(), n: Machine.now().to_u64() }
     // They are taken from here while it goes on, and have to be back whatever happens.
     defer { c.claims = .Some(move all) }
@@ -116,14 +131,9 @@ fn Ctx.keep_rows(mut c: Ctx, db: Db, spots: Vec<(u64, u64)>, rows: Vec<Vec<Value
             let had = all.of.get_cloned((oid, id)) ?? []
             if had.any({ h => h.pid != c.pid && h.force + force > 4 }) {
                 if how & HURRIES != 0 { fail not_had(if db.table_of(oid, c.me) is .Some(i) { db.tables[i].name.clone() } else { "" }) }
-                c.wants = .Some((ROWS + oid * 8 + force.to_i64(), id))
-                fail bad(WAIT, "")
+                fail c.waits(ROWS + oid * 8 + force.to_i64(), id, false)
             }
-            if had.any({ h => h.pid == c.pid && h.force >= force }) { continue }
-            had.push(Claim { pid: c.pid, force, nth: all.n })
-            all.log.push((c.pid, all.n, oid, id))
-            all.of.insert((oid, id), move had)
-            all.n += 1
+            all.keep(c.pid, oid, id, force)
         }
     }
 }

@@ -112,7 +112,10 @@ priv fn Ctx.rival(mut c: Ctx, mut db: Db, at: u64, row: Vec<Value>, only: Vec<u6
         let .Some(key) = c.index_key(db.tables[at].indexes[i], row)? else { continue }
         if !db.tables[at].indexes[i].unique { continue }
         if c.is_late(db.tables[at].indexes[i].state, db.tables[at].indexes[i].constraint_oid) { c.owe(Later { table: db.tables[at].oid, constraint: db.tables[at].indexes[i].constraint_oid }); continue }
-        for p in db.tables[at].find(db.tables[at].indexes[i], key) { if db.tables[at].sees(p, c.me) { return .Some((i, p)) } }
+        // What another transaction is about to add or to take away decides only when that ends.
+        let there = db.tables[at].find(db.tables[at].indexes[i], key)
+        for p in there { let by = db.tables[at].disputed(p, c.me); if by != 0 { c.awaits(db, by)? } }
+        for p in there { if db.tables[at].sees(p, c.me) { return .Some((i, p)) } }
     }
     .None
 }
@@ -437,7 +440,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             c.admitted(db, at, after, changed)?
             c.sound_as(db, at, spots[s].m, spots[s].checks, new)?
             c.within(db, aim, changed)?
-            c.needs_place(db, here, p, TO_CHANGE)?
+            c.needs_place(db, here, p, db.tables[here].force_of_change(was, new))?
             db.remove(here, p, c.me)
             if c.rival(mut db, here, new, [])? is .Some((k, _)) { fail c.duplicate(db, here, k, new) }
             kept.push(move changed)
@@ -446,7 +449,7 @@ fn Ctx.insert(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             spots[s].kept.push(new.clone())
             let place = db.insert(here, new.clone(), c.me)
             db.follows(here, p)
-            c.carries(db, here, p, here, place)
+            c.carries(mut db, here, p, here, place)
             spots[s].fresh.push(place)
             if spots[s].again.all.len() + again.all.len() > 0 { order.push((true, s, spots[s].now.len())); spots[s].was.push(was.clone()); spots[s].now.push(new.clone()) }
             for x in c.left_behind(mut db, here, [move was], .Some([move new]))? { wakes.push(x.clone()) }
@@ -496,6 +499,7 @@ priv fn Ctx.sound_as(mut c: Ctx, db: Db, root: u64, m: Heir, checks: Vec<Node>, 
     } }
 }
 priv fn Ctx.spot(mut c: Ctx, db: Db, m: Heir, op: i64, changes: Vec<str>, both: bool) -> Spot fails { SqlError } {
+    c.takes(db, m.at, ROW_EXCLUSIVE)?
     let out = Spot { m: m.clone(), checks: check_nodes(db, db.tables[m.at], c.me)?, made: made_nodes(db, db.tables[m.at], c.me)?, w: c.watch(db, m.at, op, changes) }
     if both { out.again = c.watch(db, m.at, ON_UPDATE, changes) }
     out
@@ -753,23 +757,23 @@ fn Ctx.update(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
             full.push(move wide) }
         if merged.is_some() { held.push((i, row.clone())) }
         if each && !aim.instead {
-            c.needs_place(db, here, p, TO_CHANGE)?
+            c.needs_place(db, here, p, if here == there { db.tables[here].force_of_change(was, own) } else { TO_REMOVE })?
             db.remove(here, p, c.me)
             if c.rival(mut db, there, own, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, own) }
             let place = db.insert(there, own.clone(), c.me)
             if here == there { db.follows(here, p) }
-            c.carries(db, here, p, there, place)
+            c.carries(mut db, here, p, there, place)
         }
         moves.push(Move { from_, p, to, was: move was, now: move own })
     }
     if !each {
-        for m in moves { let here = spots[m.from_].m.at; c.untouched(db, here, m.p, "updated")?; c.needs_place(db, here, m.p, TO_CHANGE)?; db.remove(here, m.p, c.me) }
+        for m in moves { let here = spots[m.from_].m.at; c.untouched(db, here, m.p, "updated")?; c.needs_place(db, here, m.p, if m.from_ == m.to { db.tables[here].force_of_change(m.was, m.now) } else { TO_REMOVE })?; db.remove(here, m.p, c.me) }
         for m in moves {
             let there = spots[m.to].m.at
             if c.rival(mut db, there, m.now, [])? is .Some((k, _)) { fail c.duplicate(db, there, k, m.now) }
             let place = db.insert(there, m.now.clone(), c.me)
             if spots[m.from_].m.at == there { db.follows(there, m.p) }
-            c.carries(db, spots[m.from_].m.at, m.p, there, place)
+            c.carries(mut db, spots[m.from_].m.at, m.p, there, place)
         }
     }
     let count = moves.len()
@@ -841,7 +845,7 @@ fn Ctx.delete(mut c: Ctx, mut db: Db, s: Statement) -> Answer needs { Machine } 
         c.draw_change(db, "Delete", aim, members, feed, tests, strict, called_columns(b.scopes[0]), [], nodes)
         if c.idle() { return answer("", 0, move columns, []) }
     }
-    if !aim.instead { for m in members { db.can_follow(m.at, 4, c.me)? } }
+    if !aim.instead { for m in members { db.can_follow(m.at, 4, c.me)?; c.takes(db, m.at, ROW_EXCLUSIVE)? } }
     let picked = if merged is .Some(m) { m.picks.clone() } else { c.picked(db, aim, members, feed, tests, strict)? }
     let full: Vec<Vec<Value>> = []
     let w = c.watch(db, at, ON_DELETE, [])
@@ -923,9 +927,27 @@ priv fn stands_with(db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>, me: u64) -
     for r_ in 0..t.rows.len() { let r = t.row(r_); if seen(r.made, r.gone, me) && key_at(r.values, columns) is .Some(k) { if k == key { return true } } }
     false
 }
-/// Whether what a row points at is there. One with a `PERIOD` has to have rows for all of that time.
-priv fn Ctx.held_in(mut c: Ctx, db: Db, there: u64, f: Foreign, row: Vec<Value>, key: Vec<u8>) -> bool needs { Machine } fails { SqlError } {
-    if !f.state.contains("P") { return exists_with(db, there, f.target_columns, key, c.me) }
+/// The same for a row that this transaction stores: whoever is taking away what it points at has to end first, and nobody can do that later.
+priv fn Ctx.leans_with(mut c: Ctx, db: Db, at: u64, columns: Vec<u64>, key: Vec<u8>) -> bool needs { Machine } fails { SqlError } {
+    let members: Vec<Heir> = if db.split_of(db.tables[at].oid, c.me).is_none() { [Heir { at, map: [] }] } else { db.members(at, c.me) }
+    for m in members {
+        let own = if m.map.len() == 0 { columns.clone() } else { [m.map[k] for k in columns] }
+        let t = db.tables[m.at]
+        let places: Vec<u64> = if t.indexes.find_index({ k => k.whole() && !k.idle() && k.columns == own }) is .Some(i) { t.find(t.indexes[i], key) } else { [p for p in 0..t.rows.len() if t.sees(p, c.me) && key_at(t.values_at(p), own) is .Some(k) && k == key] }
+        for p in places {
+            if !t.sees(p, c.me) { continue }
+            let by = t.disputed(p, c.me)
+            if by != 0 { if t.same_key(p, by) is .Some(q) { c.leans_on(t, q)? } else { c.awaits(db, by)? } }
+            c.leans_on(t, p)?
+            return true
+        }
+    }
+    false
+}
+/// Whether what a row points at is there. One with a `PERIOD` has to have rows for all of that time. `own`: this transaction stored the row.
+priv fn Ctx.held_in(mut c: Ctx, db: Db, there: u64, f: Foreign, row: Vec<Value>, key: Vec<u8>, own_: bool) -> bool needs { Machine } fails { SqlError } {
+    if own_ { c.takes(db, there, ROW_SHARE)? }
+    if !f.state.contains("P") { return if own_ { c.leans_with(db, there, f.target_columns, key)? } else { exists_with(db, there, f.target_columns, key, c.me) } }
     let n = f.columns.len() - 1
     let .Array(time) = row[f.columns[n]] else { return true }
     let .Some(own) = key_at(row, f.columns.slice(0, n)) else { return true }
@@ -935,6 +957,7 @@ priv fn Ctx.held_in(mut c: Ctx, db: Db, there: u64, f: Foreign, row: Vec<Value>,
         let at = if m.map.len() == 0 { f.target_columns.clone() } else { [m.map[k] for k in f.target_columns] }
         let first = at.slice(0, n)
         c.step(db.tables[m.at].rows.len())?
+        if own_ { c.awaits_table(db, m.at)? }
         for r_ in 0..db.tables[m.at].rows.len() { let r = db.tables[m.at].row(r_); if seen(r.made, r.gone, c.me) && r.values[at[n]] is .Array(x) && key_at(r.values, first) is .Some(k) { if k == own { parts.push(x.clone()) } } }
     }
     ranges_cover(parts, time)?
@@ -944,6 +967,7 @@ priv fn Ctx.time_lost(mut c: Ctx, db: Db, m: Shift, at: u64, f: Foreign) -> Opti
     let there = db.table_of(f.target, c.me) ?? return .None
     let places = key_places(db, m.at, f, c.me)
     let n = f.columns.len() - 1
+    c.awaits_table(db, at)?
     for r_ in 0..db.tables[at].rows.len() { let r = db.tables[at].row(r_);
         if !seen(r.made, r.gone, c.me) { continue }
         let .Some(key) = key_at(r.values, f.columns) else { continue }
@@ -951,7 +975,7 @@ priv fn Ctx.time_lost(mut c: Ctx, db: Db, m: Shift, at: u64, f: Foreign) -> Opti
         let .Array(time) = r.values[f.columns[n]] else { continue }
         for k in 0..m.old.len() {
             if !(key_at(m.old[k], places.slice(0, n)) is .Some(x) && x == own && m.old[k][places[n]] is .Array(was) && ranges_meet(was, time)) { continue }
-            if !c.held_in(db, there, f, r.values, key)? { return .Some(k) }
+            if !c.held_in(db, there, f, r.values, key, false)? { return .Some(k) }
             break
         }
     }
@@ -977,7 +1001,7 @@ fn Ctx.points_somewhere(mut c: Ctx, db: Db, at: u64, rows: Vec<Vec<Value>>, was:
             }
             if late { continue }
             if i < was.len() && turned_key(db, was[i], f.columns, turns, c.me)? is .Some(before) && before == key { continue }
-            if !c.held_in(db, there, f, rows[i], key)? {
+            if !c.held_in(db, there, f, rows[i], key, true)? {
                 fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "${c.lost_key(db, t, f.columns, rows[i])} is not present in table \"${db.tables[there].name}\".", table: t.name.clone(), space: t.schema, constraint: f.name.clone() }
             }
         }
@@ -1025,6 +1049,7 @@ fn Ctx.prove(mut c: Ctx, db: Db, l: Later) needs { Machine } fails { SqlError } 
             if !seen(r.made, r.gone, c.me) { continue }
             c.step(1)?
             let .Some(key) = t.indexes[i].key(r.values) else { continue }
+            if r.made != 0 { for p in t.find(t.indexes[i], key) { let by = t.disputed(p, c.me); if by != 0 { c.awaits(db, by)? } } }
             if [p for p in t.find(t.indexes[i], key) if t.sees(p, c.me)].len() > 1 { fail c.duplicate(db, at, i, r.values) }
         }
         return
@@ -1040,7 +1065,7 @@ fn Ctx.prove(mut c: Ctx, db: Db, l: Later) needs { Machine } fails { SqlError } 
             if f.state.contains("f") && f.columns.any({ k => !r.values[k].is_null() }) { fail SqlError { code: "23503", msg: "insert or update on table \"${t.name}\" violates foreign key constraint \"${f.name}\"", detail: "MATCH FULL does not allow mixing of null and nonnull key values.", table: t.name.clone(), space: t.schema, constraint: f.name.clone() } }
             continue
         }
-        if c.held_in(db, there, f, r.values, key)? { continue }
+        if c.held_in(db, there, f, r.values, key, r.made != 0)? { continue }
         let parent = db.tables[there]
         if l.parent && parent.gone_from(f, r.values, c.me) is .Some(k) { fail still_there(db, Shift { at: there, old: [parent.values_at(k)], new: .None }, 0, at, f, c) }
         if l.parent { fail SqlError { code: "23503", msg: "update or delete on table \"${parent.name}\" violates foreign key constraint \"${f.name}\" on table \"${t.name}\"", detail: "Key${if c.tells(db, parent, [parent.columns[k].name.clone() for k in f.target_columns]) { " (${column_list(parent, f.target_columns)})=(${std.text.join([show_typed(db, r.values[k], t.columns[k].ty, c.me) for k in f.columns], ", ")})" } else { "" }} is still referenced from table \"${t.name}\".", table: t.name.clone(), space: t.schema, constraint: f.name.clone() } }
@@ -1099,16 +1124,18 @@ priv fn key_places(db: Db, at: u64, f: Foreign, me: u64) -> Vec<u64> {
     let .Some(whole) = db.table_of(f.target, me) else { return f.target_columns.clone() }
     places_in(db.tables[whole], db.tables[at], f.target_columns)
 }
-/// The rows of a table that point at one of these keys, each with the place of that key.
-priv fn Ctx.pointing(mut c: Ctx, db: Db, at: u64, f: Foreign, lost: std.Map<Vec<u8>, u64>) -> Vec<(u64, u64)> needs { Machine } fails { SqlError } {
+/// The rows of a table that point at one of these keys, each with the place of that key. Those that another transaction is at are waited
+/// for, unless this is only looked at when the transaction ends: then the other one looks too.
+priv fn Ctx.pointing(mut c: Ctx, db: Db, at: u64, f: Foreign, lost: std.Map<Vec<u8>, u64>, late: bool) -> Vec<(u64, u64)> needs { Machine } fails { SqlError } {
     let out: Vec<(u64, u64)> = []
     if lost.len() == 0 { return out }
     c.step(db.tables[at].rows.len())?
     let turns = key_turns(db, db.tables[at], f, c.me)
     for p in 0..db.tables[at].rows.len() {
-        if !db.tables[at].sees(p, c.me) { continue }
+        let by = if late { 0 } else { db.tables[at].disputed(p, c.me) }
+        if by == 0 && !db.tables[at].sees(p, c.me) { continue }
         let .Some(key) = turned_key(db, db.tables[at].values_at(p), f.columns, turns, c.me)? else { continue }
-        if lost.get_cloned(key) is .Some(k) { out.push((p, k)) }
+        if lost.get_cloned(key) is .Some(k) { if by != 0 { c.awaits(db, by)? }; out.push((p, k)) }
     }
     out
 }
@@ -1148,7 +1175,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                 let deleted = work[n].new.is_none()
                 let what = if deleted { f.on_delete } else { f.on_update }
                 let lost = c.lost_keys(db, work[n], f, !(what is .NoAction))?
-                let hit = c.pointing(db, i, f, lost)?
+                let hit = c.pointing(db, i, f, lost, what is .NoAction && c.is_late(f.state, f.oid))?
                 if hit.len() == 0 { continue }
                 if what is .NoAction && c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }); continue }
                 if what is .NoAction { asked.push((n, i, j)); continue }
@@ -1176,6 +1203,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                     after.push(move row)
                 }
                 let gone = deleted && what is .Cascade
+                c.takes(db, i, ROW_EXCLUSIVE)?
                 let w = c.watch(db, i, if gone { ON_DELETE } else { ON_UPDATE }, [db.tables[i].columns[x].name.clone() for x in only])
                 c.for_statement(mut db, w, i, 0, [], [])?
                 if w.has(0, true) {
@@ -1191,7 +1219,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                         after.push(move row)
                     }
                 }
-                for (p, _) in hit { c.needs_place(db, i, p, if gone { TO_REMOVE } else { TO_CHANGE })?; db.remove(i, p, c.me) }
+                for k in 0..hit.len() { let p = hit[k].0; c.needs_place(db, i, p, if gone { TO_REMOVE } else { db.tables[i].force_of_change(before[k], after[k]) })?; db.remove(i, p, c.me) }
                 if gone && w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: [] }) }
                 if deleted && what is .Cascade { work.push(Shift { at: i, old: move before, new: .None }); continue }
                 let checks = check_nodes(db, db.tables[i], c.me)?
@@ -1203,7 +1231,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
                     if c.rival(mut db, i, row, [])? is .Some((k, _)) { fail c.duplicate(db, i, k, row) }
                     let place = db.insert(i, move row, c.me)
                     db.follows(i, hit[k].0)
-                    c.carries(db, i, hit[k].0, i, place)
+                    c.carries(mut db, i, hit[k].0, i, place)
                 }
                 c.points_somewhere(db, i, after, before)?
                 if w.all.len() > 0 { wakes.push(Wake { w: w.clone(), at: i, olds: before.clone(), news: after.clone() }) }
@@ -1216,7 +1244,7 @@ fn Ctx.left_behind(mut c: Ctx, mut db: Db, at: u64, move old: Vec<Vec<Value>>, m
         let f = db.tables[i].foreign[j].clone()
         if f.state.contains("P") { if c.time_lost(db, work[m], i, f)? is .Some(k) { fail still_there(db, work[m], k, i, f, c) }; continue }
         let lost = c.lost_keys(db, work[m], f, false)?
-        let hit = c.pointing(db, i, f, lost)?
+        let hit = c.pointing(db, i, f, lost, c.is_late(f.state, f.oid))?
         if hit.len() > 0 && c.is_late(f.state, f.oid) { c.owe(Later { table: db.tables[i].oid, constraint: f.oid, parent: true }); continue }
         if hit.len() > 0 { fail still_there(db, work[m], hit[0].1, i, f, c) }
     }

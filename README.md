@@ -99,11 +99,16 @@ Prepared statements in the extended protocol, with text and binary values. Savep
 Advisory locks. `SELECT ... FOR UPDATE`, also with `SKIP LOCKED` and `NOWAIT`, and `LOCK TABLE`. READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 READ ONLY transactions. Connections that wait for each other end with error 40P01.
 
-One transaction at a time writes to a database: from its first statement that changes something until it ends, every other writer of
-that database waits, also for other rows and tables. A statement that found nothing to change gives the turn back. `FOR UPDATE` without `SKIP LOCKED`, `LOCK TABLE` and the two stricter isolation
-levels take that turn too, so they hold up every other writer of the database until they end. The exception
-is `LOCK TABLE ... IN SHARE UPDATE EXCLUSIVE MODE`, which only holds up another lock of the same kind: Ecto
-takes it on one connection while a second one runs the migration.
+Any number of transactions can write to a database at once, as long as they change different rows. One that wants a row which
+another one has changed waits for that one to end, as in Postgres, and so do keys that would be there twice, foreign keys and
+`LOCK TABLE` in all of its modes. What is different:
+
+- The statements of one database run one after the other. Only transactions overlap.
+- A statement that had to wait starts over from the beginning. Postgres goes on with the row that it waited for.
+- Transactions that change what tables are (`CREATE`, `ALTER`, `DROP`) take turns, also for different tables. They do not wait for
+  those that only read.
+- REPEATABLE READ and SERIALIZABLE have a database to themselves: other writers wait until they end. So they never fail with
+  error 40001.
 
 ## Logical replication
 

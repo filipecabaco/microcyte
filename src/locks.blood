@@ -2,23 +2,29 @@ namespace microcyte
 // Savepoints, and the locks that programs ask for by number.
 
 /// Where a transaction was at a savepoint.
-pub struct Mark { me: u64, touched: u64, pending: u64, tables: u64, dropped: Vec<u64>, schemas: Vec<Schema>, sequences: Vec<Sequence>, objects: u64, dropped_objects: Vec<u64> }
+/// `shaped`: it already had the turn to change what tables are. Otherwise all of that came later.
+pub struct Mark { me: u64, shaped: bool, touched: u64, pending: u64, tables: u64, dropped: Vec<u64>, schemas: Vec<Schema>, sequences: Vec<Sequence>, objects: u64, dropped_objects: Vec<u64> }
 fn Db.mark(db: Db, me: u64) -> Mark {
-    Mark { me, touched: db.touched.len(), pending: db.pending.len(), schemas: db.schemas.clone(), sequences: db.sequences.clone(), objects: db.objects.len(), dropped_objects: if me == 0 { [] } else { [i for i in 0..db.objects.len() if db.objects[i].gone == me] }, tables: db.tables.len(), dropped: if me == 0 { [] } else { [i for i in 0..db.tables.len() if db.tables[i].gone == me] } }
+    let shaped = me != 0 && db.shaper == me
+    if !shaped { return Mark { me, shaped, touched: db.touched.len(), pending: db.pending.len(), schemas: [], sequences: [], objects: 0, dropped_objects: [], tables: 0, dropped: [] } }
+    Mark { me, shaped, touched: db.touched.len(), pending: db.pending.len(), schemas: db.schemas.clone(), sequences: db.sequences.clone(), objects: db.objects.len(), dropped_objects: if me == 0 { [] } else { [i for i in 0..db.objects.len() if db.objects[i].gone == me] }, tables: db.tables.len(), dropped: if me == 0 { [] } else { [i for i in 0..db.tables.len() if db.tables[i].gone == me] } }
 }
 /// Undoes what the transaction did after a mark that it made itself.
 fn Db.undo(mut db: Db, m: Mark) {
     let me = m.me
+    db.bring(me)
+    if me == 0 || db.writer != me { return }
     db.undone += 1
     // Backwards, since a row can have been added and then removed.
     while db.touched.len() > m.touched {
         let (table, at) = db.touched[db.touched.len() - 1]
         db.touched.truncate(db.touched.len() - 1)
-        if table >= m.tables { continue }
+        if table >= db.tables.len() { continue }
         if db.tables[table].row_gone(at) == me { db.tables[table].bring_back(at) } else { db.tables[table].remove_row(at) }
     }
     db.pending.truncate(m.pending)
     while db.pairs.len() > 0 && db.pairs[db.pairs.len() - 1].0 >= m.touched { db.pairs.truncate(db.pairs.len() - 1) }
+    if !m.shaped { db.cut = []; db.unshape(me); return }
     db.cut.retain({ x => x.1.all({ t => t < m.tables }) })
     db.schemas = m.schemas.clone()
     db.restore_sequences(m.sequences)
@@ -32,7 +38,7 @@ fn Db.undo(mut db: Db, m: Mark) {
 
 /// `space` is the first number of the locks with two, and `ONE` for those with one.
 /// Any number can have one that is `shared`, while nobody has one that is not.
-pub struct Lock { space: i64, key: i64, pid: i64, count: u64, xact: bool, shared: bool = false }
+pub struct Lock { space: i64, key: i64, pid: i64, count: u64, xact: bool, shared: bool = false, mode: u64 = 0 }
 const ONE: i64 = std.i64.MIN
 /// And this for the lock of a table, by its number.
 const TABLES: i64 = std.i64.MIN + 1
@@ -44,6 +50,15 @@ fn holder(locks: Vec<Lock>, space: i64, key: i64, not: i64, shares: bool) -> i64
 }
 /// Fails with this code when another connection has the lock. The statement then waits and starts over.
 const WAIT: str = "WAIT"
+/// What a statement fails with that needs something which another connection has. One that waited for too long before fails for
+/// that in the same place now that it goes the same way again, so that a handler in a routine can catch it.
+fn Ctx.waits(mut c: Ctx, space: i64, key: i64, shares: bool) -> SqlError {
+    if c.lapses > 0 { c.lapses -= 1; return lapsed_wait() }
+    c.wants = .Some((space, key))
+    c.shares = shares
+    bad(WAIT, "")
+}
+fn lapsed_wait() -> SqlError { bad("55P03", "canceling statement due to lock timeout") }
 
 /// How many looks at the clock a statement remembers. One that looked more often cannot sleep after that.
 const MOST_LOOKS: u64 = 100_000
@@ -85,9 +100,7 @@ fn Ctx.lock(mut c: Ctx, f: Fun, vs: [Value]) -> Value fails { SqlError } {
     let xact = f is .LockXact | .TryLockXact | .LockXactShared | .TryLockXactShared
     if holder(c.locks, space, key, c.pid, shared) != 0 {
         if tries { return .Bool(false) }
-        c.wants = .Some((space, key))
-        c.shares = shared
-        fail bad(WAIT, "")
+        fail c.waits(space, key, shared)
     }
     if c.locks.find_index({ l => l.space == space && l.key == key && l.pid == c.pid && l.xact == xact && l.shared == shared }) is .Some(i) { c.locks[i].count += 1 } else { c.locks.push(Lock { space, key, pid: c.pid, count: 1, xact, shared }) }
     if tries { .Bool(true) } else { .Text("") }

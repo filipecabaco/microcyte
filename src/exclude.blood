@@ -123,14 +123,15 @@ fn Ctx.clash(mut c: Ctx, db: Db, t: Table, x: ClashTest, row: Vec<Value>, but: O
     let .Some(own) = mine else { return .None }
     let end = if before { but ?? t.rows.len() } else { t.rows.len() }
     for p in 0..end {
-        if but == .Some(p) || !t.sees(p, c.me) { continue }
+        let by = t.disputed(p, c.me)
+        if but == .Some(p) || (by == 0 && !t.sees(p, c.me)) { continue }
         c.step(1)?
         let .Some(other) = c.clash_key(db, x, t.values_at(p))? else { continue }
         let both = own.clone()
         for v in other { both.push(v.clone()) }
         let hit = true
         for n in x.tests { if !c.truth(db, n, both)? { hit = false; break } }
-        if hit { return .Some(p) }
+        if hit { if by != 0 { c.awaits(db, by)? }; return .Some(p) }
     }
     .None
 }

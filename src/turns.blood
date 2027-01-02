@@ -1,0 +1,272 @@
+namespace microcyte
+// Transactions that write at the same time, and the locks of tables.
+//
+// A statement runs to its end before another one begins, so that only transactions overlap and never statements. What a
+// transaction did is in `Db` itself while one of its statements runs, and waits in `others` in between. Rows say who made them and
+// who took them away. Whoever needs one that another transaction changed waits for that to end, and its statement starts over.
+//
+// Changes of what tables are take turns: one transaction at a time makes them, which is the `shaper`. REPEATABLE READ and
+// SERIALIZABLE have the database to themselves, which is `alone`: nothing may change under them.
+
+/// What a transaction did that has no statement at hand.
+pub struct Work { me: u64, pid: i64, backs: u64, touched: Vec<(u64, u64)>, pending: Vec<u8>, pairs: Vec<(u64, u64, u64)>, cut: Vec<(u64, Vec<u64>, i64)> }
+/// A row has room for a number below 256 that says whose it is.
+const MOST_WRITERS: u64 = 250
+/// Where a row or table is that is no longer there.
+priv const NOWHERE: u64 = std.u64.MAX
+
+priv fn Db.set_aside(mut db: Db) {
+    if db.writer == 0 { return }
+    db.others.push(Work { me: db.writer, pid: db.writer_pid, backs: db.backs, touched: std.mem.take(mut db.touched), pending: std.mem.take(mut db.pending), pairs: std.mem.take(mut db.pairs), cut: std.mem.take(mut db.cut) })
+    db.writer = 0
+    db.writer_pid = 0
+}
+/// Has what a transaction did at hand.
+fn Db.bring(mut db: Db, me: u64) {
+    if me == 0 || db.writer == me { return }
+    let .Some(i) = db.others.find_index({ w => w.me == me }) else { return }
+    db.set_aside()
+    let w = db.others.remove(i) ?? return
+    db.writer = w.me
+    db.writer_pid = w.pid
+    db.backs = w.backs
+    db.touched = std.mem.take(mut w.touched)
+    db.pending = std.mem.take(mut w.pending)
+    db.pairs = std.mem.take(mut w.pairs)
+    db.cut = std.mem.take(mut w.cut)
+}
+/// Begins a transaction that writes.
+fn Db.enter(mut db: Db, pid: i64) -> u64 {
+    db.set_aside()
+    db.last_tx += 1
+    db.writer = db.last_tx
+    db.writer_pid = pid
+    db.backs = 0
+    db.writer
+}
+/// The transactions that write, each with its connection.
+fn Db.open_ones(db: Db) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = [(w.me, w.pid) for w in db.others]
+    if db.writer != 0 { out.push((db.writer, db.writer_pid)) }
+    out
+}
+/// Whether no transaction has changed anything that is not confirmed.
+fn Db.calm(db: Db) -> bool { db.writer == 0 && db.others.len() == 0 }
+/// The connection of a transaction that goes on, or 0. Without a number any but that of `pid`.
+fn Db.goes_on(db: Db, tx: u64, pid: i64) -> i64 {
+    for (me, whose) in db.open_ones() { if whose != pid && (tx == 0 || me == tx) { return whose } }
+    0
+}
+/// How often a transaction went back to a savepoint. Whoever waits for one that did looks again.
+fn Db.backs_of(db: Db, tx: u64) -> u64 {
+    if db.writer == tx { return db.backs }
+    for w in db.others { if w.me == tx { return w.backs } }
+    0
+}
+/// The connection that keeps a transaction from writing at all, or 0. With `strict` nobody else may have changed anything, and with
+/// `keeps` it only wants to keep rows, which changes nothing for anybody.
+fn Db.barred(db: Db, me: u64, pid: i64, strict: bool, keeps: bool) -> i64 {
+    if db.alone != 0 && !keeps { return if db.alone == me { 0 } else { db.goes_on(db.alone, pid) } }
+    if strict && (me == 0 || db.alone != me) {
+        if db.writer != 0 && db.writer_pid != pid && !db.idle_turn() { return db.writer_pid }
+        for w in db.others { if w.pid != pid && w.touched.len() + w.pending.len() + w.cut.len() > 0 { return w.pid } }
+    }
+    if me == 0 && db.others.len() + 1 >= MOST_WRITERS { return db.goes_on(0, pid) }
+    0
+}
+/// The transaction whose turn it is to change what tables are is someone else's.
+fn Db.shaped_by_other(db: Db, me: u64) -> bool { db.shaper != 0 && db.shaper != me }
+/// The sequences as a transaction sees them: with the numbers of now, and without what is not confirmed about the rest of them.
+fn Db.sequences_for(db: Db, me: u64) -> Vec<Sequence> {
+    if !db.shaped_by_other(me) { return db.sequences.clone() }
+    let out: Vec<Sequence> = []
+    for o in db.was { if db.sequences.find_index({ q => q.oid == o.oid && q.version == o.version }) is .Some(i) { out.push(db.sequences[i].clone()) } else { out.push(o.clone()) } }
+    out
+}
+/// Numbers that were taken are gone, also when the statement failed.
+fn Db.keep_numbers(mut db: Db, all: Vec<Sequence>, me: u64) {
+    let other = db.shaped_by_other(me)
+    for q in all { if db.sequences.find_index({ o => o.oid == q.oid && (!other || o.version == q.version) }) is .Some(i) { db.sequences[i] = q.clone() } }
+}
+/// Whether the log may say how a sequence is now, or that is for the one who changes it.
+fn Db.may_tell(db: Db, q: Sequence, me: u64) -> bool { !db.shaped_by_other(me) || db.was.any({ o => o.oid == q.oid && o.version == q.version }) }
+
+// -- what moves --------------------------------------------------------------
+
+/// Keeps some of the tables. What transactions remember by the places of tables follows.
+fn Db.keep_tables(mut db: Db, keep: Vec<bool>) {
+    if keep.all({ k => k }) { return }
+    let to: Vec<u64> = []
+    let n: u64 = 0
+    for k in keep { if k { to.push(n); n += 1 } else { to.push(NOWHERE) } }
+    let i: u64 = 0
+    let left: Vec<Table> = []
+    let all = std.mem.take(mut db.tables)
+    for t in move all { if keep[i] { left.push(move t) }; i += 1 }
+    db.tables = move left
+    for i in 0..db.touched.len() { db.touched[i].0 = to[db.touched[i].0] }
+    for i in 0..db.pairs.len() { db.pairs[i].1 = to[db.pairs[i].1] }
+    for i in 0..db.cut.len() { db.cut[i].1 = [to[t] for t in db.cut[i].1 if to[t] != NOWHERE] }
+    for w in 0..db.others.len() {
+        for i in 0..db.others[w].touched.len() { let t = db.others[w].touched[i].0; if t != NOWHERE { db.others[w].touched[i].0 = to[t] } }
+        for i in 0..db.others[w].pairs.len() { let t = db.others[w].pairs[i].1; if t != NOWHERE { db.others[w].pairs[i].1 = to[t] } }
+        for i in 0..db.others[w].cut.len() { db.others[w].cut[i].1 = [to[t] for t in db.others[w].cut[i].1 if to[t] != NOWHERE] }
+    }
+}
+/// Drops removed rows once they are many. Only when a transaction has just ended, since rows move.
+fn Db.sweep(mut db: Db, at: u64) {
+    if db.tables[at].dead < 64 || db.tables[at].dead * 2 < db.tables[at].rows.len() { return }
+    if db.tables[at].by.len() == 0 { db.tables[at].tidy(); db.tables[at].reindex(); return }
+    let to: Vec<u32> = []
+    let n: u32 = 0
+    for p in 0..db.tables[at].rows.len() { to.push(n); if db.tables[at].row_gone(p) != REMOVED { n += 1 } }
+    db.tables[at].tidy()
+    db.tables[at].reindex()
+    for w in 0..db.others.len() {
+        for i in 0..db.others[w].touched.len() { let (t, p) = db.others[w].touched[i]; if t == at { db.others[w].touched[i].1 = to[p].to_u64() } }
+        for i in 0..db.others[w].pairs.len() { let (_, t, p) = db.others[w].pairs[i]; if t == at { db.others[w].pairs[i].2 = to[p].to_u64() } }
+    }
+}
+
+// -- waiting for rows --------------------------------------------------------
+
+/// Waits until a transaction is over, or goes back to a savepoint.
+fn Ctx.awaits(mut c: Ctx, db: Db, tx: u64) fails { SqlError } {
+    fail c.waits(WRITER, (db.backs_of(tx) << 44 | tx).to_i64(), false)
+}
+/// A place in the line for a row that another transaction has. When that ends, only the first one tries again, and the others
+/// wait for it: `id` follows the row, which has another number after each change.
+pub struct Place { pid: i64, oid: i64, id: u64 }
+/// Waits for the transaction that changed a row.
+fn Ctx.awaits_row(mut c: Ctx, db: Db, at: u64, p: u64, by: u64) fails { SqlError } {
+    let t = db.tables[at]
+    c.lines_up = .Some(Place { pid: c.pid, oid: t.oid, id: t.id_of(t.same_key(p, by) ?? p) })
+    c.awaits(db, by)?
+}
+fn Db.line_up(mut db: Db, x: Place) {
+    if db.line.any({ y => y.pid == x.pid && y.oid == x.oid && y.id == x.id }) { return }
+    db.leave_line(x.pid)
+    db.line.push(x.clone())
+}
+fn Db.leave_line(mut db: Db, pid: i64) { if db.line.len() > 0 { db.line.retain({ y => y.pid != pid }) } }
+/// Who is before a connection in the line for a row, or has the row by now, or 0.
+fn Db.ahead(db: Db, pid: i64) -> i64 {
+    let .Some(i) = db.line.find_index({ y => y.pid == pid }) else { return 0 }
+    let (oid, id) = (db.line[i].oid, db.line[i].id)
+    for j in 0..i { if db.line[j].oid == oid && db.line[j].id == id { return db.line[j].pid } }
+    for t in db.tables { if t.oid == oid { if t.place(id) is .Some(p) { let by = t.disputed(p, 0); if by != 0 { return db.goes_on(by, pid) } } } }
+    0
+}
+/// Waits for all others that changed rows of a table.
+fn Ctx.awaits_table(mut c: Ctx, db: Db, at: u64) fails { SqlError } { for b in db.tables[at].by { if b != 0 && b != c.me { c.awaits(db, b)? } } }
+/// The other transaction that made a row or is taking it away, or 0. One that it made and took away can come back with a savepoint.
+fn Table.disputed(t: Table, p: u64, me: u64) -> u64 {
+    let (made, gone) = (t.row_made(p), t.row_gone(p))
+    if gone == REMOVED { return 0 }
+    if made != 0 && made != me { return made }
+    if gone != 0 && gone != me { gone } else { 0 }
+}
+/// Where the row is that another transaction put in the place of one, when it kept all keys that others can point at.
+fn Table.same_key(t: Table, p: u64, by: u64) -> Option<u64> {
+    let place: Option<u64> = .None
+    for i in t.indexes {
+        if !i.unique || !i.whole() || i.idle() { continue }
+        let .Some(key) = i.key(t.values_at(p)) else { continue }
+        let .Some(q) = t.find(i, key).find({ q => t.row_made(q) == by && t.row_gone(q) == 0 }) else { return .None }
+        place = .Some(q)
+    }
+    place
+}
+/// How strongly a change holds a row: others may go on pointing at it while its keys stay.
+fn Table.force_of_change(t: Table, was: Vec<Value>, now: Vec<Value>) -> u64 {
+    if t.indexes.any({ i => i.unique && i.whole() && !i.idle() && i.key(was) != i.key(now) }) { TO_REMOVE } else { TO_CHANGE }
+}
+/// A statement that has to wait starts over, and keeps the rows that it changed for itself until then. With `all`, nobody writes to
+/// the tables either that it added rows to.
+fn Db.remember(mut db: Db, me: u64, from_: u64, pid: i64, all: bool) needs { Machine } {
+    if db.writer != me || db.touched.len() <= from_ { return }
+    let k = std.mem.take(mut db.claims) ?? Claims { of: std.Map.new(), n: Machine.now().to_u64() }
+    for i in from_..db.touched.len() {
+        let (at, p) = db.touched[i]
+        if at >= db.tables.len() || db.tables[at].temp != 0 { continue }
+        let oid = db.tables[at].oid
+        if db.tables[at].row_made(p) == me {
+            if all && !db.locks.any({ l => l.space == TABLES && l.key == oid && l.pid == pid && l.mode == EXCLUSIVE }) { db.locks.push(Lock { space: TABLES, key: oid, pid, count: 1, xact: true, mode: EXCLUSIVE }) }
+            continue
+        }
+        if db.tables[at].row_gone(p) == me { k.keep(pid, oid, db.tables[at].id_of(p).to_i64(), if db.tables[at].same_key(p, me).is_some() { TO_CHANGE } else { TO_REMOVE }) }
+    }
+    db.claims = .Some(move k)
+}
+/// Keeps the row that a foreign key points at, as long as others could take it away before the transaction ends.
+fn Ctx.leans_on(mut c: Ctx, t: Table, p: u64) needs { Machine } fails { SqlError } {
+    if c.brief && c.claims.is_none() { return }
+    let (oid, id) = (t.oid, t.id_of(p).to_i64())
+    c.needs_row(oid, id, KEY_SHARE)?
+    if c.brief || t.temp != 0 { return }
+    let k = std.mem.take(mut c.claims) ?? Claims { of: std.Map.new(), n: Machine.now().to_u64() }
+    k.keep(c.pid, oid, id, KEY_SHARE)
+    c.claims = .Some(move k)
+}
+
+// -- locks of tables ---------------------------------------------------------
+
+/// The modes of Postgres, from 1 for ACCESS SHARE to 8 for ACCESS EXCLUSIVE.
+const ROW_SHARE: u64 = 2
+const ROW_EXCLUSIVE: u64 = 3
+const SHARE_LOCK: u64 = 5
+const SHARE_ROW: u64 = 6
+const EXCLUSIVE: u64 = 7
+const ACCESS_EXCLUSIVE: u64 = 8
+const MODES: [str; 9] = ["", "AccessShareLock", "RowShareLock", "RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"]
+/// Which others each of them cannot be with, as bits.
+priv const CLASHES: [u64; 9] = [0, 256, 384, 480, 496, 472, 504, 508, 510]
+/// What a connection waits for when that is a table, with the mode added.
+const TABLE_MODE: i64 = std.i64.MIN + 4
+/// Who has a table so that `pid` cannot have it in this mode, or 0.
+fn table_holder(locks: Vec<Lock>, oid: i64, mode: u64, pid: i64) -> i64 {
+    for l in locks { if l.space == TABLES && l.key == oid && l.pid != pid && CLASHES[mode] >> l.mode & 1 == 1 { return l.pid } }
+    0
+}
+fn Ctx.takes_oid(mut c: Ctx, oid: i64, mode: u64) fails { SqlError } {
+    if table_holder(c.locks, oid, mode, c.pid) != 0 {
+        fail c.waits(TABLE_MODE + mode.to_i64(), oid, false)
+    }
+    let pid = c.pid
+    if !c.locks.any({ l => l.space == TABLES && l.key == oid && l.pid == pid && l.mode == mode }) { c.locks.push(Lock { space: TABLES, key: oid, pid, count: 1, xact: true, mode }) }
+}
+/// Takes a table until the transaction ends. Nobody else has one that is temporary.
+fn Ctx.takes(mut c: Ctx, db: Db, at: u64, mode: u64) fails { SqlError } { if db.tables[at].temp == 0 { c.takes_oid(db.tables[at].oid, mode)? } }
+
+// -- changes of what tables are ----------------------------------------------
+
+/// Whether all that a statement can change is rows.
+fn only_rows(st: Statement) -> bool {
+    match st {
+        .Insert { .. } | .Update { .. } | .Delete { .. } | .Merge { .. } | .Select(_) | .Locking { .. } | .LockTable { .. } | .CopyRows(_) => true,
+        .Dynamic { st: inner, .. } => only_rows(inner), .Explain(x) => only_rows(x.st), .Declare(d) => only_rows(d.st),
+        .Copy(s) => if s.query is .Some(q) { only_rows(q) } else { true },
+        .With { parts, st: inner, .. } => only_rows(inner) && parts.all({ x => if x.st is .Some(y) { only_rows(y) } else { true } }),
+        _ => false,
+    }
+}
+/// Takes the turn to change what tables are.
+fn Ctx.shapes(mut c: Ctx, mut db: Db) fails { SqlError } {
+    if db.shaper == c.me || c.me == 0 { return }
+    if db.shaper != 0 { c.awaits(db, db.shaper)? }
+    db.shaper = c.me
+    db.was = db.sequences.clone()
+}
+/// Nobody else may be at work in the tables that a statement replaced or dropped, nor change what a new foreign key points at.
+/// This is asked when it is done, since only then all of them are known.
+fn Ctx.had_alone(mut c: Ctx, db: Db, mode: u64) fails { SqlError } {
+    for i in 0..db.tables.len() { if db.tables[i].gone == c.me { c.takes(db, i, mode)? } }
+    for i in 0..db.tables.len() {
+        if db.tables[i].made != c.me || db.tables[i].foreign.len() == 0 { continue }
+        let oid = db.tables[i].oid
+        for f in db.tables[i].foreign {
+            if f.target == oid || db.tables.any({ t => t.gone == c.me && t.oid == oid && t.foreign.any({ g => g.oid == f.oid }) }) { continue }
+            if db.table_of(f.target, c.me) is .Some(there) && db.tables[there].made != c.me { c.takes(db, there, SHARE_ROW)? }
+        }
+    }
+}

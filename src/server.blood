@@ -16,6 +16,8 @@ struct Conn {
     session: Session, secret: i64 = 0, slot: u64 = 0, sql: str = "",
     /// It waits for the transaction of another connection to end.
     parked: bool = false,
+    /// The connection that it waited for when it was last looked at.
+    behind: i64 = 0,
     /// Since when it waits for that, or for its client. The time of its entry in `Server.timers`, or 0.
     since_when: i64 = 0, timer: i64 = 0,
     /// It lets others go first, and has more to do.
@@ -23,6 +25,8 @@ struct Conn {
     portals: Map<str, Portal>,
     /// The portal that is being run, and how many rows were asked for. Its answer ends without `ReadyForQuery`.
     executing: Option<(str, u64)> = .None,
+    /// The end of its message waits for another transaction, as in `wind_up`.
+    ending: Option<(bool, str)> = .None,
     /// What is left to do of its statement, once nobody uses the database that it drops, and until when it waits for that.
     owed: Option<(Answer, Errand, i64)> = .None,
     /// Whether the last message was one for prepared statements.
@@ -288,10 +292,10 @@ fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
                 if c.session.asked == 0 { c.session.asked = Machine.now() }
                 if c.session.must_wait(s.slots[c.slot].db[0]) {
                     if s.goes_round(c) { s.failed(mut c, SqlError { code: "40P01", msg: "deadlock detected", detail: "This connection and the one it waits for wait for each other." }); continue }
-                    if !c.parked { c.parked = true; c.since_when = Machine.now(); s.parked.push(c.fd) }
+                    if !c.parked { c.parked = true; c.behind = c.session.waits_for(s.slots[c.slot].db[0]); c.since_when = Machine.now(); s.parked.push(c.fd) }
                     return
                 }
-                if c.executing is .Some((name, most)) { s.execute(mut c, name.clone(), most) } else { s.statement(mut c) }
+                if c.ending is .Some((sync, tag)) { s.wind_up(mut c, sync, tag.clone()) } else if c.executing is .Some((name, most)) { s.execute(mut c, name.clone(), most) } else { s.statement(mut c) }
             }
             .Streaming => { if !s.awakes(mut c) { return }; let more = s.pump(mut c); if c.phase is .Streaming && !s.message(mut c) && !more { return } }
             _ => { c.deliver(); if !s.message(mut c) { return } }
@@ -396,13 +400,7 @@ priv fn Server.message(mut s: Server, mut c: Conn) -> bool needs { Machine } {
         'X' => { c.closing = true }
         'S' => {
             c.phase = .Ready
-            let got: Result<(), SqlError> = try c.session.finish(mut s.slots[c.slot].db[0], mut s.shared)
-            say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
-            if got is .Err(e) { c.session.failed(mut s.slots[c.slot].db[0]); say_error(mut c.outbox, "ERROR", e, "") }
-            s.hand_round(mut c)
-            c.deliver()
-            if c.session.state is .Idle && c.portals.len() > 0 { c.portals = Map.new() }
-            say_ready(mut c.outbox, c.session)
+            s.wind_up(mut c, true, "")
         }
         // What is left of a COPY that failed.
         'd' | 'c' | 'f' => {}
@@ -582,10 +580,28 @@ priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
         say_copied(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)?
         say_rows(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)
         // The last one is confirmed only when it is on disk.
-        if c.session.waiting.len() == 0 { c.session.finish(mut s.slots[c.slot].db[0], mut s.shared)?; say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) }) }
+        if c.session.waiting.len() == 0 { s.wind_up(mut c, false, a.tag); return }
         say_tag(mut c.outbox, a.tag)
     }
-    match got { .Err(e) => s.failed(mut c, e), .Ok(_) => if c.session.waiting.len() == 0 { s.done(mut c) } }
+    if got is .Err(e) { s.failed(mut c, e) }
+}
+/// Confirms what the server began for a message, which can have to wait for others. Then this comes again. `sync`: the message was `Sync`, and
+/// otherwise the last statement of a query, with its tag.
+priv fn Server.wind_up(mut s: Server, mut c: Conn, sync: bool, tag: str) needs { Machine } {
+    c.ending = .None
+    let got: Result<(), SqlError> = try c.session.finish(mut s.slots[c.slot].db[0], mut s.shared)
+    if got is .Err(e) && e.code == WAIT { c.ending = .Some((sync, tag.clone())); c.phase = .Running; return }
+    c.session.asked = 0
+    c.session.used = 0
+    if !sync && got is .Err(e) { s.failed(mut c, e); return }
+    say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
+    if !sync { say_tag(mut c.outbox, tag); s.done(mut c); return }
+    c.phase = .Ready
+    if got is .Err(e) { c.session.failed(mut s.slots[c.slot].db[0]); say_error(mut c.outbox, "ERROR", e, "") }
+    s.hand_round(mut c)
+    c.deliver()
+    if c.session.state is .Idle && c.portals.len() > 0 { c.portals = Map.new() }
+    say_ready(mut c.outbox, c.session)
 }
 /// Asks the client for the rows of a COPY.
 priv fn Conn.awaits(mut c: Conn, a: Answer) -> bool {
@@ -597,6 +613,7 @@ priv fn Conn.awaits(mut c: Conn, a: Answer) -> bool {
     true
 }
 fn Server.failed(mut s: Server, mut c: Conn, e: SqlError) {
+    c.ending = .None
     if s.slots[c.slot].asleep() { let none = Db { name: "", path: "" }; c.session.failed(mut none) } else { c.session.failed(mut s.slots[c.slot].db[0]) }
     say_notices(mut c.outbox, Answer { tag: "", notices: std.mem.take(mut c.session.said) })
     if e.code == "57P01" { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; return }
@@ -619,6 +636,7 @@ fn Server.give_up(mut s: Server, mut c: Conn, e: SqlError) {
     c.session.used = 0
     c.session.naps = []
     c.session.looks = []
+    c.session.lapsed = 0
     c.session.owes = false
     c.owed = .None
     s.failed(mut c, e)
@@ -639,7 +657,7 @@ priv fn Conn.due(c: Conn) -> Option<(i64, SqlError)> {
     if c.parked {
         let (whole, lock) = (s.limit("statement_timeout", 0), if s.sleeps().is_some() { 0 } else { s.patience ?? s.limit("lock_timeout", 0) })
         let (a, b) = (s.asked + whole * 1000, c.since_when + lock * 1000)
-        if lock > 0 && (whole == 0 || b <= a) { return .Some((b, bad("55P03", "canceling statement due to lock timeout"))) }
+        if lock > 0 && (whole == 0 || b <= a) { return .Some((b, lapsed_wait())) }
         return if whole > 0 { .Some((a, bad("57014", "canceling statement due to statement timeout"))) } else { .None }
     }
     if !(c.phase is .Ready | .Skipping) || c.yields { return .None }
@@ -673,7 +691,14 @@ fn Server.expire(mut s: Server, now: i64) needs { Machine } {
                 s.parked.retain({ p => p != fd })
                 s.woken.push(fd)
             } else if c.parked && c.session.sleeps().is_some() && !(c.due() is .Some((when, _)) && when <= now) { s.arm(mut c) } else if c.due() is .Some((when, e)) {
-                if when > now { s.arm(mut c) } else if c.phase is .Streaming && !c.wal[0].asked { s.poke(mut c); s.arm(mut c) } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
+                if when > now { s.arm(mut c) } else if c.phase is .Streaming && !c.wal[0].asked { s.poke(mut c); s.arm(mut c) } else if c.parked && c.session.guarded && e.code == "55P03" {
+                    // It starts over, and its handler gets to know.
+                    c.session.lapsed += 1
+                    c.parked = false
+                    c.session.wants = .None
+                    s.parked.retain({ p => p != fd })
+                    s.woken.push(fd)
+                } else if c.parked { s.give_up(mut c, e.clone()) } else { say_error(mut c.outbox, "FATAL", e, ""); c.closing = true; s.woken.push(fd) }
             } else if s.nap > 0 && c.can_rest() { rests = c.since_when + s.nap <= now; if !rests { s.arm(mut c) } }
         }
         s.conns.insert(fd, move c)
@@ -709,7 +734,10 @@ fn Server.next_freed(mut s: Server) -> Option<i32> {
     for i in 0..s.parked.len() {
         let id = s.parked[i]
         let .Some(c) = s.conns.remove(id) else { let _ = s.parked.remove(i) ?? 0; return s.next_freed() }
-        let free = !c.session.must_wait(s.slots[c.slot].db[0])
+        // Once the one that it waited for has ended, it can wait for the next one, and that one for it.
+        let now = c.session.waits_for(s.slots[c.slot].db[0])
+        let free = now == 0 || (now != c.behind && s.goes_round(c))
+        c.behind = now
         if free { c.parked = false; let _ = s.parked.remove(i) ?? 0 }
         s.conns.insert(id, move c)
         if free { return .Some(id) }

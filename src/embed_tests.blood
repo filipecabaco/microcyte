@@ -104,6 +104,8 @@ test "embedded connections take turns, and one that is bound to a database gets 
     assert ask(mut e, mut disk, 1, "create table t(n int)") == "CZ"
     assert ask(mut e, mut disk, 1, "begin") == "CZ"
     assert ask(mut e, mut disk, 1, "insert into t values (1)") == "CZ"
+    assert ask(mut e, mut disk, 2, "insert into t values (1)") == "CZ"
+    assert ask(mut e, mut disk, 1, "lock table t") == "CZ"
     assert ask(mut e, mut disk, 2, "insert into t values (2)") == ""
     assert e.server.next_freed().is_none()
     assert ask(mut e, mut disk, 1, "commit") == "CZ"
@@ -112,14 +114,14 @@ test "embedded connections take turns, and one that is bound to a database gets 
     save_all(mut e, mut disk)
     assert heard(mut e, 2) == "CZ"
     // One that leaves in the middle of a transaction lets go of it.
-    assert ask(mut e, mut disk, 2, "begin; delete from t") == "CCZ"
+    assert ask(mut e, mut disk, 2, "begin; delete from t; lock table t") == "CCCZ"
     assert ask(mut e, mut disk, 1, "insert into t values (3)") == ""
     e.quit(2)
     assert e.server.next_freed() == .Some(1)
     let _ = e.feed(1, [], 0)
     save_all(mut e, mut disk)
     assert heard(mut e, 1) == "CZ"
-    assert ask(mut e, mut disk, 1, "select sum(n) from t") == "D(6)CZ"
+    assert ask(mut e, mut disk, 1, "select sum(n) from t") == "D(7)CZ"
 
     assert ask(mut e, mut disk, 1, "create database mine") == "CZ"
     e.connect(3, "mine")

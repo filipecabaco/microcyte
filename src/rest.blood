@@ -80,7 +80,7 @@ priv fn unpack(id: i32, move r: Rest) -> Conn {
 
 /// Whether nothing is in memory that is not in the file too.
 priv fn Db.can_rest(db: Db) -> bool {
-    db.writer == 0 && db.news.len() == 0 && db.locks.len() == 0 && !db.keeps_rows() && db.pending.len() == 0 && !db.tables.any({ t => t.temp != 0 }) && !db.sequences.any({ q => q.changed || q.temp != 0 }) && !db.objects.any({ o => o.temp })
+    db.calm() && db.news.len() == 0 && db.locks.len() == 0 && !db.keeps_rows() && db.pending.len() == 0 && !db.tables.any({ t => t.temp != 0 }) && !db.sequences.any({ q => q.changed || q.temp != 0 }) && !db.objects.any({ o => o.temp })
 }
 /// Has a database in memory for what comes next.
 fn Server.rouse(mut s: Server, at: u64) needs { Machine } fails { SqlError } {

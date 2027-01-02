@@ -18,7 +18,8 @@ pub struct Ctx {
     /// Which statements on which tables are running the rules for them.
     firing: Vec<(i64, str)> = [],
     /// Locks by number, and the one that has to be waited for. Settings that the statement made.
-    locks: Vec<Lock> = [], claims: Option<Claims> = .None, wants: Option<(i64, i64)> = .None, shares: bool = false, assigned: Vec<(str, str, bool)> = [],
+    /// `brief`: the transaction ends with the statement.
+    locks: Vec<Lock> = [], claims: Option<Claims> = .None, brief: bool = false, lines_up: Option<Place> = .None, wants: Option<(i64, i64)> = .None, shares: bool = false, assigned: Vec<(str, str, bool)> = [],
     /// The numbers that this connection took from sequences, the latest last.
     /// The last part says that it was taken with `nextval`.
     drawn_from: Vec<(i64, i64, bool)> = [],
@@ -29,6 +30,8 @@ pub struct Ctx {
     /// Until when each `pg_sleep` of the statement sleeps, and how many of them were met since it started over.
     /// The same for when it looked at the clock: it goes the same way again. `asked` is when the statement arrived.
     naps: Vec<i64> = [], napped: u64 = 0, looks: Vec<i64> = [], looked: u64 = 0, asked: i64 = 0,
+    /// How many waits for locks took too long and are still to be met again, and whether there is a handler around where it waits now.
+    lapses: u64 = 0, guarded: bool = false,
     /// What domains ask of values, once it was needed.
     guards: Vec<Guarding> = [],
     /// What the client sent with COPY, its rows while they are stored, and which of them is the turn of.
@@ -435,6 +438,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
             if c.who.limited && !(f is .Nextval && vs.len() > 1) && c.who.has(db, "S", oid, c.me) & needs == 0 { fail no_right("sequence ${c.sequences[i].name}") }
             if c.read_only && !(f is .Currval) { fail bad("25006", "cannot execute ${if f is .Nextval { "nextval" } else { "setval" }}() in a read-only transaction") }
             if f is .Currval { for (q, last, _) in c.drawn_from { if q == oid { return .Int(last) } }; fail bad("55000", "currval of sequence \"${c.sequences[i].name}\" is not yet defined in this session") }
+            if db.shaped_by_other(c.me) { let v = c.sequences[i].version; if !db.sequences.any({ q => q.oid == oid && q.version == v && q.gone == 0 }) { c.awaits(db, db.shaper)? } }
             let counts = !(vs.len() > 2 && vs[2] is .Bool(false))
             let next = if f is .Nextval { c.sequences[i].next()? } else { c.sequences[i].jump(n, counts)?; n }
             if f is .Nextval { c.drawn_from.retain({ d => d.0 != oid }); c.drawn_from.push((oid, next, true)) } else if counts { if c.drawn_from.find_index({ d => d.0 == oid }) is .Some(k) { c.drawn_from[k].1 = next } else { c.drawn_from.push((oid, next, false)) } }
