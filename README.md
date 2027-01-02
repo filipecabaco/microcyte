@@ -116,14 +116,6 @@ column lists, row filters, schemas and `publish_via_partition_root`, and `REPLIC
   `max_slot_wal_keep_size`.
 - There is no initial snapshot to import: read the tables after the slot is there.
 
-## With Supabase
-
-The migrations of Supabase's services run here and on Postgres 18 with the same result: 78 of Auth, 83 of Storage and 101 of Realtime.
-
-Of Realtime, its own modules for subscriptions, polling of changes, slots and decoding also run against microcyte: inserts, updates
-and deletes reach the subscribers that the policies let see them, and messages sent from the database arrive over a replication
-connection. The services as a whole have not been run yet.
-
 ## With Ecto and Phoenix
 
 A generated Phoenix app (`phx.gen.auth` and two more resources) migrates, and its 146 tests pass, on the
