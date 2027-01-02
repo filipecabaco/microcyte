@@ -130,8 +130,8 @@ native build and on the WebAssembly one.
 The same migrations also run once for each of 20 tenants with Ecto's `prefix`, each tenant in a schema of its
 own, with the same results as on Postgres.
 
-Of the integration tests of `ecto_sql` 3.15.0, 493 of 495 pass here, with 8 more left out. The other two expect a server
-that asks for passwords, which this run did not have.
+Of the integration tests of `ecto_sql` 3.15.0, 494 of 495 pass here on a server that asks for passwords, with 8 more left out. The
+other one connects to a database of somebody else, which microcyte refuses.
 
 ## Measured on an Apple laptop, January 2027
 
@@ -255,9 +255,10 @@ Something that is not supported is an error that says so, not another answer.
 - `CLUSTER` does not reorder a table. GIN and GiST indexes are accepted, and searches do not use them.
 - When a window frame leaves rows behind, only `count` and `sum` of small integers take them away again. Other
   aggregates start over for each row, so a wide sliding frame over many rows can take too long, which is an error.
-- An index serves `=`, `IN` and `= ANY` on its first parts, a range on the part after them, and `ORDER BY` with `LIMIT`. One on
-  an expression or with a `WHERE` serves only `=`, and the latter when the query has the same condition. Conditions outside of a
-  view are not looked up inside of it. Everything else reads the whole table.
+- An index serves `=`, `IN` and `= ANY` on its first parts, a range on the part after them, and `ORDER BY` with `LIMIT`
+  in one direction, with nulls where Postgres puts them by itself, and not for arrays. One on an expression or with
+  a `WHERE` serves only `=`, and the latter when the query has the same condition. Conditions outside of a view are not looked up
+  inside of it. Everything else reads the whole table.
 - One statement runs at a time on each thread, and a running one cannot be cancelled. It ends at its limits: see above.
 - A database is held in memory while its connections are busy. Connections with prepared statements keep a little more when they rest.
 

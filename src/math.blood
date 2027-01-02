@@ -199,6 +199,8 @@ priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { Sql
     }
     // As text has the spaces at its end, and as anything else it does not.
     if v is .Padded(s) { return if to.is(.Unknown) { text(s) } else if to.is_text() { .Text(unpadded(s)) } else { read_typed(db, s, to, me)? } }
+    // Turned into a text, unlike when it is shown, an address always says how many bits count.
+    if v is .Bytes(b) && from.base().is(.Inet) && (to.is_text() || to.is(.Citext)) { return recast(db, .Text(show_address(b, ty(.Cidr))), ty(.Text), to, me)? }
     if to.is(.Bpchar) { return .Padded(show_typed(db, v, from, me)) }
     if v is .Cased(s) { return if to.is_text() { text(s) } else { read_typed(db, s, to, me)? } }
     if to.is(.Citext) { return .Cased(show_typed(db, v, from, me)) }

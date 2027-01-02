@@ -140,14 +140,14 @@ fn Table.primary(t: Table) -> Option<u64> { t.indexes.find_index({ i => i.primar
 fn Index.new(name: str, oid: i64, move columns: Vec<u64>, unique: bool, primary: bool, constraint_oid: i64) -> Index {
     Index { name: name.clone(), oid, columns: move columns, unique, primary, constraint: constraint_oid != 0, constraint_oid, places: std.Map.new<Vec<u8>, Vec<u64>>() }
 }
-/// The key of a row in an index. Rows with a null in it are not in the index.
+/// The key that no other row may have in a unique index. With a null in it others may, unless it says `NULLS NOT DISTINCT`.
 fn Index.key(i: Index, values: [Value]) -> Option<Vec<u8>> {
     if !i.whole() || i.idle() { return .None }
     let out: Vec<u8> = []
     let nulls = i.state.contains("n")
     for c in i.columns {
         if values[c].is_null() && !nulls { return .None }
-        push_key(mut out, values[c])
+        push_index_key(mut out, values[c])
     }
     .Some(move out)
 }

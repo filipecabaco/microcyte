@@ -185,30 +185,31 @@ fn Table.sort_rows(mut t: Table) {
 
 const PIECE: u64 = 504
 
-/// The key of a row that is in the table, or `.None` with a null in it.
+/// The key of a row that is in the table, also with nulls in it.
 priv fn Table.key_in(t: Table, i: Index, p: u64) -> Option<Vec<u8>> {
     let spot = t.rows.spot(p)
     let b: [u8] = t.blocks[block_of(spot)]
-    raw_key(b, place_in(b, spot), i.columns, i.state.contains("n")) catch { std.Malformed { .. } => .None }
+    .Some(raw_key(b, place_in(b, spot), i.columns) catch { std.Malformed { .. } => return .None })
 }
-priv fn raw_key(b: [u8], from: u64, columns: Vec<u64>, nulls: bool) -> Option<Vec<u8>> fails { std.Malformed } {
+priv fn raw_key(b: [u8], from: u64, columns: Vec<u64>) -> Vec<u8> fails { std.Malformed } {
     let out: Vec<u8> = Vec.with_capacity<u8>(columns.len() * 12)
     let s = Scan { at: from }
     let n = s.count(b)?
     let begin = s.at
     let next: u64 = 0
     for c in columns {
-        if c >= n { return .None }
+        // A row from before the column was there.
+        if c >= n { out.push(NULL_KEY); continue }
         if c < next { s.at = begin; next = 0 }
         while next < c { s.skip(b)?; next += 1 }
         next += 1
         match b[s.at] {
-            0 => { if !nulls { return .None }; out.push(0); s.at += 1 }
+            0 => { out.push(NULL_KEY); s.at += 1 }
             6 => { s.at += 1; let size = s.count(b)?; out.push(6); out.push_bytes(b[s.at..s.at + size]); out.push(0); s.at += size }
             _ => { let v = s.value(b)?; push_key(mut out, v) }
         }
     }
-    .Some(move out)
+    out
 }
 /// Whether the row at `p` comes before those with this key, or with `after` also when it has that very key. The key can be
 /// one of only the first columns.
@@ -222,16 +223,25 @@ priv fn Table.is_before(t: Table, i: Index, p: u32, key: Vec<u8>, after: bool) -
 /// Compares the key of a row with another one, without making it. That is for numbers and texts, and `.None` for all else.
 priv fn against(b: [u8], from: u64, columns: Vec<u64>, key: [u8]) -> Option<std.Ordering> fails { std.Malformed } {
     let s = Scan { at: from }
-    let _ = s.count(b)?
+    let n = s.count(b)?
     let begin = s.at
     let next: u64 = 0
     let k: u64 = 0
     for c in columns {
         if k >= key.len() { return .Some(.Equal) }
+        if c >= n { if key[k] != NULL_KEY { return .Some(.Greater) }; k += 1; continue }
         if c < next { s.at = begin; next = 0 }
         while next < c { s.skip(b)?; next += 1 }
         next += 1
-        if s.at >= b.len() || key[k] != b[s.at] { return .None }
+        if s.at >= b.len() { return .None }
+        if b[s.at] == 0 || key[k] == NULL_KEY {
+            if b[s.at] != 0 { return .Some(.Less) }
+            if key[k] != NULL_KEY { return .Some(.Greater) }
+            s.at += 1
+            k += 1
+            continue
+        }
+        if key[k] != b[s.at] { return .None }
         match b[s.at] {
             3 => {
                 let .Int(n) = s.value(b)? else { return .None }

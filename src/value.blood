@@ -336,6 +336,10 @@ fn compare(a: Value, b: Value) -> std.Ordering {
 
 /// Bytes that are equal exactly when two values of one type are. Used to find rows and groups. For all but arrays they also
 /// come in the order of the values, and none is the beginning of another.
+/// How a null is in the key of an index: behind all values, as in an ascending order.
+const NULL_KEY: u8 = 255
+/// The key of a value in an index.
+fn push_index_key(mut out: Vec<u8>, v: Value) { if v.is_null() { out.push(NULL_KEY) } else { push_key(mut out, v) } }
 fn push_key(mut out: Vec<u8>, v: Value) {
     match v {
         .Null => out.push(0),
