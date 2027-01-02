@@ -761,8 +761,11 @@ fn Ctx.oper_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
     out
 }
 fn Ctx.cast_rows(c: Ctx, db: Db) -> Vec<Vec<Value>> {
-    [[.Int(o.oid), .Int(half(db, o.numbers, 0).oid()), .Int(half(db, o.numbers, 2).oid()), .Int(function_number(o.texts[0])),
+    let out: Vec<Vec<Value>> = []
+    for (oid, from, to, how, way) in CASTS { out.push([.Int(oid), .Int(from), .Int(to), .Int(how), .Text(way[0..1].clone()), .Text(way[1..2].clone())]) }
+    for o in db.objects_on(.Cast, 0, c.me) { out.push([.Int(o.oid), .Int(half(db, o.numbers, 0).oid()), .Int(half(db, o.numbers, 2).oid()), .Int(function_number(o.texts[0])),
         .Text(if o.numbers[4] == 101 { "e" } else if o.numbers[4] == 97 { "a" } else { "i" }),
-        .Text(if o.numbers[5] == 102 { "f" } else if o.numbers[5] == 98 { "b" } else { "i" })] for o in db.objects_on(.Cast, 0, c.me)]
+        .Text(if o.numbers[5] == 102 { "f" } else if o.numbers[5] == 98 { "b" } else { "i" })]) }
+    out
 }
 priv fn function_number(how: str) -> i64 { if how.starts_with("#") { std.num.parse_i64(how[1..how.len()]) ?? 0 } else { 0 } }

@@ -1,0 +1,76 @@
+namespace microcyte
+// The functions that every database has, as `pg_proc` tells of them. Programs look there for what they can use.
+// Which those are is in `function_data.blood`.
+
+/// Where a function is in `PROCS`, which goes by number.
+fn built_function(oid: i64) -> Option<u64> {
+    let (from, to) = (0u64, PROCS.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if PROCS[middle].0 == oid { return .Some(middle) }
+        if PROCS[middle].0 < oid { from = middle + 1 } else { to = middle }
+    }
+    .None
+}
+/// The numbers of the types that one takes.
+priv fn built_takes(i: u64) -> Vec<i64> { [std.num.parse_i64(w) ?? 0 for w in PROCS[i].2.split(" ") if w != ""] }
+/// Its arguments as `pg_get_function_arguments` shows them.
+fn Db.built_arguments(db: Db, i: u64, loose: bool, me: u64) -> str {
+    let out: Vec<str> = []
+    let all = built_takes(i)
+    for k in 0..all.len() {
+        let name = db.type_told(all[k], me)
+        out.push(if loose && PROCS[i].5 != 0 && k + 1 == all.len() { "VARIADIC $name" } else { move name })
+    }
+    std.text.join(out, if loose { ", " } else { "," })
+}
+fn Db.built_gives(db: Db, i: u64, me: u64) -> str { "${if PROCS[i].4.byte(2) == 't' { "SETOF " } else { "" }}${db.type_told(PROCS[i].3, me)}" }
+/// A type as `format_type` names it.
+priv fn Db.type_told(db: Db, oid: i64, me: u64) -> str { if db.type_at(oid) is .Some(t) { t.name() } else { db.type_shown(oid, me) } }
+/// As a `regproc`: with the schema when the name alone could be another one.
+fn built_name(i: u64) -> str {
+    let many: u64 = 0
+    for p in PROCS { if p.1 == PROCS[i].1 { many += 1 } }
+    if many == 1 { quote_name(PROCS[i].1) } else { "pg_catalog.${quote_name(PROCS[i].1)}" }
+}
+/// The numbers of all with that name.
+fn built_named(n: Name) -> Vec<i64> { if n.schema is "" | "pg_catalog" { [p.0 for p in PROCS if p.1 == n.name] } else { [] } }
+/// The number of the one that takes just these types, or 0.
+fn built_with(n: Name, types: Vec<Ty>) -> i64 {
+    for oid in built_named(n) { if built_function(oid) is .Some(i) { if built_takes(i) == [t.oid() for t in types] { return oid } } }
+    0
+}
+priv fn letter_of(s: str, at: u64) -> Value { .Text(s[at..at + 1].clone()) }
+/// The rows of pg_proc that every database has.
+fn built_lines(mut out: Vec<Vec<Value>>) {
+    for i in 0..PROCS.len() {
+        let (oid, name, _, gives, how, loose, inside) = PROCS[i]
+        let takes = built_takes(i)
+        let many = how.byte(2) == 't'
+        out.push([.Int(oid), .Text(name.clone()), .Int(CATALOG), .Int(10), .Int(if how.byte(5) == 'q' { 14 } else { 12 }), .Float(1.0), .Float(if many { 1000.0 } else { 0.0 }), .Int(loose),
+            letter_of(how, 0), .Bool(false), .Bool(false), .Bool(how.byte(1) == 't'), .Bool(many), letter_of(how, 3), letter_of(how, 4), .Int(takes.len().to_i64()), .Int(0), .Int(gives), .Array([Value.Int(x) for x in takes]),
+            .Null, .Null, .Null, .Null, .Text(if how.byte(0) == 'a' { "aggregate_dummy" } else if inside == "" { name.clone() } else { inside.clone() }), .Null, .Null, .Null, .Null])
+    }
+}
+/// Whether a call means a function that every database has, although somebody made one that takes the same arguments.
+/// Those come first, unless the other one fits better.
+fn built_first(name: str, given: Vec<Ty>, own: Vec<Ty>) -> bool {
+    if own.len() != given.len() { return false }
+    let mine = same_types(given, own)
+    for oid in built_named(plain(name)) {
+        let .Some(i) = built_function(oid) else { continue }
+        let takes: Vec<Ty> = [type_of_oid(x) ?? ty(.Void) for x in built_takes(i)]
+        if takes.len() != given.len() || takes.any({ t => t.is(.Void) || is_any(t) }) { continue }
+        if takes == own { return true }
+        let fits_ = true
+        for k in 0..given.len() { if !turns_into(given[k], takes[k]) { fits_ = false } }
+        let theirs = same_types(given, takes)
+        if !fits_ || theirs < mine { continue }
+        // A literal is a text rather than anything else.
+        let text_: bool = false
+        for k in 0..given.len() { if given[k].is(.Unknown) && takes[k].is_text() && !own[k].is_text() { text_ = true } }
+        if theirs > mine || text_ { return true }
+    }
+    false
+}
+priv fn same_types(a: Vec<Ty>, b: Vec<Ty>) -> u64 { [k for k in 0..a.len() if a[k].base() == b[k].base()].len() }

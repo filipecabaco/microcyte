@@ -50,6 +50,7 @@ priv fn system_layout(name: str) -> str {
         "pg_stat_replication" => "pid:i usesysid:o usename:N application_name:t client_addr:a client_hostname:t client_port:i backend_start:z backend_xmin:u state:t sent_lsn:l write_lsn:l flush_lsn:l replay_lsn:l write_lag:v flush_lag:v replay_lag:v sync_priority:i sync_state:t reply_time:z",
         "pg_stat_ssl" => "pid:i ssl:b version:t cipher:t bits:i client_dn:t client_serial:m issuer_dn:t",
         "pg_locks" => "locktype:t database:o relation:o page:i tuple:s virtualxid:t transactionid:u classid:o objid:o objsubid:s virtualtransaction:t pid:i mode:t granted:b fastpath:b waitstart:z",
+        "pg_stat_user_indexes" | "pg_stat_all_indexes" => "relid:o indexrelid:o schemaname:N relname:N indexrelname:N idx_scan:I last_idx_scan:z idx_tup_read:I idx_tup_fetch:I",
         "pg_stat_user_tables" | "pg_stat_all_tables" => "relid:o schemaname:N relname:N seq_scan:I last_seq_scan:z seq_tup_read:I idx_scan:I last_idx_scan:z idx_tup_fetch:I n_tup_ins:I n_tup_upd:I n_tup_del:I n_tup_hot_upd:I n_tup_newpage_upd:I n_live_tup:I n_dead_tup:I n_mod_since_analyze:I n_ins_since_vacuum:I last_vacuum:z last_autovacuum:z last_analyze:z last_autoanalyze:z vacuum_count:I autovacuum_count:I analyze_count:I autoanalyze_count:I total_vacuum_time:f total_autovacuum_time:f total_analyze_time:f total_autoanalyze_time:f",
         "pg_timezone_names" => "name:t abbrev:t utc_offset:S is_dst:b",
         "pg_timezone_abbrevs" => "abbrev:t utc_offset:S is_dst:b",
@@ -113,7 +114,7 @@ priv fn system_layout(name: str) -> str {
         "information_schema.views" => "table_catalog:N table_schema:N table_name:N view_definition:t check_option:t is_updatable:t is_insertable_into:t is_trigger_updatable:t is_trigger_deletable:t is_trigger_insertable_into:t",
         "pg_foreign_table" => "ftrelid:o ftserver:o ftoptions:T",
         "pg_foreign_server" => "oid:o srvname:N srvowner:o srvfdw:o srvtype:t srvversion:t srvacl:T srvoptions:T",
-        "pg_tablespace" => "oid:o spcname:N spcowner:o",
+        "pg_tablespace" => "oid:o spcname:N spcowner:o spcacl:T spcoptions:T",
         _ => "",
     }
 }
@@ -332,6 +333,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "pg_stat_activity" | "pg_stat_replication" | "pg_stat_ssl" => return c.busy_rows(name) catch { _ => [] },
         "pg_locks" => return c.lock_rows(db.open_ones()) catch { _ => [] },
         // How many rows there are is known, and nobody counts what is done with them.
+        "pg_stat_user_indexes" | "pg_stat_all_indexes" => c.pg_stat_user_indexes_lines(db, mine, mut out),
         "pg_stat_user_tables" | "pg_stat_all_tables" => c.pg_stat_user_tables_lines(db, mine, mut out),
         "pg_timezone_names" => c.pg_timezone_names_lines(mut out),
         "pg_timezone_abbrevs" => for z in ZONES { out.push([t(upper(z.0)), .Span(Span { us: z.1 * 60_000_000 }), .Bool(z.0.ends_with("dt") || z.0 is "west" | "bst" | "cest" | "mest" | "eest" | "msd" | "brst")]) },
@@ -346,7 +348,7 @@ priv fn raw_rows(c: Ctx, db: Db, name: str) -> Vec<Vec<Value>> {
         "information_schema.table_constraints" | "information_schema.key_column_usage" | "information_schema.referential_constraints" | "information_schema.constraint_column_usage" | "information_schema.constraint_table_usage" | "information_schema.check_constraints" => c.standard_table_constraints_lines(db, mine, name, mut out),
         "information_schema.domain_constraints" => c.standard_domain_constraints_lines(db, name, mut out),
         "information_schema.domains" => c.standard_domains_lines(db, mut out),
-        "pg_tablespace" => out.push([n(1663), t("pg_default"), n(OWNER)]),
+        "pg_tablespace" => for (oid, name) in [(1663i64, "pg_default"), (1664, "pg_global")] { out.push([n(oid), t(name), n(OWNER), NO, NO]) },
         _ => {}
     }
     out

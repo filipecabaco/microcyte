@@ -498,6 +498,7 @@ fn Parser.column_or_call(mut p: Parser) -> Expr fails { SqlError } {
     let args: Vec<Expr> = if star || p.sees(")") { [] } else { p.call_args()? }
     let order = p.order_by()?
     p.need(")")?
+    p.within_group(mut name, distinct, mut order)?
     let filter: Option<Expr> = .None
     if p.take("filter") {
         p.need("(")?
@@ -505,7 +506,6 @@ fn Parser.column_or_call(mut p: Parser) -> Expr fails { SqlError } {
         filter = .Some((p.expr()?))
         p.need(")")?
     }
-    if p.sees("within") { fail unsupported("WITHIN GROUP", p.pos().at) }
     let made = Expr.Call { name: move name, args: move args, star, distinct, order: move order, filter: move filter, pos }
     if p.take("over") { .Over { call: move made, window: p.over()? } } else { made }
 }
@@ -623,6 +623,7 @@ fn Parser.type_name(mut p: Parser) -> (Ty, i64, Name) fails { SqlError } {
     while p.take("[") { if p.words[p.i].token is .Number(_) { p.i += 1 }; p.need("]")?; array = true }
     let named = Name { schema: move schema, name: move w }
     let .Some(t) = known else { p.places.push((from, to, named.clone())); return (Ty { kind: .Named, array }, -1, move named) }
-    t.array = array
+    if array && t.is_vector() { fail unsupported("an array of ${t.name()}", pos.at) }
+    t.array = t.array || array
     (t, modifier, plain(""))
 }

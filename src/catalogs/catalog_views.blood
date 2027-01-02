@@ -51,6 +51,14 @@ fn Ctx.pg_tables_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>)
         }
     }
 }
+/// The rows of pg_stat_user_indexes, pg_stat_all_indexes. Nobody counts how often an index is used.
+fn Ctx.pg_stat_user_indexes_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
+    for i in mine {
+        let x = db.tables[i]
+        if !(x.kind is "" | "m") || db.split_of(x.oid, c.me).is_some() { continue }
+        for k in x.indexes { out.push([n(x.oid), n(k.oid), .Text(db.schema_name(x.schema)), t(x.name), t(k.name), n(0), NO, n(0), n(0)]) }
+    }
+}
 /// The rows of pg_stat_user_tables, pg_stat_all_tables.
 fn Ctx.pg_stat_user_tables_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
     for i in mine {

@@ -408,7 +408,7 @@ priv fn Ctx.group(mut c: Ctx, db: Db, g: GroupPlan, move rows: Vec<Vec<Value>>) 
                 if !tallies[at][i].had.insert(move key) { continue }
             }
             // What is put in order later keeps what it is ordered by behind it.
-            if s.f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own {
+            if s.f.keeps() {
                 if s.f is .StringAgg && args[0].is_null() { continue }
                 for i in 0..s.order.len() { args.push(c.eval(db, s.order[i].0, r)?) }
                 c.hold(args.len())?
@@ -462,6 +462,7 @@ fn Tally.sorted(t: Tally, s: Aggregate) -> Vec<Vec<Value>> {
 }
 fn Tally.result(t: Tally, s: Aggregate) -> Value fails { SqlError } {
     if s.f is .CountAll | .Count { return .Int(t.count) }
+    if s.f is .Ordered(kind) { return t.ranked(kind, s)? }
     if s.f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg {
         if t.items.len() == 0 { return .Null }
         let items = t.sorted(s)

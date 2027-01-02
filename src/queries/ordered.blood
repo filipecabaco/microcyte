@@ -1,0 +1,141 @@
+namespace microcyte
+// Aggregates that look at their rows in order, `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`: percentiles, `mode`, and the rank that a
+// row would have among the others. The name of such a call begins with `WITHIN`, and its `order` is what stands in the brackets.
+
+const WITHIN: str = "within\u{1}"
+@derive(Copy, Eq) pub enum Ranked { Cont, Disc, Mode, Rank, DenseRank, PercentRank, CumeDist }
+
+/// The name of a call without the mark that says `WITHIN GROUP`, or `.None` when it has none.
+fn name_within(name: str) -> Option<str> { if name.starts_with(WITHIN) { .Some(name[WITHIN.len()..name.len()].clone()) } else { .None } }
+fn Ranked.name(r: Ranked) -> str {
+    match r {
+        .Cont => "percentile_cont", .Disc => "percentile_disc", .Mode => "mode", .Rank => "rank", .DenseRank => "dense_rank", .PercentRank => "percent_rank", .CumeDist => "cume_dist",
+    }
+}
+/// Aggregates whose values are kept until all are there.
+fn Sum.keeps(f: Sum) -> bool { f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own | .Ordered(_) }
+
+/// Reads `WITHIN GROUP (ORDER BY ..)`, when it is there.
+fn Parser.within_group(mut p: Parser, mut name: str, distinct: bool, mut order: Vec<Order>) fails { SqlError } {
+    let pos = p.pos()
+    if !p.take("within") { return }
+    p.need("group")?
+    p.need("(")?
+    if order.len() > 0 { fail bad_at("42601", "cannot use multiple ORDER BY clauses with WITHIN GROUP", pos.at) }
+    if distinct { fail bad_at("42601", "cannot use DISTINCT with WITHIN GROUP", pos.at) }
+    if !p.sees("order") { fail p.wrong() }
+    order = p.order_by()?
+    p.need(")")?
+    name = "$WITHIN$name"
+}
+/// `direct` are the arguments in front, which are the same for all rows of a group, and `sorts` what the rows are ordered by.
+fn Binder.ordered_sum(mut b: Binder, db: Db, name: str, args: Vec<Expr>, direct: Vec<Bound>, by: Vec<Bound>, move sorts: Vec<(Node, bool, bool)>, move filter: Option<Node>, pos: Pos) -> Aggregate fails { SqlError } {
+    let types = [x.ty for x in direct]
+    for x in by { types.push(x.ty) }
+    let kind: Ranked = match name {
+        "percentile_cont" => .Cont, "percentile_disc" => .Disc, "mode" => .Mode, "rank" => .Rank, "dense_rank" => .DenseRank, "percent_rank" => .PercentRank, "cume_dist" => .CumeDist,
+        _ => {
+            if is_sum(name) && direct.len() == 0 { fail bad_at("42809", "$name is not an ordered-set aggregate, so it cannot have WITHIN GROUP", pos.at) }
+            if db.is_own_sum(name, b.me) { fail unsupported("WITHIN GROUP of an aggregate that the database defines", pos.at) }
+            fail no_function(name, types, pos)
+        }
+    }
+    if direct.any({ x => x.is_row() }) || by.any({ x => x.is_row() }) { fail unsupported("a row of values given to an aggregate", pos.at) }
+    let top = b.scopes.len() - 1
+    let pair = kind is .Cont | .Disc | .Mode
+    if pair && (by.len() != 1 || direct.len() != (if kind is .Mode { 0 } else { 1 })) { fail no_function(name, types, pos) }
+    // Read once more as if they stood outside, where only grouped columns can be named.
+    b.scopes[top].inside_sum = false
+    for a in args {
+        let _ = b.expr(db, a) catch { e => {
+            let more = e.clone()
+            if more.code == "42803" { more.detail = "Direct arguments of an ordered-set aggregate must use only grouped columns." }
+            fail move more
+        } }
+    }
+    b.scopes[top].inside_sum = true
+    if kind is .Rank | .DenseRank | .PercentRank | .CumeDist {
+        if direct.len() != by.len() {
+            fail SqlError { code: "42883", msg: "function $name(${type_names(types)}) does not exist", pos: pos.at,
+                hint: "To use the hypothetical-set aggregate $name, the number of hypothetical direct arguments (here ${direct.len()}) must match the number of ordering columns (here ${by.len()})." }
+        }
+        let nodes: Vec<Node> = []
+        for i in 0..by.len() {
+            let to = common_type([by[i].ty, direct[i].ty]) ?? fail no_function(name, types, pos)
+            if to != by[i].ty && !by[i].ty.is(.Unknown) { sorts[i].0 = in_rank(bound(b.turn(db, by[i].clone(), to)?, to)) }
+            nodes.push(in_rank(bound(b.turn(db, direct[i].clone(), to)?, to)))
+        }
+        return Aggregate { f: .Ordered(kind), args: move nodes, ty: ty(if kind is .Rank | .DenseRank { .Int8 } else { .Float8 }), distinct: false, order: move sorts, filter: move filter }
+    }
+    let of = if by[0].ty.is(.Unknown) { ty(.Text) } else { by[0].ty }
+    if kind is .Cont {
+        if !of.array && of.is_number() { of = ty(.Float8) } else if !of.is(.Interval) { fail no_function(name, types, pos) }
+    }
+    let x = b.turn(db, by[0].clone(), of)?
+    if by[0].ty != of { sorts[0].0 = in_rank(bound(x.clone(), of)) }
+    if kind is .Mode { return Aggregate { f: .Ordered(kind), args: [move x], ty: of, distinct: false, order: move sorts, filter: move filter } }
+    let share = ty(.Float8)
+    if direct[0].ty.array { share = share.list(); if of.array { fail unsupported("percentiles of arrays, as an array", pos.at) } } else if !direct[0].ty.is(.Unknown) && !direct[0].ty.is_number() { fail no_function(name, types, pos) }
+    let parts = b.turn(db, direct[0].clone(), share)?
+    Aggregate { f: .Ordered(kind), args: [move x, move parts], ty: if share.array { of.list() } else { of }, distinct: false, order: move sorts, filter: move filter }
+}
+/// The answer, out of the rows that were kept: the arguments of each, and behind them what it is ordered by.
+fn Tally.ranked(t: Tally, kind: Ranked, s: Aggregate) -> Value fails { SqlError } {
+    let size = s.args.len()
+    let order = [Sort { i: size + i, desc: s.order[i].1, nulls_first: s.order[i].2 } for i in 0..s.order.len()]
+    if kind is .Rank | .DenseRank | .PercentRank | .CumeDist {
+        if t.items.len() == 0 { return match kind { .Rank | .DenseRank => .Int(1), .PercentRank => .Float(0.0), _ => .Float(1.0) } }
+        let asked = Vec.filled<Value>(size, .Null)
+        for i in 0..size { asked.push(t.items[0][i].clone()) }
+        let (before, same): (i64, i64) = (0, 0)
+        let apart = std.Set.new<Vec<u8>>()
+        for row in t.items {
+            match by_order(row, asked, order) {
+                .Less => { before += 1; if kind is .DenseRank { let _ = apart.insert(key_of([row[size + i].clone() for i in 0..s.order.len()])) } }
+                .Equal => same += 1,
+                .Greater => {}
+            }
+        }
+        let all = t.items.len().to_f64()
+        return match kind {
+            .Rank => .Int(before + 1),
+            .DenseRank => .Int(apart.len().to_i64() + 1),
+            .PercentRank => .Float(before.to_f64() / all),
+            _ => .Float((before + same + 1).to_f64() / (all + 1.0)),
+        }
+    }
+    if t.items.len() == 0 { return .Null }
+    let rows = [x.clone() for x in t.sorted(s) if !x[0].is_null()]
+    if kind is .Mode {
+        let (best, most, run): (u64, u64, u64) = (0, 0, 0)
+        for i in 0..rows.len() {
+            run = if i > 0 && by_order(rows[i - 1], rows[i], order) == .Equal { run + 1 } else { 1 }
+            if run > most { most = run; best = i + 1 - run }
+        }
+        return if rows.len() == 0 { .Null } else { rows[best][0].clone() }
+    }
+    match t.items[0][1] {
+        .Array(parts) => { let out: Vec<Value> = []; for p in parts { out.push(percentile(rows, kind, p)?) }; .Array(move out) }
+        .Grid { .. } => fail unsupported("percentiles asked for by an array of several dimensions", 0),
+        p => percentile(rows, kind, p)?,
+    }
+}
+priv fn percentile(rows: Vec<Vec<Value>>, kind: Ranked, part: Value) -> Value fails { SqlError } {
+    let .Float(p) = part else { return .Null }
+    if !(p >= 0.0 && p <= 1.0) { fail bad("22003", "percentile value ${show_float(p)} is not between 0 and 1") }
+    if rows.len() == 0 { return .Null }
+    let last = rows.len() - 1
+    if kind is .Disc {
+        let nth = std.f64.ceil(p * rows.len().to_f64()).to_i64().to_u64()
+        return rows[if nth == 0 { 0 } else { std.num.min(nth - 1, last) }][0].clone()
+    }
+    let at = p * last.to_f64()
+    let (low, high) = (std.f64.floor(at).to_i64().to_u64(), std.f64.ceil(at).to_i64().to_u64())
+    if low == high { return rows[low][0].clone() }
+    let rest = at - std.f64.floor(at)
+    match (rows[low][0], rows[high][0]) {
+        (.Float(a), .Float(b)) => .Float(a + (b - a) * rest),
+        (.Span(a), .Span(b)) => .Span(a.add(b.add(a.neg()?)?.scale(rest, false)?)?),
+        _ => .Null,
+    }
+}

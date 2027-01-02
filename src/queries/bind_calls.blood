@@ -329,7 +329,7 @@ fn Binder.call(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
         }
         let shown = type_names(types)
         fail SqlError { code: "42883", msg: "function ${called_name(name).shown()}($shown) does not exist", pos: pos.at,
-            hint: if has_function(name) || db.has_routine(called_name(name), b.me) {
+            hint: if has_function(name) || built_named(called_name(name_within(name) ?? name)).len() > 0 || db.has_routine(called_name(name), b.me) {
                 "No function matches the given name and argument types. You might need to add explicit type casts."
             } else {
                 "There is no function of this name, or microcyte does not support it."
@@ -372,10 +372,12 @@ fn Binder.aggregate(mut b: Binder, db: Db, e: Expr) -> Aggregate fails { SqlErro
     let lines = false
     if b.json_row(db, name, args)? is .Some(row) { all.push(move row); lines = name == "json_agg" } else { for a in args { all.push(b.expr(db, a)?) } }
     let sorts: Vec<(Node, bool, bool)> = []
-    for o in order { let x = b.expr(db, o.x)?; sorts.push((in_rank(x), o.desc, o.nulls_first)) }
+    let by: Vec<Bound> = []
+    for o in order { let x = b.expr(db, o.x)?; sorts.push((in_rank(x), o.desc, o.nulls_first)); by.push(move x) }
     b.no_windows = "FILTER"
     let only: Option<Node> = if filter is .Some(f) { .Some(b.condition(db, f, "FILTER")?) } else { .None }
     b.no_windows = ""
+    if name_within(name) is .Some(n) { return b.ordered_sum(db, n, args, all, by, move sorts, move only, pos)? }
     let types = [a.ty for a in all]
     if db.is_own_sum(name, b.me) && all.any({ a => a.is_row() }) {
         if b.own_sum(db, name, all, star, pos)? is .Some((nodes, own, gives)) {

@@ -697,10 +697,10 @@ priv fn Drawer.sum(mut d: Drawer, c: Ctx, db: Db, s: Aggregate) -> str {
         .Count => "count", .SumInt | .SumNumeric | .SumFloat => "sum", .AvgNumeric | .AvgFloat => "avg", .Min => "min", .Max => "max", .StringAgg => "string_agg", .ArrayAgg | .ArraysAgg => "array_agg",
         .JsonAgg => if s.ty.is(.Json) { "json_agg" } else { "jsonb_agg" }, .JsonObjectAgg => if s.ty.is(.Json) { "json_object_agg" } else { "jsonb_object_agg" },
         .Every => "bool_and", .Some => "bool_or", .Any => "any_value", .BitAnd => "bit_and", .BitOr => "bit_or", .BitXor => "bit_xor", .SumSpan => "sum",
-        .AvgSpan => "avg", .Stats(k) => k.name(), .Own => "aggregate",
+        .AvgSpan => "avg", .Stats(k) => k.name(), .Own => "aggregate", .Ordered(k) => k.name(),
     }
     let args: Vec<str> = []
-    for a in s.args {
+    for a in (if s.f is .Ordered(.Cont | .Disc | .Mode) { s.args.slice(1, s.args.len()) } else { s.args.clone() }) {
         // A row is null where there is none, as on one side of a join.
         let x = if a is .Call { f: .AsJson | .ToJson, args: own, .. } { own[0].clone() } else { a.clone() }
         if x is .Case { arms, other } && other is .Call { f: .RowJson, .. } && arms.len() == 1 && arms[0].1 is .Const(.Null) { x = other.clone() }
@@ -712,7 +712,7 @@ priv fn Drawer.sum(mut d: Drawer, c: Ctx, db: Db, s: Aggregate) -> str {
         for o in s.order {
             by.push("${d.text(c, db, o.0, no_kind())}${if o.1 { " DESC" } else { "" }}${if o.1 == o.2 { "" } else if o.2 { " NULLS FIRST" } else { " NULLS LAST" }}")
         }
-        out.push(" ORDER BY ${std.text.join(by, ", ")}")
+        out.push("${if s.f is .Ordered(_) { ") WITHIN GROUP (" } else { " " }}ORDER BY ${std.text.join(by, ", ")}")
     }
     out.push(")")
     if s.filter is .Some(f) { out.push(" FILTER (WHERE ${d.text(c, db, f, ty(.Bool))})") }

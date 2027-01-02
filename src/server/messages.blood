@@ -3,6 +3,10 @@ namespace microcyte
 
 /// Does all that a connection has asked for, until it has to wait for something.
 fn Server.work(mut s: Server, mut c: Conn) needs { Machine } {
+    s.turn(mut c)
+    if c.session.pid != 0 && !s.slots[c.slot].asleep() { s.slots[c.slot].db[0].keep_taken() }
+}
+priv fn Server.turn(mut s: Server, mut c: Conn) needs { Machine } {
     let from = Machine.now()
     let version = Machine.version()
     if version != s.seen { try { s.shared.users.catch_up()?; s.seen = version } catch { _ => () } }
@@ -209,7 +213,7 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
             if n != of.types.len() { fail bad("08P01", "bind message supplies $n parameters, but prepared statement \"$name\" requires ${of.types.len()}") }
             if kinds.len() > 1 && kinds.len() != n { fail bad("08P01", "bind message has ${kinds.len()} parameter formats but $n parameters") }
             let values: Vec<Value> = []
-            s.slots[c.slot].db[0].zone.set(zone_in(c.session.settings))
+            s.slots[c.slot].db[0].heeds(c.session.settings)
             for i in 0..n {
                 let .Some((from, to)) = p.sized()? else { values.push(.Null); continue }
                 values.push(if is_binary(kinds, i) {
@@ -236,6 +240,8 @@ priv fn Server.extended(mut s: Server, mut c: Conn, tag: u8, move p: Parts) need
                 close_message(mut c.outbox, m)
                 if of.has_rows { say_columns(mut c.outbox, of.columns, []) } else { say_plain(mut c.outbox, 'n') }
             } else {
+                // A cursor of SQL is a portal too.
+                if c.session.cursors.find_index({ k => k.name == name }) is .Some(i) { say_columns(mut c.outbox, c.session.cursors[i].columns, []); return }
                 let .Some(portal) = c.portals.get_cloned(name) else { fail bad("34000", "portal \"$name\" does not exist") }
                 if portal.of.has_rows { say_columns(mut c.outbox, portal.of.columns, portal.formats) } else { say_plain(mut c.outbox, 'n') }
             }
@@ -357,7 +363,7 @@ priv fn Server.statement(mut s: Server, mut c: Conn) needs { Machine } {
         if c.awaits(a) { return }
         if c.wal.len() > 0 && c.wal[0].tag != "" { a.tag = c.wal[0].tag.clone(); if c.wal[0].mute { a.has_rows = false } }
         // The statement itself can have changed the time zone.
-        s.slots[c.slot].db[0].zone.set(zone_in(c.session.settings))
+        s.slots[c.slot].db[0].heeds(c.session.settings)
         say_copied(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)?
         say_rows(mut c.outbox, s.slots[c.slot].db[0], a, c.session.me)
         // The last one is confirmed only when it is on disk.
@@ -517,6 +523,7 @@ fn Server.part(mut s: Server, mut c: Conn) needs { Machine } {
         s.slots[c.slot].db[0].unclaim(me, 0)
         s.slots[c.slot].db[0].end_temporary(me)
         s.slots[c.slot].db[0].drop_slots(me)
+        s.slots[c.slot].db[0].keep_taken()
     }
     s.slots[c.slot].ears.retain({ e => e != id })
     s.leave(c.slot)

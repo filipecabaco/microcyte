@@ -59,7 +59,13 @@ fn serial_sequence_call(mut c: Ctx, db: Db, vs: Vec<Value>, s: str) -> Value nee
 }
 /// The functions FunctionDef, SqlBody, ArgumentsOf, IdentityOf, ResultOf, FunctionVisible.
 fn function_def_call(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>) -> Value needs { Machine } fails { SqlError } {
-    let .Some(r) = db.routine(int_of(vs[0]), c.me) else { return .Null }
+    let .Some(r) = db.routine(int_of(vs[0]), c.me) else {
+        let .Some(i) = built_function(int_of(vs[0])) else { return .Null }
+        return match f {
+            .FunctionDef => if PROCS[i].4.starts_with("a") { fail bad("42809", "\"${PROCS[i].1}\" is an aggregate function") } else { fail unsupported("the definition of the built-in function \"${PROCS[i].1}\"", 0) },
+            .ArgumentsOf | .IdentityOf => .Text(db.built_arguments(i, true, c.me)), .ResultOf => .Text(db.built_gives(i, c.me)), .FunctionVisible => .Bool(true), _ => .Null,
+        }
+    }
     if f is .FunctionDef && r.sums() { fail bad("42809", "\"${r.name}\" is an aggregate function") }
     match f {
         .SqlBody => { let body = r.sql_body(); if body == "" { .Null } else { .Text(move body) } }, .FunctionDef => .Text(r.definition(db, c.me)),

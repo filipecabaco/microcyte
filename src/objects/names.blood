@@ -143,13 +143,13 @@ fn read_name(s: str) -> Name fails { SqlError } {
 }
 /// The schemas of `search_path` that there are.
 fn Session.path(s: Session, db: Db) -> Vec<i64> { db.path_of(if s.setting("search_path") is .Some(i) { s.settings[i].1.clone() } else { "\"$$user\", public" }, s.user, s.me) }
-/// The schemas that a `search_path` means.
+/// The schemas that a `search_path` means. What every database has comes before them all, unless the path says that it comes later.
 fn Db.path_of(db: Db, value: str, user: str, me: u64) -> Vec<i64> {
     let out: Vec<i64> = []
     if lower(value).trim() == "" { return out }
     for n in names_in(value, ',') ?? [] {
         let name = if n == "$$user" { user.clone() } else { n.clone() }
-        if db.schema(name, me) is .Some(oid) && oid != CATALOG && oid != INFORMATION && !out.contains(oid) { out.push(oid) }
+        if db.schema(name, me) is .Some(oid) && (oid != CATALOG || out.len() > 0) && oid != INFORMATION && !out.contains(oid) { out.push(oid) }
     }
     out
 }

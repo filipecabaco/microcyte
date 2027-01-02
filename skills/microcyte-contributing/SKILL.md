@@ -45,13 +45,14 @@ A query goes from `syntax` to `queries/bind` and `queries/select`, which make a 
 indexes, `guess` counts rows, and `run` runs it. Each file begins with a comment that says what it is for: read that first.
 
 `explain_steps.blood` and `explain_sources.blood` decide the same things as `run.blood` and `run_sources.blood` a second time, so
-**a change to how queries run needs both**. `accents.blood`, `zone_data.blood` and `isbn_data.blood` are generated; do not edit them.
+**a change to how queries run needs both**. `accents.blood`, `zone_data.blood`, `isbn_data.blood` and `function_data.blood` are generated; do not edit them.
 
 ### Where to add what
 
 - **A function**: its name and types in `SIGS` (`functions.blood`) or `MORE` (`more.blood`), and an arm in `call_function` or
   `more_call`. More than a few lines go in a function of their own, in `function_*.blood` or `more_*.blood`. One that accepts nulls
-  goes in `is_strict`, and one that always gives the same may go in `lasting` of `index.blood`.
+  goes in `is_strict`, and one that always gives the same may go in `lasting` of `index.blood`. Then run `tools/functions.exs`, which
+  lists it in `pg_proc`: drivers and ORMs look there.
 - **A table of the catalog**: its columns in `system_layout`, its rows in `catalog_tables`, `catalog_views` or `standard`, and
   an arm in `raw_rows`.
 - **A type**: `Kind` and `KINDS` in `types`, then reading and showing it in `value`, casts in `math`, binary form in
@@ -98,6 +99,7 @@ Use Postgres 18, and `--locale=C`, since microcyte sorts by bytes. Then run what
 | Locks, transactions | `together.exs`, `queue.exs` |
 | Sleeping and waking, threads | `rest.exs BINARY PORT` |
 | Types on the wire | `driver.exs` |
+| The catalog, `RETURNING`, errors | `orms.exs`: an application of each ORM. Needs node, uv and ruby |
 | Logins | `passwords.exs` |
 | Replication | `run.exs` with `compare/logical/*.sql`, `stream.exs` |
 

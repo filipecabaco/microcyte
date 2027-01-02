@@ -71,6 +71,10 @@ priv fn sides(op: str, l: Ty, r: Ty) -> (Ty, Ty) {
 }
 priv fn Binder.dressing(mut b: Binder, db: Db, e: Expr) -> Expr {
     match e {
+        // There is only one table, whose name adds nothing.
+        .Column { parts, pos } => {
+            if parts.len() == 2 && b.scopes.len() == 1 && b.scopes[0].columns.any({ k => k.table == parts[0] && k.name == parts[1] }) { .Column { parts: [parts[1].clone()], pos } } else { e.clone() }
+        }
         .Unary { op, x, pos } => .Unary { op: op.clone(), x: b.dressing(db, x), pos },
         .Binary { op, l, r, pos } => {
             if op is "and" | "or" { return .Binary { op: op.clone(), l: b.dressing(db, l), r: b.dressing(db, r), pos } }

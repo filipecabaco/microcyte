@@ -589,7 +589,7 @@ fn Session.context(s: Session, mut db: Db, mut g: Shared) -> Ctx needs { Machine
     db.search = s.path(db)
     db.temp = -s.pid
     db.now = s.began
-    db.zone.set(zone_in(s.settings))
+    db.heeds(s.settings)
     let c = Ctx { kept: std.Map.new(), me: s.me, now: s.began, database: s.database.clone(), settings: s.settings.clone(), pid: s.pid,
         found: std.Map.new<u64, Found>(), with_plans: std.Map.new(), with_rows: std.Map.new(), sequences: db.sequences_for(s.me), secret: g.secret.clone(), drawn: g.drawn,
         user: s.acting(), login: s.login(), entered: s.user.clone(), confined: s.confined }

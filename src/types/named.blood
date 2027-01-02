@@ -93,6 +93,9 @@ fn Db.read_type(db: Db, s: str, me: u64) -> Ty fails { SqlError } {
 }
 /// The name of a type that somebody made, with its schema where a bare name would not find it.
 fn Db.type_shown(db: Db, oid: i64, me: u64) -> str {
+    // Only functions that every database has are declared with these.
+    if oid == 2276 { return "\"any\"" }
+    if oid == 3831 { return "anyrange" }
     let .Some(i) = db.type_object(oid, me) else {
         if db.tables.any({ t => t.oid == oid }) { return relation_name(db, oid, me) }
         // The multirange of a range comes two after it.
@@ -218,6 +221,7 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
     if v is .Loose(parts) { return "(${std.text.join([if x.1.is_null() { "" } else { field_word(show_typed(db, x.1, x.0, me)) } for x in parts], ",")})" }
     match (v, t.kind) {
         (.Int(us), .Timestamptz) => db.zone.get().show(us, false),
+        (.Span(s), _) => s.shown(db.spans.get()),
         (.Int(oid), .Regclass) => relation_name(db, oid, me),
         (.Int(oid), .Regproc) => if db.routine(oid, me) is .Some(r) {
             let s = r.shown(db, me)
@@ -225,12 +229,14 @@ fn show_typed(db: Db, v: Value, t: Ty, me: u64) -> str {
             if near.len() == 1 && near[0].oid == oid { quote_name(r.name) } else { "${quote_name(db.schema_name(r.schema))}.${quote_name(r.name)}" }
         } else if oid == 0 {
             "-"
+        } else if built_function(oid) is .Some(i) {
+            built_name(i)
         } else if handler_name(oid) is .Some(n) {
             move n
         } else {
             "$oid"
         },
-        (.Int(oid), .Regprocedure) => if db.routine(oid, me) is .Some(r) { db.spelled(r.shown(db, me), me) } else if oid == 0 { "-" } else { "$oid" },
+        (.Int(oid), .Regprocedure) => if db.routine(oid, me) is .Some(r) { db.spelled(r.shown(db, me), me) } else if oid == 0 { "-" } else if built_function(oid) is .Some(i) { "${quote_name(PROCS[i].1)}(${db.built_arguments(i, false, me)})" } else { "$oid" },
         (.Int(oid), .Regnamespace) => { let name = db.schema_name(oid); if name == "" { "$oid" } else { quote_name(name) } }
         (.Int(oid), .Regrole) => if oid == 0 { "-" } else if db.role_name(oid) is .Some(n) { quote_name(n) } else { "$oid" },
         (.Int(oid), .Regconfig) => config_shown(db, oid, me),

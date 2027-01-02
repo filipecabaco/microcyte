@@ -149,6 +149,12 @@ own, with the same results as on Postgres.
 Of the integration tests of `ecto_sql` 3.15.0, 494 of 495 pass here on a server that asks for passwords, with 8 more left out. The
 other one connects to a database of somebody else, which microcyte refuses.
 
+## With other ORMs
+
+Prisma 7.10, Drizzle 0.45, SQLAlchemy 2.1 with Alembic, Django 6.1 and ActiveRecord 8.1 each have a small application in
+`compare/orms/`. It migrates, reads the schema back, queries, runs into every kind of constraint and uses transactions. All five
+print the same here and on Postgres 18. `prisma migrate reset` and `prisma migrate dev` are not part of that.
+
 ## Measured on an Apple laptop, January 2027
 
 One process on an M5 Pro. Each database has one table with 20 rows.
@@ -200,7 +206,7 @@ triggers, functions and procedures in SQL and PL/pgSQL, aggregates, operators, c
 types, collations, extended statistics, publications, text search configurations, comments, and foreign
 tables: those of `file_fdw` can be read, of others there is only the definition.
 
-**Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, window functions
+**Queries.** Joins, `LATERAL`, `WITH RECURSIVE`, `WITH` with parts that change data, `MERGE`, grouping sets, `WITHIN GROUP`, window functions
 with every kind of frame, `RETURNING` with `old` and `new`, `ON CONFLICT`, `EXPLAIN`, cursors, `COPY`, `LISTEN` and `NOTIFY`, prepared statements, full text search, `json`, `jsonb` and arrays.
 
 **Time zones.** All of the IANA, out of its release 2026f, which is in the public domain (`tools/zones.exs` puts them in). A
@@ -269,7 +275,8 @@ Something that is not supported is an error that says so, not another answer.
 - The last digit of `sin`, `gamma` and their like can differ.
 - Text is ordered by its bytes. The collation of a column is kept and shown, and changes nothing. That of an expression, or
   of a field of a composite type, is not kept.
-- `pg_operator` lists the operators that work here, 516 of the 799 in Postgres 18. `pg_proc` lists only functions that somebody made.
+- `pg_operator` lists the operators that work here, 516 of the 799 in Postgres 18. `pg_proc` has 1,015 built-in functions
+  of 3,402, and `pg_cast` 176 casts of 235: those that work here. The names of their arguments are not shown.
 - `GRANT SET ON PARAMETER` is accepted, and changes nothing: everyone may set what it can name.
 - `pg_rewrite.ev_action` has the columns that a view gives and where they come from, and not the rest of the tree.
 - `jsonb` takes `1` and `1.0` as different in `=`, `DISTINCT` and unique indexes, though not when it sorts.
@@ -296,6 +303,7 @@ The scripts in `compare/` run the same work here and on a real Postgres and prin
 ```sh
 elixir compare/run.exs 5433 5432 USER        # the SQL files
 elixir compare/driver.exs 5433 5432 USER     # the Postgrex driver
+elixir compare/orms.exs 5433 5432 USER       # Prisma, Drizzle, SQLAlchemy, Django and ActiveRecord
 elixir compare/together.exs 5433 5432 USER   # connections that wait for each other
 elixir compare/ddl.exs 5433 5432 USER all    # one statement of each kind
 elixir compare/policies.exs 5433 5432 USER   # made-up policies, and who sees what

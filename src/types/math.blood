@@ -199,6 +199,8 @@ priv fn recast(db: Db, v: Value, from: Ty, to: Ty, me: u64) -> Value fails { Sql
         let .Text(s) = v else { return v.clone() }
         return read_typed(db, s, to, me)?
     }
+    // Vectors count from 0, and go on doing so as an array.
+    if from.is_vector() && to.array && v is .Array(xs) { return grid([(0, xs.len().to_i64())], [recast(db, x, from.item(), to.item(), me)? for x in xs]) }
     // As text has the spaces at its end, and as anything else it does not.
     if v is .Padded(s) { return if to.is(.Unknown) { text(s) } else if to.is_text() { .Text(unpadded(s)) } else { read_typed(db, s, to, me)? } }
     // Turned into a text, unlike when it is shown, an address always says how many bits count.
@@ -369,7 +371,8 @@ fn json_of(db: Db, v: Value, t: Ty, me: u64) -> Json fails { SqlError } {
     match v {
         .Null => .Null,
         .Bool(b) => .Bool(b),
-        .Bytes(_) | .Cased(_) | .Padded(_) | .Span(_) => .Str(show_value(v, t)),
+        .Bytes(_) | .Cased(_) | .Padded(_) => .Str(show_value(v, t)),
+        .Span(s) => .Str(s.shown(db.spans.get())),
         .Int(n) => if t.is(.Time) {
             .Str(show_time(n))
         } else if t.is(.Timestamptz) {

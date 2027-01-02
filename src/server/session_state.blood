@@ -95,6 +95,14 @@ fn Session.assign(mut s: Session, name: str, value: str) fails { SqlError } {
     if value == "" && s.start.len() > 0 { let first = s.first(i); if first != "" { s.assign(name, first)?; return } }
     if word == "timezone" { s.settings[i].1 = if value == "" { "UTC" } else { zone_setting(value)? }; return }
     let given = lower(value)
+    if word == "intervalstyle" {
+        if given == "sql_standard" { fail unsupported("setting $name to \"$value\"", 0) }
+        if !(given is "" | "postgres" | "postgres_verbose" | "iso_8601") {
+            fail SqlError { code: "22023", msg: "invalid value for parameter \"IntervalStyle\": \"$value\"", hint: "Available values: postgres, postgres_verbose, sql_standard, iso_8601." }
+        }
+        s.settings[i].1 = if given == "" { "postgres" } else { given }
+        return
+    }
     let same = value == "" || given == lower(SETTINGS[std.num.min(i, SETTINGS.len() - 1)].1)
     let free = i >= SETTINGS.len() || s.settings[i].0 == "application_name"
     if word == "default_transaction_read_only" {

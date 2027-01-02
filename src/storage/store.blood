@@ -99,7 +99,7 @@ pub struct Db {
     /// Whether there may be rules.
     ruled: bool = false,
     /// The time zone of whoever it works for at the moment, and the text of a statement in another one than UTC that stores expressions.
-    zone: std.cell.Cell<Zone> = std.cell.Cell.new(Zone {}), making: Option<str> = .None,
+    zone: std.cell.Cell<Zone> = std.cell.Cell.new(Zone {}), spans: std.cell.Cell<SpanStyle> = std.cell.Cell.new(SpanStyle.Usual), making: Option<str> = .None,
     /// Where the statement at hand looks for names without a schema. Set before each, from its connection.
     search: Vec<i64> = [PUBLIC],
     /// The schema of the temporary tables of that connection.
@@ -373,6 +373,16 @@ fn Db.commit(mut db: Db, me: u64, sync: std.os.SyncMode) needs { Machine } fails
     db.sequences.retain({ q => q.gone != me })
     for i in 0..db.sequences.len() { if db.sequences[i].made == me { db.sequences[i].made = 0 } }
     db.finish(me)
+}
+/// Writes down the numbers that sequences gave to what was undone, so that nobody gets them again.
+fn Db.keep_taken(mut db: Db) needs { Machine } {
+    if !db.calm() || db.pending.len() > 0 || !db.sequences.any({ q => q.changed && q.temp == 0 }) { return }
+    for q in db.sequences { if q.changed && q.temp == 0 { push_sequence(mut db.pending, q) } }
+    db.count(db.told)
+    // What could not be written now is with the next thing that can.
+    let written: Result<(), std.sys.IoError> = try db.append(.Ordered)
+    db.pending.clear()
+    if written is .Ok(_) { for i in 0..db.sequences.len() { db.sequences[i].changed = false } }
 }
 /// Notes the number of the transaction, and the place in the log, when they are not what whoever reads the log would think.
 priv fn Db.count(mut db: Db, me: u64) {

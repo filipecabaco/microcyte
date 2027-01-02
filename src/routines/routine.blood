@@ -332,9 +332,13 @@ fn Db.read_routine(db: Db, s: str, whole: bool, me: u64) -> i64 fails { SqlError
         let types: Vec<Ty> = []
         if inner.trim() != "" { for w in split_top(inner) { types.push(db.read_type(w, me)?.base()) } }
         for r in all { if [a.ty for a in r.takes()] == types { return r.oid } }
+        let here = built_with(n, types)
+        if here != 0 { return here }
         fail bad("42883", "function \"$s\" does not exist")
     }
-    if all.len() > 1 { fail bad("42725", "more than one function named \"$s\"") }
+    let here = built_named(n)
+    if all.len() == 0 && here.len() == 1 { return here[0] }
+    if all.len() + here.len() > 1 { fail bad("42725", "more than one function named \"$s\"") }
     if all.len() == 0 { fail bad("42883", "function \"$s\" does not exist") }
     all[0].oid
 }
@@ -502,7 +506,9 @@ fn Db.call_of(db: Db, n: Name, given: Vec<Ty>, names: Vec<str>, pos: u64, me: u6
     if twice {
         fail SqlError { code: "42725", msg: "function ${n.shown()}(${type_names(given)}) is not unique", pos, hint: "Could not choose a best candidate function. You might need to add explicit type casts." }
     }
-    if best is .Some((m, _)) { .Some(m.clone()) } else { .None }
+    let .Some((m, _)) = best else { return .None }
+    if n.schema == "" && names.len() == 0 && !db.search.contains(CATALOG) && built_first(n.name, given, m.types) { return .None }
+    .Some(m.clone())
 }
 
 // -- defining ----------------------------------------------------------------

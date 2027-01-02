@@ -26,7 +26,7 @@ namespace microcyte
     SimilarTo, LikeEscape, InputValid, BaseType, RegexpSubstr,
     TruncTo, Format, TimeText, JsonRemove, AsJson, RowJson, TextObject, TextArray, BitAnd, BitOr, BitXor, BitLeft, BitRight, BitNot,
     FunctionDef, SqlBody, TriggerDef, ArgumentsOf, IdentityOf, ResultOf, FunctionVisible, TriggerDepth, ToReg, RewriteTable, RewriteReason,
-    PartKey, PartRoot, PartRule, Visible, UserName, FormatType, Yes, No, Nothing, Encoding, IndexDef, ConstraintDef, ViewDef, Expression, TableSize, DatabaseSize,
+    PartKey, PartRoot, PartRule, Visible, UserName, SpaceLocation, FormatType, Yes, No, Nothing, Encoding, IndexDef, ConstraintDef, ViewDef, Expression, TableSize, DatabaseSize,
     SizePretty, Backend, AclDefault, Setting, SetSetting, Lock, TryLock, LockXact, TryLockXact, Unlock, UnlockAll, LockShared, TryLockShared, LockXactShared,
     TryLockXactShared, UnlockShared,
     /// Words of texts, and looking for them.
@@ -37,7 +37,7 @@ namespace microcyte
     RowOf, RowCalled, JsonRecord, JsonCut, JsonHasAny, JsonHasAll, JsonRank, Updatable, OtherTemp, OwnTemp, RightSetting, TypeFact(u8),
     Plus(More), SessionUser, RightTable, RightAnyColumn, RightColumn, RightSchema, RightDatabase, RightFunction, RightSequence, RightType, RightLanguage, HasRole, RowsSecure,
 }
-@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat),
+@derive(Copy, Eq) pub enum Sum { CountAll, Count, SumInt, SumNumeric, SumFloat, AvgNumeric, AvgFloat, Min, Max, StringAgg, ArrayAgg, ArraysAgg, JsonAgg, JsonObjectAgg, Every, Some, Any, BitAnd, BitOr, BitXor, SumSpan, AvgSpan, Stats(Stat), Ordered(Ranked),
     /// One that the database defines.
     Own }
 @derive(Copy, Eq) pub enum SetFun { Members(u64), Backends, Savepoints, Slots(u8), PathRows, Grants, Caughts, Splits, Split, Debugged, VectorRows, Pieces, InputError, Channels, Subscripts, SequenceData, Dropped, Commands, Ancestors, Tree, Extensions, Tokens, Options, Series, Unnest, JsonItems, JsonItemsText, JsonEach, JsonEachText, JsonKeys,
@@ -50,7 +50,7 @@ namespace microcyte
 /// `p` timestamp, `o`id, `u`uid, `N`ame, `v`oid, `a`nything, `r` any array, `e` its items, `T` text[]. `*` repeats the last one, and
 /// `=` gives the type of the first argument.
 struct Sig { name: str, takes: str, gives: str, f: Fun }
-const SIGS: [(str, str, str, Fun); 364] = [
+const SIGS: [(str, str, str, Fun); 365] = [
     ("jsonb_object_field", "jt", "j", .JsonGet), ("json_object_field", "Jt", "J", .JsonGet), ("jsonb_object_field_text", "jt", "t", .JsonGetText), ("json_object_field_text", "Jt", "t", .JsonGetText),
     ("jsonb_array_element", "ji", "j", .JsonAt), ("json_array_element", "Ji", "J", .JsonAt), ("jsonb_array_element_text", "ji", "t", .JsonAtText), ("json_array_element_text", "Ji", "t", .JsonAtText),
     ("jsonb_contains", "jj", "b", .JsonContains), ("jsonb_exists", "jt", "b", .JsonHasKey), ("jsonb_exists_any", "jT", "b", .JsonHasAny),
@@ -149,7 +149,7 @@ const SIGS: [(str, str, str, Fun); 364] = [
     ("array_append", "re", "=", .ArrayAppend), ("array_cat", "rr", "=", .ArrayJoin), ("array_position", "re", "i", .ArrayPosition),
     ("nextval", "c", "I", .Nextval), ("currval", "c", "I", .Currval), ("setval", "cI", "I", .Setval), ("setval", "cIb", "I", .Setval), ("pg_get_serial_sequence", "tt", "t", .SerialSequence),
     ("pg_table_is_visible", "o", "b", .Visible), ("pg_type_is_visible", "o", "b", .TypeVisible), ("pg_function_is_visible", "o", "b", .FunctionVisible),
-    ("pg_get_userbyid", "o", "N", .UserName), ("format_type", "oi", "t", .FormatType),
+    ("pg_get_userbyid", "o", "N", .UserName), ("pg_tablespace_location", "o", "t", .SpaceLocation), ("format_type", "oi", "t", .FormatType),
     ("pg_get_expr", "to", "t", .Expression), ("pg_get_expr", "tob", "t", .Expression), ("pg_encoding_to_char", "i", "N", .Encoding), ("pg_get_indexdef", "o", "t", .IndexDef), ("pg_get_indexdef", "oib", "t", .IndexDef),
     ("pg_get_constraintdef", "o", "t", .ConstraintDef), ("pg_get_constraintdef", "ob", "t", .ConstraintDef), ("obj_description", "ot", "t", .NoteOf),
     ("obj_description", "o", "t", .NoteOf), ("col_description", "oi", "t", .NoteOf), ("array_remove", "re", "=", .ArrayRemove), ("shobj_description", "ot", "t", .NoteOf),
@@ -265,6 +265,7 @@ fn turns_into(from: Ty, to: Ty) -> bool {
     let (a, b) = (from.base(), to.base())
     if a == b || a.is(.Unknown) { return true }
     if a.is_vector() && b == a.item().list() { return true }
+    if b.is_vector() { return false }
     if a.array && b.array { return turns_into(a.item(), b.item()) }
     if a.array || b.array { return false }
     if a.is_text() && b.is_text() { return true }
@@ -303,6 +304,7 @@ fn casts_into(from: Ty, to: Ty) -> bool {
     if a.is(.Bpchar) || b.is(.Bpchar) { return true }
     if a.is(.Record) && b.is(.Record) { return a.id == 0 || a.id == b.id }
     if a.is_text() || b.is_text() { return true }
+    if b.is_vector() { return a == b }
     if a.array && b.array { return casts_into(a.item(), b.item()) }
     if a.array || b.array { return false }
     if turns_into(a, b) { return true }
@@ -395,6 +397,7 @@ fn find_sum(name: str, given: Vec<Ty>, star: bool) -> Option<(Sum, Vec<Ty>, Ty)>
     }
 }
 fn is_sum(name: str) -> bool {
+    if name_within(name).is_some() { return true }
     match name {
         "count" | "min" | "max" | "sum" | "avg" | "string_agg" | "array_agg" | "json_agg" | "jsonb_agg" | "jsonb_object_agg" | "json_object_agg" | "bool_and" | "bool_or" | "every" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => true,
         _ => stat_named(name).is_some(),

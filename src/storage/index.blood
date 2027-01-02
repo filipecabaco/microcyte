@@ -410,9 +410,6 @@ fn Table.part_shown(t: Table, db: Db, i: Index, k: u64, pretty: bool, me: u64) -
     let e: Expr = parse_expr(i.texts[k]) catch { _ => Expr.Null }
     if e is .Call { .. } { shown } else { "($shown)" }
 }
-fn Table.parts_text(t: Table, i: Index) -> str {
-    std.text.join(["${t.part_text(i, k)}${if k < i.marks.len() { bare_mark(i.marks[k]) } else { "" }}" for k in 0..i.columns.len()], ", ")
-}
 /// The names of the columns of an index. An expression is called after its function, or `expr`.
 fn part_names(t: Table, i: Index) -> Vec<str> {
     let out: Vec<str> = []
@@ -436,7 +433,7 @@ fn Ctx.shown_key(mut c: Ctx, db: Db, t: Table, n: u64, row: Vec<Value>) -> str n
     if i.plan is .Some(plan) {
         for k in 0..plan.parts.len() { let v: Value = c.eval(db, plan.parts[k], row) catch { _ => Value.Null }; out.push(show_typed(db, v, plan.types[k], c.me)) }
     }
-    "(${t.parts_text(i)})=(${std.text.join(out, ", ")})"
+    "(${std.text.join([t.part_shown(db, i, k, true, c.me) for k in 0..i.columns.len()], ", ")})=(${std.text.join(out, ", ")})"
 }
 
 /// An expression with another name for a column. The caller has to check that it still means the same.

@@ -119,6 +119,7 @@ fn Binder.over(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlError } {
     if !b.scopes[top].takes_windows { fail bad_at("42P20", "window functions are not allowed here", pos.at) }
     b.lowest = std.num.min(b.lowest, top)
     if b.scopes[top].window_exprs.find_index({ x => x == e }) is .Some(i) { return bound(.Window(i), b.scopes[top].window_types[i]) }
+    if name_within(name) is .Some(n) { fail bad_at("0A000", "OVER is not supported for ordered-set aggregate $n", pos.at) }
     let own = window_function(name)
     if own.is_none() && !is_sum(name) && !db.is_own_sum(name, b.me) {
         let _ = b.expr(db, call)?
@@ -572,7 +573,7 @@ priv fn Ctx.window_sum(mut c: Ctx, db: Db, t: Tally, s: Aggregate) -> Value need
     t.result(s)?
 }
 priv fn Tally.put(mut t: Tally, f: Sum, args: Vec<Value>) fails { SqlError } {
-    if !(f is .StringAgg | .ArrayAgg | .ArraysAgg | .JsonAgg | .JsonObjectAgg | .Own) { return t.add(f, args)? }
+    if !f.keeps() { return t.add(f, args)? }
     if f is .StringAgg && args[0].is_null() { return }
     t.items.push(args.clone())
 }

@@ -97,8 +97,13 @@ const ROW_COST: u64 = 2
 /// The longest text that a function makes.
 const MAX_TEXT: u64 = 50_000_000
 
-/// Takes the time zone out of the settings. Needed wherever these change.
-fn Ctx.zoned(c: Ctx, db: Db) { db.zone.set(zone_in(c.settings)) }
+/// Takes out of the settings how times are shown. Needed wherever these change.
+fn Ctx.zoned(c: Ctx, db: Db) { db.heeds(c.settings) }
+fn Db.heeds(db: Db, settings: [(str, str)]) {
+    db.zone.set(zone_in(settings))
+    db.spans.set(.Usual)
+    for (name, value) in settings { if name.len() == 13 && lower(name) == "intervalstyle" { db.spans.set(span_style(value)) } }
+}
 /// A binder that knows the parameters of the statement.
 fn Ctx.binder(mut c: Ctx) -> Binder {
     // The numbers of subqueries are different for each part of a statement.
@@ -425,7 +430,7 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         }
         .CurrentSchema => if db.search.len() == 0 { .Null } else { .Text(db.schema_name(db.search[0])) },
         .CurrentSchemas => {
-            let out: Vec<Value> = if vs[0] is .Bool(true) { [text("pg_catalog")] } else { [] }
+            let out: Vec<Value> = if vs[0] is .Bool(true) && !db.search.contains(CATALOG) { [text("pg_catalog")] } else { [] }
             for s in db.search { out.push(.Text(db.schema_name(s))) }
             .Array(move out)
         }
@@ -473,6 +478,8 @@ fn call_function(mut c: Ctx, db: Db, f: Fun, vs: Vec<Value>, types: Vec<Ty>) -> 
         .Visible => if visible(db, int_of(vs[0]), c.me) is .Some(yes) { .Bool(yes) } else { .Null },
         .No => .Bool(false),
         .Nothing => .Null,
+        // All is in the directory of the databases, which has no name of its own.
+        .SpaceLocation => if int_of(vs[0]) is 0 | 1663 | 1664 { text("") } else { fail bad("58P01", "could not stat file \"pg_tblspc/${int_of(vs[0])}\": No such file or directory") }
         .UserName => { let who = int_of(vs[0]); .Text(c.name_of(who)) }
         .FormatType => {
             let .Some(found) = db.type_at(int_of(vs[0])) else { return text(if int_of(vs[0]) == 0 { "-" } else { db.type_shown(int_of(vs[0]), c.me) }) }

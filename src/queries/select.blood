@@ -191,13 +191,13 @@ fn conjuncts(move n: Node, mut out: Vec<Node>) {
 /// The name that a column gets when it is given none.
 fn name_of(e: Expr) -> str { named(e) ?? match e {
     .Cast { x, .. } if x is .Row { .. } => "row", .Cast { to, named, .. } => if to.kind is .Named { named.name.clone() } else { short_name(to) }, .Row { .. } => "row",
-    .Case { .. } => "case", _ => "?column?",
+    .Case { .. } => "case", .Item { x, .. } | .Slice { x, .. } => name_of(x), _ => "?column?",
 } }
 /// A name that a type written around it does not take away.
 priv fn named(e: Expr) -> Option<str> {
     match e {
         .Column { parts, .. } => .Some(parts[parts.len() - 1].clone()),
-        .Call { name, .. } => .Some(called_name(name).name),
+        .Call { name, .. } => .Some(called_name(name_within(name) ?? name).name),
         .Over { call, .. } => named(call),
         .Cast { x, .. } => named(x),
         .Case { other, .. } => if other is .Some(x) { named(x) } else { .None },
@@ -210,6 +210,7 @@ priv fn named(e: Expr) -> Option<str> {
     }
 }
 fn short_name(t: Ty) -> str {
+    if t.is_vector() { return t.name() }
     match t.kind {
         .Bool => "bool", .Int2 => "int2", .Int4 => "int4", .Int8 => "int8", .Float8 => "float8", .Varchar => "varchar", .Timestamp => "timestamp",
         .Timestamptz => "timestamptz", .Char => "char", .Time => "time", .Bpchar => "bpchar", .Float4 => "float4", .Timetz => "timetz", .Varbit => "varbit",

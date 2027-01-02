@@ -210,6 +210,7 @@ priv fn Binder.cast_expr(mut b: Binder, db: Db, e: Expr) -> Bound fails { SqlErr
         let nodes: Vec<Node> = []
         let nested = items[0] is .ArrayList { .. } | .ArrayQuery { .. } || (if items[0] is .Column { .. } { b.expr(db, items[0])?.ty.array } else if items[0] is .Cast { to: inner, .. } { inner.array } else { false })
         for item in items { let one = b.expr(db, .Cast { x: item.clone(), to: if nested { to } else { to.item() }, modifier, named: plain(""), pos })?; nodes.push(move one.node) }
+        if nested && to.is_vector() { fail bad("42804", "array is not a valid ${to.name()}") }
         if nested { return Bound { node: .Call { f: .ArrayStack, args: [.List(move nodes)], types: [to] }, ty: to, modifier } }
         return Bound { node: .List(move nodes), ty: to, modifier }
     }

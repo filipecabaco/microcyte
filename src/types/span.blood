@@ -85,6 +85,64 @@ fn show_span(s: Span) -> str {
     out
 }
 
+/// The ways to write an interval that `IntervalStyle` can ask for, other than the usual one.
+@derive(Copy, Eq) pub enum SpanStyle { Usual, Iso, Verbose }
+fn span_style(name: str) -> SpanStyle { match lower(name) { "iso_8601" => .Iso, "postgres_verbose" => .Verbose, _ => .Usual } }
+fn Span.shown(s: Span, how: SpanStyle) -> str {
+    if how is .Usual || s.us == std.i64.MIN { return show_span(s) }
+    let minus = s.us < 0
+    let us = if minus { -s.us } else { s.us }
+    let sign = if minus { "-" } else { "" }
+    let rest = show_time(us % 60_000_000)
+    // Seconds with what is behind the point, and without a 0 in front.
+    let seconds = if rest.byte(6) == '0' { rest[7..rest.len()].clone() } else { rest[6..rest.len()].clone() }
+    let (years, months, hours, minutes) = (s.months / 12, s.months % 12, us / 3_600_000_000, us / 60_000_000 % 60)
+    if how is .Iso {
+        let out = "P"
+        for (n, unit) in [(years, "Y"), (months, "M"), (s.days, "D")] { if n != 0 { out.push("$n$unit") } }
+        if us != 0 || out == "P" { out.push("T") }
+        for (n, unit) in [(hours, "H"), (minutes, "M")] { if n != 0 { out.push("$sign$n$unit") } }
+        if us % 60_000_000 != 0 || out == "PT" { out.push("$sign${seconds}S") }
+        return out
+    }
+    let out = "@"
+    // All is turned around when the first of them is below 0, and `ago` says so at the end.
+    let (ago, first) = (false, true)
+    for (n, unit) in [(years, "year"), (months, "mon"), (s.days, "day"), (if minus { -hours } else { hours }, "hour"), (if minus { -minutes } else { minutes }, "min")] {
+        if n == 0 { continue }
+        if first { ago = n < 0; first = false }
+        let now = if ago { -n } else { n }
+        out.push(" $now $unit${if now == 1 { "" } else { "s" }}")
+    }
+    if us % 60_000_000 != 0 {
+        if first { ago = minus; first = false }
+        out.push(" ${if minus != ago { "-" } else { "" }}$seconds sec${if seconds == "1" { "" } else { "s" }}")
+    }
+    if first { out.push(" 0") }
+    if ago { out.push(" ago") }
+    out
+}
+/// `P1Y2M3DT4H5M6S` in the usual words.
+priv fn iso_words(s: str) -> str fails { SqlError } {
+    let wrong = bad("22007", "invalid input syntax for type interval: \"$s\"")
+    let out = ""
+    let (number, time, some_) = ("", false, false)
+    for i in 1..s.len() {
+        let x = s.byte(i)
+        if x >= '0' && x <= '9' || x is '.' | '-' | '+' { number.push(s[i..i + 1]); continue }
+        if x == 'T' && !time && number == "" { time = true; some_ = false; continue }
+        if x is ':' || x == 'T' { fail unsupported("this form of an interval of ISO 8601", 0) }
+        let unit = match (x, time) { ('Y', false) => "years", ('M', false) => "mons", ('W', false) => "weeks", ('D', false) => "days", ('H', true) => "hours", ('M', true) => "mins", ('S', true) => "secs", _ => fail move wrong }
+        if number == "" { fail move wrong }
+        out.push("$number $unit ")
+        number = ""
+        some_ = true
+    }
+    if number != "" && out == "" { fail unsupported("this form of an interval of ISO 8601", 0) }
+    if number != "" || !(some_ || time) { fail move wrong }
+    if out == "" { "0" } else { out }
+}
+
 /// `1 year 2 mons -3 days 04:05:06.7`, also with other names of units, and with `ago` at the end.
 fn parse_span(s: str) -> Span fails { SqlError } {
     let wrong = bad("22007", "invalid input syntax for type interval: \"$s\"")
@@ -95,7 +153,7 @@ fn parse_span(s: str) -> Span fails { SqlError } {
         for i in 1..w.len() { if w.byte(i) >= 'a' && w.byte(i) <= 'z' && w.byte(i - 1) >= '0' && w.byte(i - 1) <= '9' { words.push(w[from..i].clone()); from = i; break } }
         if from < w.len() { words.push(w[from..w.len()].clone()) }
     }
-    if words.len() > 0 && words[0].starts_with("p") { fail unsupported("an interval in the form of ISO 8601", 0) }
+    if s.starts_with("P") { return parse_span(iso_words(s)?)? }
     let ago = words.len() > 1 && words[words.len() - 1] == "ago"
     if ago { words.truncate(words.len() - 1) }
     if words.len() == 0 { fail move wrong }

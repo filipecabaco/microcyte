@@ -65,9 +65,10 @@ fn show_expr(e: Expr, least: u64, s: Style) -> str {
             let called = if name is "position" | "substring" | "trim" | "row" | "interval" | "extract" {
                 "\"$name\""
             } else {
-                std.text.join([quote_name(dotted_name(p)) for p in name.split(".")], ".")
+                std.text.join([quote_name(dotted_name(p)) for p in (name_within(name) ?? name).split(".")], ".")
             }
             let sorted = if order.len() == 0 { "" } else { " ORDER BY ${show_order(order, s)}" }
+            if name_within(name).is_some() { sorted = ") WITHIN GROUP (${sorted[1..sorted.len()]}" }
             "$called(${if distinct { "DISTINCT " } else { "" }}${if star { "*" } else { show_exprs(args, s) }}$sorted)${if filter is .Some(f) { " FILTER (WHERE ${show_expr(f, 0, s)})" } else { "" }}"
         }
         .Over { call, window } => "${show_expr(call, 0, s)} OVER ${show_window(window, s)}",

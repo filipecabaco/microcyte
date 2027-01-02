@@ -19,6 +19,7 @@ fn Ctx.pg_class_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) 
         for k in x.indexes {
             out.push(with_look(class_row(k.oid, k.name, x.schema, if db.split_of(x.oid, c.me).is_some() { "I" } else { "i" }, k.columns.len(), row_count(x, c.me).to_f64(), false, 0, false),
                 x, k.options))
+            if k.how != "" && method_number(db, k.how, c.me) is .Some(m) { let last = out.len() - 1; out[last][6] = n(m.0) }
             if db.family { let last = out.len() - 1; out[last][20] = b(db.has_twins(k.oid, c.me)); out[last][25] = b(db.twin_of(k.oid, c.me).is_some()) }
         }
     }
@@ -74,16 +75,11 @@ fn Ctx.pg_type_lines(c: Ctx, db: Db, mine: Vec<u64>, mut out: Vec<Vec<Value>>) {
         let short = short_name(ty(k))
         let home = CATALOG
         if brought_by(k) != "" { let .Some(x) = db.extension(brought_by(k), c.me) else { continue }; home = x.schema }
-        // Drivers choose how to read a type by the names of its functions.
-        let stem = if k is .Ltree | .Lquery | .Ltxtquery | .Bit | .Varbit | .Date | .Timestamp | .Timestamptz | .Uuid | .Json | .Jsonb | .Numeric | .Time | .Interval | .Void | .Lsn | .Snapshot {
-            "${short}_"
-        } else {
-            short.clone()
-        }
+        let stem = io_stem(short)
         let collation = kind_collation(k)
         out.push([n(i.oid), t(short), n(home), n(OWNER), n(i.size), b(i.size > 0), t(if k is .Unknown | .Void { "p" } else { "b" }), t(i.category),
-            b(k is .Text | .Bool | .Float8 | .Timestamptz | .Oid), b(true), t(","), n(0), n(0), n(i.array), t("${stem}in"), t("${stem}out"), t("${stem}recv"),
-            t("${stem}send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
+            b(k is .Text | .Bool | .Float8 | .Timestamptz | .Oid), b(true), t(","), n(0), n(0), n(i.array), t("${stem}in"), t(match short { "isbn" => "isn_out", "isbn13" => "ean13_out", _ => "${stem}out" }), t(wire_name("${stem}recv")),
+            t(wire_name("${stem}send")), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
         if i.array != 0 {
             out.push([n(i.array), t("_$short"), n(home), n(OWNER), n(-1), b(false), t("b"), t("A"), b(false), b(true), t(","), n(0), n(i.oid), n(0), t("array_in"),
                 t("array_out"), t("array_recv"), t("array_send"), b(false), n(0), n(-1), n(0), n(collation), NO, NO, n(0), n(0), n(0), n(0), t("i"), t("x")])
@@ -170,7 +166,7 @@ fn Ctx.pg_constraint_lines(c: Ctx, db: Db, mine: Vec<u64>, name: str, mut out: V
             out.push(move row)
         }
         for k in x.checks {
-            let row = with_state(constraint_row(x.schema, k.oid, k.name, "c", x.oid, 0, 0, " ", " ", places(named_columns(db, x, k.text, c.me)), NO, t(k.text)), k.state)
+            let row = with_state(constraint_row(x.schema, k.oid, k.name, "c", x.oid, 0, 0, " ", " ", places(named_columns(db, x, k.text, c.me)), NO, t(dressed(db, .Some(x.clone()), k.text, false, c.me))), k.state)
             let times = [p.oid for p in from if p.checks.any({ y => y.name == k.name && !y.state.contains("i") })].len()
             if times > 0 { row[16] = b(!part && k.state.contains("l")); row[17] = n(times.to_i64()) }
             out.push(move row)
@@ -234,6 +230,7 @@ fn Ctx.pg_sequence_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
 }
 /// The rows of pg_proc.
 fn Ctx.pg_proc_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
+    built_lines(mut out)
     for r in db.routines(c.me) {
         let takes = r.takes()
         let kinds: Vec<Value> = [n(a.ty.oid()) for a in r.args]
@@ -287,9 +284,18 @@ fn Ctx.pg_trigger_lines(c: Ctx, db: Db, mut out: Vec<Vec<Value>>) {
 priv fn types_of(db: Db, what: i64, me: u64) -> Vec<Object> { [o.clone() for o in db.objects if o.class is .Type && o.numbers[0] == what && o.there(me)] }
 /// Each range that Postgres has: its number, that of what it is of, and that of many of them.
 priv const RANGES: [(i64, i64, i64); 6] = [(3904, 23, 4451), (3906, 1700, 4532), (3908, 1114, 4533), (3910, 1184, 4534), (3912, 1082, 4535), (3926, 20, 4536)]
+/// How the names of the functions that read and write a type begin. Drivers choose how to read a type by them.
+priv fn io_stem(name: str) -> str {
+    match name {
+        "money" => "cash_", "polygon" => "poly_", "refcursor" => "text", "ltxtquery" => "ltxtq_",
+        _ => if handler_number("${name}in") != 0 { name.clone() } else { "${name}_" },
+    }
+}
+/// Not all types can be sent as bytes.
+priv fn wire_name(name: str) -> str { if handler_number(name) == 0 { "-" } else { name.clone() } }
 priv fn type_row(oid: i64, name: str, space: i64, size: i64, sort: str, category: str, relation: i64, of: i64, many: i64, stem: str) -> Vec<Value> {
     [n(oid), t(name), n(space), n(OWNER), n(size), b(size > 0 && size <= 8), t(sort), t(category), b(false), b(sort != "?"), t(","), n(relation), n(of), n(many),
-        t("${stem}in"), t("${stem}out"), t("${stem}recv"), t("${stem}send"), b(false), n(0), n(-1), n(0), n(0), NO, NO, n(0), n(0), n(0), n(0), t("i"),
+        t("${stem}in"), t("${stem}out"), t(wire_name("${stem}recv")), t(wire_name("${stem}send")), b(false), n(0), n(-1), n(0), n(0), NO, NO, n(0), n(0), n(0), n(0), t("i"),
         t(if size < 0 { "x" } else { "p" })]
 }
 priv fn array_row(oid: i64, name: str, space: i64, of: i64) -> Vec<Value> { type_row(oid, name, space, -1, "b", "A", 0, of, 0, "array_") }
@@ -298,7 +304,7 @@ priv fn made_types(db: Db, me: u64, mut out: Vec<Vec<Value>>) {
     for (name, oid, array, size, category) in BUILT {
         let many = name.ends_with("multirange")
         out.push(type_row(oid, name, CATALOG, size, if many { "m" } else if category == "R" { "r" } else if category == "P" { "p" } else { "b" }, category, 0, 0, array,
-            if many { "multirange_" } else if category == "R" { "range_" } else if name.contains("_") || name == "record" { "${name}_" } else { name }))
+            if many { "multirange_" } else if category == "R" { "range_" } else { io_stem(name) }))
         if array != 0 { out.push(array_row(array, "_$name", CATALOG, oid)) }
     }
     for o in db.objects {
