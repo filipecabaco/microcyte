@@ -140,18 +140,18 @@ One process on an M5 Pro. Each database has one table with 20 rows.
 | | |
 |---|---|
 | The program | one file of 8.4 MB |
-| An empty server | 4.8 MB of memory with one thread, 6.3 MB with 8 |
+| An empty server | 4.9 MB of memory with one thread, 5.9 MB with 8 |
 | Size of a database | 795 bytes, one 4 KB disk block |
 | 1,000,000 databases asleep, reached by name (`--ports none`) | 1.4 MB of memory, first answer 0.06 s after the start |
 | Counting or searching 1,000,000 of them in `pg_database` | 1 s, in which the process answers nobody else, and 110 MB that it keeps afterwards |
 | 20,000 databases asleep, each listening on its port | 6.6 MB of memory, no measurable CPU |
 | An open database with a connection that is in use | 13 to 15 KB |
-| The same once it rests | 0.6 KB that the server counts, about 5 KB of the process with 2,000 of them |
+| The same once it rests | 0.6 KB that the server counts, about 3.5 KB of the process with 2,000 of them |
 | Waking one and answering | 0.2 ms |
 | 100,000 rows of six columns, 16 MB of data, while open | about 23 MB |
 | 100,000 small rows, while open | 3.3 to 8.4 MB |
-| Small lookups in many databases, one thread, two, eight | 84,000, 140,000 and 147,000 a second, the last held back by the client |
-| A range, or the newest 20, of 100,000 rows by an index | 0.2 ms and 0.1 ms |
+| Small lookups in many databases, one thread, two, eight | 77,000, 122,000 and 145,000 a second, the last held back by the client |
+| A range of 21 rows, or the newest 20, of 100,000 rows by an index | 0.04 ms each |
 | Connect to a sleeping one by its port, and query it | 0.16 ms median, 0.43 ms for 99% |
 | A query on an open connection | 0.04 ms median |
 | Write, `--sync ordered` | 0.34 ms median, 2.5 ms for 99% |

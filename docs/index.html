@@ -110,16 +110,16 @@
     <div class="scroll" tabindex="0" role="region" aria-labelledby="measures">
     <table class="facts">
       <tr><th scope="row">A resting database, in the engine</th><td>0.6 KB</td></tr>
-      <tr><th scope="row">The same in memory of the process, with an idle connection, 2,000 of them</th><td>5 KB each</td></tr>
-      <tr><th scope="row">The empty process, one thread</th><td>4.8 MB</td></tr>
+      <tr><th scope="row">The same in memory of the process, with an idle connection, 2,000 of them</th><td>3.5 KB each</td></tr>
+      <tr><th scope="row">The process with one empty database, one thread</th><td>4.9 MB</td></tr>
       <tr><th scope="row">Wake a database and get an answer</th><td>0.2 ms</td></tr>
-      <tr><th scope="row">A range of rows by index, out of 100,000</th><td>0.23 ms</td></tr>
-      <tr><th scope="row">The newest 20 rows by index, out of 100,000</th><td>0.11 ms</td></tr>
-      <tr><th scope="row">Small lookups, one thread</th><td>84,000 a second</td></tr>
-      <tr><th scope="row">Small lookups, two threads</th><td>140,000 a second</td></tr>
+      <tr><th scope="row">A range of 21 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
+      <tr><th scope="row">The newest 20 rows by index, out of 100,000</th><td>0.04 ms</td></tr>
+      <tr><th scope="row">Small lookups, one thread</th><td>77,000 a second</td></tr>
+      <tr><th scope="row">Small lookups, two threads</th><td>122,000 a second</td></tr>
     </table>
     </div>
-    <p class="note">The native program on an Apple laptop, 1 January 2027. The console above shows what your own browser takes.</p>
+    <p class="note">Version 0.0.3, the native program, on an Apple laptop, 2 January 2027. The console above shows what your own browser takes.</p>
   </div>
 </section>
 
@@ -157,7 +157,8 @@ select * from microcyte_ports;</code></pre>
           <li>Keys and constraints, generated columns, partitions, views, triggers, rules</li>
           <li>Functions and procedures in SQL and PL/pgSQL</li>
           <li>Row level security, roles, rights down to columns</li>
-          <li>Transactions, savepoints, prepared statements, cursors, <code>COPY</code>, <code>FOR UPDATE SKIP LOCKED</code>, <code>LISTEN</code> and <code>NOTIFY</code></li>
+          <li>Time zones, all of the IANA</li>
+          <li>Many transactions that write at once, savepoints, prepared statements, cursors, <code>COPY</code>, <code>FOR UPDATE SKIP LOCKED</code>, <code>LISTEN</code> and <code>NOTIFY</code></li>
           <li>Logical replication with <code>pgoutput</code>, through temporary slots and replication connections</li>
           <li>The extensions <code>citext</code>, <code>pgcrypto</code>, <code>uuid-ossp</code>, <code>pg_trgm</code>, <code>unaccent</code>, <code>fuzzystrmatch</code>, <code>btree_gin</code> and <code>btree_gist</code></li>
           <li><code>psql</code> and <code>pg_dump</code>. The tests of a generated Phoenix app pass.</li>
@@ -172,7 +173,7 @@ select * from microcyte_ports;</code></pre>
           <li><code>xml</code>, multiranges, and shapes other than <code>point</code></li>
           <li>Permanent replication slots, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
           <li>Numbers with more than 28 digits</li>
-          <li>Two transactions at once that change what tables are: they take turns</li>
+          <li>Two transactions at once that change what tables are, or that write with <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code>: they take turns</li>
           <li>GIN and GiST indexes are accepted, but searches do not use them</li>
         </ul>
       </div>

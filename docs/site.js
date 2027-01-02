@@ -117,6 +117,34 @@ set role ann;
 select * from tasks;   -- only what belongs to ann
 reset role;
 select count(*) from tasks;   -- all of them`],
+  ["Two writers", `-- Two transactions change one table at the same time.
+rollback;
+begin;
+drop table if exists accounts;
+create table accounts (id int primary key, owner text, credits int);
+insert into accounts values (1, 'scout', 10), (2, 'clerk', 10);
+commit;
+
+begin;
+update accounts set credits = credits - 1 where id = 1;
+select * from accounts order by id;
+
+-- This one stays open. Now choose Connection 2 and run:
+--   update accounts set credits = 99 where id = 2;
+--   select * from accounts order by id;
+-- It does not wait, and does not see the change above.
+-- Come back and run commit, and look again.`],
+  ["Time zones", `-- One moment, as clocks in three places show it.
+set time zone 'Europe/Lisbon';
+select timestamptz '2026-07-01 12:00+00' as lisbon,
+       timestamptz '2026-07-01 12:00+00' at time zone 'Asia/Tokyo' as tokyo,
+       timestamptz '2026-07-01 12:00+00' at time zone 'America/New_York' as new_york;
+
+-- The night when Lisbon puts its clocks forward.
+select h as moment
+from generate_series(timestamptz '2026-03-28 23:00+00',
+                     timestamptz '2026-03-29 03:00+00', interval '1 hour') h;
+reset time zone;`],
   ["Listen and notify", `-- Every new job tells whoever listens.
 drop table if exists jobs;
 create table jobs (id serial primary key, what text);
