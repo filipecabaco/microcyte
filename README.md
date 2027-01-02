@@ -105,8 +105,6 @@ Postgres, and everyone can set those. A connection that sends many statements at
 
 ## Files of the server
 
-New since 0.0.4, and so not yet in what the installer gets. So are `file_fdw`, `safeupdate` and trying a port again.
-
 `COPY` with the name of a file, and tables of `file_fdw`, reach only what is inside the directory that `--files DIR` names.
 Without it they are refused.
 
@@ -289,6 +287,9 @@ Something that is not supported is an error that says so, not another answer.
   joins or parallel workers, and the costs are its own guesses. `ANALYZE` counts the rows and loops of every step, but only
   has a time for the whole. Conditions are moved into views, subqueries and tables with policies, a `WITH` that is read once becomes
   part of the query unless it is `MATERIALIZED`, and simple SQL functions are put in the place of their calls. A step below a `LIMIT` runs to its end and is counted so. `BUFFERS`, `WAL`, `MEMORY` and `SERIALIZE` are accepted and show nothing.
+- `Index Only Scan` in a plan says that an index has every column that the query reads, as in Postgres. It is no faster than an
+  `Index Scan` here: an index only says where the rows are, and their values are read from the table, which is in memory anyway.
+  `EXPLAIN ANALYZE` counts each of those rows as one of the `Heap Fetches`.
 - Triggers of the parts of one `WITH` can fire in another order than in Postgres.
 - `pg_locks` shows only locks that somebody asked for: advisory ones, and those who wait. `pg_stat_user_tables` has the rows of each
   table, and does not count scans and changes.

@@ -85,6 +85,31 @@
         <p class="note" id="field-help">Click a cell, or move with the arrow keys and press Enter.</p>
       </div>
     </div>
+    <div class="traffic" id="traffic">
+      <div class="dial">
+        <h3>Let others use them</h3>
+        <p id="rate-help">A program in this page sends queries to cells that it picks at random. A cell wakes for its first query, and rests again 1.5 seconds after its last, or sooner when more than 400 are awake.</p>
+        <div class="rate">
+          <label for="rate">Queries each second</label>
+          <output id="rate-is" for="rate">20</output>
+          <input id="rate" type="range" min="0" max="6" step="1" value="3" aria-describedby="rate-help">
+          <button id="rate-stop" type="button">Pause</button>
+        </div>
+        <p class="note" id="flow-status">Starts as soon as there are cells.</p>
+        <dl class="measured">
+          <div><dt>Sent</dt><dd id="f-sent">–</dd></div>
+          <div><dt>Awake now</dt><dd id="f-awake">–</dd></div>
+          <div><dt>Time for a query</dt><dd id="f-query">–</dd></div>
+          <div><dt>Time to wake a cell</dt><dd id="f-wake">–</dd></div>
+        </dl>
+      </div>
+      <div class="flow">
+        <p class="key"><span><i class="k-wake"></i>awake</span><span><i class="k-rest"></i>resting</span><span id="k-hit"><i class="k-hit"></i>gets a query</span></p>
+        <ol id="flow-log" aria-label="Some of the latest queries, the newest first"></ol>
+        <p class="note" id="flow-none">The queries show up here.</p>
+        <p class="note">With many queries, the circles and this list show only some of them. The numbers count all.</p>
+      </div>
+    </div>
     <div id="opened" hidden>
       <h3 id="opened-name" tabindex="-1"></h3>
       <div id="second"></div>
@@ -105,7 +130,7 @@
       <div><h3>One port for each</h3><p>A client on the port of a database reaches that one and sees no other. A router only has to pass bytes on. The ports are 10000 to 29999 unless <code>--ports</code> says otherwise, which is enough for 20,000 databases. Port 5433 reaches all of them by name, and with <code>--ports none</code> there can be a million.</p></div>
       <div><h3>Copies for new agents</h3><p>Prepare one database, then give each new agent a copy with <code>create database agent2 template agent1</code>.</p></div>
       <div><h3>Limits for each</h3><p>A statement may run for 5 seconds and hold 512 MB, unless you say otherwise. You can also limit the size of a database and its connections.</p></div>
-      <div><h3>Users and rights</h3><p>Passwords with SCRAM-SHA-256, roles, grants and row level security. Until you create the first user, it asks for no password.</p></div>
+      <div><h3>Users, rights and TLS</h3><p>Passwords with SCRAM-SHA-256, roles, grants and row level security. With a certificate, connections are encrypted with TLS 1.3.</p></div>
     </div>
 
     <h3 id="measures">Measured</h3>
@@ -145,7 +170,7 @@ select * from microcyte_ports;</code></pre>
 <pre tabindex="0"><code>npx skills add filipecabaco/microcyte</code></pre>
 <p>Five skills: running it, a database for each tenant, the SQL that works, WebAssembly, and changing Microcyte itself. An agent can also read <a href="llms.txt">llms.txt</a> or the <a href=".well-known/agent-skills/index.json">index of the skills</a>.</p></div>
     </div>
-    <p class="warn"><strong>Two things to know.</strong> It listens on 127.0.0.1 only, and until you create a user, every program on that machine can use it. Connections are not encrypted.</p>
+    <p class="warn"><strong>Two things to know.</strong> It listens on 127.0.0.1 only, and until there is a user, every program on that machine can use it: <code>--password-file</code> makes the first one. Connections are encrypted only when you give it a certificate, and nobody from outside has audited that part.</p>
   </div>
 </section>
 
@@ -172,10 +197,10 @@ select * from microcyte_ports;</code></pre>
       <div>
         <h3>Does not</h3>
         <ul class="no">
-          <li>Encrypted connections (TLS)</li>
+          <li>TLS older than 1.3, and client certificates</li>
           <li>Other extensions, and functions in C</li>
           <li>Sorting other than by bytes, and ICU</li>
-          <li><code>xml</code>, multiranges, and shapes other than <code>point</code></li>
+          <li>Multiranges, and shapes other than <code>point</code></li>
           <li>Permanent replication slots, large objects, <code>TABLESAMPLE</code>, two-phase commit</li>
           <li>Numbers with more than 28 digits</li>
           <li>Two transactions at once that change what tables are, or that write with <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code>: they take turns</li>

@@ -122,4 +122,4 @@ Comments and messages are in plain words and say why. Match the code around you.
 ## Release
 
 `VERSION` in `src/main.blood` has to match the tag: CI stops when `microcyte --version` and `vX.Y.Z` differ. A pushed tag
-`v*` builds for four systems and publishes. Only tag when asked to.
+`v*` builds for Linux and makes a draft; `elixir tools/mac.exs NEW_FOLDER X.Y.Z` on a Mac adds both macOS programs and publishes it. Only tag when asked to.

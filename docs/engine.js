@@ -204,6 +204,148 @@ function now(c, how, text) {
   return got;
 }
 
+// --- traffic: queries from others, to cells picked at random ---
+
+// A database is awake while someone is connected to it. When the last one leaves, the engine keeps only its file.
+const STAY = 1500;     // a cell rests this long after its last query, in ms
+const MOST_AWAKE = 400; // above this, the one that waited longest rests at once
+const TURN = 6;        // the longest the traffic works before others get their turn, in ms
+const GAP = 10, TELL = 100;
+const MOST_ROWS = 24, LEFT_ROWS = 8, TIDY = -1;
+
+const any = (n) => Math.floor(Math.random() * n), of = (list) => list[any(list.length)];
+const KINDS = [
+  {
+    table: "orders", make: "create table if not exists orders (id serial primary key, item text, price numeric(6, 2), paid boolean default false)",
+    add: () => `insert into orders (item, price) values ('${of(["tea", "coffee", "honey", "bread", "rice", "olives"])}', ${(1 + any(1900) / 100).toFixed(2)})`,
+    change: ["update orders set paid = true where id = (select min(id) from orders where not paid)", "update orders set price = price * 0.9 where not paid"],
+    read: ["select item, price from orders order by id desc limit 3", "select id, item from orders where not paid order by price desc limit 5"],
+    sum: ["select count(*), sum(price) from orders where paid", "select item, sum(price) from orders group by item order by 2 desc limit 3", "select round(avg(price), 2) from orders"],
+  },
+  {
+    table: "tasks", make: "create table if not exists tasks (id serial primary key, title text, state text default 'open', tokens int default 0)",
+    add: () => `insert into tasks (title, tokens) values ('${of(["read the logs", "write the report", "sort the mail", "plan the week", "check the links"])}', ${any(900) + 100})`,
+    change: ["update tasks set state = 'done' where id = (select min(id) from tasks where state = 'open')", "update tasks set tokens = tokens + 50 where state = 'open'"],
+    read: ["select id, title from tasks where state = 'open' order by id limit 3", "select title, tokens from tasks order by tokens desc limit 1"],
+    sum: ["select state, count(*) from tasks group by state order by state", "select sum(tokens), max(tokens) from tasks"],
+  },
+  {
+    table: "readings", make: "create table if not exists readings (id serial primary key, place text, celsius numeric(4, 1), at timestamptz default now())",
+    add: () => `insert into readings (place, celsius) values ('${of(["cellar", "roof", "kitchen", "garden"])}', ${(any(300) / 10).toFixed(1)})`,
+    change: ["update readings set celsius = celsius + 0.5 where place = 'roof'"],
+    read: ["select place, celsius from readings order by at desc limit 1", "select place, celsius from readings where celsius > 20 order by id desc limit 5"],
+    sum: ["select place, round(avg(celsius), 1) from readings group by place order by place", "select min(celsius), max(celsius), count(*) from readings"],
+  },
+];
+
+const traffic = {
+  rate: 0, cells: 0, held: false, running: false, due: 0, last: 0, told: 0,
+  awake: [],                          // { n, c, last }
+  place: new Map(),                   // the cells in `awake`, by number
+  rows: new Map(),                    // about how many rows a cell has from here. Without an entry, its table has to be made first.
+  all: { sent: 0, skipped: 0, woken: 0, failed: 0 },
+  news: null,
+
+  set(rate, cells) {
+    this.rate = rate;
+    this.cells = cells;
+    if (rate && !this.running) {
+      this.running = true;
+      this.due = 1;
+      this.last = this.told = performance.now();
+      this.fresh();
+      setTimeout(() => this.tick(), 0);
+    }
+  },
+  fresh() { this.news = { hits: [], some: [], ms: 0, sent: 0, wakeMs: 0, woken: 0 }; },
+
+  tick() {
+    try {
+      const from = performance.now(), rate = this.held ? 0 : this.rate;
+      this.due = rate ? this.due + (rate * (from - this.last)) / 1000 : 0;
+      this.last = from;
+      while (this.due >= 1 && performance.now() - from < TURN) { this.due--; this.one(); }
+      // What there was no time for is not sent later. It is counted, and left out.
+      const room = Math.max(1, rate * .03);
+      if (this.due > room + 1) { const n = Math.floor(this.due - room); this.due -= n; this.all.skipped += n; }
+      const now = performance.now();
+      for (let i = this.awake.length - 1; i >= 0; i--) if (now - this.awake[i].last > STAY) this.rest(i);
+      const over = !this.rate && !this.awake.length;
+      if (over || now - this.told >= TELL) this.tell(now, over);
+      if (over) this.running = false; else setTimeout(() => this.tick(), GAP);
+    } catch (e) {
+      this.running = false;
+      postMessage({ is: "broken", during: "traffic", message: e instanceof WebAssembly.RuntimeError ? `The engine crashed (${e.message}).` : e.message });
+    }
+  },
+  tell(now, over) {
+    const { hits, ...news } = this.news;
+    post({ is: "traffic", ...news, hits: Int32Array.from(hits), awake: Int32Array.from(this.awake, (a) => a.n), ...this.all, for: now - this.told, now: news.sent, woke: news.woken, over });
+    this.told = now;
+    this.fresh();
+  },
+
+  rest(i) {
+    const a = this.awake[i], end = this.awake.pop();
+    if (a !== end) { this.awake[i] = end; this.place.set(end.n, i); }
+    this.place.delete(a.n);
+    a.c.close();
+  },
+  wake(n) {
+    if (this.awake.length >= MOST_AWAKE) {
+      let old = 0;
+      this.awake.forEach((a, i) => { if (a.last < this.awake[old].last) old = i; });
+      this.rest(old);
+    }
+    const name = "cell_" + n, from = performance.now(), c = new Connection(name);
+    try { now(c, "hello", name); } catch (e) { c.close(); throw e; }
+    const ms = performance.now() - from;
+    this.news.wakeMs += ms;
+    this.news.woken++;
+    this.all.woken++;
+    this.place.set(n, this.awake.length);
+    this.awake.push({ n, c, last: from });
+    return ms;
+  },
+  sql(n) {
+    const k = KINDS[n % KINDS.length], rows = this.rows.get(n);
+    if (rows === undefined) { this.rows.set(n, 0); return k.make; }
+    // A cell never has many rows, and `vacuum` takes what was deleted and changed out of its file.
+    if (rows === TIDY) { this.rows.set(n, LEFT_ROWS); return "vacuum"; }
+    if (rows >= MOST_ROWS) { this.rows.set(n, TIDY); return `delete from ${k.table} where id <= (select max(id) - ${LEFT_ROWS} from ${k.table})`; }
+    const dice = Math.random();
+    if (!rows || dice < .35) { this.rows.set(n, rows + 1); return k.add(); }
+    return of(dice < .55 ? k.change : dice < .78 ? k.read : k.sum);
+  },
+  // Sends one query. Most of the time to one that is awake, as a program that works with a database does.
+  one() {
+    const n = this.awake.length && Math.random() < .6 ? of(this.awake).n : 1 + any(this.cells);
+    const news = this.news, item = { n, sql: "", ms: 0 };
+    let held = this.place.has(n);
+    try {
+      if (!held) { item.woke = this.wake(n); held = true; }
+      const a = this.awake[this.place.get(n)];
+      item.sql = this.sql(n);
+      a.last = performance.now();
+      const got = now(a.c, "query", item.sql), rows = got.items.find((x) => x.is === "rows");
+      item.ms = got.ms;
+      if (rows) { item.rows = rows.count; if (rows.count === 1) item.row = rows.rows[0]; } else item.tag = got.items.findLast((x) => x.is === "tag")?.tag;
+    } catch (e) {
+      if (e instanceof WebAssembly.RuntimeError) throw e;
+      // Say someone dropped the table, or the database, or keeps it locked.
+      item.wrong = e.message;
+      this.all.failed++;
+      this.rows.delete(n);
+      if (held) this.rest(this.place.get(n));
+    }
+    this.all.sent++;
+    news.sent++;
+    news.ms += item.ms;
+    if (news.hits.length < 24) news.hits.push(n);
+    if (news.some.length < 2) news.some.push(item);
+  },
+};
+
 // --- what the page asks for ---
 
 const named = new Map();
@@ -265,6 +407,7 @@ const asks = {
     halt = false;
     const before = memory();
     let ms = 0, made = 0, error = "";
+    traffic.held = true;
     while (made < count && !error) {
       const from = performance.now(), start = made;
       const admin = new Connection("");
@@ -284,15 +427,17 @@ const asks = {
       admin.close();
       ms += performance.now() - from;
       post({ is: "created", from: first + start, to: first + made, made, count, ms, before, error, done: made >= count || halt || !!error });
-      if (halt) return;
+      if (halt) break;
       await pause();
     }
+    traffic.held = false;
   },
 
   // Wakes every database, asks it one thing, and lets it go back to sleep.
   async ask({ count }) {
     halt = false;
     let ms = 0, asked = 0, rows = 0, wrong = 0, slowest = 0;
+    traffic.held = true;
     while (asked < count) {
       const from = performance.now(), start = asked;
       do {
@@ -308,10 +453,14 @@ const asks = {
       } while (asked < count && performance.now() - from < 12);
       ms += performance.now() - from;
       post({ is: "asked", from: start + 1, to: asked + 1, asked, count, rows, wrong, ms, slowest, done: asked >= count || halt });
-      if (halt) return;
+      if (halt) break;
       await pause();
     }
+    traffic.held = false;
   },
+
+  // How many queries each second the traffic sends, and to how many cells. 0 stops it, and what is awake goes to rest.
+  traffic({ rate, cells }) { traffic.set(rate, cells); },
 
   halt() { halt = true; },
 };

@@ -238,6 +238,14 @@ priv fn implied(filter: Vec<Node>, tests: Vec<Node>, which: Vec<u64>, base: u64)
     }
     true
 }
+/// Whether the `WHERE` of an index says that a condition is true of all rows in it.
+fn Index.promises(i: Index, x: Node, base: u64) -> bool {
+    let .Some(plan) = i.plan else { return false }
+    plan.filter.any({ f => same(x, f, base)
+        || (if x is .Compare { op: .Eq, l, r: .Const(.Bool(true)) } { same(l, f, base) } else { false })
+        || (if f is .Compare { op: .Eq, l, r: .Const(.Bool(true)) } { same(x, l, base) } else { false })
+        || (if x is .IsNull { x: y, negated: true } && f is .Compare { l, r, .. } { same(y, l, base) || same(y, r, base) } else { false }) })
+}
 priv fn follows(given: Node, want: Node, base: u64) -> bool {
     if same(given, want, base) { return true }
     // `x = true` is `x`.

@@ -235,9 +235,15 @@ priv fn Telling.lines(t: Telling, s: PlanStep, indent: u64, top: bool, mut out: 
         out.push("$under${n.label}: ${std.text.join(n.texts, ", ")}\n")
         if n.label is "Filter" && seen_ is .Some(r) { if r.tried > r.rows { out.push("${under}Rows Removed by Filter: ${(r.tried - r.rows) / r.loops}\n") } }
     }
+    if t.fetched(s) is .Some(n) { out.push("${under}Heap Fetches: $n\n") }
     let in_ = if top { 2u64 } else { indent + 6 }
     for k in s.kids { if k.called != "" { out.push("$under${k.called}\n"); t.lines(k, in_ + 2, false, mut out) } }
     for k in s.kids { if k.called == "" { t.lines(k, in_, false, mut out) } }
+}
+/// How many rows an index that has all columns was not enough for, which is all that were looked at: their values are only in the table.
+priv fn Telling.fetched(t: Telling, s: PlanStep) -> Option<u64> {
+    if s.kind != "Index Only Scan" || t.ran.is_none() { return .None }
+    if t.of(s) is .Some(r) { .Some(std.num.max(r.tried, r.rows)) } else if t.silent(s) { .Some(0) } else { .None }
 }
 /// Whether nothing below was counted either, so that it is sure that it did not run.
 priv fn Telling.silent(t: Telling, s: PlanStep) -> bool { s.key != "" && t.of(s).is_none() && s.kids.all({ k => t.silent(k) }) }
@@ -274,6 +280,7 @@ priv fn Telling.shown(t: Telling, s: PlanStep, top: bool) -> Said {
         out.push((n.label.clone(), if n.list { .List(n.texts.clone()) } else { .Word(std.text.join(n.texts, ", ")) }))
         if n.label is "Filter" && seen_ is .Some(r) { out.push(("Rows Removed by Filter", .Bare("${if r.tried > r.rows { (r.tried - r.rows) / r.loops } else { 0 }}"))) }
     }
+    if t.fetched(s) is .Some(n) { out.push(("Heap Fetches", .Bare("$n"))) }
     if t.x.buffers { for b in BLOCKS { out.push(("$b Blocks", .Bare("0"))) } }
     // What a change adds to the log is not counted, and nothing else adds to it.
     if t.x.wal && s.operation == "" { for w in ["WAL Records", "WAL FPI", "WAL Bytes", "WAL Buffers Full"] { out.push((w.clone(), .Bare("0"))) } }

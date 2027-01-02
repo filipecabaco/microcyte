@@ -79,6 +79,7 @@ fn Ctx.draw_query(mut c: Ctx, db: Db, q: Query, locks: bool) {
     let first = c.drawer([], false)
     let _ = first.query(c, db, q, trail)
     let d = c.drawer([], first.sources > 1)
+    d.locks = locks
     let step = d.query(c, db, q, trail)
     if locks { step = over("LockRows", move step) }
     let ctes = d.ctes.clone()
@@ -206,6 +207,8 @@ pub struct Drawer {
     subs: Vec<PlanStep> = [], titles: Vec<(u64, str)> = [], full: bool = false,
     /// How the table that comes next is read in order.
     walk: Option<InOrder> = .None,
+    /// For each column of its sources, whether the query at hand reads it for more than `WHERE`. `.None` when no index could have all it needs.
+    reads: Option<Vec<bool>> = .None, locks: bool = false,
     /// The functions that give rows, of the targets at hand.
     sets: Vec<SetTarget> = [],
     /// What the query that was drawn last gives.
@@ -604,7 +607,9 @@ priv fn Drawer.core(mut d: Drawer, c: Ctx, db: Db, p: CorePlan, key: str) -> (Pl
     let sums = if p.from_ is .Some(.Query { query, .. }) { sums_up(query) && p.group.is_none() && p.windows.len() == 0 && p.sets.len() == 0 && !p.distinct } else { false }
     let plain = sums && p.where_.len() == 0 && p.visible == p.targets.len() && same_columns(p)
     d.apart = sums && !plain
+    let outside = std.mem.replace(mut d.reads, if d.locks { .None } else { p.reads_() })
     let step: PlanStep = if p.from_ is .Some(f) { d.feed(c, db, f, p.where_, mut filters, key) } else { PlanStep { kind: "Result", rows: 1.0, total: 0.01, key: "$key#j" } }
+    d.reads = move outside
     let late = [p.where_[i].clone() for i in 0..filters.len() if !filters[i].done]
     if late.len() > 0 {
         d.sift(c, db, mut step, if p.from_.is_none() { "One-Time Filter" } else { "Filter" }, late)

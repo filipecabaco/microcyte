@@ -1,13 +1,57 @@
 namespace microcyte
 // `EXPLAIN`: how the rows of a table or a join are found.
 
+priv fn Aggregate.names(s: Aggregate, k: u64) -> bool {
+    s.args.any({ n => names_column(n, k) }) || s.order.any({ o => names_column(o.0, k) }) || (if s.filter is .Some(n) { names_column(n, k) } else { false })
+}
+/// Whether the join conditions in it name a column. What is made anew for each row may read all of that.
+priv fn Feed.names(f: Feed, k: u64) -> bool {
+    match f { .Join { l, r, on, .. } => on.any({ n => names_column(n, k) }) || l.names(k) || r.names(k), .Beside { .. } => true, _ => false }
+}
+/// For each column of its sources, whether anything but its conditions reads it. `.None` when it makes whole rows.
+fn CorePlan.reads_(p: CorePlan) -> Option<Vec<bool>> {
+    let .Some(f) = p.from_ else { return .None }
+    let (base, width) = f.span()
+    let out: Vec<bool> = []
+    // Postgres reads a whole row from the table, and here such a row is made of all columns.
+    let rows = p.where_.any({ n => node_holds(n, .Rows) }) || p.targets.any({ n => node_holds(n, .Rows) })
+        || (if p.group is .Some(g) { g.keys.any({ n => node_holds(n, .Rows) }) || g.sums.any({ s => s.args.any({ n => node_holds(n, .Rows) }) }) } else { false })
+    if rows { return .None }
+    // What is asked of two tables, or after a join, is not among the conditions of either.
+    let joined = f is .Join { .. }
+    for k in 0..base + width {
+        let read = f.names(k) || (joined && p.where_.any({ n => names_column(n, k) }))
+        if p.group is .Some(g) {
+            // The rest reads the groups.
+            read = read || g.keys.any({ n => names_column(n, k) }) || g.sums.any({ s => s.names(k) })
+        } else {
+            read = read || p.targets.any({ n => names_column(n, k) }) || p.sets.any({ s => s.args.any({ n => names_column(n, k) }) })
+                || p.windows.any({ w => w.keys.any({ n => names_column(n, k) }) || w.calls.any({ x => x.args.any({ n => names_column(n, k) }) || (if x.sum is .Some(s) { s.names(k) } else { false }) }) })
+        }
+        out.push(read)
+    }
+    .Some(move out)
+}
+/// Whether an index has all that a query reads of a table, so that Postgres would not need the table. Here an index only says where
+/// the rows are, and each is looked at: those are the `Heap Fetches`.
+priv fn Drawer.covered(d: Drawer, t: Table, n: u64, base: u64, tests: Vec<Node>, left: Vec<u64>) -> bool {
+    let .Some(reads) = d.reads else { return false }
+    let i = t.indexes[n]
+    if i.how == "hash" { return false }
+    for k in 0..t.columns.len() {
+        if i.columns.contains(k) || i.include.contains(k) { continue }
+        if base + k >= reads.len() || reads[base + k] { return false }
+        for w in left { if names_column(tests[w], base + k) { return false } }
+    }
+    true
+}
 /// One table that is read, by an index where `Ctx.index_keys` would use one.
 priv fn Drawer.scan(mut d: Drawer, c: Ctx, db: Db, at: u64, base: u64, name: str, tests: Vec<Node>, which: Vec<u64>, move key: str) -> PlanStep {
     let t = db.tables[at]
     let all = std.num.max(d.live(c, db, at), 1).to_f64()
     d.here = .Some((base, at))
     let out = PlanStep { kind: "Seq Scan", relation: t.name.clone(), schema: if d.verbose { db.schema_name(t.schema) } else { "" }, alias: name.clone(), width: widths([k.ty for k in t.columns]), key: move key }
-    let rest = which.clone()
+    let (rest, shown) = (which.clone(), which.clone())
     if t.is_far() { out.kind = "Foreign Scan"; if db.far_file(t.oid, c.me) is .Some(f) { out.notes.push(StepNote { label: "Foreign File", texts: [move f] }) } }
     let walk = std.mem.take(mut d.walk)
     let found: Option<(u64, Vec<u64>)> = if walk is .Some(w) { .Some((w.seek.n, w.seek.by.clone())) } else { t.index_for(base, tests, which) }
@@ -16,6 +60,11 @@ priv fn Drawer.scan(mut d: Drawer, c: Ctx, db: Db, at: u64, base: u64, name: str
         if walk is .Some(w) { out.back = w.back }
         out.index = t.indexes[n].name.clone()
         rest = [i for i in which if !by.contains(i)]
+        // All that is in the index passes these.
+        shown = [i for i in rest if !t.indexes[n].promises(tests[i], base)]
+        let asked = shown.clone()
+        for i in by { asked.push(i) }
+        if d.covered(t, n, base, tests, asked) { out.kind = "Index Only Scan" }
         out.rows = if t.indexes[n].unique && by.len() == t.indexes[n].columns.len() && by.all({ i => tests[i] is .Compare { op: .Eq, .. } }) {
             1.0
         } else {
@@ -29,7 +78,7 @@ priv fn Drawer.scan(mut d: Drawer, c: Ctx, db: Db, at: u64, base: u64, name: str
     // All of them together, since two can be one range.
     out.rows = if found.is_some() { d.fewer(c, db, out.rows, left) } else { d.fewer(c, db, all, [tests[i].clone() for i in which]) }
     d.here = .None
-    d.sift(c, db, mut out, "Filter", left)
+    d.sift(c, db, mut out, "Filter", [tests[i].clone() for i in shown])
     if d.verbose { for k in t.columns { out.out.push(if d.many { "${quote_name(name)}.${quote_name(k.name)}" } else { quote_name(k.name) }) } }
     out
 }
@@ -42,7 +91,7 @@ priv fn Drawer.scans(mut d: Drawer, c: Ctx, db: Db, members: Vec<Heir>, base: u6
         d.rename(base, t_width, own)
         // Where the columns are in other places, no index is asked.
         let x = d.scan(c, db, members[i].at, base, own, tests, which, "$key:$i")
-        if members[i].map.len() > 0 && x.kind == "Index Scan" {
+        if members[i].map.len() > 0 && x.index != "" {
             x.kind = "Seq Scan"
             x.index = ""
             for k in 0..x.notes.len() { if x.notes[k].label == "Index Cond" { x.notes[k].label = "Filter" } }
@@ -111,10 +160,15 @@ fn Drawer.feed(mut d: Drawer, c: Ctx, db: Db, f: Feed, tests: Vec<Node>, mut fil
             d.rename(base, width, name)
             return d.scan(c, db, at, base, name, tests, mine, move key)
         }
-        .Family { members, .. } => {
+        .Family { members, whence, .. } => {
             let name = d.unique(if alias == "" && members.len() > 0 { db.tables[members[0].at].name } else { alias })
             d.rename(base, width, name)
-            return d.scans(c, db, members, base, name, tests, mine, key)
+            // What says where a row is from is in no index.
+            let reads = d.reads.clone()
+            if whence > 0 { d.reads = .None }
+            let out = d.scans(c, db, members, base, name, tests, mine, key)
+            d.reads = move reads
+            return out
         }
         _ => {}
     }

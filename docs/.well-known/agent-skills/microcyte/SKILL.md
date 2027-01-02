@@ -24,7 +24,7 @@ microcyte --dir ./data --port 5433
 psql -h 127.0.0.1 -p 5433 postgres
 ```
 
-`MICROCYTE_VERSION=v0.0.4` pins a release and `MICROCYTE_INSTALL` names another folder; set them on the `sh`, not on
+`MICROCYTE_VERSION=v0.0.5` pins a release and `MICROCYTE_INSTALL` names another folder; set them on the `sh`, not on
 the `curl`. Releases are for macOS 14.4+ and Linux, ARM and x86-64.
 
 It stays in the foreground. Before you start one, look whether the port is taken (`lsof -nP -iTCP:5433 -sTCP:LISTEN`):
@@ -50,7 +50,7 @@ microcyte --dir "$(mktemp -d)" --port 15433 --ports none --sync ordered --thread
 
 - **No password until the first user exists.** It listens on 127.0.0.1 only, and until then every program on the
   machine gets in as a superuser. See `microcyte-tenants` before you create a user: it ends all other connections.
-- **No TLS unless it is given a certificate** (`--tls-cert`, `--tls-key`, newer than 0.0.4). Without one, set `sslmode=disable` or
+- **No TLS unless it is given a certificate** (`--tls-cert`, `--tls-key`, from 0.0.5 on). Without one, set `sslmode=disable` or
   `prefer`, and `ssl: false` in Ecto: `sslmode=require` fails. With one, it speaks TLS 1.3 only, and that code is not audited.
 - **No pooler is needed in front of it.** A connection is a small record in memory, not a process. Use direct or
   session mode, since transaction pooling breaks prepared statements and session settings for no gain.

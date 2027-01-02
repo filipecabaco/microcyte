@@ -33,7 +33,7 @@ const engine = {
             break;
           }
           case "broken":
-            if (data.during === "load") { this.failed(data.message); fail(new Error(data.message)); } else this.broke(data.message);
+            if (data.during === "load") { this.failed(data.message); fail(new Error(data.message)); } else this.broke(data.message, data.during);
             break;
           default: this.tell(data);
         }
@@ -43,14 +43,14 @@ const engine = {
     }));
   },
   failed(why) { this.end(); this.state = "failed"; this.tell({ is: "failed", why }); },
-  broke(why) { this.restart(false, why); },
+  broke(why, during) { this.restart(false, why, during); },
   end() { this.worker?.terminate(); this.worker = null; this.ready = null; this.waits.clear(); this.age++; },
   // Stops what runs. The next start gets back what was saved, unless it is to be a fresh one.
-  restart(fresh, why) {
+  restart(fresh, why, during) {
     this.end();
     if (fresh) this.disk.clear();
     this.state = "off";
-    this.tell({ is: "restart", fresh, why });
+    this.tell({ is: "restart", fresh, why, during });
     this.start().catch(() => {});
   },
   keep(saves) {
@@ -60,7 +60,8 @@ const engine = {
       if (s.from < f.size) f = { size: s.from, parts: [flat(f).slice(0, s.from)] };
       f.parts.push(s.data);
       f.size += s.data.length;
-      if (f.parts.length > 64) f.parts = [flat(f)];
+      // Small files are put together early: with thousands of them, the pieces would take more than what is in them.
+      if (f.parts.length > (f.size < 65536 ? 8 : 64)) f.parts = [flat(f)];
       this.disk.set(s.name, f);
     }
   },
@@ -380,7 +381,8 @@ const first = new Console($("#first"), "postgres", EXAMPLES);
 // --- Many databases ---
 
 const MOST = 12000;
-const field = { canvas: $("#field"), count: 0, grown: 0, chosen: 0, from: 0, to: 0, opened: 0, running: false };
+let cell = null; // the console below the field
+const field = { canvas: $("#field"), count: 0, grown: 0, chosen: 0, from: 0, to: 0, opened: 0, after: 0, running: false };
 const spot = (i, c) => { const a = i * 2.399963, r = c * Math.sqrt(i + .5); return [r * Math.cos(a), r * Math.sin(a)]; };
 function scale() {
   const w = field.canvas.clientWidth;
@@ -388,35 +390,64 @@ function scale() {
 }
 let asked = false;
 function paint() { if (!asked) { asked = true; requestAnimationFrame(draw); } }
-function draw() {
+const dots = (g, list, c, size, colour) => {
+  g.fillStyle = colour;
+  g.beginPath();
+  for (const n of list) { const [x, y] = spot(n - 1, c); g.moveTo(x + size, y); g.arc(x, y, size, 0, 7); }
+  g.fill();
+};
+// All cells at rest, drawn again only when there are more of them or the size is another.
+const still = { canvas: document.createElement("canvas"), of: "" };
+function resting(px, d, c, r) {
+  const now = `${px} ${field.count}`;
+  if (still.of !== now) {
+    still.of = now;
+    still.canvas.width = still.canvas.height = px;
+    const g = still.canvas.getContext("2d"), all = Array.from({ length: field.count }, (_, i) => i + 1);
+    g.setTransform(d, 0, 0, d, px / 2, px / 2);
+    dots(g, all, c, r, "#C4142F");
+    dots(g, all, c, r * .4, "#8A0D22");
+  }
+  return still.canvas;
+}
+// The cells with a connection: those of the traffic, and the one that is open below.
+function awakeNow() {
+  const list = new Set(flow.awake);
+  if (field.opened && cell?.lines.some(Boolean)) list.add(field.opened);
+  return list;
+}
+function draw(now) {
   asked = false;
+  const awake = awakeNow();
+  flow.count(awake.size);
   const { w, c } = scale(), d = Math.min(devicePixelRatio || 1, 2), g = field.canvas.getContext("2d");
   if (!w) return;
-  if (field.canvas.width !== Math.round(w * d)) field.canvas.width = field.canvas.height = Math.round(w * d);
-  g.setTransform(d, 0, 0, d, 0, 0);
-  g.clearRect(0, 0, w, w);
-  g.translate(w / 2, w / 2);
-  const r = c * .76;
-  const some = (rest, awake, size) => {
-    for (const on of [false, true]) {
-      g.fillStyle = on ? awake : rest;
-      g.beginPath();
-      for (let n = 1; n <= field.count; n++) {
-        if ((n === field.opened || (n >= field.from && n < field.to)) !== on) continue;
-        const [x, y] = spot(n - 1, c);
-        g.moveTo(x + size, y);
-        g.arc(x, y, size, 0, 7);
-      }
-      g.fill();
-    }
-  };
-  some("#C4142F", "#F0B429", r);
-  some("#8A0D22", "#C98A0C", r * .4);
+  const px = Math.round(w * d), r = c * .76;
+  if (field.canvas.width !== px) field.canvas.width = field.canvas.height = px;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, px, px);
+  g.drawImage(resting(px, d, c, r), 0, 0);
+  g.setTransform(d, 0, 0, d, px / 2, px / 2);
+  for (let n = field.from; n < field.to; n++) awake.add(n);
+  // Among thousands, one that is awake is drawn larger, or nobody would see it.
+  const big = field.to ? r : Math.max(r, 4);
+  dots(g, awake, c, big, "#F0B429");
+  dots(g, awake, c, big * .4, "#C98A0C");
+  flow.rings = flow.rings.filter((ring) => now - ring.at < RING);
+  for (const ring of flow.rings) {
+    const [x, y] = spot(ring.n - 1, c), t = Math.max(0, now - ring.at) / RING;
+    g.globalAlpha = 1 - t;
+    g.beginPath(); g.arc(x, y, big + 2 + 11 * t, 0, 7);
+    g.strokeStyle = "#2B0A11"; g.lineWidth = 4; g.stroke();
+    g.strokeStyle = "#F0B429"; g.lineWidth = 2; g.stroke();
+  }
+  g.globalAlpha = 1;
   if (field.chosen) {
     const [x, y] = spot(field.chosen - 1, c);
     g.strokeStyle = "#2B0A11"; g.lineWidth = Math.max(2, r * .16);
     g.beginPath(); g.arc(x, y, Math.max(r + 2, 7), 0, 7); g.stroke();
   }
+  if (flow.rings.length) paint();
 }
 function nearest(x, y, fits = () => true, far = Infinity) {
   const { c } = scale();
@@ -445,10 +476,95 @@ function controls() {
   $("#m-count").textContent = num(field.count);
   field.canvas.setAttribute("role", none ? "img" : "application");
   if (none) field.canvas.setAttribute("aria-label", "No databases yet");
+  flow.set();
 }
+// The traffic of others. The worker sends the queries and measures them, and this shows what it tells.
+const RATES = [0, 1, 5, 20, 100, 500, 2000], RING = 450, SHOWN = 6;
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const flow = {
+  paused: calm.matches, seen: false, going: false, sent: "", awake: [], rings: [], queue: [], shown: 0, parts: [], shownAt: 0,
+
+  rate() { return this.paused ? 0 : RATES[+$("#rate").value]; },
+  // Tells the worker what to do now. Nothing runs that nobody can see.
+  set() {
+    const rate = this.rate(), go = field.count && this.seen && !document.hidden ? rate : 0;
+    this.going = go > 0;
+    const now = `${engine.age} ${go} ${field.count}`;
+    if (engine.state === "ready" && now !== this.sent) { this.sent = now; this.parts = []; engine.ask({ ask: "traffic", rate: go, cells: field.count }); }
+    $("#rate-is").textContent = this.paused ? "Paused" : rate ? num(rate) : "Off";
+    $("#rate").setAttribute("aria-valuetext", rate ? `${num(rate)} each second` : this.paused ? "Paused" : "Off");
+    $("#rate-stop").textContent = this.paused ? (this.awake.length || this.shown ? "Go on" : "Start") : "Pause";
+    $("#rate-stop").disabled = !this.paused && !rate;
+    if (!go) this.say(field.count ? "No queries are sent." : this.paused || !rate ? "There are no cells yet." : "Starts as soon as there are cells.");
+  },
+  say(t) { if (this.said !== t) $("#flow-status").textContent = this.said = t; },
+  count(n) { const t = field.count ? `${num(n)} of ${num(field.count)}` : "–"; if (this.counted !== t) $("#f-awake").textContent = this.counted = t; },
+  clear() {
+    this.awake = []; this.rings = []; this.queue = []; this.parts = []; this.shown = 0;
+    $("#flow-log").replaceChildren();
+    $("#flow-none").hidden = false;
+    for (const q of ["#f-sent", "#f-query", "#f-wake"]) $(q).textContent = "–";
+  },
+  hear(x) {
+    const now = performance.now();
+    this.awake = x.awake;
+    if (!calm.matches) { for (const n of x.hits) this.rings.push({ n, at: now }); }
+    this.queue.push(...x.some);
+    this.queue = this.queue.slice(-SHOWN);
+    this.parts.push(x);
+    while (this.parts.length > 10) this.parts.shift();
+    // Numbers that can be read: new ones twice a second, or every two seconds for who wants less to move.
+    if (x.over || now - this.shownAt >= (calm.matches ? 2000 : 500)) { this.shownAt = now; this.show(x); }
+    if (!calm.matches || x.over || this.shownAt === now) paint();
+  },
+  show(x) {
+    const sum = (k) => this.parts.reduce((n, p) => n + p[k], 0), ms = sum("for"), sent = sum("now"), woke = sum("woke");
+    $("#f-sent").replaceChildren(...two(num(x.sent), `${num(x.woken)} of them woke a cell${x.failed ? `, ${num(x.failed)} failed` : ""}${x.skipped ? `, ${num(x.skipped)} more left out for lack of time` : ""}`));
+    if (sent) $("#f-query").textContent = exact(sum("ms") / sent);
+    if (woke) $("#f-wake").textContent = exact(sum("wakeMs") / woke);
+    const size_ = two(size(x.memory), `${size(field.grown)} more for the cells when they were made, ${size(Math.max(0, x.memory - field.after))} since`);
+    if (field.after) $("#m-memory").replaceChildren(...size_);
+    const rate = this.rate(), speed = (sent * 1000) / ms;
+    if (this.going && ms) this.say(`${num(Math.round(speed))} each second now.${this.parts.length > 9 && speed < rate * .9 ? " The engine has no time for more, so the rest is left out." : ""}`);
+    const log = $("#flow-log"), next = this.queue.splice(0).slice(calm.matches ? -SHOWN : -3);
+    for (const q of next) { log.prepend(line(q)); this.shown++; }
+    while (log.childElementCount > SHOWN) log.lastElementChild.remove();
+    $("#flow-none").hidden = !!log.childElementCount;
+  },
+};
+const exact = (ms) => (ms < 1 ? `${ms.toFixed(2)} ms` : time(ms));
+// One query. The clock of a browser is coarse, so a single short one can come out as nothing.
+const brief = (ms) => (ms < .05 ? "under 0.1 ms" : time(ms));
+function line(q) {
+  const got = q.wrong ? q.wrong : q.row ? q.row.map((v) => v ?? "null").join(", ") : q.rows !== undefined ? `${q.rows} rows` : q.tag;
+  const li = el("li", "", el("span", "", `Cell ${num(q.n)}`), el("code", "", q.sql || "connect"), el("span", "", brief(q.ms)), el("span", q.wrong ? "got wrong" : "got", got ?? ""));
+  $("code", li).title = q.sql;
+  if (q.woke !== undefined) li.append(el("span", "woke", "woke up"));
+  return li;
+}
+engine.seen.add((x) => {
+  if (x.is === "traffic") flow.hear(x);
+  else if (x.is === "ready") flow.set();
+  else if (x.is === "restart") { if (x.during === "traffic") flow.paused = true; if (x.fresh) flow.clear(); else { flow.awake = []; flow.parts = []; } flow.set(); }
+});
+$("#rate").oninput = () => { flow.paused = false; flow.set(); };
+// On a narrow screen the cells are far above the rest, so this goes right below them: who changes it wants to see them.
+const narrow = matchMedia("(max-width: 820px)");
+const placeRate = () => $(narrow.matches ? "#field-acts" : "#rate-help").after($(".rate"));
+narrow.addEventListener("change", placeRate);
+placeRate();
+$("#rate-stop").onclick = () => { flow.paused = !flow.paused; if (!flow.paused && !+$("#rate").value) $("#rate").value = 3; flow.set(); };
+document.addEventListener("visibilitychange", () => flow.set());
+{
+  const inView = new Set();
+  const watch = new IntersectionObserver((all) => { for (const e of all) inView[e.isIntersecting ? "add" : "delete"](e.target); flow.seen = inView.size > 0; flow.set(); });
+  watch.observe($(".eye"));
+  watch.observe($("#traffic"));
+}
+if (calm.matches) $("#k-hit").remove();
+
 function two(big, small) { return [big, el("small", "", small)]; }
 
-let cell = null;
 async function open(n) {
   if (!(n >= 1 && n <= field.count)) return;
   choose(n);
@@ -484,7 +600,7 @@ engine.seen.add((x) => {
     $("#m-made").replaceChildren(...two(time(x.ms), `${time(x.ms / Math.max(x.made, 1))} each, the last ${num(x.made)}`));
     const grown = field.grown + x.memory - x.before;
     $("#m-memory").replaceChildren(...two(size(x.memory), grown > 0 ? `${size(grown)} more for the cells, ${(grown / 1e3 / Math.max(field.count, 1)).toFixed(1)} KB each` : "no more than before the cells"));
-    if (x.done) { field.running = false; field.grown = grown; fieldSay(x.error ? `Stopped after ${num(x.made)}: ${x.error}` : `${num(x.made)} databases made. They rest now.`); }
+    if (x.done) { field.running = false; field.grown = grown; field.after = x.memory; fieldSay(x.error ? `Stopped after ${num(x.made)}: ${x.error}` : `${num(x.made)} databases made. Each rests until someone asks it something.`); }
     controls();
     paint();
   } else if (x.is === "asked") {
@@ -496,7 +612,7 @@ engine.seen.add((x) => {
     field.running = false;
     field.from = field.to = field.opened = 0;
     if (x.fresh) {
-      field.count = field.chosen = field.grown = 0;
+      field.count = field.chosen = field.grown = field.after = 0;
       cell?.leave();
       $("#opened").hidden = true;
       for (const q of ["#m-made", "#m-asked", "#m-memory"]) $(q).textContent = "–";
@@ -509,7 +625,7 @@ engine.seen.add((x) => {
     }
     controls();
     paint();
-  }
+  } else if (x.is === "memory") paint();
 });
 field.canvas.onclick = (e) => {
   const b = field.canvas.getBoundingClientRect();

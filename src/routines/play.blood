@@ -458,8 +458,8 @@ fn Ctx.told(c: Ctx, mut f: Frame, e: SqlError) -> SqlError {
 fn node_writes(n: Node) -> bool { node_holds(n, .Writes) }
 fn query_writes(q: Query) -> bool { query_holds(q, .Writes) }
 fn feed_writes(f: Feed) -> bool { feed_holds(f, .Writes) }
-/// `Reads`: a table, or what `WITH` has. `Wavering`: a function that can give something else each time, as `volatile` ones may.
-@derive(Copy, Eq) pub enum Seeks { Writes, Reads, Wavering }
+/// `Reads`: a table, or what `WITH` has. `Wavering`: a function that can give something else each time, as `volatile` ones may. `Rows`: a row made of values.
+@derive(Copy, Eq) pub enum Seeks { Writes, Reads, Wavering, Rows }
 /// Whether there is such a thing anywhere in an expression.
 fn node_holds(n: Node, seeks: Seeks) -> bool {
     match n {
@@ -472,7 +472,8 @@ fn node_holds(n: Node, seeks: Seeks) -> bool {
         .IsDistinct { l, r, .. } => node_holds(l, seeks) || node_holds(r, seeks),
         .Cast { x, .. } => node_holds(x, seeks),
         .Case { arms, other } => arms.any({ a => node_holds(a.0, seeks) || node_holds(a.1, seeks) }) || node_holds(other, seeks),
-        .Coalesce(xs) | .List(xs) => xs.any({ x => node_holds(x, seeks) }),
+        .List(xs) => xs.any({ x => (seeks is .Rows && x is .Col(_)) || node_holds(x, seeks) }),
+        .Coalesce(xs) => xs.any({ x => node_holds(x, seeks) }),
         .In { x, list, .. } => node_holds(x, seeks) || list.any({ y => node_holds(y, seeks) }),
         .Sub { x, query, .. } => query_holds(query, seeks) || (if x is .Some(y) { node_holds(y, seeks) } else { false }),
         .Quantified { x, array, .. } => node_holds(x, seeks) || node_holds(array, seeks),
@@ -480,7 +481,7 @@ fn node_holds(n: Node, seeks: Seeks) -> bool {
         .IsNull { x, .. } => node_holds(x, seeks),
         .IsBool { x, .. } => node_holds(x, seeks),
         .Item { x, i } => node_holds(x, seeks) || node_holds(i, seeks),
-        .Call { f, args, .. } => (seeks is .Wavering && f is .Random | .RandomBytes | .Clock | .NewUuid | .TimeUuid | .Plus(.RandomIn | .RandomNormal | .UuidNew | .TimeOfDay | .Sleep)) || args.any({ x => node_holds(x, seeks) }),
+        .Call { f, args, .. } => (seeks is .Wavering && f is .Random | .RandomBytes | .Clock | .NewUuid | .TimeUuid | .Plus(.RandomIn | .RandomNormal | .UuidNew | .TimeOfDay | .Sleep)) || (seeks is .Rows && f is .RowOf | .RowCalled | .RowText | .RowJson) || args.any({ x => node_holds(x, seeks) }),
     }
 }
 fn query_holds(q: Query, seeks: Seeks) -> bool {

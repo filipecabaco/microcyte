@@ -51,7 +51,7 @@ create database ann_db owner ann;
 - A user who is no superuser reaches only the databases they own or were given `CONNECT` for.
 - A `CREATE USER` sends the password as it is, which others can read unless the server has TLS (`--tls-cert`, `--tls-key`).
   `\password` in `psql` sends only a hash.
-- To have the first user before anyone can connect: `--password-file FILE`, and `--user NAME`. Newer than 0.0.4.
+- To have the first user before anyone can connect: `--password-file FILE`, and `--user NAME`. From 0.0.5 on.
 - `DIR/users` holds them. Deleting it while the server is stopped is the way back from a lost superuser password,
   and **lets everyone in**. Never do so without being asked.
 

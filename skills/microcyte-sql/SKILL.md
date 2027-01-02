@@ -62,6 +62,8 @@ runs the statement:
 
 - `Index Scan` with an `Index Cond` is what you want. A `Seq Scan` with a `Filter` reads the whole table, which is fine for
   a few thousand rows.
+- `Index Only Scan` says that the index has all columns that are read. It is no faster here than `Index Scan`, since rows are in
+  memory: do not add columns with `INCLUDE` to get one.
 - Costs are its own guesses. Do not compare them with those of Postgres.
 - `EXPLAIN ANALYZE` has rows and loops for each step, and a time only for the whole.
 - There are no bitmap scans, so several indexes are not combined. Make one index over the columns together.
