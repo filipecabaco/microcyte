@@ -292,6 +292,11 @@ elixir compare/run.exs 5433 5432 USER compare/logical/slots.sql compare/logical/
 elixir compare/stream.exs 5433 5432 USER     # a replication connection, byte by byte
 ```
 
+## Skills for coding agents
+
+`npx skills add filipecabaco/microcyte` teaches an agent to run microcyte, give each tenant a database, write SQL that works here,
+embed the WebAssembly module, and change microcyte itself. They are in [`skills/`](skills/README.md).
+
 ## License
 
 MIT, see `LICENSE`. microcyte is not a part of the PostgreSQL project, nor endorsed by it. It uses the `decimal` and `regex`

@@ -1,0 +1,21 @@
+# Microcyte
+
+> Many small databases in one process, reached with psql, drivers and ORMs over the Postgres protocol. One file for macOS and Linux. It is not Postgres: it answers a part of its SQL the same way, and refuses the rest with an error.
+
+Install with `curl -fsSL https://filipecabaco.github.io/microcyte/install.sh | sh`, start with `microcyte --dir ./data --port 5433`, and connect with `psql -h 127.0.0.1 -p 5433 postgres`. It listens on 127.0.0.1 only, asks for no password until the first user is created, and has no TLS. It is young: do not put data in it that cannot be lost.
+
+Agents can install the skills below with `npx skills add filipecabaco/microcyte`, or read the one that fits the task.
+
+## Skills
+
+- [microcyte](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/microcyte/SKILL.md): start here. Install, flags, connecting, Ecto, backup
+- [microcyte-tenants](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/microcyte-tenants/SKILL.md): a database for each tenant or agent, with templates, ports, users and limits
+- [microcyte-sql](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/microcyte-sql/SKILL.md): what SQL works, what to write instead, indexes, errors
+- [microcyte-wasm](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/microcyte-wasm/SKILL.md): the WebAssembly module and the host around it
+- [microcyte-contributing](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/microcyte-contributing/SKILL.md): changing microcyte itself
+
+## Reference
+
+- [README](https://raw.githubusercontent.com/filipecabaco/microcyte/main/README.md): everything it has, what it refuses, and what differs from Postgres
+- [Index of the skills](https://filipecabaco.github.io/microcyte/.well-known/agent-skills/index.json): with the SHA-256 of each
+- [Releases](https://github.com/filipecabaco/microcyte/releases)

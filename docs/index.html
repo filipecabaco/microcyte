@@ -20,6 +20,8 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
+<link rel="alternate" type="text/markdown" href="llms.txt" title="This site for agents">
+<link rel="agent-skills" type="application/json" href=".well-known/agent-skills/index.json">
 <noscript><style>.console-place, .bench { display: none; }</style></noscript>
 </head>
 <body>
@@ -139,6 +141,9 @@ microcyte --dir ./data --port 5433</code></pre>
 create database agent2 template agent1;
 select * from microcyte_ports;</code></pre>
 <p>The last line lists the port of each. Drivers and ORMs for Postgres connect to it as usual.</p></div>
+      <div class="step" id="agents"><h3>Teach your coding agent</h3>
+<pre tabindex="0"><code>npx skills add filipecabaco/microcyte</code></pre>
+<p>Five skills: running it, a database for each tenant, the SQL that works, WebAssembly, and changing Microcyte itself. An agent can also read <a href="llms.txt">llms.txt</a> or the <a href=".well-known/agent-skills/index.json">index of the skills</a>.</p></div>
     </div>
     <p class="warn"><strong>Two things to know.</strong> It listens on 127.0.0.1 only, and until you create a user, every program on that machine can use it. Connections are not encrypted.</p>
   </div>
